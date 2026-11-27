@@ -1,0 +1,3 @@
+module axiom-lang
+
+go 1.28
