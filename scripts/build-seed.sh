@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+
+test_host=false
+if [ "${1:-}" = "--test-host" ]; then
+  test_host=true
+  shift
+fi
+if [ "$#" -ne 1 ]; then
+  echo 'usage: scripts/build-seed.sh [--test-host] OUTPUT' >&2
+  exit 2
+fi
+
+case "$1" in
+  /*) output=$1 ;;
+  *) output=$PWD/$1 ;;
+esac
+export GOEXPERIMENT=enums GOTOOLCHAIN=local GOWORK=off
+export GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=
+cd "$(dirname "$0")/.."
+host_test_source=$PWD/bootstrap/runtime_test.go.txt
+./scripts/verify-toolchain.sh
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+trap 'exit 2' HUP INT TERM
+mkdir -p "$scratch/payload/compiler" "$scratch/internal/compiler" "$scratch/modules/syntax"
+cp bootstrap/runtime.go.txt "$scratch/main.go"
+cp bootstrap/runtime.go.txt "$scratch/payload/runtime.go.txt"
+cp go.mod "$scratch/"
+for file in internal/compiler/*.go; do
+  case "$file" in
+    *_test.go) continue ;;
+  esac
+  cp "$file" "$scratch/payload/compiler/"
+  cp "$file" "$scratch/internal/compiler/"
+done
+"$AXIOM_GO" build -o "$scratch/bridge" ./bootstrap/bridge
+"$scratch/bridge" main bootstrap/compiler.ax "$scratch/source.go"
+"$scratch/bridge" syntax bootstrap/syntax.ax "$scratch/modules/syntax/source.go"
+cd "$scratch"
+"$AXIOM_GO" build -o "$output" .
+if "$test_host"; then
+  cp "$host_test_source" runtime_test.go
+  "$AXIOM_GO" test -v
+fi

@@ -1,0 +1,46 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestSourceHandleClosedBeforeCompilation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		status int
+	}{
+		{"success", "module fixture\nfn main() -> I32 { return (41 + (1)) }\n", 0},
+		{"parse rejection", "module fixture\nfn main(\n", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			input := filepath.Join(dir, "fixture.ax")
+			if err := os.WriteFile(input, []byte(tc.source), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.Open(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source, err := readAndClose(input, file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("source handle before compilation: got %v, want closed handle", err)
+			}
+			output := filepath.Join(dir, "program")
+			if status := buildSource(input, output, source); status != tc.status {
+				t.Fatalf("build status %d, want %d", status, tc.status)
+			}
+			_, err = os.Stat(output)
+			if tc.status == 0 && err != nil || tc.status != 0 && !os.IsNotExist(err) {
+				t.Fatalf("unexpected publication result: %v", err)
+			}
+		})
+	}
+}

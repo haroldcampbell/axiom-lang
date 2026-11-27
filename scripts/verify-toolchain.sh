@@ -10,15 +10,15 @@ esac
 export GOEXPERIMENT=enums
 export GOTOOLCHAIN=local
 
-version=$($AXIOM_GO version)
+version=$("$AXIOM_GO" version)
 case "$version" in
   *go1.28-devel_20481875f68*X:enums*darwin/arm64*) ;;
   *) echo "unexpected private Go version: $version" >&2; exit 2 ;;
 esac
 
-goroot=$($AXIOM_GO env GOROOT)
-experiment=$($AXIOM_GO env GOEXPERIMENT)
-selection=$($AXIOM_GO env GOTOOLCHAIN)
+goroot=$("$AXIOM_GO" env GOROOT)
+experiment=$("$AXIOM_GO" env GOEXPERIMENT)
+selection=$("$AXIOM_GO" env GOTOOLCHAIN)
 test "$experiment" = enums
 test "$selection" = local
 

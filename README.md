@@ -1,8 +1,9 @@
 # Axiom
 
-This repository contains the M1 bootstrap compiler for Axiom. It accepts the
-single-entry-point subset specified by the private project specification and
-emits a native executable through a verified Go toolchain.
+This repository contains the Axiom bootstrap compilers. The M1 entry point
+implements the original single-entry-point subset. The M2 seed and Axiom
+driver also accept module-based programs and emit native executables through
+the pinned Go toolchain.
 
 ## Build and test
 
@@ -35,3 +36,37 @@ M1 uses the private Go source revision
 `go1.28-devel_20481875f68` with `GOEXPERIMENT=enums`. The selected host and
 native target are `darwin/arm64`. `scripts/verify-toolchain.sh` ties the binary
 banner and `GOROOT` back to the clean source revision before acceptance tests.
+
+## Rebuild the M2 compiler
+
+From a clean checkout, with the environment above:
+
+```sh
+artifacts=$(mktemp -d)
+./scripts/verify-m2.sh "$artifacts"
+"$artifacts/a2" build -o "$artifacts/demo" testdata/m2/201-functions-and-closures.ax
+"$artifacts/demo"
+```
+
+The script builds the Go-hosted seed with the small bridge in
+`bootstrap/bridge`. The seed lowers `bootstrap/compiler.ax` and its imported
+`syntax.ax` to build A1. A1 reads the same Axiom sources to build A2. Each
+compiler runs the same numbered fixtures, and the script prints the binary
+hashes. The harness also tests source handle closure before compilation.
+
+The Axiom driver owns module traversal, token lowering and the byte-offset map.
+The Go adapter supplies file IO, Go parsing and binding checks, native type
+checking, linking and atomic output publication. It also retains the original
+M1 frontend for headerless sources. Compiled programs use Go-managed storage.
+An invalid dynamic index exits with status 2 and a runtime diagnostic. The
+compiler rejects inputs over 1 MiB before lowering and closes source files on
+both read and compile failures.
+
+For an example of module imports, typed callbacks and escaping closures, see
+`testdata/m2/201-functions-and-closures.ax`. Module imports resolve from the
+entry file's directory.
+
+The default source diagnostic format is `path:line:column: CODE: message`.
+Use `AXIOM_DIAGNOSTIC_FORMAT=json` to receive one source diagnostic on stderr
+with `path`, `code`, `start`, and `end`. Byte offsets are zero-based and
+half-open. Operational failures retain their stage-prefixed text format.
