@@ -10,6 +10,7 @@ import (
 	"go/scanner"
 	"go/token"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +30,14 @@ const sourceLimit = 1 << 20
 
 func main() {
 	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "test":
+			os.Exit(testCommand(args[1:]))
+		case "fmt":
+			os.Exit(formatCommand(args[1:]))
+		}
+	}
 	if len(args) != 4 || args[0] != "build" || args[1] != "-o" ||
 		args[2] == "" || args[3] == "" || strings.HasPrefix(args[2], "-") ||
 		strings.HasPrefix(args[3], "-") {
@@ -143,10 +152,13 @@ func (l Lowered) fail(offset int, message string) Lowered {
 }
 
 type Project struct {
-	root   string
-	units  []unit
-	status int
-	driver bool
+	root    string
+	units   []unit
+	status  int
+	driver  bool
+	testing bool
+	stdlib  bool
+	cases   []string
 }
 
 type unit struct {
@@ -158,7 +170,11 @@ type unit struct {
 	body   Lowered
 }
 
-func newProject(input string) Project { return Project{root: filepath.Dir(input)} }
+func newProject(input string, testing bool) Project {
+	return Project{root: filepath.Dir(input), testing: testing}
+}
+
+func (p *Project) includeStandard() { p.stdlib = true }
 
 func (p Project) modulePath(name string) string {
 	return filepath.Join(p.root, name+".ax")
@@ -263,8 +279,22 @@ func (p *Project) add(name, input, source, prefix string, body Lowered, entry, d
 	if offset, message, bad := checkBindings(file, fset, u); bad {
 		return p.reject(input, source, offset, "AX102", message)
 	}
-	if entry && !driver && !validEntry(file, fset, u) {
+	if entry && !driver && !p.testing && !validEntry(file, fset, u) {
 		return p.reject(input, source, 0, "AX102", "expected fn main() -> I32")
+	}
+	if p.testing && entry {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") || len(fn.Name.Name) == 4 {
+				continue
+			}
+			if fn.Type.Params.NumFields() != 0 || fn.Type.Results.NumFields() != 0 ||
+				fn.Type.TypeParams.NumFields() != 0 || fn.Body == nil {
+				return p.reject(input, source, u.offset(fset.Position(fn.Pos()).Offset), "AX102",
+					"test must be a function with no parameters or results")
+			}
+			p.cases = append(p.cases, fn.Name.Name)
+		}
 	}
 	p.units = append(p.units, u)
 	return true
@@ -451,7 +481,7 @@ func publishProject(project Project, output string) int {
 	if err != nil {
 		return operational("publication", err)
 	}
-	command := exec.Command(goPath, "build", "-o", artifact, ".")
+	command := exec.Command(goPath, "build", "-trimpath", "-o", artifact, ".")
 	command.Dir = work
 	command.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOEXPERIMENT=enums",
 		"GOOS=darwin", "GOARCH=arm64", "CGO_ENABLED=0", "GOWORK=off", "GOFLAGS=")
@@ -483,6 +513,31 @@ func (p Project) write(root string) error {
 			return err
 		}
 	}
+	if p.stdlib || p.driver {
+		if err := fs.WalkDir(payload, "payload/stdlib", func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			data, err := payload.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if p.stdlib {
+				if err := write(strings.TrimPrefix(path, "payload/"), string(data)); err != nil {
+					return err
+				}
+			}
+			if p.driver {
+				return write(path, string(data))
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if p.testing {
+		return write("main.go", testWrapper(p.cases))
+	}
 	if !p.driver {
 		return write("main.go", `package main
 import ("fmt"; "os"; "runtime")
@@ -507,6 +562,19 @@ func main() {
 	}
 	if err := write("payload/runtime.go.txt", string(runtime)); err != nil {
 		return err
+	}
+	for _, name := range []string{"format", "testing"} {
+		path := "payload/" + name + ".go.txt"
+		data, err := payload.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := write(name+".go", string(data)); err != nil {
+			return err
+		}
+		if err := write(path, string(data)); err != nil {
+			return err
+		}
 	}
 	files, err := payload.ReadDir("payload/compiler")
 	if err != nil {

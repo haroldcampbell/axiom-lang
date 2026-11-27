@@ -1,0 +1,37 @@
+# Axiom language examples
+
+These standalone programs use the M3 distribution and build on the language
+features shipped in M1 and M2.
+
+| Example | What it demonstrates |
+| --- | --- |
+| [Game of Life](game-of-life/) | Nested loops, mutable slices, bounds checks, and terminal output |
+| [Capitalize a file](capitalize-file/) | Command-line arguments, bounded file reads, byte mutation, and error reporting |
+| [Fibonacci](fibonacci/) | Arguments and stdin, multiple return values, and integer arithmetic |
+
+From the `axiom-lang` root on Apple Silicon macOS, set `AXIOM_GO` to the
+absolute path to the [pinned private Go executable](../README.md#pinned-m1-toolchain).
+Install Axiom and set up a scratch directory for the examples.
+
+```sh
+prefix=$(mktemp -d)
+./scripts/install.sh "$prefix"
+export PATH="$prefix/bin:$PATH"
+out=$(mktemp -d)
+```
+
+Run the commands in each example's README from the same shell and directory.
+Axiom refuses to overwrite an existing executable, so use a fresh `out`
+directory when rebuilding.
+
+## Verify and maintain the examples
+
+```sh
+./lang-examples/verify.sh axiom
+```
+
+At each language milestone, run this check with the new installed compiler.
+Review the examples and their READMEs for changes to syntax, APIs, or limits.
+Update the examples when new features make them clearer. Add an example and
+a behavior check when a milestone introduces a useful concept the existing
+examples cannot demonstrate.

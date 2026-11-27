@@ -31,7 +31,11 @@ func main() {
 		var line []byte
 		line, body, _ = bytes.Cut(body, []byte("\n"))
 		name := strings.TrimSpace(string(line[4:]))
-		fmt.Fprintf(&output, "import %s %q\n", name, "axiom-lang/modules/"+name)
+		if library, ok := strings.CutPrefix(name, "std."); ok {
+			fmt.Fprintf(&output, "import %s %q\n", library, "axiom-lang/stdlib/"+library)
+		} else {
+			fmt.Fprintf(&output, "import %s %q\n", name, "axiom-lang/modules/"+name)
+		}
 	}
 	file := token.NewFileSet().AddFile(os.Args[2], -1, len(body))
 	var scan scanner.Scanner

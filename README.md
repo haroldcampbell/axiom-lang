@@ -70,3 +70,57 @@ The default source diagnostic format is `path:line:column: CODE: message`.
 Use `AXIOM_DIAGNOSTIC_FORMAT=json` to receive one source diagnostic on stderr
 with `path`, `code`, `start`, and `end`. Byte offsets are zero-based and
 half-open. Operational failures retain their stage-prefixed text format.
+
+## Install and use the M3 distribution
+
+M3 targets native `darwin/arm64`. Install the driver into a new prefix:
+
+```sh
+prefix=$(mktemp -d)
+./scripts/install.sh "$prefix"
+"$prefix/bin/axiom" test testdata/m3/passing
+"$prefix/bin/axiom" fmt --check testdata/m3/format.expected.ax
+```
+
+The executable bundles the compiler, formatter, test runner, and standard
+library sources. Native builds and test compilation retain one external
+dependency: `AXIOM_GO` must name the pinned private Go toolchain described
+above. Formatting does not invoke Go. Run
+`./scripts/verify-m3.sh "$(mktemp -d)"` for the installed acceptance suite.
+
+`axiom test ROOT` discovers top-level nongeneric `TestName` functions with
+no parameters or results in `*_test.ax` files that import `std.test`.
+Cases run in module, relative-path, and name order, each in a fresh working
+directory and `TMPDIR`. Exit status is 0 for success or zero tests, 1 for
+test failures, and 2 for discovery, usage, or runner errors.
+
+`axiom fmt [--check] FILE.ax ...` validates the complete input batch before
+writing. Write mode atomically replaces changed files while preserving
+permission bits. Check mode writes nothing and returns 1 for differences.
+Invalid syntax, IO failures, and usage errors return 2.
+
+| Module | Public functions |
+|---|---|
+| `std.test` | `Assert(Bool)`, `EqualI32(I32, I32)`, `RunExecutable(Text) -> (Text, I32)` |
+| `std.fs` | `Open(Text, Bool) -> (Int, Bool)`, `Close(Int) -> Bool` |
+| `std.io` | `Read(Int, Int) -> ([]Byte, Bool)`, `Write(Int, []Byte) -> Bool` |
+| `std.path` | `Join(Text, Text) -> Text`, `WithTemp(fn(Text) -> Bool) -> Bool` |
+| `std.text` | `ValidUTF8(Text) -> Bool`, `ByteLen(Text) -> Int` |
+| `std.cli` | `Args() -> []Text`, `In(Int) -> ([]Byte, Bool)`, `Out(Text)`, `Err(Text)`, `Exit(I32)` |
+| `std.mem` | `Allocate(Int) -> ([]Byte, Bool)` |
+| `std.collections` | `Grow([]Byte, Int) -> ([]Byte, Bool)`, `Get([]Byte, Int) -> (Byte, Bool)`, `Set([]Byte, Int, Byte) -> Bool` |
+
+Standard imports use their last component as the alias, such as `fs` for
+`use std.fs`. File reads, writes, stdin reads, allocation, and growth are
+bounded to 1 MiB per operation. File handles are caller-owned and close once;
+`WithTemp` closes its initial handle and removes the path after the callback.
+`Grow` returns independent storage. Text length and diagnostic offsets count
+bytes; call `ValidUTF8` before requiring valid encoding. Invalid handles,
+indexes, limits, permissions, partial writes, and oversized operations report
+failure without returning partial data.
+
+## Language examples
+
+Build and run Game of Life, an ASCII file filter, or Fibonacci with arguments
+and stdin. Each example has a walkthrough of the Axiom features it uses.
+See the [language examples](lang-examples/README.md) for setup and verification.

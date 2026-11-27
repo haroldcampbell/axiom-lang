@@ -1,5 +1,6 @@
 module compiler
 use syntax
+use std.text
 // axiom:driver
 
 fn build(path Text, output Text) -> Int {
@@ -17,12 +18,18 @@ fn buildSource(input Text, output Text, source Text) -> Int {
     if !hasPrefix(source, "module ") {
         return buildM1(input, output, source)
     }
-    var project Project = newProject(input)
-    var state map[Text]Int = make(map[Text]Int)
-    if !visit(&project, input, source, true, state) {
+    var project Project = loadProject(input, source, false)
+    if project.status != 0 {
         return project.status
     }
     return publishProject(project, output)
+}
+
+fn loadProject(input Text, source Text, testing Bool) -> Project {
+    var project Project = newProject(input, testing)
+    var state map[Text]Int = make(map[Text]Int)
+    visit(&project, input, source, true, state)
+    return project
 }
 
 fn visit(project *Project, input Text, source Text, entry Bool, state map[Text]Int) -> Bool {
@@ -49,6 +56,17 @@ fn visit(project *Project, input Text, source Text, entry Bool, state map[Text]I
         var end Int = syntax.LineEnd(source, cursor)
         var dependency Text = trim(source[cursor+4:end])
         var nameOffset Int = firstContent(source, cursor+4, end)
+        var library Text = standardModule(dependency)
+        if library != "" {
+            if aliases[library] {
+                return project.reject(input, source, nameOffset, "AX103", "duplicate import alias")
+            }
+            aliases[library] = true
+            project.includeStandard()
+            generated += "import " + library + " \"axiom-lang/stdlib/" + library + "\"\n"
+            cursor = nextLine(source, end)
+            continue
+        }
         if !identifier(dependency) || aliases[dependency] {
             return project.reject(input, source, nameOffset, "AX103", "invalid or duplicate import")
         }
@@ -85,12 +103,13 @@ fn visit(project *Project, input Text, source Text, entry Bool, state map[Text]I
 fn lower(source Text, start Int, renameMain Bool) -> Lowered {
     var result Lowered = newLowered()
     var cursor Int = start
-    for cursor < len(source) {
+    let length Int = text.ByteLen(source)
+    for cursor < length {
         var begin Int = cursor
         var c Byte = source[cursor]
         cursor++
         if letter(c) {
-            for cursor < len(source) && (letter(source[cursor]) || digit(source[cursor])) {
+            for cursor < length && (letter(source[cursor]) || digit(source[cursor])) {
                 cursor++
             }
             var word Text = source[begin:cursor]

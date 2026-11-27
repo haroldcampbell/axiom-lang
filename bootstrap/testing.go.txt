@@ -1,0 +1,178 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+func standardModule(name string) string {
+	switch name {
+	case "std.test", "std.fs", "std.io", "std.path", "std.text", "std.cli", "std.mem", "std.collections":
+		return strings.TrimPrefix(name, "std.")
+	default:
+		return ""
+	}
+}
+
+type testSuite struct {
+	module  string
+	path    string
+	binary  string
+	project Project
+}
+
+func testCommand(args []string) int {
+	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
+		return operational("usage", errors.New("axiom test ROOT"))
+	}
+	root, err := filepath.Abs(args[0])
+	if err != nil {
+		return operational("discovery", err)
+	}
+	if info, err := os.Stat(root); err != nil {
+		return operational("discovery", err)
+	} else if !info.IsDir() {
+		return operational("discovery", errors.New("ROOT must be a directory"))
+	}
+	var suites []testSuite
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.Type().IsRegular() || !strings.HasSuffix(path, "_test.ax") {
+			return nil
+		}
+		source, err := readBounded(path)
+		if err != nil {
+			return err
+		}
+		module, body, ok := strings.Cut(source, "\n")
+		if !ok || !strings.HasPrefix(module, "module ") {
+			return nil
+		}
+		declaresTest := false
+		for strings.HasPrefix(body, "use ") {
+			var line string
+			line, body, _ = strings.Cut(body, "\n")
+			declaresTest = declaresTest || strings.TrimSpace(line[4:]) == "std.test"
+		}
+		if !declaresTest {
+			return nil
+		}
+		project := loadProject(path, source, true)
+		if project.status != 0 {
+			return fmt.Errorf("cannot load test file %s", path)
+		}
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		slices.Sort(project.cases)
+		suites = append(suites, testSuite{
+			module: strings.TrimSpace(module[7:]), path: relative, project: project,
+		})
+		return nil
+	})
+	if err != nil {
+		return operational("discovery", err)
+	}
+	slices.SortFunc(suites, func(a, b testSuite) int {
+		if a.module == b.module {
+			return strings.Compare(a.path, b.path)
+		}
+		return strings.Compare(a.module, b.module)
+	})
+	work, err := os.MkdirTemp("", "axiom-test-")
+	if err != nil {
+		return operational("runner", err)
+	}
+	defer os.RemoveAll(work)
+	for i := range suites {
+		suite := &suites[i]
+		suite.binary = filepath.Join(work, strconv.Itoa(i))
+		if len(suite.project.cases) > 0 && publishProject(suite.project, suite.binary) != 0 {
+			return operational("discovery", fmt.Errorf("cannot compile %s", suite.path))
+		}
+	}
+
+	count, failed := 0, 0
+	for _, suite := range suites {
+		for _, name := range suite.project.cases {
+			scratch, err := os.MkdirTemp(work, "case-")
+			if err != nil {
+				return operational("runner", err)
+			}
+			command := exec.Command(suite.binary, name)
+			command.Dir = scratch
+			command.Env = append(os.Environ(), "TMPDIR="+scratch)
+			output, runErr := command.CombinedOutput()
+			if cleanupErr := os.RemoveAll(scratch); cleanupErr != nil {
+				return operational("runner", cleanupErr)
+			}
+			count++
+			identity := suite.module + "/" + suite.path + ":" + name
+			if runErr == nil {
+				fmt.Println("PASS", identity)
+				continue
+			}
+			var exit *exec.ExitError
+			if !errors.As(runErr, &exit) || exit.ExitCode() < 0 {
+				return operational("runner", runErr)
+			}
+			failed++
+			fmt.Println("FAIL", identity)
+			fmt.Fprint(os.Stderr, suite.project.testDiagnostic(string(output)))
+		}
+	}
+	fmt.Printf("%d tests, %d failures\n", count, failed)
+	if failed != 0 {
+		return 1
+	}
+	return 0
+}
+
+func testWrapper(cases []string) string {
+	var builder strings.Builder
+	builder.WriteString("package main\nimport \"os\"\nfunc main() {\nswitch os.Args[1] {\n")
+	for _, name := range cases {
+		fmt.Fprintf(&builder, "case %q: %s()\n", name, name)
+	}
+	builder.WriteString("default: os.Exit(2)\n}\n}\n")
+	return builder.String()
+}
+
+func (p Project) testDiagnostic(output string) string {
+	lines := strings.SplitAfter(output, "\n")
+	for i, line := range lines {
+		path, rest, ok := strings.Cut(line, ":")
+		number, message, hasLine := strings.Cut(rest, ":")
+		generatedLine, err := strconv.Atoi(number)
+		if !ok || !hasLine || err != nil {
+			continue
+		}
+		for _, u := range p.units {
+			if path != "axiom-lang/"+filepath.ToSlash(u.file) {
+				continue
+			}
+			at := 0
+			for remaining := generatedLine - 1; remaining > 0 && at < len(u.goCode); remaining-- {
+				end := strings.IndexByte(u.goCode[at:], '\n')
+				if end < 0 {
+					break
+				}
+				at += end + 1
+			}
+			lineNumber := 1 + strings.Count(u.source[:u.offset(at)], "\n")
+			lines[i] = fmt.Sprintf("%s:%d:%s", u.input, lineNumber, message)
+			break
+		}
+	}
+	return strings.Join(lines, "")
+}
