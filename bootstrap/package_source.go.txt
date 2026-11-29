@@ -1,0 +1,486 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/scanner"
+	"go/token"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+type namespaceKey struct{ pkg, name string }
+type sourceFile struct {
+	unit     unit
+	ns       *sourceNamespace
+	fset     *token.FileSet
+	ast      *ast.File
+	imports  map[string]namespaceKey
+	standard map[string]string
+}
+type sourceNamespace struct {
+	key   namespaceKey
+	files []*sourceFile
+	decls map[string]*packageSymbol
+}
+type packageSymbol struct {
+	file   *sourceFile
+	name   *ast.Ident
+	decl   ast.Node
+	goName string
+}
+type packageCompiler struct {
+	root       packageData
+	graph      map[string]packageData
+	namespaces map[namespaceKey]*sourceNamespace
+	files      []*sourceFile
+}
+
+func packageRootName(id string) string {
+	at := strings.LastIndexByte(id, '/')
+	name := strings.ReplaceAll(id[at+1:], "-", "_")
+	if digit(name[0]) {
+		name = "_" + name
+	}
+	return name
+}
+
+func (c *packageCompiler) load() int {
+	for _, id := range sortedKeys(c.graph) {
+		p := c.graph[id]
+		rootName := packageRootName(id)
+		if !identifier(rootName) {
+			return packageFailure(fmt.Errorf("invalid package root namespace %q", rootName))
+		}
+		for _, path := range sortedKeys(p.files) {
+			if !strings.HasPrefix(path, "src/") || !strings.HasSuffix(path, ".ax") {
+				continue
+			}
+			source := p.files[path]
+			dir := filepath.Dir(strings.TrimPrefix(path, "src/"))
+			name := rootName
+			if dir != "." {
+				for _, segment := range strings.Split(dir, "/") {
+					if !identifier(segment) {
+						return sourceError(path, source, 0, "AX101", "invalid namespace path "+dir)
+					}
+					name += "." + segment
+				}
+			}
+			key := namespaceKey{id, name}
+			ns := c.namespaces[key]
+			if ns == nil {
+				ns = &sourceNamespace{key: key, decls: map[string]*packageSymbol{}}
+				c.namespaces[key] = ns
+			}
+			f, status := parsePackageSource(p, ns, path, source, len(c.files))
+			if status != 0 {
+				return status
+			}
+			ns.files = append(ns.files, f)
+			c.files = append(c.files, f)
+		}
+	}
+	for _, f := range c.files {
+		var duplicate *ast.Ident
+		var previous *packageSymbol
+		add := func(name *ast.Ident, decl ast.Node) {
+			if duplicate != nil {
+				return
+			}
+			if old := f.ns.decls[name.Name]; old != nil {
+				duplicate, previous = name, old
+				return
+			}
+			// File names supply a deterministic discriminator between namespaces.
+			goName := "axiom_" + strings.TrimSuffix(f.unit.file, ".go") + "_" + name.Name
+			f.ns.decls[name.Name] = &packageSymbol{f, name, decl, goName}
+		}
+		for _, decl := range f.ast.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil {
+					add(d.Name, d)
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch s := spec.(type) {
+					case *ast.TypeSpec:
+						add(s.Name, s)
+					case *ast.ValueSpec:
+						for _, name := range s.Names {
+							add(name, s)
+						}
+					}
+				}
+			}
+		}
+		if duplicate != nil {
+			return f.reject(duplicate.Pos(), "AX103", fmt.Sprintf("duplicate declaration %s in %s and %s", duplicate.Name, previous.file.unit.input, f.unit.input))
+		}
+	}
+	if status := c.resolveImports(); status != 0 {
+		return status
+	}
+	return c.checkCycles()
+}
+
+func parsePackageSource(p packageData, ns *sourceNamespace, path, source string, index int) (*sourceFile, int) {
+	input := filepath.Join(p.root, path)
+	line := func(start int) (string, int) {
+		if length := strings.IndexByte(source[start:], '\n'); length >= 0 {
+			return strings.TrimSpace(source[start : start+length]), start + length + 1
+		}
+		return strings.TrimSpace(source[start:]), len(source)
+	}
+	header, cursor := line(0)
+	if header != "module "+ns.key.name {
+		return nil, sourceError(input, source, 0, "AX101", "expected module "+ns.key.name)
+	}
+	f := &sourceFile{ns: ns, fset: token.NewFileSet(), imports: map[string]namespaceKey{}, standard: map[string]string{}}
+	var imports []string
+	for cursor < len(source) {
+		header, next := line(cursor)
+		if !strings.HasPrefix(header, "use ") {
+			break
+		}
+		name := strings.TrimSpace(strings.TrimPrefix(header, "use "))
+		if _, ok := f.imports[name]; ok {
+			return nil, sourceError(input, source, cursor, "AX103", "duplicate import "+name)
+		}
+		for _, part := range strings.Split(name, ".") {
+			if !identifier(part) {
+				return nil, sourceError(input, source, cursor, "AX103", "invalid import "+name)
+			}
+		}
+		f.imports[name] = namespaceKey{}
+		if standard := standardModule(name); standard != "" {
+			f.standard[standard] = standard
+			imports = append(imports, "import "+standard+" \"axiom-lang/stdlib/"+standard+"\"\n")
+		}
+		cursor = next
+	}
+	prefix := "package main\n" + strings.Join(imports, "")
+	body := lower(source, cursor, false)
+	if body.failure >= 0 {
+		return nil, sourceError(input, source, body.failure, "AX101", body.message)
+	}
+	f.unit = unit{file: fmt.Sprintf("p%06d.go", index), input: input, source: source, goCode: prefix + body.code.String(), prefix: len(prefix), body: body}
+	file, err := parser.ParseFile(f.fset, f.unit.file, f.unit.goCode, 0)
+	if err != nil {
+		if list, ok := err.(scanner.ErrorList); ok && len(list) > 0 {
+			return nil, sourceError(input, source, f.unit.offset(list[0].Pos.Offset), "AX101", list[0].Msg)
+		}
+		return nil, sourceError(input, source, 0, "AX101", err.Error())
+	}
+	f.ast = file
+	if offset, msg := checkResultArrows(file, f.fset, f.unit); msg != "" {
+		return nil, sourceError(input, source, offset, "AX101", msg)
+	}
+	if offset, msg, bad := checkBindings(file, f.fset, f.unit); bad {
+		return nil, sourceError(input, source, offset, "AX102", msg)
+	}
+	return f, 0
+}
+
+func (f *sourceFile) reject(pos token.Pos, code, message string) int {
+	return sourceError(f.unit.input, f.unit.source, f.unit.offset(f.fset.Position(pos).Offset), code, message)
+}
+
+func (c *packageCompiler) resolveImports() int {
+	for _, f := range c.files {
+		p := c.graph[f.ns.key.pkg]
+		for _, name := range sortedKeys(f.imports) {
+			if standardModule(name) != "" {
+				continue
+			}
+			first, tail, _ := strings.Cut(name, ".")
+			key := namespaceKey{p.manifest.Package, name}
+			if req, ok := p.manifest.Dependencies[first]; ok {
+				if first == packageRootName(p.manifest.Package) {
+					return sourceError(f.unit.input, f.unit.source, 0, "AX103", "dependency alias clashes with package root "+first)
+				}
+				key = namespaceKey{req.Package, packageRootName(req.Package)}
+				if tail != "" {
+					key.name += "." + tail
+				}
+			}
+			if c.namespaces[key] == nil {
+				message := "missing namespace " + name
+				for _, candidate := range c.files {
+					k := candidate.ns.key
+					if k.pkg == key.pkg && strings.EqualFold(k.name, key.name) {
+						message += " (canonical spelling " + k.name + ")"
+						break
+					}
+				}
+				return sourceError(f.unit.input, f.unit.source, 0, "AX104", message)
+			}
+			f.imports[name] = key
+		}
+	}
+	return 0
+}
+
+func (c *packageCompiler) checkCycles() int {
+	state := map[namespaceKey]int{}
+	var stack []namespaceKey
+	var visit func(namespaceKey) int
+	visit = func(k namespaceKey) int {
+		if state[k] == 2 {
+			return 0
+		}
+		if state[k] == 1 {
+			cycle := stack[slices.Index(stack, k):]
+			first := 0
+			for i, node := range cycle {
+				if node.name+" "+node.pkg < cycle[first].name+" "+cycle[first].pkg {
+					first = i
+				}
+			}
+			names := []string{}
+			for i := range cycle {
+				names = append(names, cycle[(i+first)%len(cycle)].name)
+			}
+			names = append(names, names[0])
+			f := c.namespaces[cycle[first]].files[0]
+			return sourceError(f.unit.input, f.unit.source, 0, "AX104", "import cycle: "+strings.Join(names, " -> "))
+		}
+		state[k] = 1
+		stack = append(stack, k)
+		for _, f := range c.namespaces[k].files {
+			for _, name := range sortedKeys(f.imports) {
+				dependency := f.imports[name]
+				if dependency.pkg != "" {
+					if status := visit(dependency); status != 0 {
+						return status
+					}
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[k] = 2
+		return 0
+	}
+	for _, f := range c.files {
+		if status := visit(f.ns.key); status != 0 {
+			return status
+		}
+	}
+	return 0
+}
+
+func (c *packageCompiler) visible(from, to namespaceKey, name string) bool {
+	if from == to {
+		return true
+	}
+	if !publicName(name) {
+		return false
+	}
+	if from.pkg == to.pkg {
+		return true
+	}
+	p := c.graph[to.pkg]
+	return slices.Contains(p.manifest.APIViews[p.api], to.name+"."+name)
+}
+
+func selectorPath(expr ast.Expr) (string, *ast.Ident) {
+	switch x := expr.(type) {
+	case *ast.Ident:
+		return x.Name, x
+	case *ast.SelectorExpr:
+		p, root := selectorPath(x.X)
+		if root != nil {
+			return p + "." + x.Sel.Name, root
+		}
+	}
+	return "", nil
+}
+
+type sourceEdit struct {
+	start, end int
+	text       string
+}
+
+func (c *packageCompiler) rewrite(f *sourceFile) (unit, int) {
+	u := f.unit
+	var edits []sourceEdit
+	edit := func(start, end token.Pos, replacement string) {
+		edits = append(edits, sourceEdit{f.fset.Position(start).Offset, f.fset.Position(end).Offset, replacement})
+	}
+	unresolved := map[*ast.Ident]bool{}
+	for _, id := range f.ast.Unresolved {
+		unresolved[id] = true
+	}
+	top := map[*ast.Object]bool{}
+	for _, symbol := range f.ns.decls {
+		if symbol.file != f {
+			continue
+		}
+		top[symbol.name.Obj] = true
+		edit(symbol.name.Pos(), symbol.name.End(), symbol.goName)
+	}
+	var status int
+	builtins := map[string]bool{
+		"int32": true, "int": true, "string": true, "byte": true, "bool": true,
+		"true": true, "false": true, "nil": true, "_": true,
+		"len": true, "cap": true, "make": true, "new": true, "append": true,
+		"copy": true, "delete": true, "clear": true,
+	}
+	ast.Inspect(f.ast, func(n ast.Node) bool {
+		if status != 0 {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			path, root := selectorPath(node.X)
+			if root == nil || root.Obj != nil {
+				break
+			}
+			key := f.imports[path]
+			if path == f.ns.key.name {
+				key = f.ns.key
+			}
+			if key.pkg == "" {
+				break
+			}
+			symbol := c.namespaces[key].decls[node.Sel.Name]
+			if symbol == nil || !c.visible(f.ns.key, key, node.Sel.Name) {
+				p := c.graph[key.pkg]
+				msg := "unresolved or private name " + path + "." + node.Sel.Name
+				if p.api != "" {
+					msg += fmt.Sprintf(" in %s@%s view %s", p.manifest.Package, p.manifest.Release, p.api)
+				}
+				status = f.reject(node.Sel.Pos(), "AX102", msg)
+				return false
+			}
+			edit(node.Pos(), node.End(), symbol.goName)
+			return false
+		case *ast.CompositeLit:
+			// The parser leaves record field keys unresolved.
+			if _, isMap := node.Type.(*ast.MapType); !isMap {
+				for _, elt := range node.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if id, ok := kv.Key.(*ast.Ident); ok {
+							delete(unresolved, id)
+						}
+					}
+				}
+			}
+		case *ast.Ident:
+			if !unresolved[node] && (node.Obj == nil || !top[node.Obj]) {
+				break
+			}
+			local := f.ns.decls[node.Name]
+			if local != nil && local.name == node {
+				break
+			}
+			candidates := map[*packageSymbol]string{}
+			if local != nil {
+				candidates[local] = f.ns.key.name + "." + node.Name
+			}
+			for _, alias := range sortedKeys(f.imports) {
+				key := f.imports[alias]
+				if key.pkg == "" {
+					continue
+				}
+				symbol := c.namespaces[key].decls[node.Name]
+				if symbol != nil && c.visible(f.ns.key, key, node.Name) {
+					if _, ok := candidates[symbol]; !ok {
+						candidates[symbol] = alias + "." + node.Name
+					}
+				}
+			}
+			if len(candidates) > 1 {
+				names := make([]string, 0, len(candidates))
+				for _, name := range candidates {
+					names = append(names, name)
+				}
+				slices.Sort(names)
+				status = f.reject(node.Pos(), "AX102", "ambiguous name "+node.Name+"; qualify as "+strings.Join(names, " or "))
+				return false
+			}
+			for symbol := range candidates {
+				edit(node.Pos(), node.End(), symbol.goName)
+			}
+			if len(candidates) == 0 && !builtins[node.Name] && f.standard[node.Name] == "" {
+				status = f.reject(node.Pos(), "AX102", "unresolved name "+node.Name)
+				return false
+			}
+		}
+		return true
+	})
+	if status != 0 {
+		return u, status
+	}
+	slices.SortFunc(edits, func(a, b sourceEdit) int { return a.start - b.start })
+	var out bytes.Buffer
+	var offsets []int
+	cursor := u.prefix
+	out.WriteString(u.goCode[:cursor])
+	for _, e := range edits {
+		if e.start < cursor {
+			continue
+		}
+		out.WriteString(u.goCode[cursor:e.start])
+		offsets = append(offsets, u.body.offsets[cursor-u.prefix:e.start-u.prefix]...)
+		out.WriteString(e.text)
+		for range len(e.text) {
+			offsets = append(offsets, u.offset(e.start))
+		}
+		cursor = e.end
+	}
+	out.WriteString(u.goCode[cursor:])
+	offsets = append(offsets, u.body.offsets[cursor-u.prefix:]...)
+	u.goCode = out.String()
+	u.body.offsets = offsets
+	return u, 0
+}
+
+func compilePackage(root packageData, graph map[string]packageData, entry bool) (Project, int) {
+	c := packageCompiler{root: root, graph: graph, namespaces: map[namespaceKey]*sourceNamespace{}}
+	project := newProject(root.root, false)
+	if status := c.load(); status != 0 {
+		return project, status
+	}
+	for _, id := range sortedKeys(graph) {
+		for _, view := range sortedKeys(graph[id].manifest.APIViews) {
+			if _, err := c.interfaceFor(graph[id], view); err != nil {
+				return project, packageFailure(err)
+			}
+		}
+	}
+	if entry {
+		ns := c.namespaces[namespaceKey{root.manifest.Package, packageRootName(root.manifest.Package)}]
+		if ns == nil {
+			return project, packageFailure(fmt.Errorf("missing entry namespace in %s", root.root))
+		}
+		symbol := ns.decls["main"]
+		if symbol == nil {
+			return project, packageFailure(fmt.Errorf("expected fn main() -> I32"))
+		}
+		fn, ok := symbol.decl.(*ast.FuncDecl)
+		if !ok || fn.Type.Params.NumFields() != 0 || fn.Type.Results.NumFields() != 1 || fn.Type.TypeParams.NumFields() != 0 || fn.Body == nil {
+			return project, symbol.file.reject(symbol.name.Pos(), "AX102", "expected fn main() -> I32")
+		}
+		result, ok := fn.Type.Results.List[0].Type.(*ast.Ident)
+		if !ok || result.Name != "int32" {
+			return project, symbol.file.reject(symbol.name.Pos(), "AX102", "expected fn main() -> I32")
+		}
+		symbol.goName = "axiomEntry"
+	}
+	for _, f := range c.files {
+		u, status := c.rewrite(f)
+		if status != 0 {
+			return project, status
+		}
+		if len(f.standard) > 0 {
+			project.includeStandard()
+		}
+		project.units = append(project.units, u)
+	}
+	return project, 0
+}

@@ -99,6 +99,60 @@ writing. Write mode atomically replaces changed files while preserving
 permission bits. Check mode writes nothing and returns 1 for differences.
 Invalid syntax, IO failures, and usage errors return 2.
 
+## Resolve, build and evolve M4 packages
+
+An M4 package is a directory with `axiom.json` and `src/`. Pass the directory
+to the installed compiler to build it. Standalone source-file builds retain
+the M1–M3 workflow.
+
+```sh
+axiom pkg resolve --repo /path/to/snapshot --cache /path/to/cache ./client
+axiom build --locked --offline --cache /path/to/cache -o /tmp/client ./client
+axiom api emit --view 1 ./producer > interface.json
+axiom api check --baseline interface.json --digest "$trusted_digest" ./candidate
+```
+
+The schema-1 manifest declares `schema`, `package` (publisher/name), `release`
+(exact three-component version), `source` (`"src"`), `dependencies` (alias to
+`package`, `release`, and `api`), and `apiViews` (view label to sorted public
+names). Every source file declares its directory-derived `module`. Files in
+one namespace share private declarations. Use explicit `use` imports for
+other namespaces and qualify a name when multiple visible declarations match.
+
+The filesystem repository contains schema-1 `snapshot.json` and
+`payloads/sha256/<hex>/` trees. Its `packages` array maps package and release
+to a digest. To compute a payload digest, hash `AXIOM-PACKAGE-1\n` followed by
+one record per file (`axiom.json` and regular files below `src/`). Each record
+is the relative UTF-8 path, NUL, decimal byte length, LF, and exact file bytes.
+Order records by relative path. Payload trees may not contain symlinks.
+
+Resolve populates `sha256/<hex>/` under the chosen cache (default
+`.axiom/cache` under the package root) and writes `axiom.lock` on success.
+The lock stores the target, canonical manifest and snapshot digests, exact
+package releases, views and payload digests, and dependency edges sorted by
+owner and alias. JSON lockfiles and API outputs use byte-sorted object keys
+and end with LF. Review and version the lock. The lock's expected digests
+verify package bytes independently of the cache directory names. Use a
+trusted repository when resolving a new lock. M4 does not authenticate
+publishers. Locked builds keep the lock intact, require locally verified
+payloads, and perform no repository reads. Reproducing a build still requires
+the M3 native toolchain and the consumer source.
+
+API labels are independent of release numbers. Preserve a supported view's
+exact exported surface and put additions in a new view. Emit one interface
+per release and view. Keep the published baseline and its SHA-256 digest under
+independent review, then check each supported baseline view against the
+candidate. The JSON report distinguishes compatible (exit 0), incompatible
+(exit 1), and untrusted baselines (exit 2). Explicitly report a removed view as
+a compatibility break before retiring it. The checks cover symbol presence,
+kind and source signatures. Effects, ABI, behavior, layout and frozen
+dependency closure are outside this check.
+
+Run `./scripts/verify-m4.sh "$(mktemp -d)"` on Apple Silicon macOS. The verifier
+uses Ruby for fixture setup and macOS `sandbox-exec` to deny networking to the
+offline compiler and its subprocesses. It runs the installed distribution
+against cases 401–422.
+
 | Module | Public functions |
 |---|---|
 | `std.test` | `Assert(Bool)`, `EqualI32(I32, I32)`, `RunExecutable(Text) -> (Text, I32)` |

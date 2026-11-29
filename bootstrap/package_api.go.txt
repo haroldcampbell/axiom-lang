@@ -1,0 +1,367 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"go/ast"
+	"go/format"
+	"go/token"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+type interfaceField struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+type interfaceSymbol struct {
+	ID        []string       `json:"id"`
+	Kind      string         `json:"kind"`
+	Signature map[string]any `json:"signature"`
+	Effects   string         `json:"effects"`
+}
+type packageInterface struct {
+	Schema        int               `json:"schema"`
+	Package       string            `json:"package"`
+	Release       string            `json:"release"`
+	View          string            `json:"view"`
+	PayloadDigest string            `json:"payloadDigest"`
+	Symbols       []interfaceSymbol `json:"symbols"`
+}
+
+func (c *packageCompiler) interfaceFor(p packageData, view string) (packageInterface, error) {
+	out := packageInterface{1, p.manifest.Package, p.manifest.Release, view, p.digest, []interfaceSymbol{}}
+	names, ok := p.manifest.APIViews[view]
+	if !ok {
+		return out, fmt.Errorf("%s@%s has no API view %s", out.Package, out.Release, view)
+	}
+	for _, full := range names {
+		at := strings.LastIndexByte(full, '.')
+		ns, name := full[:at], full[at+1:]
+		namespace := c.namespaces[namespaceKey{out.Package, ns}]
+		if namespace == nil || namespace.decls[name] == nil {
+			return out, fmt.Errorf("%s@%s view %s exports missing %s", out.Package, out.Release, view, full)
+		}
+		s := namespace.decls[name]
+		symbol := interfaceSymbol{Effects: "untracked"}
+		typeName := func(e ast.Expr) (string, error) { return c.signatureType(s.file, e, names) }
+		switch d := s.decl.(type) {
+		case *ast.FuncDecl:
+			if d.Type.TypeParams.NumFields() != 0 {
+				return out, fmt.Errorf("%s: generic exports are unsupported", full)
+			}
+			params, err := signatureList(d.Type.Params, typeName)
+			if err != nil {
+				return out, fmt.Errorf("view %s export %s: %w", view, full, err)
+			}
+			results, err := signatureList(d.Type.Results, typeName)
+			if err != nil {
+				return out, fmt.Errorf("view %s export %s: %w", view, full, err)
+			}
+			symbol.Kind = "function"
+			symbol.Signature = map[string]any{"params": params, "results": results}
+		case *ast.TypeSpec:
+			record, ok := d.Type.(*ast.StructType)
+			if !ok || d.Assign.IsValid() || d.TypeParams.NumFields() != 0 {
+				return out, fmt.Errorf("%s: expected a record export", full)
+			}
+			fields := []interfaceField{}
+			for _, f := range record.Fields.List {
+				if len(f.Names) == 0 || f.Tag != nil {
+					return out, fmt.Errorf("%s: unsupported embedded or tagged field", full)
+				}
+				name, err := typeName(f.Type)
+				if err != nil {
+					return out, fmt.Errorf("view %s export %s: %w", view, full, err)
+				}
+				for _, field := range f.Names {
+					fields = append(fields, interfaceField{field.Name, name})
+				}
+			}
+			symbol.Kind = "record"
+			symbol.Signature = map[string]any{"fields": fields}
+		default:
+			return out, fmt.Errorf("%s: unsupported public declaration kind", full)
+		}
+		symbol.ID = []string{out.Package, ns, symbol.Kind, name}
+		out.Symbols = append(out.Symbols, symbol)
+	}
+	slices.SortFunc(out.Symbols, func(a, b interfaceSymbol) int { return slices.Compare(a.ID, b.ID) })
+	return out, nil
+}
+
+func signatureList(list *ast.FieldList, typeName func(ast.Expr) (string, error)) ([]string, error) {
+	out := []string{}
+	if list == nil {
+		return out, nil
+	}
+	for _, field := range list.List {
+		name, err := typeName(field.Type)
+		if err != nil {
+			return nil, err
+		}
+		for range max(1, len(field.Names)) {
+			out = append(out, name)
+		}
+	}
+	return out, nil
+}
+
+func (c *packageCompiler) signatureType(f *sourceFile, expr ast.Expr, visible []string) (string, error) {
+	recur := func(e ast.Expr) (string, error) { return c.signatureType(f, e, visible) }
+	qualified := func(key namespaceKey, name string) (string, error) {
+		full := key.name + "." + name
+		if key.pkg != f.ns.key.pkg || !slices.Contains(visible, full) {
+			return "", fmt.Errorf("signature refers to type %s hidden from the view", full)
+		}
+		return key.pkg + ":" + full, nil
+	}
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		if f.ns.decls[e.Name] != nil {
+			return qualified(f.ns.key, e.Name)
+		}
+		var matches []namespaceKey
+		for _, alias := range sortedKeys(f.imports) {
+			key := f.imports[alias]
+			if key.pkg != "" && c.namespaces[key].decls[e.Name] != nil && c.visible(f.ns.key, key, e.Name) && !slices.Contains(matches, key) {
+				matches = append(matches, key)
+			}
+		}
+		if len(matches) == 1 {
+			return qualified(matches[0], e.Name)
+		}
+		if len(matches) > 1 {
+			return "", fmt.Errorf("ambiguous signature type %s", e.Name)
+		}
+		switch e.Name {
+		case "int32":
+			return "I32", nil
+		case "int":
+			return "Int", nil
+		case "string":
+			return "Text", nil
+		case "bool":
+			return "Bool", nil
+		case "byte":
+			return "Byte", nil
+		}
+		return "", fmt.Errorf("unknown or hidden signature type %s", e.Name)
+	case *ast.SelectorExpr:
+		path, _ := selectorPath(e.X)
+		key := f.imports[path]
+		if path == f.ns.key.name {
+			key = f.ns.key
+		}
+		return qualified(key, e.Sel.Name)
+	case *ast.StarExpr:
+		t, err := recur(e.X)
+		return "*" + t, err
+	case *ast.ArrayType:
+		var size bytes.Buffer
+		if e.Len != nil {
+			if err := format.Node(&size, token.NewFileSet(), e.Len); err != nil {
+				return "", err
+			}
+		}
+		t, err := recur(e.Elt)
+		return "[" + size.String() + "]" + t, err
+	case *ast.MapType:
+		k, err := recur(e.Key)
+		if err != nil {
+			return "", err
+		}
+		t, err := recur(e.Value)
+		return "map[" + k + "]" + t, err
+	case *ast.FuncType:
+		params, err := signatureList(e.Params, recur)
+		if err != nil {
+			return "", err
+		}
+		results, err := signatureList(e.Results, recur)
+		return "fn(" + strings.Join(params, ",") + ")->(" + strings.Join(results, ",") + ")", err
+	default:
+		return "", fmt.Errorf("unsupported signature type %T", expr)
+	}
+}
+
+type interfaceChange struct {
+	View   string         `json:"view"`
+	ID     []string       `json:"id,omitempty"`
+	Change string         `json:"change"`
+	Before map[string]any `json:"before,omitempty"`
+	After  map[string]any `json:"after,omitempty"`
+}
+
+func apiCommand(args []string) int {
+	if len(args) == 0 || (args[0] != "emit" && args[0] != "check") {
+		fmt.Fprintln(os.Stderr, "usage: axiom api emit --view VIEW [--cache DIR] ROOT or axiom api check --baseline FILE --digest SHA256 [--cache DIR] ROOT")
+		return 2
+	}
+	flags := packageFlags("api " + args[0])
+	view := flags.String("view", "", "view to emit")
+	cache := flags.String("cache", "", "package cache")
+	baselinePath := flags.String("baseline", "", "published interface manifest")
+	digest := flags.String("digest", "", "independently trusted baseline digest")
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 1 {
+		return 2
+	}
+	var baseline packageInterface
+	if args[0] == "check" {
+		if *baselinePath == "" || !digestID.MatchString(*digest) || *view != "" {
+			return 2
+		}
+		baselineBytes, err := regularInput(*baselinePath)
+		if err != nil {
+			return operational("API baseline", err)
+		}
+		observed := hashBytes([]byte(baselineBytes))
+		if observed != *digest {
+			writeAPIJSON(map[string]any{"schema": 1, "status": "baseline-untrusted", "expectedDigest": *digest, "observedDigest": observed, "checked": []string{}})
+			return 2
+		}
+		if err := readJSON(baselineBytes, &baseline); err != nil {
+			return operational("API baseline", err)
+		}
+		if baseline.Schema != 1 || !packageID.MatchString(baseline.Package) || !releaseID.MatchString(baseline.Release) ||
+			!viewID.MatchString(baseline.View) || !digestID.MatchString(baseline.PayloadDigest) || baseline.Symbols == nil {
+			return operational("API baseline", fmt.Errorf("invalid baseline interface"))
+		}
+	} else if !viewID.MatchString(*view) || *baselinePath != "" || *digest != "" {
+		return 2
+	}
+	root, graph, err := loadLocked(flags.Arg(0), *cache, false)
+	if err != nil {
+		return packageFailure(err)
+	}
+	c := packageCompiler{root: root, graph: graph, namespaces: map[namespaceKey]*sourceNamespace{}}
+	if status := c.load(); status != 0 {
+		return status
+	}
+	project := newProject(root.root, false)
+	for _, f := range c.files {
+		u, status := c.rewrite(f)
+		if status != 0 {
+			return status
+		}
+		if len(f.standard) > 0 {
+			project.includeStandard()
+		}
+		project.units = append(project.units, u)
+	}
+	if status := checkPackageTypes(project); status != 0 {
+		return status
+	}
+	if args[0] == "emit" {
+		out, err := c.interfaceFor(root, *view)
+		if err != nil {
+			return packageFailure(err)
+		}
+		return writeAPIJSON(out)
+	}
+	if baseline.Package != root.manifest.Package {
+		return operational("API comparison", fmt.Errorf("baseline package %s does not match %s", baseline.Package, root.manifest.Package))
+	}
+	return c.compareAPI(root, baseline, *digest)
+}
+
+func checkPackageTypes(p Project) int {
+	// A library needs no Axiom entry point. Use the existing installed backend
+	// with a synthetic entry to validate its lowered declarations and bodies.
+	p.units = append(p.units, unit{file: "library.go", goCode: "package main\nfunc axiomEntry() int32 { return 0 }\n"})
+	dir, err := os.MkdirTemp("", "axiom-api-")
+	if err != nil {
+		return operational("API verification", err)
+	}
+	defer os.RemoveAll(dir)
+	return publishProject(p, filepath.Join(dir, "check"))
+}
+
+func writeAPIJSON(v any) int {
+	data, err := canonicalJSON(v)
+	if err != nil {
+		return operational("API report", err)
+	}
+	if _, err := os.Stdout.Write(data); err != nil {
+		return operational("API report", err)
+	}
+	return 0
+}
+
+func (c *packageCompiler) compareAPI(root packageData, baseline packageInterface, trustedDigest string) int {
+	view := baseline.View
+	changes := []interfaceChange{}
+	candidateOnly := []string{}
+	for _, label := range sortedKeys(root.manifest.APIViews) {
+		if label != view {
+			candidateOnly = append(candidateOnly, label)
+		}
+	}
+	slices.SortFunc(candidateOnly, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(a) - len(b)
+		}
+		return strings.Compare(a, b)
+	})
+	var checked []string
+	if _, ok := root.manifest.APIViews[view]; !ok {
+		changes = append(changes, interfaceChange{View: view, Change: "view-removed"})
+	} else {
+		candidate, err := c.interfaceFor(root, view)
+		if err != nil {
+			return packageFailure(err)
+		}
+		old, next := map[string]interfaceSymbol{}, map[string]interfaceSymbol{}
+		matches := map[string]bool{}
+		key := func(s interfaceSymbol) string { return s.ID[1] + "." + s.ID[3] }
+		for _, s := range baseline.Symbols {
+			if len(s.ID) != 4 || s.ID[0] != baseline.Package || s.ID[2] != s.Kind || old[key(s)].ID != nil || s.Signature == nil {
+				return operational("API baseline", fmt.Errorf("invalid interface symbol"))
+			}
+			old[key(s)] = s
+			matches[key(s)] = true
+		}
+		for _, s := range candidate.Symbols {
+			next[key(s)] = s
+			matches[key(s)] = true
+		}
+		for _, name := range sortedKeys(matches) {
+			a, b := old[name], next[name]
+			switch {
+			case a.ID == nil:
+				changes = append(changes, interfaceChange{view, b.ID, "added", nil, b.Signature})
+			case b.ID == nil:
+				changes = append(changes, interfaceChange{view, a.ID, "removed", a.Signature, nil})
+			case a.Kind != b.Kind:
+				changes = append(changes, interfaceChange{view, a.ID, "kind-changed", a.Signature, b.Signature})
+			default:
+				left, _ := canonicalJSON(a.Signature)
+				right, _ := canonicalJSON(b.Signature)
+				if !bytes.Equal(left, right) {
+					changes = append(changes, interfaceChange{view, a.ID, "signature-changed", a.Signature, b.Signature})
+				}
+			}
+		}
+		slices.SortFunc(changes, func(a, b interfaceChange) int { return slices.Compare(a.ID, b.ID) })
+	}
+	checked = []string{"presence", "kind", "source-signature"}
+	status := "compatible"
+	if len(changes) > 0 {
+		status = "incompatible"
+	}
+	report := map[string]any{
+		"schema": 1, "status": status, "package": baseline.Package, "view": view,
+		"baselineRelease": baseline.Release, "baselineDigest": trustedDigest, "candidateRelease": root.manifest.Release,
+		"candidateDigest": root.digest, "candidateOnlyViews": candidateOnly, "changes": changes, "checked": checked,
+		"unchecked": []string{"effects", "ABI", "behavior", "layout", "frozen-closure"},
+	}
+	if status := writeAPIJSON(report); status != 0 {
+		return status
+	}
+	if len(changes) > 0 {
+		return 1
+	}
+	return 0
+}

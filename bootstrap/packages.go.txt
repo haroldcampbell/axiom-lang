@@ -1,0 +1,709 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+)
+
+const packageTarget = "darwin/arm64"
+
+var (
+	packageID = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*/[a-z0-9]+(-[a-z0-9]+)*$`)
+	releaseID = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+	viewID    = regexp.MustCompile(`^[1-9][0-9]*$`)
+	digestID  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+type packageRequest struct {
+	Package string `json:"package"`
+	Release string `json:"release"`
+	API     string `json:"api"`
+}
+
+type packageManifest struct {
+	Schema       int                       `json:"schema"`
+	Package      string                    `json:"package"`
+	Release      string                    `json:"release"`
+	Source       string                    `json:"source"`
+	Dependencies map[string]packageRequest `json:"dependencies"`
+	APIViews     map[string][]string       `json:"apiViews"`
+}
+
+type packageRecord struct {
+	Package string `json:"package"`
+	Release string `json:"release"`
+	Digest  string `json:"digest"`
+	API     string `json:"api,omitempty"`
+}
+
+type packageSnapshot struct {
+	Schema   int             `json:"schema"`
+	Packages []packageRecord `json:"packages"`
+}
+
+type packageEdge struct {
+	From  string `json:"from"`
+	Alias string `json:"alias"`
+	To    string `json:"to"`
+}
+
+type packageLock struct {
+	Schema             int             `json:"schema"`
+	Target             string          `json:"target"`
+	RootManifestDigest string          `json:"rootManifestDigest"`
+	SnapshotDigest     string          `json:"snapshotDigest"`
+	Packages           []packageRecord `json:"packages"`
+	Edges              []packageEdge   `json:"edges"`
+}
+
+type packageData struct {
+	root     string
+	manifest packageManifest
+	files    map[string]string
+	digest   string
+	api      string
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func hashBytes(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+
+func canonicalJSON(value any) ([]byte, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.UseNumber()
+	var generic any
+	if err := d.Decode(&generic); err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	e := json.NewEncoder(&out)
+	e.SetEscapeHTML(false)
+	err = e.Encode(generic)
+	return out.Bytes(), err
+}
+
+func inspectJSON(d *json.Decoder) error {
+	t, err := d.Token()
+	if err != nil {
+		return err
+	}
+	switch t {
+	case json.Delim('{'):
+		seen := map[string]bool{}
+		for d.More() {
+			key, err := d.Token()
+			if err != nil {
+				return err
+			}
+			name := key.(string)
+			if seen[name] {
+				return fmt.Errorf("duplicate JSON field %q", name)
+			}
+			seen[name] = true
+			if err := inspectJSON(d); err != nil {
+				return err
+			}
+		}
+	case json.Delim('['):
+		for d.More() {
+			if err := inspectJSON(d); err != nil {
+				return err
+			}
+		}
+	default:
+		return nil
+	}
+	_, err = d.Token()
+	return err
+}
+
+func readJSON(data string, dest any) error {
+	if !utf8.ValidString(data) {
+		return errors.New("invalid UTF-8 JSON")
+	}
+	d := json.NewDecoder(strings.NewReader(data))
+	if err := inspectJSON(d); err != nil {
+		return err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return errors.New("trailing JSON data")
+	}
+	d = json.NewDecoder(strings.NewReader(data))
+	d.DisallowUnknownFields()
+	return d.Decode(dest)
+}
+
+func parseManifest(data string) (packageManifest, string, error) {
+	var m packageManifest
+	var raw map[string]json.RawMessage
+	if err := readJSON(data, &raw); err != nil {
+		return m, "", err
+	}
+	d := json.NewDecoder(strings.NewReader(data))
+	d.UseNumber()
+	var original any
+	if err := d.Decode(&original); err != nil {
+		return m, "", err
+	}
+	canonical, err := canonicalJSON(original)
+	if err != nil {
+		return m, "", err
+	}
+	for _, key := range sortedKeys(raw) {
+		if strings.HasPrefix(key, "x-") {
+			delete(raw, key)
+			continue
+		}
+		switch key {
+		case "schema", "package", "release", "source", "dependencies", "apiViews":
+		default:
+			return m, "", fmt.Errorf("unknown manifest field %q", key)
+		}
+	}
+	var deps map[string]map[string]json.RawMessage
+	if data, ok := raw["dependencies"]; ok {
+		if err := json.Unmarshal(data, &deps); err != nil {
+			return m, "", err
+		}
+		if deps != nil {
+			for _, alias := range sortedKeys(deps) {
+				fields := deps[alias]
+				for _, key := range sortedKeys(fields) {
+					if strings.HasPrefix(key, "x-") {
+						delete(fields, key)
+						continue
+					}
+					switch key {
+					case "package", "release", "api":
+					default:
+						return m, "", fmt.Errorf("unknown dependency field %q in %q", key, alias)
+					}
+				}
+			}
+			raw["dependencies"], err = json.Marshal(deps)
+			if err != nil {
+				return m, "", err
+			}
+		}
+	}
+	known, err := json.Marshal(raw)
+	if err != nil {
+		return m, "", err
+	}
+	if err = readJSON(string(known), &m); err != nil {
+		return m, "", err
+	}
+	if m.Schema != 1 || !packageID.MatchString(m.Package) ||
+		!releaseID.MatchString(m.Release) || m.Source != "src" ||
+		m.Dependencies == nil || m.APIViews == nil {
+		return m, "", errors.New("invalid schema-1 package manifest")
+	}
+	for _, alias := range sortedKeys(m.Dependencies) {
+		req := m.Dependencies[alias]
+		if !identifier(alias) || !packageID.MatchString(req.Package) ||
+			!releaseID.MatchString(req.Release) || !viewID.MatchString(req.API) {
+			return m, "", fmt.Errorf("invalid dependency %q", alias)
+		}
+	}
+	for _, view := range sortedKeys(m.APIViews) {
+		names := m.APIViews[view]
+		if !viewID.MatchString(view) || names == nil || !slices.IsSorted(names) || len(slices.Compact(slices.Clone(names))) != len(names) {
+			return m, "", fmt.Errorf("invalid API view %q", view)
+		}
+		for _, name := range names {
+			parts := strings.Split(name, ".")
+			if len(parts) < 2 || !publicName(parts[len(parts)-1]) {
+				return m, "", fmt.Errorf("invalid export %q in view %s", name, view)
+			}
+			for _, part := range parts {
+				if !identifier(part) {
+					return m, "", fmt.Errorf("invalid export %q", name)
+				}
+			}
+		}
+	}
+	return m, hashBytes(canonical), nil
+}
+
+func publicName(name string) bool { return name != "" && name[0] >= 'A' && name[0] <= 'Z' }
+
+func regularInput(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	return readBounded(path)
+}
+
+func readPackage(root string) (packageData, error) {
+	p := packageData{root: root, files: map[string]string{}}
+	info, err := os.Lstat(root)
+	if err != nil {
+		return p, err
+	}
+	if !info.IsDir() {
+		return p, fmt.Errorf("%s is not a package directory", root)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return p, err
+	}
+	for _, required := range []string{"axiom.json", "src"} {
+		index, found := slices.BinarySearchFunc(entries, required, func(entry fs.DirEntry, name string) int {
+			return strings.Compare(entry.Name(), name)
+		})
+		if !found {
+			return p, &fs.PathError{Op: "read package", Path: filepath.Join(root, required), Err: fs.ErrNotExist}
+		}
+		if entries[index].Type()&fs.ModeSymlink != 0 {
+			return p, fmt.Errorf("symlink rejected: %s", filepath.Join(root, required))
+		}
+	}
+	p.files["axiom.json"], err = regularInput(filepath.Join(root, "axiom.json"))
+	if err != nil {
+		return p, err
+	}
+	err = filepath.WalkDir(filepath.Join(root, "src"), func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("symlink rejected: %s", path)
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if !utf8.ValidString(rel) || strings.Contains(rel, "\\") || !strings.HasPrefix(rel, "src/") {
+			return fmt.Errorf("invalid payload path %q", rel)
+		}
+		data, err := regularInput(path)
+		if err != nil {
+			return err
+		}
+		p.files[rel] = data
+		return nil
+	})
+	if err != nil {
+		return p, err
+	}
+	h := sha256.New()
+	io.WriteString(h, "AXIOM-PACKAGE-1\n")
+	for _, path := range sortedKeys(p.files) {
+		body := p.files[path]
+		fmt.Fprintf(h, "%s\x00%d\n%s", path, len(body), body)
+	}
+	p.digest = fmt.Sprintf("%x", h.Sum(nil))
+	return p, nil
+}
+
+type packageLookup func(packageRequest) (packageData, error)
+
+func resolvePackages(root packageData, lookup packageLookup) (packageLock, map[string]packageData, error) {
+	m, fingerprint, err := parseManifest(root.files["axiom.json"])
+	if err != nil {
+		return packageLock{}, nil, err
+	}
+	root.manifest = m
+	lock := packageLock{Schema: 1, Target: packageTarget, RootManifestDigest: fingerprint,
+		Packages: []packageRecord{}, Edges: []packageEdge{}}
+	found := map[string]packageData{m.Package: root}
+	type requestPath struct {
+		path []string
+		req  packageRequest
+	}
+	queue := []requestPath{}
+	expand := func(p packageManifest, path []string) {
+		for _, alias := range sortedKeys(p.Dependencies) {
+			req := p.Dependencies[alias]
+			queue = append(queue, requestPath{append(slices.Clone(path), alias), req})
+		}
+	}
+	expand(m, []string{m.Package})
+	paths := map[packageRequest][][]string{}
+	problems := map[packageRequest]error{}
+	loaded := map[packageRequest]packageData{}
+	for i := 0; i < len(queue); i++ {
+		item := queue[i]
+		req := item.req
+		previous := paths[req]
+		if len(previous) > 0 && len(previous[0]) < len(item.path) {
+			continue
+		}
+		paths[req] = append(previous, item.path)
+		if len(previous) == 0 {
+			if req.Package == m.Package {
+				problems[req] = errors.New("dependency refers to root package")
+			} else {
+				p, err := lookup(req)
+				if err != nil {
+					problems[req] = err
+				} else {
+					loaded[req] = p
+				}
+			}
+		}
+		if p, ok := loaded[req]; ok {
+			expand(p.manifest, item.path)
+		}
+	}
+	requests := make([]packageRequest, 0, len(paths))
+	for req := range paths {
+		requests = append(requests, req)
+	}
+	slices.SortFunc(requests, func(a, b packageRequest) int {
+		return strings.Compare(a.Package+" "+a.Release+" "+a.API, b.Package+" "+b.Release+" "+b.API)
+	})
+	var issues []string
+	for i, req := range requests {
+		var rendered []string
+		for _, path := range paths[req] {
+			rendered = append(rendered, strings.Join(path, " -> "))
+		}
+		slices.Sort(rendered)
+		label := fmt.Sprintf("%s@%s view %s via %s", req.Package, req.Release, req.API, strings.Join(rendered, ", "))
+		conflict := (i > 0 && requests[i-1].Package == req.Package) ||
+			(i+1 < len(requests) && requests[i+1].Package == req.Package)
+		if conflict {
+			issues = append(issues, "conflicting dependency: "+label)
+		}
+		if problem := problems[req]; problem != nil {
+			issues = append(issues, fmt.Sprintf("%s: %v", label, problem))
+			continue
+		}
+		p := loaded[req]
+		found[req.Package] = p
+		lock.Packages = append(lock.Packages, packageRecord{req.Package, req.Release, p.digest, req.API})
+	}
+	if len(issues) > 0 {
+		return lock, nil, errors.New(strings.Join(issues, "\n"))
+	}
+	for _, id := range sortedKeys(found) {
+		for _, alias := range sortedKeys(found[id].manifest.Dependencies) {
+			lock.Edges = append(lock.Edges, packageEdge{id, alias, found[id].manifest.Dependencies[alias].Package})
+		}
+	}
+	return lock, found, nil
+}
+
+func verifiedPackage(path string, record packageRecord, api string) (packageData, error) {
+	p, err := readPackage(path)
+	if err != nil {
+		return p, fmt.Errorf("payload %s at %s: %w", record.Digest, path, err)
+	}
+	if p.digest != record.Digest {
+		return p, fmt.Errorf("corrupt payload at %s: expected %s, observed %s", path, record.Digest, p.digest)
+	}
+	p.manifest, _, err = parseManifest(p.files["axiom.json"])
+	if err != nil {
+		return p, err
+	}
+	if p.manifest.Package != record.Package || p.manifest.Release != record.Release {
+		return p, fmt.Errorf("payload manifest does not match %s@%s", record.Package, record.Release)
+	}
+	if _, ok := p.manifest.APIViews[api]; !ok {
+		return p, fmt.Errorf("unavailable API view %s", api)
+	}
+	p.api = api
+	return p, nil
+}
+
+func saveAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".axiom-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func seedPackage(cache string, p packageData) error {
+	base := filepath.Join(cache, "sha256")
+	if err := os.MkdirAll(base, 0700); err != nil {
+		return err
+	}
+	dest := filepath.Join(base, p.digest)
+	if existing, err := readPackage(dest); err == nil {
+		if existing.digest != p.digest {
+			return fmt.Errorf("corrupt cache entry %s", dest)
+		}
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	stage, err := os.MkdirTemp(base, ".payload-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	if err := os.Mkdir(filepath.Join(stage, "src"), 0700); err != nil {
+		return err
+	}
+	for _, file := range sortedKeys(p.files) {
+		path := filepath.Join(stage, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, []byte(p.files[file]), 0600); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(stage, dest); err != nil {
+		if existing, check := readPackage(dest); check != nil || existing.digest != p.digest {
+			return err
+		}
+	}
+	return nil
+}
+
+func packageFailure(err error) int { fmt.Fprintln(os.Stderr, err); return 1 }
+
+func packageFlags(name string) *flag.FlagSet { return flag.NewFlagSet(name, flag.ContinueOnError) }
+
+func packageCommand(args []string) int {
+	if len(args) == 0 || args[0] != "resolve" {
+		fmt.Fprintln(os.Stderr, "usage: axiom pkg resolve --repo DIR --cache DIR ROOT")
+		return 2
+	}
+	flags := packageFlags("pkg resolve")
+	repo := flags.String("repo", "", "filesystem repository")
+	cache := flags.String("cache", "", "package cache")
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 1 {
+		return 2
+	}
+	root := flags.Arg(0)
+	return resolveCommand(root, *repo, *cache)
+}
+
+func resolveCommand(root, repo, cache string) int {
+	p, err := readPackage(root)
+	if err != nil {
+		return packageFailure(err)
+	}
+	index := packageSnapshot{Schema: 1, Packages: []packageRecord{}}
+	if repo != "" {
+		if err := traceRepository("snapshot"); err != nil {
+			return packageFailure(err)
+		}
+		data, err := regularInput(filepath.Join(repo, "snapshot.json"))
+		if err != nil {
+			return packageFailure(err)
+		}
+		if err = readJSON(data, &index); err != nil {
+			return packageFailure(err)
+		}
+	}
+	if index.Schema != 1 || index.Packages == nil {
+		return packageFailure(errors.New("invalid repository snapshot"))
+	}
+	records := map[[2]string]packageRecord{}
+	for _, record := range index.Packages {
+		key := [2]string{record.Package, record.Release}
+		if !packageID.MatchString(record.Package) || !releaseID.MatchString(record.Release) || !digestID.MatchString(record.Digest) || record.API != "" || records[key].Package != "" {
+			return packageFailure(fmt.Errorf("invalid or duplicate snapshot entry %v", key))
+		}
+		records[key] = record
+	}
+	lock, graph, err := resolvePackages(p, func(req packageRequest) (packageData, error) {
+		record, ok := records[[2]string{req.Package, req.Release}]
+		if !ok {
+			return packageData{}, errors.New("release absent from snapshot")
+		}
+		if err := traceRepository("payload " + record.Digest); err != nil {
+			return packageData{}, err
+		}
+		return verifiedPackage(filepath.Join(repo, "payloads", "sha256", record.Digest), record, req.API)
+	})
+	if err != nil {
+		return packageFailure(err)
+	}
+	data, err := canonicalJSON(index)
+	if err != nil {
+		return packageFailure(err)
+	}
+	lock.SnapshotDigest = hashBytes(data)
+	if cache == "" {
+		cache = filepath.Join(root, ".axiom", "cache")
+	}
+	for _, r := range lock.Packages {
+		if err := seedPackage(cache, graph[r.Package]); err != nil {
+			return packageFailure(err)
+		}
+	}
+	data, err = canonicalJSON(lock)
+	if err == nil {
+		err = saveAtomic(filepath.Join(root, "axiom.lock"), data)
+	}
+	if err != nil {
+		return packageFailure(err)
+	}
+	return 0
+}
+
+func traceRepository(operation string) error {
+	path := os.Getenv("AXIOM_REPOSITORY_TRACE")
+	if path == "" {
+		return nil
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(file, operation)
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func packageBuildRequested(args []string) bool {
+	for _, a := range args {
+		if strings.HasPrefix(a, "--") {
+			return true
+		}
+	}
+	if len(args) != 3 {
+		return false
+	}
+	info, err := os.Stat(args[2])
+	return err == nil && info.IsDir()
+}
+
+func loadLocked(root, cache string, mandatory bool) (packageData, map[string]packageData, error) {
+	mdata, err := regularInput(filepath.Join(root, "axiom.json"))
+	if err != nil {
+		return packageData{}, nil, err
+	}
+	manifest, fingerprint, err := parseManifest(mdata)
+	if err != nil {
+		return packageData{}, nil, err
+	}
+	p, err := readPackage(root)
+	if err != nil {
+		return p, nil, err
+	}
+	if mdata != p.files["axiom.json"] {
+		return p, nil, errors.New("root manifest changed during build")
+	}
+	p.manifest = manifest
+	data, err := regularInput(filepath.Join(root, "axiom.lock"))
+	if errors.Is(err, fs.ErrNotExist) && !mandatory && len(manifest.Dependencies) == 0 {
+		return p, map[string]packageData{manifest.Package: p}, nil
+	}
+	if err != nil {
+		return p, nil, err
+	}
+	var lock packageLock
+	if err := readJSON(data, &lock); err != nil {
+		return p, nil, err
+	}
+	if lock.Schema != 1 || lock.Target != packageTarget || !digestID.MatchString(lock.SnapshotDigest) || lock.RootManifestDigest != fingerprint {
+		return p, nil, errors.New("stale or invalid lockfile")
+	}
+	records := map[string]packageRecord{}
+	var issues []string
+	cached := map[string]packageData{}
+	if cache == "" {
+		cache = filepath.Join(root, ".axiom", "cache")
+	}
+	for _, r := range lock.Packages {
+		if !packageID.MatchString(r.Package) || !releaseID.MatchString(r.Release) ||
+			!viewID.MatchString(r.API) || !digestID.MatchString(r.Digest) || records[r.Package].Package != "" {
+			return p, nil, errors.New("invalid locked package record")
+		}
+		records[r.Package] = r
+	}
+	for _, id := range sortedKeys(records) {
+		r := records[id]
+		path := filepath.Join(cache, "sha256", r.Digest)
+		entry, err := verifiedPackage(path, r, r.API)
+		if err != nil {
+			issues = append(issues, fmt.Sprintf("%s@%s: %v", id, r.Release, err))
+		} else {
+			cached[id] = entry
+		}
+	}
+	if len(issues) > 0 {
+		return p, nil, errors.New(strings.Join(issues, "\n"))
+	}
+	expected, graph, err := resolvePackages(p, func(req packageRequest) (packageData, error) {
+		r := records[req.Package]
+		if r.Release != req.Release || r.API != req.API {
+			return packageData{}, errors.New("dependency does not match lockfile")
+		}
+		return cached[req.Package], nil
+	})
+	if err != nil {
+		return p, nil, err
+	}
+	expected.SnapshotDigest = lock.SnapshotDigest
+	wire, err := canonicalJSON(expected)
+	if err != nil {
+		return p, nil, err
+	}
+	if string(wire) != data {
+		return p, nil, errors.New("lockfile differs from verified dependency graph")
+	}
+	return p, graph, nil
+}
+
+func packageBuildCommand(args []string) int {
+	flags := packageFlags("build")
+	output := flags.String("o", "", "output executable")
+	cache := flags.String("cache", "", "package cache")
+	locked := flags.Bool("locked", false, "require a lockfile")
+	offline := flags.Bool("offline", false, "build only from verified local inputs")
+	if flags.Parse(args) != nil || flags.NArg() != 1 || *output == "" {
+		return 2
+	}
+	if err := available(*output); err != nil {
+		return operational("publication", err)
+	}
+	p, graph, err := loadLocked(flags.Arg(0), *cache, *locked || *offline)
+	if err != nil {
+		return packageFailure(err)
+	}
+	project, status := compilePackage(p, graph, true)
+	if status != 0 {
+		return status
+	}
+	return publishProject(project, *output)
+}
