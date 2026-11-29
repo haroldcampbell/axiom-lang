@@ -48,7 +48,7 @@ func TestMainRequiresAbsoluteVerifiedToolchainPath(t *testing.T) {
 func TestMainSourceFailure(t *testing.T) {
 	directory := t.TempDir()
 	input := filepath.Join(directory, "input.ax")
-	if err := os.WriteFile(input, []byte("fn main() -> I32 { return true; }"), 0o600); err != nil {
+	if err := os.WriteFile(input, []byte("fn main() -> i32 { return true; }"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var stderr bytes.Buffer
@@ -71,7 +71,7 @@ func TestMainSuccess(t *testing.T) {
 	directory := t.TempDir()
 	input := filepath.Join(directory, "input.ax")
 	output := filepath.Join(directory, "out")
-	if err := os.WriteFile(input, []byte("fn main() -> I32 { return 42; }"), 0o600); err != nil {
+	if err := os.WriteFile(input, []byte("fn main() -> i32 { return 42; }"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var stderr bytes.Buffer

@@ -1,0 +1,236 @@
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+const characterQualifier = "axiomM41Types"
+
+// A distinct comparable Go value prevents character arithmetic and unchecked
+// integer-to-character conversions. Only the compiler emits constructor calls.
+const characterRuntime = `package axiomtypes
+
+type Char struct { value rune }
+
+func FromLiteral(value rune) Char { return Char{value: value} }
+`
+
+func normalizeErgonomics(u unit, fset *token.FileSet, file *ast.File) (unit, *token.FileSet, *ast.File, int, string) {
+	n := ergonomicsPass{unit: u, set: fset, edits: map[int]sourceEdit{}}
+	ast.Inspect(file, n.visit)
+	if n.message != "" {
+		return u, fset, file, n.failure, n.message
+	}
+	if len(n.edits) == 0 {
+		return u, fset, file, 0, ""
+	}
+	edits := make([]sourceEdit, 0, len(n.edits))
+	for _, edit := range n.edits {
+		edits = append(edits, edit)
+	}
+	u = u.applyEdits(edits)
+	if n.needsChars {
+		importLine := "import " + characterQualifier + " \"axiom-lang/internal/axiomtypes\"\n"
+		u.goCode = u.goCode[:u.prefix] + importLine + u.goCode[u.prefix:]
+		u.prefix += len(importLine)
+	}
+	set := token.NewFileSet()
+	parsed, err := parser.ParseFile(set, u.file, u.goCode, 0)
+	if err != nil {
+		return u, fset, file, 0, "could not lower primitive or character syntax: " + err.Error()
+	}
+	return u, set, parsed, 0, ""
+}
+
+type ergonomicsPass struct {
+	unit       unit
+	set        *token.FileSet
+	edits      map[int]sourceEdit
+	needsChars bool
+	failure    int
+	message    string
+}
+
+func (n *ergonomicsPass) replace(node ast.Node, text string) {
+	start := n.set.Position(node.Pos()).Offset
+	end := n.set.Position(node.End()).Offset
+	if literal, ok := node.(*ast.BasicLit); ok && literal.Kind == token.STRING && n.unit.goCode[start] == '`' {
+		// Scanning a raw string removes CR bytes from its literal value.
+		end = start + strings.IndexByte(n.unit.goCode[start+1:], '`') + 2
+	}
+	n.edits[start] = sourceEdit{start: start, end: end, text: text}
+}
+
+func (n *ergonomicsPass) fail(node ast.Node, message string) {
+	n.failure = n.unit.offset(n.set.Position(node.Pos()).Offset)
+	n.message = message
+}
+
+func (n *ergonomicsPass) visit(node ast.Node) bool {
+	if n.message != "" {
+		return false
+	}
+	switch d := node.(type) {
+	case *ast.Ident:
+		if d.Name == characterQualifier {
+			n.fail(d, "reserved compiler qualifier")
+			return false
+		}
+	case *ast.Field:
+		n.typeName(d.Type)
+	case *ast.TypeSpec:
+		n.typeName(d.Type)
+	case *ast.ValueSpec:
+		n.typeName(d.Type)
+	case *ast.GenDecl:
+		if d.Tok == token.VAR {
+			for _, spec := range d.Specs {
+				n.initializers(spec.(*ast.ValueSpec))
+				if n.message != "" {
+					return false
+				}
+			}
+		}
+	case *ast.CompositeLit:
+		n.typeName(d.Type)
+	case *ast.TypeAssertExpr:
+		n.typeName(d.Type)
+	case *ast.CallExpr:
+		switch f := ast.Unparen(d.Fun).(type) {
+		case *ast.Ident:
+			if f.Obj != nil {
+				break
+			}
+			switch f.Name {
+			case "make", "new":
+				if len(d.Args) != 0 {
+					n.typeName(d.Args[0])
+				}
+			case "char":
+				if len(d.Args) != 1 || !n.scalar(d.Args[0], d) {
+					n.fail(d, "char(...) requires one single-quoted character literal")
+				}
+				return false
+			case "i32", "text":
+				n.typeName(f)
+			}
+		case *ast.ArrayType, *ast.MapType, *ast.StarExpr:
+			n.typeName(d.Fun)
+		}
+	}
+	return true
+}
+
+func (n *ergonomicsPass) typeName(expr ast.Expr) {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		if t.Obj != nil {
+			return
+		}
+		switch t.Name {
+		case "i32":
+			n.replace(t, "int32")
+		case "text":
+			n.replace(t, "string")
+		case "char":
+			n.needsChars = true
+			n.replace(t, characterQualifier+".Char")
+		}
+	case *ast.ArrayType:
+		n.typeName(t.Elt)
+	case *ast.MapType:
+		n.typeName(t.Key)
+		n.typeName(t.Value)
+	case *ast.StarExpr:
+		n.typeName(t.X)
+	case *ast.ParenExpr:
+		n.typeName(t.X)
+	}
+}
+
+func isCharacterType(expr ast.Expr) bool {
+	id, ok := ast.Unparen(expr).(*ast.Ident)
+	return ok && id.Obj == nil && id.Name == "char"
+}
+
+func (n *ergonomicsPass) scalar(expr ast.Expr, replace ast.Node) bool {
+	literal, ok := expr.(*ast.BasicLit)
+	if !ok || literal.Kind != token.CHAR {
+		return false
+	}
+	decoded, err := strconv.Unquote(literal.Value)
+	if err != nil || utf8.RuneCountInString(decoded) != 1 || !utf8.ValidString(decoded) {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(decoded)
+	n.needsChars = true
+	n.replace(replace, characterLiteral(r))
+	return true
+}
+
+func characterLiteral(r rune) string {
+	return characterQualifier + ".FromLiteral(" + strconv.FormatInt(int64(r), 10) + ")"
+}
+
+func (n *ergonomicsPass) initializers(decl *ast.ValueSpec) {
+	if decl.Type == nil || len(decl.Names) != len(decl.Values) {
+		return
+	}
+	collection, isCollection := ast.Unparen(decl.Type).(*ast.ArrayType)
+	for _, value := range decl.Values {
+		if isCharacterType(decl.Type) {
+			n.scalar(value, value)
+			continue
+		}
+		if !isCollection || !isCharacterType(collection.Elt) {
+			continue
+		}
+		literal, ok := value.(*ast.BasicLit)
+		if !ok || literal.Kind != token.STRING {
+			continue
+		}
+		decoded, err := strconv.Unquote(literal.Value)
+		if err != nil || !utf8.ValidString(decoded) {
+			n.fail(literal, "character initializer must decode to valid UTF-8")
+			return
+		}
+		count := utf8.RuneCountInString(decoded)
+		size := ""
+		if collection.Len != nil {
+			length, ok := collection.Len.(*ast.BasicLit)
+			if !ok || length.Kind != token.INT || strings.Trim(length.Value, "0123456789") != "" {
+				n.fail(collection.Len, "character array literal initialization requires a decimal length")
+				return
+			}
+			canonical := strings.TrimLeft(length.Value, "0")
+			if canonical == "" {
+				canonical = "0"
+			}
+			// A leading zero has another meaning in the retained parser.
+			if canonical != length.Value {
+				n.fail(length, "write a decimal character array length without leading zeros")
+				return
+			}
+			size = strconv.Itoa(count)
+			if canonical != size {
+				n.fail(literal, fmt.Sprintf("character array requires %s scalars, initializer has %d", canonical, count))
+				return
+			}
+		}
+		var out strings.Builder
+		fmt.Fprintf(&out, "[%s]%s.Char{", size, characterQualifier)
+		for _, r := range decoded {
+			out.WriteString(characterLiteral(r))
+			out.WriteByte(',')
+		}
+		out.WriteByte('}')
+		n.needsChars = true
+		n.replace(literal, out.String())
+	}
+}

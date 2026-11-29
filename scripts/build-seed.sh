@@ -26,7 +26,7 @@ trap 'exit 2' HUP INT TERM
 mkdir -p "$scratch/payload/compiler" "$scratch/internal/compiler" "$scratch/modules/syntax"
 cp bootstrap/runtime.go.txt "$scratch/main.go"
 cp bootstrap/runtime.go.txt "$scratch/payload/runtime.go.txt"
-for component in format testing packages package_source package_api; do
+for component in format testing packages package_source package_api ergonomics; do
   cp "bootstrap/$component.go.txt" "$scratch/$component.go"
   cp "bootstrap/$component.go.txt" "$scratch/payload/$component.go.txt"
 done

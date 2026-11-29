@@ -11,8 +11,7 @@ import (
 )
 
 var words = map[string]string{
-	"fn": "func", "let": "var", "I32": "int32", "Text": "string",
-	"Byte": "byte", "Bool": "bool", "Int": "int",
+	"fn": "func", "let": "var", "i32": "int32", "text": "string",
 }
 
 func main() {
@@ -51,6 +50,9 @@ func main() {
 			continue
 		}
 		if replacement, ok := words[word]; ok && kind == token.IDENT {
+			if word == "text" && bytes.HasPrefix(bytes.TrimLeft(body[at+len(word):], " \t\r\n"), []byte(".")) {
+				continue
+			}
 			output.Write(body[cursor:at])
 			output.WriteString(replacement)
 			cursor = at + len(word)

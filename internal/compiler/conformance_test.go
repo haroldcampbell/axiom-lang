@@ -20,7 +20,7 @@ func TestConformanceFixtures(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			path := filepath.Join("..", "..", "testdata", "conformance", test.name)
+			path := filepath.Join("..", "..", "testdata", "m41", "regressions", "conformance", test.name)
 			source, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)

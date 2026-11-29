@@ -1,0 +1,65 @@
+module library
+use std.test
+use std.fs
+use std.io
+use std.path
+use std.mem
+use std.collections
+use std.text
+use std.cli
+use helpers
+
+fn TestZFreshScratch() {
+	let handle, ok = fs.Open("shared", false)
+	test.Assert(!ok && handle == 0)
+}
+
+fn TestACreate() {
+	let handle, ok = fs.Open(path.Join(".", "shared"), true)
+	test.Assert(ok)
+	test.Assert(io.Write(handle, []byte("hello")))
+	test.Assert(fs.Close(handle))
+	test.Assert(!fs.Close(handle))
+	test.Assert(!io.Write(handle, []byte("closed")))
+}
+
+fn TestLibrary() {
+	test.EqualI32(helpers.Answer(), 42)
+	test.Assert(text.ValidUTF8("é"))
+	test.Assert(!text.ValidUTF8("\xff"))
+	test.Assert(text.ByteLen("é") == 2)
+	test.Assert(len(cli.Args()) == 1)
+	let bytes, allocated = mem.Allocate(1)
+	test.Assert(allocated)
+	test.Assert(collections.Set(bytes, 0, 42))
+	let grown, ok = collections.Grow(bytes, 2)
+	test.Assert(ok)
+	let value, inBounds = collections.Get(grown, 0)
+	test.Assert(inBounds && value == 42)
+	test.Assert(collections.Set(grown, 0, 7) && bytes[0] == 42)
+	let ignored, outOfBounds = collections.Get(grown, 2)
+	test.Assert(!outOfBounds && ignored == 0)
+	let oversized, withinLimit = mem.Allocate(1048577)
+	test.Assert(!withinLimit && len(oversized) == 0)
+	let locations []text = []text{""}
+	test.Assert(path.WithTemp(fn(temporary text) -> bool {
+		locations[0] = temporary
+		let writer, opened = fs.Open(temporary, true)
+		test.Assert(opened)
+		test.Assert(io.Write(writer, []byte("axiom")))
+		test.Assert(fs.Close(writer))
+		let reader, readOpen = fs.Open(temporary, false)
+		test.Assert(readOpen)
+		test.Assert(!io.Write(reader, []byte("read only")))
+		let data, read = io.Read(reader, 5)
+		test.Assert(read && text(data) == "axiom")
+		return fs.Close(reader)
+	}))
+	let removed, stillOpen = fs.Open(locations[0], false)
+	test.Assert(!stillOpen && removed == 0)
+	let directory, dirOpen = fs.Open(".", false)
+	test.Assert(dirOpen)
+	let result, dirRead = io.Read(directory, 5)
+	test.Assert(!dirRead && len(result) == 0)
+	test.Assert(fs.Close(directory))
+}

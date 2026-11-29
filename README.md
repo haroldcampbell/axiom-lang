@@ -22,7 +22,7 @@ export GOTOOLCHAIN=local
 Build and run an Axiom program:
 
 ```sh
-./bin/axiom build -o /tmp/returns-42 testdata/conformance/returns-42.ax
+./bin/axiom build -o /tmp/returns-42 testdata/m41/regressions/conformance/returns-42.ax
 /tmp/returns-42
 ```
 
@@ -44,7 +44,7 @@ From a clean checkout, with the environment above:
 ```sh
 artifacts=$(mktemp -d)
 ./scripts/verify-m2.sh "$artifacts"
-"$artifacts/a2" build -o "$artifacts/demo" testdata/m2/201-functions-and-closures.ax
+"$artifacts/a2" build -o "$artifacts/demo" testdata/m41/regressions/m2/201-functions-and-closures.ax
 "$artifacts/demo"
 ```
 
@@ -63,7 +63,7 @@ compiler rejects inputs over 1 MiB before lowering and closes source files on
 both read and compile failures.
 
 For an example of module imports, typed callbacks and escaping closures, see
-`testdata/m2/201-functions-and-closures.ax`. Module imports resolve from the
+`testdata/m41/regressions/m2/201-functions-and-closures.ax`. Module imports resolve from the
 entry file's directory.
 
 The default source diagnostic format is `path:line:column: CODE: message`.
@@ -78,8 +78,8 @@ M3 targets native `darwin/arm64`. Install the driver into a new prefix:
 ```sh
 prefix=$(mktemp -d)
 ./scripts/install.sh "$prefix"
-"$prefix/bin/axiom" test testdata/m3/passing
-"$prefix/bin/axiom" fmt --check testdata/m3/format.expected.ax
+"$prefix/bin/axiom" test testdata/m41/regressions/m3/passing
+"$prefix/bin/axiom" fmt --check testdata/m41/regressions/m3/format.expected.ax
 ```
 
 The executable bundles the compiler, formatter, test runner, and standard
@@ -153,16 +153,29 @@ uses Ruby for fixture setup and macOS `sandbox-exec` to deny networking to the
 offline compiler and its subprocesses. It runs the installed distribution
 against cases 401–422.
 
+## M4.1 language ergonomics
+
+Use `i32`, `int`, `bool`, `byte` and `text` in source. The compiler
+rejects the former uppercase spellings. Package API signatures keep the M4
+canonical names. The module language has `any` for values with a runtime type and
+`char` for a Unicode scalar. For example, `let name [5]char = "Sammy"`
+initializes exactly five scalars. A mismatched array length or an ordinary
+text variable in place of the initializer literal is rejected.
+
+Run `./scripts/verify-m41.sh "$(mktemp -d)"` to exercise the new syntax,
+error spans, M4 API compatibility, entry selection and dotted namespace
+formatting.
+
 | Module | Public functions |
 |---|---|
-| `std.test` | `Assert(Bool)`, `EqualI32(I32, I32)`, `RunExecutable(Text) -> (Text, I32)` |
-| `std.fs` | `Open(Text, Bool) -> (Int, Bool)`, `Close(Int) -> Bool` |
-| `std.io` | `Read(Int, Int) -> ([]Byte, Bool)`, `Write(Int, []Byte) -> Bool` |
-| `std.path` | `Join(Text, Text) -> Text`, `WithTemp(fn(Text) -> Bool) -> Bool` |
-| `std.text` | `ValidUTF8(Text) -> Bool`, `ByteLen(Text) -> Int` |
-| `std.cli` | `Args() -> []Text`, `In(Int) -> ([]Byte, Bool)`, `Out(Text)`, `Err(Text)`, `Exit(I32)` |
-| `std.mem` | `Allocate(Int) -> ([]Byte, Bool)` |
-| `std.collections` | `Grow([]Byte, Int) -> ([]Byte, Bool)`, `Get([]Byte, Int) -> (Byte, Bool)`, `Set([]Byte, Int, Byte) -> Bool` |
+| `std.test` | `Assert(bool)`, `EqualI32(i32, i32)`, `RunExecutable(text) -> (text, i32)` |
+| `std.fs` | `Open(text, bool) -> (int, bool)`, `Close(int) -> bool` |
+| `std.io` | `Read(int, int) -> ([]byte, bool)`, `Write(int, []byte) -> bool` |
+| `std.path` | `Join(text, text) -> text`, `WithTemp(fn(text) -> bool) -> bool` |
+| `std.text` | `ValidUTF8(text) -> bool`, `ByteLen(text) -> int` |
+| `std.cli` | `Args() -> []text`, `In(int) -> ([]byte, bool)`, `Out(text)`, `Err(text)`, `Exit(i32)` |
+| `std.mem` | `Allocate(int) -> ([]byte, bool)` |
+| `std.collections` | `Grow([]byte, int) -> ([]byte, bool)`, `Get([]byte, int) -> (byte, bool)`, `Set([]byte, int, byte) -> bool` |
 
 Standard imports use their last component as the alias, such as `fs` for
 `use std.fs`. File reads, writes, stdin reads, allocation, and growth are

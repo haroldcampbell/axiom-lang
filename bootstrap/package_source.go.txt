@@ -48,6 +48,15 @@ func packageRootName(id string) string {
 	return name
 }
 
+func namespaceIdentifier(name string) bool {
+	for _, part := range strings.Split(name, ".") {
+		if !identifier(part) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *packageCompiler) load() int {
 	for _, id := range sortedKeys(c.graph) {
 		p := c.graph[id]
@@ -148,13 +157,14 @@ func parsePackageSource(p packageData, ns *sourceNamespace, path, source string,
 			break
 		}
 		name := strings.TrimSpace(strings.TrimPrefix(header, "use "))
+		if first, _, _ := strings.Cut(name, "."); first == characterQualifier {
+			return nil, sourceError(input, source, cursor, "AX103", "reserved compiler qualifier")
+		}
 		if _, ok := f.imports[name]; ok {
 			return nil, sourceError(input, source, cursor, "AX103", "duplicate import "+name)
 		}
-		for _, part := range strings.Split(name, ".") {
-			if !identifier(part) {
-				return nil, sourceError(input, source, cursor, "AX103", "invalid import "+name)
-			}
+		if !namespaceIdentifier(name) {
+			return nil, sourceError(input, source, cursor, "AX103", "invalid import "+name)
 		}
 		f.imports[name] = namespaceKey{}
 		if standard := standardModule(name); standard != "" {
@@ -176,12 +186,16 @@ func parsePackageSource(p packageData, ns *sourceNamespace, path, source string,
 		}
 		return nil, sourceError(input, source, 0, "AX101", err.Error())
 	}
-	f.ast = file
 	if offset, msg := checkResultArrows(file, f.fset, f.unit); msg != "" {
 		return nil, sourceError(input, source, offset, "AX101", msg)
 	}
 	if offset, msg, bad := checkBindings(file, f.fset, f.unit); bad {
 		return nil, sourceError(input, source, offset, "AX102", msg)
+	}
+	if normalized, set, parsed, offset, message := normalizeErgonomics(f.unit, f.fset, file); message != "" {
+		return nil, sourceError(input, source, offset, "AX102", message)
+	} else {
+		f.unit, f.fset, f.ast = normalized, set, parsed
 	}
 	return f, 0
 }
@@ -329,6 +343,7 @@ func (c *packageCompiler) rewrite(f *sourceFile) (unit, int) {
 		"true": true, "false": true, "nil": true, "_": true,
 		"len": true, "cap": true, "make": true, "new": true, "append": true,
 		"copy": true, "delete": true, "clear": true,
+		"any": true, characterQualifier: true,
 	}
 	ast.Inspect(f.ast, func(n ast.Node) bool {
 		if status != 0 {
@@ -416,6 +431,10 @@ func (c *packageCompiler) rewrite(f *sourceFile) (unit, int) {
 	if status != 0 {
 		return u, status
 	}
+	return u.applyEdits(edits), 0
+}
+
+func (u unit) applyEdits(edits []sourceEdit) unit {
 	slices.SortFunc(edits, func(a, b sourceEdit) int { return a.start - b.start })
 	var out bytes.Buffer
 	var offsets []int
@@ -437,7 +456,7 @@ func (c *packageCompiler) rewrite(f *sourceFile) (unit, int) {
 	offsets = append(offsets, u.body.offsets[cursor-u.prefix:]...)
 	u.goCode = out.String()
 	u.body.offsets = offsets
-	return u, 0
+	return u
 }
 
 func compilePackage(root packageData, graph map[string]packageData, entry bool) (Project, int) {
@@ -460,15 +479,15 @@ func compilePackage(root packageData, graph map[string]packageData, entry bool) 
 		}
 		symbol := ns.decls["main"]
 		if symbol == nil {
-			return project, packageFailure(fmt.Errorf("expected fn main() -> I32"))
+			return project, packageFailure(fmt.Errorf("expected fn main() -> i32"))
 		}
 		fn, ok := symbol.decl.(*ast.FuncDecl)
 		if !ok || fn.Type.Params.NumFields() != 0 || fn.Type.Results.NumFields() != 1 || fn.Type.TypeParams.NumFields() != 0 || fn.Body == nil {
-			return project, symbol.file.reject(symbol.name.Pos(), "AX102", "expected fn main() -> I32")
+			return project, symbol.file.reject(symbol.name.Pos(), "AX102", "expected fn main() -> i32")
 		}
 		result, ok := fn.Type.Results.List[0].Type.(*ast.Ident)
 		if !ok || result.Name != "int32" {
-			return project, symbol.file.reject(symbol.name.Pos(), "AX102", "expected fn main() -> I32")
+			return project, symbol.file.reject(symbol.name.Pos(), "AX102", "expected fn main() -> i32")
 		}
 		symbol.goName = "axiomEntry"
 	}

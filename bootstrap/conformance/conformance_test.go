@@ -26,7 +26,7 @@ func TestStages(t *testing.T) {
 	if artifacts == "" {
 		t.Skip("run scripts/verify-m2.sh to build seed, A1, and A2")
 	}
-	root := filepath.Join("..", "..", "testdata")
+	root := filepath.Join("..", "..", "testdata", "m41", "regressions")
 	for _, stage := range []string{"seed", "a1", "a2"} {
 		t.Run(stage, func(t *testing.T) {
 			stage := filepath.Join(artifacts, stage)
@@ -143,7 +143,7 @@ func checkOperationalFailures(t *testing.T, stage, root string) {
 	if err := os.WriteFile(oversized, make([]byte, (1<<20)+1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(importer, []byte("module importer\nuse oversized\nfn main() -> I32 { return oversized.Value() }\n"), 0o600); err != nil {
+	if err := os.WriteFile(importer, []byte("module importer\nuse oversized\nfn main() -> i32 { return oversized.Value() }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ name, input, output, tool, prefix, detail string }{

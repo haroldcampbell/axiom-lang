@@ -9,7 +9,7 @@ mkdir -p "$1"
 run=$(cd "$1" && pwd -P)
 [ -z "$(ls -A "$run")" ] || { echo 'artifact directory must be empty' >&2; exit 2; }
 cd "$(dirname "$0")/.."
-fixtures=$PWD/testdata/m4
+fixtures=$PWD/testdata/m41/regressions/m4
 ./scripts/install.sh "$run/install"
 axiom=$run/install/bin/axiom
 mkdir "$run/cases"
@@ -279,7 +279,13 @@ baseline=$cases/baseline/1.0.0-view-1.json
 trusted=$(tr -d '\n' <"$cases/baseline/1.0.0-view-1.sha256")
 api_check() { "$axiom" api check --baseline "$baseline" --digest "$trusted" "$1"; }
 "$axiom" api emit --view 1 "$cases/producer/1.0.0" >"$run/419-baseline"
-cmp "$baseline" "$run/419-baseline"
+ruby -rjson -e '
+  published, current, snapshot = ARGV.map { |path| JSON.parse(File.read(path)) }
+  digest = snapshot.fetch("packages").fetch(0).fetch("digest")
+  raise "wrong payload in emitted interface" unless current.delete("payloadDigest") == digest
+  published.delete("payloadDigest")
+  raise "published interface changed" unless current == published
+' "$baseline" "$run/419-baseline" "$cases/repository/snapshot-1.json"
 mkdir -p "$run/producer-reversed/src"
 cp "$cases/producer/2.0.0/axiom.json" "$run/producer-reversed/"
 cp "$cases/producer/2.0.0/src/double.ax" "$cases/producer/2.0.0/src/answer.ax" "$run/producer-reversed/src/"
@@ -334,11 +340,11 @@ contains invalid-view.err 'invalid API view'
 
 hidden=$run/hidden-signature
 cp -R "$cases/producer/1.0.0" "$hidden"
-sed 's/Answer() -> I32 { return 42 }/Answer() -> hidden { return hidden{Number: 42} }/' "$hidden/src/answer.ax" >"$hidden/src/candidate.ax"
+sed 's/Answer() -> i32 { return 42 }/Answer() -> hidden { return hidden{Number: 42} }/' "$hidden/src/answer.ax" >"$hidden/src/candidate.ax"
 cat >>"$hidden/src/candidate.ax" <<'AXIOM'
 
 type hidden struct {
-    Number I32
+    Number i32
 }
 AXIOM
 mv "$hidden/src/candidate.ax" "$hidden/src/answer.ax"

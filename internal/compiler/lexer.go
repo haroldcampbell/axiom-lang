@@ -79,7 +79,7 @@ func wordKind(word string) tokenKind {
 		return tokenFn
 	case "main":
 		return tokenMain
-	case "I32":
+	case "i32":
 		return tokenI32
 	case "return":
 		return tokenReturn

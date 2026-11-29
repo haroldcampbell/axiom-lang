@@ -37,7 +37,7 @@ func TestRunPublishesSuccessfulArtifact(t *testing.T) {
 
 func TestRunRejectsSourceWithoutOutput(t *testing.T) {
 	directory := t.TempDir()
-	input := writeInput(t, directory, "fn main() -> I32 { return true; }")
+	input := writeInput(t, directory, "fn main() -> i32 { return true; }")
 	output := filepath.Join(directory, "program")
 	err := Run(Request{Input: input, Output: output, Backend: backendFunc(unexpectedBackend(t))})
 	var sourceError *SourceError
@@ -169,4 +169,4 @@ func assertNoStagingFiles(t *testing.T, directory string) {
 	}
 }
 
-const validSource = "fn main() -> I32 { return 20 + 22; }"
+const validSource = "fn main() -> i32 { return 20 + 22; }"

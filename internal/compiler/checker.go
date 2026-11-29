@@ -25,7 +25,7 @@ func check(program program) (int32, *Diagnostic) {
 		return 0, diag
 	}
 	if value.type_ != typeI32 {
-		return 0, typeMismatch(program.result.expressionSpan(), "return expression must have type I32")
+		return 0, typeMismatch(program.result.expressionSpan(), "return expression must have type i32")
 	}
 	return value.i32, nil
 }
@@ -41,7 +41,7 @@ func evaluate(expr expression) (checkedValue, *Diagnostic) {
 			integer.Neg(integer)
 		}
 		if integer.Cmp(minimumI32) < 0 || integer.Cmp(maximumI32) > 0 {
-			return checkedValue{}, &Diagnostic{Code: "AX003", Message: "integer literal is outside the I32 range", Span: expr.span}
+			return checkedValue{}, &Diagnostic{Code: "AX003", Message: "integer literal is outside the i32 range", Span: expr.span}
 		}
 		return checkedValue{type_: typeI32, i32: int32(integer.Int64())}, nil
 	case *booleanExpression:
@@ -54,18 +54,18 @@ func evaluate(expr expression) (checkedValue, *Diagnostic) {
 			return checkedValue{}, diag
 		}
 		if left.type_ != typeI32 {
-			return checkedValue{}, typeMismatch(expr.left.expressionSpan(), "addition operand must have type I32")
+			return checkedValue{}, typeMismatch(expr.left.expressionSpan(), "addition operand must have type i32")
 		}
 		right, diag := evaluate(expr.right)
 		if diag != nil {
 			return checkedValue{}, diag
 		}
 		if right.type_ != typeI32 {
-			return checkedValue{}, typeMismatch(expr.right.expressionSpan(), "addition operand must have type I32")
+			return checkedValue{}, typeMismatch(expr.right.expressionSpan(), "addition operand must have type i32")
 		}
 		sum := int64(left.i32) + int64(right.i32)
 		if sum < -2147483648 || sum > 2147483647 {
-			return checkedValue{}, &Diagnostic{Code: "AX004", Message: "I32 addition overflows", Span: expr.op}
+			return checkedValue{}, &Diagnostic{Code: "AX004", Message: "i32 addition overflows", Span: expr.op}
 		}
 		return checkedValue{type_: typeI32, i32: int32(sum)}, nil
 	default:

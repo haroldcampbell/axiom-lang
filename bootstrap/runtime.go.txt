@@ -287,8 +287,13 @@ func (p *Project) add(name, input, source, prefix string, body Lowered, entry, d
 	if offset, message, bad := checkBindings(file, fset, u); bad {
 		return p.reject(input, source, offset, "AX102", message)
 	}
+	if normalized, set, parsed, offset, message := normalizeErgonomics(u, fset, file); message != "" {
+		return p.reject(input, source, offset, "AX102", message)
+	} else {
+		u, fset, file = normalized, set, parsed
+	}
 	if entry && !driver && !p.testing && !validEntry(file, fset, u) {
-		return p.reject(input, source, 0, "AX102", "expected fn main() -> I32")
+		return p.reject(input, source, 0, "AX102", "expected fn main() -> i32")
 	}
 	if p.testing && entry {
 		for _, decl := range file.Decls {
@@ -517,6 +522,9 @@ func (p Project) write(root string) error {
 	if err := write("go.mod", "module axiom-lang\n\ngo 1.28\n"); err != nil {
 		return err
 	}
+	if err := write("internal/axiomtypes/char.go", characterRuntime); err != nil {
+		return err
+	}
 	for _, u := range p.units {
 		if err := write(u.file, u.goCode); err != nil {
 			return err
@@ -572,7 +580,7 @@ func main() {
 	if err := write("payload/runtime.go.txt", string(runtime)); err != nil {
 		return err
 	}
-	for _, name := range []string{"format", "testing", "packages", "package_source", "package_api"} {
+	for _, name := range []string{"format", "testing", "packages", "package_source", "package_api", "ergonomics"} {
 		path := "payload/" + name + ".go.txt"
 		data, err := payload.ReadFile(path)
 		if err != nil {
@@ -626,7 +634,9 @@ func (p Project) backendDiagnostic(data string) func() int {
 				at += end + 1
 			}
 			return func() int {
-				return sourceError(u.input, u.source, u.offset(at+column-1), "AX102", parts[4])
+				message := strings.NewReplacer(characterQualifier+".Char", "char",
+					"axiomtypes.Char", "char").Replace(parts[4])
+				return sourceError(u.input, u.source, u.offset(at+column-1), "AX102", message)
 			}
 		}
 	}

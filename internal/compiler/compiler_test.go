@@ -26,7 +26,7 @@ func TestCompileValues(t *testing.T) {
 			if ending == "" {
 				ending = "\n"
 			}
-			source := strings.Join([]string{"fn main() -> I32 {", "    return " + test.expr + ";", "}"}, ending)
+			source := strings.Join([]string{"fn main() -> i32 {", "    return " + test.expr + ";", "}"}, ending)
 			value, diagnostic := Compile([]byte(source))
 			if diagnostic != nil {
 				t.Fatalf("Compile() diagnostic = %v", diagnostic)
@@ -53,12 +53,12 @@ func TestCompileDiagnostics(t *testing.T) {
 		{name: "left associative overflow", source: programSource("2147483647 + 1 + -1"), code: "AX004", span: Span{41, 42}},
 		{name: "Bool left operand", source: programSource("true + 1"), code: "AX005", span: Span{30, 34}},
 		{name: "Bool right operand", source: programSource("1 + false"), code: "AX005", span: Span{34, 39}},
-		{name: "keyword whole match", source: "fn main_extra() -> I32 { return 1; }", code: "AX002", span: Span{3, 13}},
-		{name: "split arrow", source: "fn main() - > I32 { return 1; }", code: "AX001", span: Span{12, 13}},
-		{name: "missing close at EOF", source: "fn main() -> I32 { return 1;", code: "AX002", span: Span{28, 28}},
-		{name: "trailing input", source: "fn main() -> I32 { return 1; } x", code: "AX002", span: Span{31, 32}},
-		{name: "lone CR", source: "fn\rmain() -> I32 { return 1; }", code: "AX001", span: Span{2, 3}},
-		{name: "unsupported byte wins over parse", source: "wat main() -> I32 { return 1; } @", code: "AX001", span: Span{32, 33}},
+		{name: "keyword whole match", source: "fn main_extra() -> i32 { return 1; }", code: "AX002", span: Span{3, 13}},
+		{name: "split arrow", source: "fn main() - > i32 { return 1; }", code: "AX001", span: Span{12, 13}},
+		{name: "missing close at EOF", source: "fn main() -> i32 { return 1;", code: "AX002", span: Span{28, 28}},
+		{name: "trailing input", source: "fn main() -> i32 { return 1; } x", code: "AX002", span: Span{31, 32}},
+		{name: "lone CR", source: "fn\rmain() -> i32 { return 1; }", code: "AX001", span: Span{2, 3}},
+		{name: "unsupported byte wins over parse", source: "wat main() -> i32 { return 1; } @", code: "AX001", span: Span{32, 33}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -74,16 +74,16 @@ func TestCompileDiagnostics(t *testing.T) {
 }
 
 func TestRenderedLocation(t *testing.T) {
-	source := []byte("fn main() -> I32 {\r\n\treturn true;\r\n}")
+	source := []byte("fn main() -> i32 {\r\n\treturn true;\r\n}")
 	_, diagnostic := Compile(source)
 	if diagnostic == nil {
 		t.Fatal("Compile() succeeded, want diagnostic")
 	}
-	if got, want := RenderDiagnostic("input.ax", source, diagnostic), "input.ax:2:9: AX005: return expression must have type I32"; got != want {
+	if got, want := RenderDiagnostic("input.ax", source, diagnostic), "input.ax:2:9: AX005: return expression must have type i32"; got != want {
 		t.Fatalf("RenderDiagnostic() = %q, want %q", got, want)
 	}
 }
 
 func programSource(expression string) string {
-	return "fn main() -> I32 {\n    return " + expression + ";\n}\n"
+	return "fn main() -> i32 {\n    return " + expression + ";\n}\n"
 }

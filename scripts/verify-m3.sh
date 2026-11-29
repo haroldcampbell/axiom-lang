@@ -15,7 +15,7 @@ fi
 cd "$(dirname "$0")/.."
 : "${AXIOM_GO:?set AXIOM_GO to the absolute private Go executable path}"
 export GOEXPERIMENT=enums GOTOOLCHAIN=local
-fixtures=$PWD/testdata/m3
+fixtures=$PWD/testdata/m41/regressions/m3
 
 assert_status() {
   expected=$1

@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.."
 export GOEXPERIMENT=enums GOTOOLCHAIN=local
 ./scripts/install.sh "$artifacts/install"
 "$AXIOM_GO" test -count=1 -v ./stdlib/cli
-fixture=$PWD/testdata/m3/310-cli-stdin.ax
+fixture=$PWD/testdata/m41/regressions/m3/310-cli-stdin.ax
 cd "$artifacts"
 ./install/bin/axiom build -o ./stdin-fixture "$fixture"
 
