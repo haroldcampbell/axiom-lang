@@ -1,13 +1,15 @@
 # Axiom language examples
 
-These standalone programs use the M3 distribution and build on the language
-features shipped in M1 and M2.
+These programs use the installed distribution and build on the language and
+library features shipped through M5.
 
 | Example | What it demonstrates |
 | --- | --- |
 | [Game of Life](game-of-life/) | Nested loops, mutable slices, bounds checks, and terminal output |
 | [Capitalize a file](capitalize-file/) | Command-line arguments, bounded file reads, byte mutation, and error reporting |
 | [Fibonacci](fibonacci/) | Arguments and stdin, multiple return values, and integer arithmetic |
+| [HTTP JSON service](http-json-service/) | Bounded requests, deadlines, graceful shutdown, metrics, and network authority |
+| [Wire interchange](wire-interchange/) | Protocol Buffers, MessagePack and gob value round trips |
 
 From the `axiom-lang` root on Apple Silicon macOS, set `AXIOM_GO` to the
 absolute path to the [pinned private Go executable](../README.md#pinned-m1-toolchain).

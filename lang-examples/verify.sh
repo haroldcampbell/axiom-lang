@@ -24,10 +24,36 @@ expect_failure() {
   fi
 }
 
-"$axiom" fmt --check "$examples"/*/main.ax
+find "$examples" -name '*.ax' -type f -print | sort | xargs "$axiom" fmt --check
 for example in game-of-life capitalize-file fibonacci; do
-  "$axiom" build -o "$scratch/$example" "$examples/$example/main.ax"
+	"$axiom" build -o "$scratch/$example" "$examples/$example/main.ax"
 done
+
+"$axiom" build -o "$scratch/wire-interchange" "$examples/wire-interchange/main.ax"
+"$scratch/wire-interchange" >"$scratch/wire.out"
+grep -Fxq 0 "$scratch/wire.out"
+echo 'PASS Wire interchange'
+
+"$axiom" build -o "$scratch/http-json-service" "$examples/http-json-service"
+port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+AXIOM_CAPABILITIES=network "$scratch/http-json-service" "127.0.0.1:$port" >"$scratch/http.out" 2>"$scratch/http.err" &
+server=$!
+cleanup_server() { kill -TERM "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; }
+trap 'cleanup_server; rm -rf -- "$scratch"' EXIT HUP INT TERM
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+	if response=$(curl -fsS -X POST --data '{"value":42}' "http://127.0.0.1:$port/" 2>/dev/null); then
+		break
+	fi
+	sleep 0.1
+done
+[ "${response:-}" = '{"value":42}' ]
+kill -TERM "$server"
+wait "$server"
+grep -q '"peakRSSBytes"' "$scratch/http.out"
+tail -1 "$scratch/http.out" | grep -Fxq 0
+[ ! -s "$scratch/http.err" ]
+trap 'rm -rf -- "$scratch"' EXIT
+echo 'PASS HTTP JSON service'
 
 cat > "$scratch/life.expected" <<'EOF'
 Generation 0

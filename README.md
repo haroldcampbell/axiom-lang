@@ -182,6 +182,43 @@ modules retain their ordinary module names. Run
 `./scripts/verify-m42.sh "$(mktemp -d)"` for cases 461–471, migrated
 regressions, maintained examples, and the seed-to-A2 rebuild.
 
+## M5 systems and interoperability
+
+M5 adds bounded HTTP/JSON serving, crash-detecting durable records, a fixed
+binary interchange schema, and explicit host adapters. Programs request an
+opaque process-local capability with `authority.Request`; the host grants
+scopes through `AXIOM_CAPABILITIES`. The shipped scopes are `network`,
+`store`, `database`, `process`, and `host`. A missing or wrong scope is denied
+inside the adapter before external work begins. This is an enforceable adapter
+boundary, not a language-level effect system.
+
+`std.http` limits request bytes, response bytes, concurrent handlers, handler
+time, and shutdown drain time. `std.store` acknowledges only a synced,
+checksummed temporary record that was atomically renamed and followed by a
+directory sync on Darwin. `std.wire` exchanges `{ID i32, Name text, Active
+bool}` through Protocol Buffers, MessagePack, or Go gob and provides bounded
+32-bit length-framed stream decoding.
+
+`std.python` runs one JSON call in a fresh interpreter; values are copied and
+exceptions, timeout, invalid output and size limits remain distinct.
+`std.host` demonstrates copied Go values, ordinary errors, panic containment
+and cleanup. `std.sqlite` uses the system SQLite C ABI with opaque handles and
+exactly-once statement/database cleanup; a program importing it must build
+with `AXIOM_CGO=1`. Ordinary Axiom builds remain cgo-free.
+
+Run the full gate on Apple Silicon macOS:
+
+```sh
+artifacts=$(mktemp -d)
+./scripts/verify-m5.sh "$artifacts"
+```
+
+The gate runs M4.2 regressions and self-rebuild, adapter fault tests,
+independent peers for all three wire formats, Python in both directions,
+SQLite cleanup, HTTP faults, predeclared load thresholds, and all maintained
+examples. See [HTTP JSON service](lang-examples/http-json-service/) and
+[Wire interchange](lang-examples/wire-interchange/).
+
 | Module | Public functions |
 |---|---|
 | `std.test` | `Assert(bool)`, `EqualI32(i32, i32)`, `RunExecutable(text) -> (text, i32)` |
@@ -192,6 +229,13 @@ regressions, maintained examples, and the seed-to-A2 rebuild.
 | `std.cli` | `Args() -> []text`, `In(int) -> ([]byte, bool)`, `Out(text)`, `Err(text)`, `Exit(i32)` |
 | `std.mem` | `Allocate(int) -> ([]byte, bool)` |
 | `std.collections` | `Grow([]byte, int) -> ([]byte, bool)`, `Get([]byte, int) -> (byte, bool)`, `Set([]byte, int, byte) -> bool` |
+| `std.authority` | `Request(text) -> (Capability, bool)` |
+| `std.http` | Bounded `Serve`, cancellation-aware `Wait`, and peak-RSS metrics |
+| `std.store` | Checksummed durable `Write` and `Read` |
+| `std.wire` | Protobuf, MessagePack and gob record and framed-stream codecs |
+| `std.sqlite` | Opaque SQLite handles, queries, cleanup, and nullable text |
+| `std.python` | Bounded JSON call in a fresh Python interpreter |
+| `std.host` | Go adapter with error and panic containment |
 
 Standard imports use their last component as the alias, such as `fs` for
 `use std.fs`. File reads, writes, stdin reads, allocation, and growth are

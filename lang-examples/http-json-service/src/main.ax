@@ -1,0 +1,39 @@
+module main
+use std.authority
+use std.cli
+use std.http
+
+fn handle(request http.Request) -> http.Response {
+	if text(request.Body) == `"slow"` {
+		if !http.Wait(request, 5000) {
+			return http.Response { Status: 503, Body: []byte(`{"error":"cancelled"}`) }
+		}
+	}
+	return http.Response { Status: 200, Body: request.Body }
+}
+
+fn main() -> i32 {
+	let args[]text = cli.Args()
+	if len(args) != 1 {
+		return 2
+	}
+	var network authority.Capability
+	var allowed bool = false
+	network, allowed = authority.Request("network")
+	if !allowed {
+		return 3
+	}
+	let config http.Config = http.Config {
+		Address: args[0],
+		MaxRequestBytes: 256,
+		MaxResponseBytes: 256,
+		MaxConcurrent: 16,
+		HandlerTimeoutMS: 150,
+		ShutdownTimeoutMS: 300,
+	}
+	if http.Serve(network, config, handle) != http.StatusOK {
+		return 4
+	}
+	cli.Out(http.MetricsJSON())
+	return 0
+}
