@@ -22,7 +22,7 @@ export GOTOOLCHAIN=local
 Build and run an Axiom program:
 
 ```sh
-./bin/axiom build -o /tmp/returns-42 testdata/m41/regressions/conformance/returns-42.ax
+./bin/axiom build -o /tmp/returns-42 testdata/m42/files/first.ax
 /tmp/returns-42
 ```
 
@@ -37,34 +37,36 @@ M1 uses the private Go source revision
 native target are `darwin/arm64`. `scripts/verify-toolchain.sh` ties the binary
 banner and `GOROOT` back to the clean source revision before acceptance tests.
 
-## Rebuild the M2 compiler
+## Rebuild the compiler
 
 From a clean checkout, with the environment above:
 
 ```sh
 artifacts=$(mktemp -d)
-./scripts/verify-m2.sh "$artifacts"
-"$artifacts/a2" build -o "$artifacts/demo" testdata/m41/regressions/m2/201-functions-and-closures.ax
+./scripts/verify-m42.sh "$artifacts"
+"$artifacts/a2" build -o "$artifacts/demo" testdata/m42/files/first.ax
 "$artifacts/demo"
 ```
 
-The script builds the Go-hosted seed with the small bridge in
+The verifier builds the Go-hosted seed with the small bridge in
 `bootstrap/bridge`. The seed lowers `bootstrap/compiler.ax` and its imported
-`syntax.ax` to build A1. A1 reads the same Axiom sources to build A2. Each
-compiler runs the same numbered fixtures, and the script prints the binary
-hashes. The harness also tests source handle closure before compilation.
+`syntax.ax` to build A1. A1 reads the same Axiom sources to build A2. It then
+checks the M4.2 entry rules with all three compilers, along with installed
+cases, migrated regressions and maintained examples.
 
 The Axiom driver owns module traversal, token lowering and the byte-offset map.
 The Go adapter supplies file IO, Go parsing and binding checks, native type
-checking, linking and atomic output publication. It also retains the original
-M1 frontend for headerless sources. Compiled programs use Go-managed storage.
+checking, linking and atomic output publication. The historical M1 frontend
+remains in the seed implementation, while current builds require `module main`.
+Compiled programs use Go-managed storage.
 An invalid dynamic index exits with status 2 and a runtime diagnostic. The
 compiler rejects inputs over 1 MiB before lowering and closes source files on
 both read and compile failures.
 
 For an example of module imports, typed callbacks and escaping closures, see
-`testdata/m41/regressions/m2/201-functions-and-closures.ax`. Module imports resolve from the
-entry file's directory.
+the historical `testdata/m41/regressions/m2/201-functions-and-closures.ax`.
+The M4.2 verifier stages it with a `module main` entry while preserving the
+original fixture bytes. Direct-file imports resolve from the entry directory.
 
 The default source diagnostic format is `path:line:column: CODE: message`.
 Use `AXIOM_DIAGNOSTIC_FORMAT=json` to receive one source diagnostic on stderr
@@ -102,8 +104,8 @@ Invalid syntax, IO failures, and usage errors return 2.
 ## Resolve, build and evolve M4 packages
 
 An M4 package is a directory with `axiom.json` and `src/`. Pass the directory
-to the installed compiler to build it. Standalone source-file builds retain
-the M1–M3 workflow.
+to the installed compiler to build it. A standalone source-file build selects
+one explicit `module main` file.
 
 ```sh
 axiom pkg resolve --repo /path/to/snapshot --cache /path/to/cache ./client
@@ -165,6 +167,20 @@ text variable in place of the initializer literal is rejected.
 Run `./scripts/verify-m41.sh "$(mktemp -d)"` to exercise the new syntax,
 error spans, M4 API compatibility, entry selection and dotted namespace
 formatting.
+
+## M4.2 application entries
+
+Every executable declares `fn main() -> i32` in `module main`. A direct build
+selects the file passed on the command line, regardless of its basename. A
+package build selects `src/main.ax`; reusable files keep their package-derived
+module names. From a package entry, an immediate child namespace can be
+imported by directory name (`use companies`) or by its canonical name
+(`use crm.companies`). A dependency alias cannot shadow the short local form.
+
+Libraries can emit and check APIs without an application entry, and test
+modules retain their ordinary module names. Run
+`./scripts/verify-m42.sh "$(mktemp -d)"` for cases 461–471, migrated
+regressions, maintained examples, and the seed-to-A2 rebuild.
 
 | Module | Public functions |
 |---|---|

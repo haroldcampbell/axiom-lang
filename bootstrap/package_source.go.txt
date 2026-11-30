@@ -79,6 +79,12 @@ func (c *packageCompiler) load() int {
 					name += "." + segment
 				}
 			}
+			if path == "src/main.ax" {
+				header, _, _ := strings.Cut(source, "\n")
+				if strings.TrimSpace(header) == "module main" {
+					name = "main"
+				}
+			}
 			key := namespaceKey{id, name}
 			ns := c.namespaces[key]
 			if ns == nil {
@@ -112,6 +118,9 @@ func (c *packageCompiler) load() int {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
 				if d.Recv == nil {
+					if d.Name.Name == "main" && f.ns.key.name != "main" {
+						return f.reject(d.Name.Pos(), "AX102", "fn main is reserved for module main")
+					}
 					add(d.Name, d)
 				}
 			case *ast.GenDecl:
@@ -213,6 +222,19 @@ func (c *packageCompiler) resolveImports() int {
 			}
 			first, tail, _ := strings.Cut(name, ".")
 			key := namespaceKey{p.manifest.Package, name}
+			if f.ns.key.name == "main" && tail == "" {
+				local := namespaceKey{p.manifest.Package, packageRootName(p.manifest.Package) + "." + name}
+				_, hasLocal := c.namespaces[local]
+				_, hasDependency := p.manifest.Dependencies[first]
+				if hasLocal && hasDependency {
+					return sourceError(f.unit.input, f.unit.source, 0, "AX103",
+						"import "+name+" collides with a dependency alias; use "+local.name+" for the local namespace")
+				}
+				if hasLocal {
+					f.imports[name] = local
+					continue
+				}
+			}
 			if req, ok := p.manifest.Dependencies[first]; ok {
 				if first == packageRootName(p.manifest.Package) {
 					return sourceError(f.unit.input, f.unit.source, 0, "AX103", "dependency alias clashes with package root "+first)
@@ -473,9 +495,13 @@ func compilePackage(root packageData, graph map[string]packageData, entry bool) 
 		}
 	}
 	if entry {
-		ns := c.namespaces[namespaceKey{root.manifest.Package, packageRootName(root.manifest.Package)}]
+		source, present := root.files["src/main.ax"]
+		if !present {
+			return project, packageFailure(fmt.Errorf("missing application entry %s: expected src/main.ax with module main", root.root))
+		}
+		ns := c.namespaces[namespaceKey{root.manifest.Package, "main"}]
 		if ns == nil {
-			return project, packageFailure(fmt.Errorf("missing entry namespace in %s", root.root))
+			return project, sourceError(filepath.Join(root.root, "src/main.ax"), source, 0, "AX101", "expected module main")
 		}
 		symbol := ns.decls["main"]
 		if symbol == nil {
