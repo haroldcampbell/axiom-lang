@@ -9,7 +9,7 @@ With the [example setup](../README.md) in place, run from `axiom-lang`.
 
 ```sh
 axiom build -o "$out/life" lang-examples/game-of-life/main.ax
-"$out/life"
+axiom run "$out/life"
 ```
 
 ## Read the code

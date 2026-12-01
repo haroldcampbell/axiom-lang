@@ -1,9 +1,56 @@
 # Axiom
 
-This repository contains the Axiom bootstrap compilers. The M1 entry point
-implements the original single-entry-point subset. The M2 seed and Axiom
-driver also accept module-based programs and emit native executables through
-the pinned Go toolchain.
+This repository contains the Axiom compiler and portable VM toolchain. M6
+builds versioned Axiom Binary Format (`.axb`) artifacts by default. The stock
+`darwin/arm64` distribution needs no Go, Python, Apple SDK, native compiler,
+assembler or linker for installation or ordinary use.
+
+## Install and use M6
+
+```sh
+prefix=$(mktemp -d)
+./scripts/install.sh "$prefix"
+axiom=$prefix/bin/axiom
+"$axiom" init --package example.com/hello /tmp/hello
+"$axiom" build -o /tmp/hello.axb /tmp/hello
+"$axiom" run /tmp/hello.axb
+"$axiom" test testdata/m41/regressions/m3/passing
+"$axiom" fmt --check testdata/m41/regressions/m3/format.expected.ax
+```
+
+The installed native executable is the target-specific VM/launcher. Portable
+programs and the compiler payload live in ABF version 1, declare host ABI 1,
+and carry a SHA-256 checksum over their deterministic payload. The VM checks
+magic, versions, size, checksum, function table and entry before execution.
+Artifacts are limited to 16 MiB, 65,535 functions, 255 parameters per
+function and 1,024 nested calls; source and bounded standard-library
+operations retain their 1 MiB limits. A bad artifact or runtime bounds failure
+returns status 2.
+
+The native VM is a trusted seed that uses the operating-system runtime ABI; it
+is not claimed to be seedlessly self-hosted. Its bootstrap build may use Go,
+but the checked-in release does not invoke or discover Go. Optional Go and
+Python adapters require their separately supplied runtimes and are not stock
+dependencies.
+
+Rebuild the portable compiler without an external toolchain:
+
+```sh
+compiler=$prefix/lib/axiom/compiler.axb
+"$axiom" build -o /tmp/a1.axb bootstrap/compiler.ax
+"$axiom" run /tmp/a1.axb -- build -o /tmp/a2.axb bootstrap/compiler.ax
+cmp "$compiler" /tmp/a1.axb
+cmp /tmp/a1.axb /tmp/a2.axb
+```
+
+Run the complete offline/sentinel gate with an empty artifact directory:
+
+```sh
+./scripts/verify-m6.sh "$(mktemp -d)"
+```
+
+The historical milestone sections below document the bootstrap path and prior
+native backend; they are retained as provenance rather than current setup.
 
 ## Build and test
 

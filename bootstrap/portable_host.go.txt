@@ -1,0 +1,320 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+
+	"axiom-lang/internal/portable"
+	"axiom-lang/stdlib/authority"
+	"axiom-lang/stdlib/collections"
+	stdlibfs "axiom-lang/stdlib/fs"
+	stdlibio "axiom-lang/stdlib/io"
+	"axiom-lang/stdlib/mem"
+	stdlibpath "axiom-lang/stdlib/path"
+	"axiom-lang/stdlib/store"
+	stdlibtext "axiom-lang/stdlib/text"
+	"axiom-lang/stdlib/wire"
+)
+
+const portableRunUsage = "usage: axiom run ARTIFACT [-- ARGS...]"
+
+func runPortableTest(args []string) int {
+	if len(args) != 2 || args[0] == "" || args[1] == "" {
+		fmt.Fprintln(os.Stderr, "usage: axiom _test ARTIFACT CASE")
+		return 2
+	}
+	artifact, err := os.ReadFile(args[0])
+	if err != nil {
+		return operational("artifact", err)
+	}
+	program, err := portable.Decode(artifact)
+	if err != nil {
+		return operational("artifact", err)
+	}
+	host := compilerPortableHost{args: []string{args[1]}, stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}
+	_, err = portable.NewRuntime(program, host).Call(args[1], nil)
+	if err == nil {
+		return 0
+	}
+	var exit portable.ExitError
+	if errors.As(err, &exit) {
+		return exit.Status
+	}
+	fmt.Fprintln(os.Stderr, err)
+	return 1
+}
+
+func runPortableCommand(args []string) int {
+	if len(args) == 0 || args[0] == "" {
+		fmt.Fprintln(os.Stderr, portableRunUsage)
+		return 2
+	}
+	artifact, err := os.ReadFile(args[0])
+	if err != nil {
+		return operational("artifact", err)
+	}
+	programArgs := args[1:]
+	if len(programArgs) > 0 && programArgs[0] == "--" {
+		programArgs = programArgs[1:]
+	}
+	program, err := portable.Decode(artifact)
+	if err != nil {
+		return operational("artifact", err)
+	}
+	if !program.Driver {
+		host := compilerPortableHost{args: programArgs, stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}
+		return portable.Run(artifact, host, os.Stdout, os.Stderr, programArgs)
+	}
+	if len(programArgs) == 4 && programArgs[0] == "build" && programArgs[1] == "-o" && programArgs[2] != "" && programArgs[3] != "" {
+		runtime := portable.NewRuntime(program, compilerPortableHost{})
+		values, err := runtime.Call("build", []any{programArgs[3], programArgs[2]})
+		if err != nil {
+			return operational("runtime", err)
+		}
+		if len(values) != 1 {
+			return operational("runtime", fmt.Errorf("compiler returned an invalid result"))
+		}
+		return intPortable(values[0])
+	}
+	fmt.Fprintln(os.Stderr, "usage: axiom run COMPILER -- build -o OUTPUT INPUT.ax")
+	return 2
+}
+
+type compilerPortableHost struct {
+	args   []string
+	stdin  io.Reader
+	stdout io.Writer
+	stderr io.Writer
+}
+
+func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool, error) {
+	switch name {
+	case "cleanPath":
+		return []any{cleanPath(arguments[0].(string))}, true, nil
+	case "hasPrefix":
+		return []any{hasPrefix(arguments[0].(string), arguments[1].(string))}, true, nil
+	case "trim":
+		return []any{trim(arguments[0].(string))}, true, nil
+	case "moduleName":
+		return []any{moduleName(arguments[0].(string))}, true, nil
+	case "firstContent":
+		return []any{int64(firstContent(arguments[0].(string), intPortable(arguments[1]), intPortable(arguments[2])))}, true, nil
+	case "readSource":
+		value, ok := readSource(arguments[0].(string))
+		return []any{value, ok}, true, nil
+	case "readModule":
+		value, status := readModule(arguments[0].(string))
+		return []any{value, int64(status)}, true, nil
+	case "newProject":
+		value := newProject(arguments[0].(string), arguments[1].(bool))
+		return []any{&value}, true, nil
+	case "newLowered":
+		value := newLowered()
+		return []any{&value}, true, nil
+	case "standardModule":
+		return []any{standardModule(arguments[0].(string))}, true, nil
+	case "publishProject":
+		project := arguments[0].(*Project)
+		return []any{int64(publishProject(*project, arguments[1].(string)))}, true, nil
+	case "text.ByteLen":
+		return []any{int64(len(arguments[0].(string)))}, true, nil
+	case "text.ValidUTF8":
+		return []any{stdlibtext.ValidUTF8(arguments[0].(string))}, true, nil
+	case "test.Assert":
+		if !arguments[0].(bool) {
+			return nil, true, errors.New("assertion failed: expected true, got false")
+		}
+		return nil, true, nil
+	case "test.EqualI32":
+		actual, expected := intPortable(arguments[0]), intPortable(arguments[1])
+		if actual != expected {
+			return nil, true, fmt.Errorf("assertion failed: expected %d, got %d", expected, actual)
+		}
+		return nil, true, nil
+	case "test.RunExecutable":
+		artifact, err := os.ReadFile(arguments[0].(string))
+		if err != nil {
+			return []any{"", int64(2)}, true, nil
+		}
+		var output, diagnostic bytes.Buffer
+		status := portable.Run(artifact, compilerPortableHost{stdout: &output, stderr: &diagnostic}, &output, &diagnostic, nil)
+		return []any{output.String(), int64(status)}, true, nil
+	case "cli.Args":
+		return []any{append([]string(nil), host.args...)}, true, nil
+	case "cli.In":
+		limit := intPortable(arguments[0])
+		if limit < 0 || limit > 1<<20 || host.stdin == nil {
+			return []any{[]byte(nil), false}, true, nil
+		}
+		data, err := io.ReadAll(io.LimitReader(host.stdin, int64(limit)+1))
+		return []any{data, err == nil && len(data) <= limit}, true, nil
+	case "cli.Out":
+		_, err := fmt.Fprint(host.stdout, arguments[0].(string))
+		return nil, true, err
+	case "cli.Err":
+		_, err := fmt.Fprint(host.stderr, arguments[0].(string))
+		return nil, true, err
+	case "cli.Exit":
+		return nil, true, portable.ExitError{Status: intPortable(arguments[0])}
+	case "fs.Open":
+		handle, ok := stdlibfs.Open(arguments[0].(string), arguments[1].(bool))
+		return []any{int64(handle), ok}, true, nil
+	case "fs.Close":
+		return []any{stdlibfs.Close(intPortable(arguments[0]))}, true, nil
+	case "io.Read":
+		data, ok := stdlibio.Read(intPortable(arguments[0]), intPortable(arguments[1]))
+		return []any{data, ok}, true, nil
+	case "io.Write":
+		return []any{stdlibio.Write(intPortable(arguments[0]), portable.Bytes(arguments[1]))}, true, nil
+	case "mem.Allocate":
+		data, ok := mem.Allocate(intPortable(arguments[0]))
+		return []any{data, ok}, true, nil
+	case "collections.Grow":
+		data, ok := collections.Grow(portable.Bytes(arguments[0]), intPortable(arguments[1]))
+		return []any{data, ok}, true, nil
+	case "collections.Get":
+		value, ok := collections.Get(portable.Bytes(arguments[0]), intPortable(arguments[1]))
+		return []any{int64(value), ok}, true, nil
+	case "collections.Set":
+		return []any{collections.Set(portable.Bytes(arguments[0]), intPortable(arguments[1]), byte(intPortable(arguments[2])))}, true, nil
+	case "path.Join":
+		return []any{stdlibpath.Join(arguments[0].(string), arguments[1].(string))}, true, nil
+	case "authority.Request":
+		capability, ok := authority.Request(arguments[0].(string))
+		return []any{capability, ok}, true, nil
+	case "wire.Encode":
+		record, ok := portableWireRecord(arguments[1])
+		if !ok {
+			return []any{[]byte(nil), false}, true, nil
+		}
+		data, encoded := wire.Encode(intPortable(arguments[0]), record)
+		return []any{data, encoded}, true, nil
+	case "wire.Decode":
+		decoded := wire.Decode(intPortable(arguments[0]), portable.Bytes(arguments[1]), intPortable(arguments[2]), intPortable(arguments[3]))
+		return []any{portable.NewRecord("wire.DecodeResult", map[string]any{
+			"Record": portable.NewRecord("wire.Record", map[string]any{"ID": int64(decoded.Record.ID), "Name": decoded.Record.Name, "Active": decoded.Record.Active}),
+			"Status": int64(decoded.Status),
+		})}, true, nil
+	case "store.Write":
+		return []any{int64(store.Write(arguments[0].(authority.Capability), arguments[1].(string), portable.Bytes(arguments[2])))}, true, nil
+	case "store.Read":
+		result := store.Read(arguments[0].(authority.Capability), arguments[1].(string))
+		return []any{portable.NewRecord("store.Result", map[string]any{"Value": result.Value, "Status": int64(result.Status)})}, true, nil
+	}
+	return nil, false, nil
+}
+
+func (compilerPortableHost) Get(value any, name string) (any, bool, error) {
+	if module, ok := value.(string); ok {
+		constants := map[string]int64{
+			"wire.FormatProtobuf":     int64(wire.FormatProtobuf),
+			"wire.FormatMessagePack":  int64(wire.FormatMessagePack),
+			"wire.FormatGob":          int64(wire.FormatGob),
+			"wire.StatusOK":           int64(wire.StatusOK),
+			"wire.StatusEOF":          int64(wire.StatusEOF),
+			"wire.StatusMalformed":    int64(wire.StatusMalformed),
+			"wire.StatusTruncated":    int64(wire.StatusTruncated),
+			"wire.StatusLimit":        int64(wire.StatusLimit),
+			"wire.StatusUnsupported":  int64(wire.StatusUnsupported),
+			"store.StatusOK":          int64(store.StatusOK),
+			"store.StatusDenied":      int64(store.StatusDenied),
+			"store.StatusInvalid":     int64(store.StatusInvalid),
+			"store.StatusUnavailable": int64(store.StatusUnavailable),
+			"store.StatusCorrupt":     int64(store.StatusCorrupt),
+		}
+		constant, exists := constants[module+"."+name]
+		return constant, exists, nil
+	}
+	switch value := value.(type) {
+	case *Project:
+		switch name {
+		case "status":
+			return int64(value.status), true, nil
+		case "testing":
+			return value.testing, true, nil
+		}
+	case *Lowered:
+		switch name {
+		case "failure":
+			return int64(value.failure), true, nil
+		case "message":
+			return value.message, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func portableWireRecord(value any) (wire.Record, bool) {
+	_, fields, ok := portable.Record(value)
+	if !ok {
+		return wire.Record{}, false
+	}
+	name, nameOK := fields["Name"].(string)
+	active, activeOK := fields["Active"].(bool)
+	if !nameOK || !activeOK {
+		return wire.Record{}, false
+	}
+	return wire.Record{ID: int32(intPortable(fields["ID"])), Name: name, Active: active}, true
+}
+
+func (compilerPortableHost) Set(value any, name string, replacement any) (bool, error) {
+	if project, ok := value.(*Project); ok && name == "status" {
+		project.status = intPortable(replacement)
+		return true, nil
+	}
+	return false, nil
+}
+
+func (compilerPortableHost) CallMethod(value any, name string, arguments []any) ([]any, bool, error) {
+	switch value := value.(type) {
+	case *Project:
+		switch name {
+		case "reject":
+			result := value.reject(arguments[0].(string), arguments[1].(string), intPortable(arguments[2]), arguments[3].(string), arguments[4].(string))
+			return []any{result}, true, nil
+		case "modulePath":
+			return []any{value.modulePath(arguments[0].(string))}, true, nil
+		case "includeStandard":
+			value.includeStandard()
+			return nil, true, nil
+		case "add":
+			body := arguments[4].(*Lowered)
+			result := value.add(arguments[0].(string), arguments[1].(string), arguments[2].(string), arguments[3].(string), *body, arguments[5].(bool), arguments[6].(bool))
+			return []any{result}, true, nil
+		}
+	case *Lowered:
+		switch name {
+		case "add":
+			value.add(arguments[0].(string), intPortable(arguments[1]))
+			return nil, true, nil
+		case "addReplacement":
+			value.addReplacement(arguments[0].(string), intPortable(arguments[1]))
+			return nil, true, nil
+		case "bind":
+			value.bind(arguments[0].(string), intPortable(arguments[1]))
+			return nil, true, nil
+		case "addArrow":
+			value.addArrow(intPortable(arguments[0]))
+			return nil, true, nil
+		case "fail":
+			value.failure, value.message = intPortable(arguments[0]), arguments[1].(string)
+			return []any{value}, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func intPortable(value any) int {
+	switch value := value.(type) {
+	case int:
+		return value
+	case int32:
+		return int(value)
+	case int64:
+		return int(value)
+	}
+	return 0
+}

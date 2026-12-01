@@ -8,8 +8,8 @@ With the [example setup](../README.md) in place, run from `axiom-lang`.
 
 ```sh
 axiom build -o "$out/fibonacci" lang-examples/fibonacci/main.ax
-"$out/fibonacci" 10
-printf '10\n' | "$out/fibonacci"
+axiom run "$out/fibonacci" -- 10
+printf '10\n' | axiom run "$out/fibonacci"
 ```
 
 Both commands print `55` followed by a newline. With no argument the

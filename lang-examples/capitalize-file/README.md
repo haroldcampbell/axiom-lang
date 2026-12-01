@@ -10,7 +10,7 @@ With the [example setup](../README.md) in place, run from `axiom-lang`.
 ```sh
 axiom build -o "$out/capitalize-file" lang-examples/capitalize-file/main.ax
 printf 'Hello, Axiom!\nAlready UPPER.\n' > "$out/input.txt"
-"$out/capitalize-file" "$out/input.txt" > "$out/uppercase.txt"
+axiom run "$out/capitalize-file" -- "$out/input.txt" > "$out/uppercase.txt"
 cat "$out/uppercase.txt"
 ```
 

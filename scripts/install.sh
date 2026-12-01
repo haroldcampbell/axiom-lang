@@ -8,9 +8,14 @@ fi
 mkdir -p "$1/bin"
 prefix=$(cd "$1" && pwd)
 cd "$(dirname "$0")/.."
-scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
-trap 'exit 2' HUP INT TERM
-export GOEXPERIMENT=enums GOTOOLCHAIN=local
-./scripts/build-seed.sh "$scratch/seed"
-"$scratch/seed" build -o "$prefix/bin/axiom" bootstrap/compiler.ax
+release=$PWD/release/darwin-arm64
+if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
+  echo 'install: the M6 prebuilt distribution supports darwin/arm64' >&2
+  exit 2
+fi
+(cd "$release" && shasum -a 256 -c SHA256SUMS >/dev/null)
+mkdir -p "$prefix/lib/axiom" "$prefix/share/axiom"
+cp "$release/axiom" "$prefix/bin/axiom"
+cp "$release/compiler.axb" "$prefix/lib/axiom/compiler.axb"
+cp "$release/VERSION.json" "$release/PROVENANCE.md" "$release/LICENSE-NOTICE" "$prefix/share/axiom/"
+chmod 755 "$prefix/bin/axiom"

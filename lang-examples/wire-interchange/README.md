@@ -7,7 +7,7 @@ with an independently compiled peer.
 
 ```sh
 axiom build -o "$out/wire-interchange" ./lang-examples/wire-interchange/main.ax
-"$out/wire-interchange"
+axiom run "$out/wire-interchange"
 ```
 
 The native wrapper prints `0` when all three values round-trip.

@@ -23,12 +23,19 @@ host_test_source=$PWD/bootstrap/runtime_test.go.txt
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 2' HUP INT TERM
-mkdir -p "$scratch/payload/compiler" "$scratch/internal/compiler" "$scratch/modules/syntax"
+mkdir -p "$scratch/payload/compiler" "$scratch/internal/compiler" "$scratch/payload/portable" "$scratch/internal/portable" "$scratch/modules/syntax"
 cp bootstrap/runtime.go.txt "$scratch/main.go"
 cp bootstrap/runtime.go.txt "$scratch/payload/runtime.go.txt"
-for component in format testing packages package_source package_api ergonomics; do
+for component in format testing packages package_source package_api ergonomics init portable_host; do
   cp "bootstrap/$component.go.txt" "$scratch/$component.go"
   cp "bootstrap/$component.go.txt" "$scratch/payload/$component.go.txt"
+done
+for file in internal/portable/*.go; do
+  case "$file" in
+    *_test.go) continue ;;
+  esac
+  cp "$file" "$scratch/payload/portable/"
+  cp "$file" "$scratch/internal/portable/"
 done
 cp -R stdlib "$scratch/payload/stdlib"
 cp -R stdlib "$scratch/stdlib"

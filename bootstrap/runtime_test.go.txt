@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -42,5 +43,66 @@ func TestSourceHandleClosedBeforeCompilation(t *testing.T) {
 				t.Fatalf("unexpected publication result: %v", err)
 			}
 		})
+	}
+}
+
+func TestInitializePackage(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "starter")
+	if err := initializePackage(root, "example.com/hello", "0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := os.ReadFile(filepath.Join(root, "axiom.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := os.ReadFile(filepath.Join(root, "src", "main.ax"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantManifest := "{\n  \"apiViews\": {},\n  \"dependencies\": {},\n  \"package\": \"example.com/hello\",\n  \"release\": \"0.1.0\",\n  \"schema\": 1,\n  \"source\": \"src\"\n}\n"
+	wantSource := "module main\n\nfn main() -> i32 {\n    return 0\n}\n"
+	if !bytes.Equal(manifest, []byte(wantManifest)) || !bytes.Equal(source, []byte(wantSource)) {
+		t.Fatalf("unexpected starter bytes:\n%s\n%s", manifest, source)
+	}
+}
+
+func TestInitializePackagePreservesConflicts(t *testing.T) {
+	for _, conflict := range []string{"axiom.json", filepath.Join("src", "main.ax")} {
+		t.Run(conflict, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, conflict)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("sentinel"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := initializePackage(root, "example.com/hello", "0.1.0"); err == nil {
+				t.Fatal("initialization succeeded with conflict")
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != "sentinel" {
+				t.Fatalf("conflict changed: %q, %v", data, err)
+			}
+			other := filepath.Join(root, "axiom.json")
+			if conflict == "axiom.json" {
+				other = filepath.Join(root, "src", "main.ax")
+			}
+			if _, err := os.Lstat(other); !os.IsNotExist(err) {
+				t.Fatalf("counterpart exists: %v", err)
+			}
+		})
+	}
+}
+
+func TestInitializePackageRollsBackOwnedPaths(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "starter")
+	initBeforeSource = func() error { return errors.New("injected failure") }
+	t.Cleanup(func() { initBeforeSource = nil })
+	if err := initializePackage(root, "example.com/hello", "0.1.0"); err == nil {
+		t.Fatal("initialization succeeded")
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("owned root remains: %v", err)
 	}
 }

@@ -12,7 +12,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -21,6 +20,7 @@ import (
 	"unicode"
 
 	m1 "axiom-lang/internal/compiler"
+	"axiom-lang/internal/portable"
 )
 
 //go:embed payload
@@ -32,6 +32,12 @@ func main() {
 	args := os.Args[1:]
 	if len(args) > 0 {
 		switch args[0] {
+		case "init":
+			os.Exit(initCommand(args[1:]))
+		case "run":
+			os.Exit(runPortableCommand(args[1:]))
+		case "_test":
+			os.Exit(runPortableTest(args[1:]))
 		case "test":
 			os.Exit(testCommand(args[1:]))
 		case "fmt":
@@ -482,43 +488,31 @@ func operational(stage string, err error) int {
 }
 
 func publishProject(project Project, output string) int {
-	goPath := os.Getenv("AXIOM_GO")
-	if !filepath.IsAbs(goPath) {
-		return operational("toolchain", errors.New("AXIOM_GO must name the absolute path to the verified Go executable"))
+	units := make([]portable.Unit, 0, len(project.units)+1)
+	for _, unit := range project.units {
+		units = append(units, portable.Unit{Path: unit.file, Source: unit.goCode})
 	}
-	work, err := os.MkdirTemp("", "axiom-build-")
+	if project.testing {
+		units = append(units, portable.Unit{Path: "axiom-test-entry.go", Source: "package main\nfunc axiomEntry() int32 { return 0 }\n"})
+	}
+	artifact, err := portable.Compile(units, project.driver)
 	if err != nil {
 		return operational("backend", err)
 	}
-	defer os.RemoveAll(work)
-	if err := project.write(work); err != nil {
-		return operational("backend", err)
-	}
-	stage, err := os.MkdirTemp(filepath.Dir(output), "."+filepath.Base(output)+".axiom-")
+	stage, err := os.CreateTemp(filepath.Dir(output), "."+filepath.Base(output)+".axiom-")
 	if err != nil {
 		return operational("publication", err)
 	}
-	defer os.RemoveAll(stage)
-	artifact, err := filepath.Abs(filepath.Join(stage, "program"))
-	if err != nil {
+	stagePath := stage.Name()
+	defer os.Remove(stagePath)
+	if _, err := stage.Write(artifact); err != nil {
+		_ = stage.Close()
 		return operational("publication", err)
 	}
-	command := exec.Command(goPath, "build", "-trimpath", "-o", artifact, ".")
-	command.Dir = work
-	cgo := "CGO_ENABLED=0"
-	if os.Getenv("AXIOM_CGO") == "1" {
-		cgo = "CGO_ENABLED=1"
+	if err := errors.Join(stage.Sync(), stage.Close()); err != nil {
+		return operational("publication", err)
 	}
-	command.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOEXPERIMENT=enums",
-		"GOOS=darwin", "GOARCH=arm64", cgo, "GOWORK=off", "GOFLAGS=",
-		"GOPROXY=off", "GOSUMDB=off")
-	if data, err := command.CombinedOutput(); err != nil {
-		if diagnostic := project.backendDiagnostic(string(data)); diagnostic != nil {
-			return diagnostic()
-		}
-		return operational("backend", fmt.Errorf("%w: %s", err, data))
-	}
-	if err := os.Link(artifact, output); err != nil {
+	if err := os.Link(stagePath, output); err != nil {
 		return operational("publication", err)
 	}
 	return 0
@@ -593,7 +587,7 @@ func main() {
 	if err := write("payload/runtime.go.txt", string(runtime)); err != nil {
 		return err
 	}
-	for _, name := range []string{"format", "testing", "packages", "package_source", "package_api", "ergonomics"} {
+	for _, name := range []string{"format", "testing", "packages", "package_source", "package_api", "ergonomics", "init", "portable_host"} {
 		path := "payload/" + name + ".go.txt"
 		data, err := payload.ReadFile(path)
 		if err != nil {
@@ -616,6 +610,21 @@ func main() {
 			return err
 		}
 		for _, dir := range []string{"internal/compiler", "payload/compiler"} {
+			if err := write(filepath.Join(dir, f.Name()), string(bytes)); err != nil {
+				return err
+			}
+		}
+	}
+	portableFiles, err := payload.ReadDir("payload/portable")
+	if err != nil {
+		return err
+	}
+	for _, f := range portableFiles {
+		bytes, err := payload.ReadFile("payload/portable/" + f.Name())
+		if err != nil {
+			return err
+		}
+		for _, dir := range []string{"internal/portable", "payload/portable"} {
 			if err := write(filepath.Join(dir, f.Name()), string(bytes)); err != nil {
 				return err
 			}

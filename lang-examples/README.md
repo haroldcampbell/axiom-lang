@@ -11,9 +11,9 @@ library features shipped through M5.
 | [HTTP JSON service](http-json-service/) | Bounded requests, deadlines, graceful shutdown, metrics, and network authority |
 | [Wire interchange](wire-interchange/) | Protocol Buffers, MessagePack and gob value round trips |
 
-From the `axiom-lang` root on Apple Silicon macOS, set `AXIOM_GO` to the
-absolute path to the [pinned private Go executable](../README.md#pinned-m1-toolchain).
-Install Axiom and set up a scratch directory for the examples.
+From the `axiom-lang` root on Apple Silicon macOS, install the checked-in M6
+distribution and set up a scratch directory. Go, Python and Apple SDKs are not
+used by these commands.
 
 ```sh
 prefix=$(mktemp -d)
@@ -23,7 +23,7 @@ out=$(mktemp -d)
 ```
 
 Run the commands in each example's README from the same shell and directory.
-Axiom refuses to overwrite an existing executable, so use a fresh `out`
+Axiom refuses to overwrite an existing artifact, so use a fresh `out`
 directory when rebuilding.
 
 ## Verify and maintain the examples
@@ -37,3 +37,7 @@ Review the examples and their READMEs for changes to syntax, APIs, or limits.
 Update the examples when new features make them clearer. Add an example and
 a behavior check when a milestone introduces a useful concept the existing
 examples cannot demonstrate.
+
+The network service remains an M5 host-ABI workload. The offline M6 default
+gate verifies compilation and denied authority separately rather than opening
+a listener.
