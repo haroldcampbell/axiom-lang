@@ -2,7 +2,7 @@
 
 This tree preserves the superseded Go bootstrap implementation at its last
 active child revision
-`c5b701da363a8b3aee95adc55915ac5aff9333b9`. Its original module layout,
+`0399a3dee3662e8effd20f585a1af4c71195979c`. Its original module layout,
 seed builder, tests and Go-dependent M1–M5 verification scripts are retained
 for provenance and reference only.
 
