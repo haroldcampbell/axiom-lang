@@ -2,10 +2,16 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 
 	"axiom-lang/internal/portable"
 	"axiom-lang/stdlib/authority"
@@ -20,6 +26,49 @@ import (
 )
 
 const portableRunUsage = "usage: axiom run ARTIFACT [-- ARGS...]"
+
+func runEmbeddedToolchain(args []string) int {
+	artifact, err := payload.ReadFile("payload/toolchain.axb")
+	if err != nil {
+		return operational("toolchain", err)
+	}
+	program, err := portable.Decode(artifact)
+	if err != nil {
+		return operational("toolchain", err)
+	}
+	host := newPortableHost(args, os.Stdin, os.Stdout, os.Stderr)
+	values, err := portable.NewRuntime(program, host).Call("command", []any{append([]string(nil), args...)})
+	if err != nil || len(values) != 1 {
+		if err == nil {
+			err = errors.New("toolchain returned an invalid result")
+		}
+		return operational("toolchain", err)
+	}
+	return intPortable(values[0])
+}
+
+func runEmbeddedCompilerBuild(args []string) int {
+	if len(args) != 3 || args[0] != "-o" || args[1] == "" || args[2] == "" {
+		fmt.Fprintln(os.Stderr, "usage: axiom build -o OUTPUT INPUT.ax")
+		return 2
+	}
+	artifact, err := payload.ReadFile("payload/compiler.axb")
+	if err != nil {
+		return operational("compiler", err)
+	}
+	program, err := portable.Decode(artifact)
+	if err != nil {
+		return operational("compiler", err)
+	}
+	values, err := portable.NewRuntime(program, compilerPortableHost{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}).Call("build", []any{args[2], args[1]})
+	if err != nil || len(values) != 1 {
+		if err == nil {
+			err = errors.New("compiler returned an invalid result")
+		}
+		return operational("compiler", err)
+	}
+	return intPortable(values[0])
+}
 
 func runPortableTest(args []string) int {
 	if len(args) != 2 || args[0] == "" || args[1] == "" {
@@ -88,6 +137,11 @@ type compilerPortableHost struct {
 	stdin  io.Reader
 	stdout io.Writer
 	stderr io.Writer
+	caps   map[string]authority.Capability
+}
+
+func newPortableHost(args []string, stdin io.Reader, stdout, stderr io.Writer) compilerPortableHost {
+	return compilerPortableHost{args: args, stdin: stdin, stdout: stdout, stderr: stderr, caps: map[string]authority.Capability{}}
 }
 
 func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool, error) {
@@ -123,6 +177,35 @@ func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool
 		return []any{int64(len(arguments[0].(string)))}, true, nil
 	case "text.ValidUTF8":
 		return []any{stdlibtext.ValidUTF8(arguments[0].(string))}, true, nil
+	case "text.Contains":
+		return []any{strings.Contains(arguments[0].(string), arguments[1].(string))}, true, nil
+	case "path.Dir":
+		return []any{filepath.Dir(arguments[0].(string))}, true, nil
+	case "source.Error":
+		return []any{int64(sourceError(arguments[0].(string), arguments[1].(string), intPortable(arguments[2]), arguments[3].(string), arguments[4].(string)))}, true, nil
+	case "artifact.PublishJSON":
+		payload := []byte(arguments[0].(string))
+		artifact, err := portable.SealJSON(payload)
+		if err != nil {
+			return []any{int64(operational("backend", err))}, true, nil
+		}
+		return []any{int64(publishPortableBytes(arguments[1].(string), artifact))}, true, nil
+	case "loader.Standard":
+		name := strings.TrimPrefix(arguments[0].(string), "std.")
+		root := os.Getenv("AXIOM_STDLIB")
+		if root == "" {
+			executable, err := os.Executable()
+			if err == nil {
+				root = filepath.Clean(filepath.Join(filepath.Dir(executable), "..", "lib", "axiom", "src", "stdlib"))
+			}
+		}
+		path := filepath.Join(root, name+".ax")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			data, err = payload.ReadFile("payload/src/stdlib/" + name + ".ax")
+			path = "std." + name
+		}
+		return []any{path, string(data), err == nil}, true, nil
 	case "test.Assert":
 		if !arguments[0].(bool) {
 			return nil, true, errors.New("assertion failed: expected true, got false")
@@ -159,6 +242,174 @@ func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool
 		return nil, true, err
 	case "cli.Exit":
 		return nil, true, portable.ExitError{Status: intPortable(arguments[0])}
+	case "raw.CLIArgs":
+		return []any{append([]string(nil), host.args...)}, true, nil
+	case "raw.CLIIn":
+		limit := intPortable(arguments[0])
+		if limit < 0 || limit > 1<<20 || host.stdin == nil {
+			return []any{[]byte(nil), false}, true, nil
+		}
+		data, err := io.ReadAll(io.LimitReader(host.stdin, int64(limit)+1))
+		return []any{data, err == nil && len(data) <= limit}, true, nil
+	case "raw.CLIOut":
+		_, err := fmt.Fprint(host.stdout, arguments[0].(string))
+		return nil, true, err
+	case "raw.CLIErr":
+		_, err := fmt.Fprint(host.stderr, arguments[0].(string))
+		return nil, true, err
+	case "raw.CLIExit":
+		return nil, true, portable.ExitError{Status: intPortable(arguments[0])}
+	case "raw.TextByteLen":
+		return []any{int64(len(arguments[0].(string)))}, true, nil
+	case "raw.TextValidUTF8":
+		return []any{stdlibtext.ValidUTF8(arguments[0].(string))}, true, nil
+	case "raw.TextContains":
+		return []any{strings.Contains(arguments[0].(string), arguments[1].(string))}, true, nil
+	case "raw.PathJoin":
+		return []any{filepath.Join(arguments[0].(string), arguments[1].(string))}, true, nil
+	case "raw.PathDir":
+		return []any{filepath.Dir(arguments[0].(string))}, true, nil
+	case "raw.PathClean":
+		return []any{filepath.Clean(arguments[0].(string))}, true, nil
+	case "raw.PathRelative":
+		value, err := filepath.Rel(arguments[0].(string), arguments[1].(string))
+		return []any{filepath.ToSlash(value)}, true, err
+	case "raw.Decimal":
+		return []any{strconv.Itoa(intPortable(arguments[0]))}, true, nil
+	case "raw.Exists":
+		_, err := os.Lstat(arguments[0].(string))
+		return []any{err == nil}, true, nil
+	case "raw.IsDir":
+		info, err := os.Stat(arguments[0].(string))
+		return []any{err == nil && info.IsDir()}, true, nil
+	case "raw.IsRegular":
+		info, err := os.Lstat(arguments[0].(string))
+		return []any{err == nil && info.Mode().IsRegular()}, true, nil
+	case "raw.Mkdir":
+		return []any{os.Mkdir(arguments[0].(string), fs.FileMode(intPortable(arguments[1]))) == nil}, true, nil
+	case "raw.Remove":
+		return []any{os.Remove(arguments[0].(string)) == nil}, true, nil
+	case "raw.RemoveAll":
+		return []any{os.RemoveAll(arguments[0].(string)) == nil}, true, nil
+	case "raw.ReadText":
+		value, err := readBounded(arguments[0].(string))
+		return []any{value, err == nil}, true, nil
+	case "raw.ReadBytes":
+		limit := intPortable(arguments[1])
+		file, err := os.Open(arguments[0].(string))
+		if err != nil { return []any{[]byte(nil), false}, true, nil }
+		data, readErr := io.ReadAll(io.LimitReader(file, int64(limit)+1))
+		err = errors.Join(readErr, file.Close())
+		return []any{data, err == nil && len(data) <= limit}, true, nil
+	case "raw.SHA256":
+		digest := sha256.Sum256(portable.Bytes(arguments[0]))
+		return []any{digest[:]}, true, nil
+	case "raw.AtomicWrite":
+		return []any{atomicWriteBytes(arguments[0].(string), portable.Bytes(arguments[1]))}, true, nil
+	case "raw.WriteExclusive":
+		path, contents := arguments[0].(string), arguments[1].(string)
+		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fs.FileMode(intPortable(arguments[2])))
+		if err == nil {
+			_, writeErr := io.WriteString(file, contents)
+			err = errors.Join(writeErr, file.Close())
+			if err != nil { _ = os.Remove(path) }
+		}
+		return []any{err == nil}, true, nil
+	case "raw.Mode":
+		info, err := os.Lstat(arguments[0].(string))
+		if err != nil { return []any{int64(0)}, true, nil }
+		return []any{int64(info.Mode().Perm())}, true, nil
+	case "raw.ReplaceIfUnchanged":
+		return []any{replaceIfUnchanged(arguments[0].(string), arguments[1].(string), arguments[2].(string), fs.FileMode(intPortable(arguments[3])))}, true, nil
+	case "raw.TempFile":
+		file, err := os.CreateTemp("", "axiom-file-")
+		if err != nil { return []any{"", false}, true, nil }
+		path := file.Name()
+		err = file.Close()
+		if err != nil { _ = os.Remove(path) }
+		return []any{path, err == nil}, true, nil
+	case "raw.TempDir":
+		path, err := os.MkdirTemp("", arguments[0].(string))
+		return []any{path, err == nil}, true, nil
+	case "raw.ListFiles":
+		var paths []string
+		root, suffix := arguments[0].(string), arguments[1].(string)
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil { return err }
+			if entry.Type().IsRegular() && strings.HasSuffix(path, suffix) { paths = append(paths, path) }
+			return nil
+		})
+		sort.Strings(paths)
+		if err != nil { paths = nil }
+		return []any{paths}, true, nil
+	case "raw.FSOpen":
+		handle, ok := stdlibfs.Open(arguments[0].(string), arguments[1].(bool))
+		return []any{int64(handle), ok}, true, nil
+	case "raw.FSClose":
+		return []any{stdlibfs.Close(intPortable(arguments[0]))}, true, nil
+	case "raw.IORead":
+		data, ok := stdlibio.Read(intPortable(arguments[0]), intPortable(arguments[1]))
+		return []any{data, ok}, true, nil
+	case "raw.IOWrite":
+		return []any{stdlibio.Write(intPortable(arguments[0]), portable.Bytes(arguments[1]))}, true, nil
+	case "raw.TestFail":
+		return nil, true, errors.New(arguments[0].(string))
+	case "raw.TestEqualFailure":
+		return nil, true, fmt.Errorf("assertion failed: expected %d, got %d", intPortable(arguments[1]), intPortable(arguments[0]))
+	case "raw.RunExecutable":
+		artifact, err := os.ReadFile(arguments[0].(string))
+		if err != nil { return []any{"", int64(2)}, true, nil }
+		var output, diagnostic bytes.Buffer
+		status := portable.Run(artifact, newPortableHost(nil, nil, &output, &diagnostic), &output, &diagnostic, nil)
+		return []any{output.String(), int64(status)}, true, nil
+	case "raw.ArtifactRun":
+		path := arguments[0].(string)
+		artifact, err := os.ReadFile(path)
+		if err != nil { return []any{int64(operational("artifact", err))}, true, nil }
+		args := portableStrings(arguments[1])
+		status := portable.Run(artifact, newPortableHost(args, host.stdin, host.stdout, host.stderr), host.stdout, host.stderr, args)
+		return []any{int64(status)}, true, nil
+	case "raw.ArtifactInvoke":
+		artifact, err := os.ReadFile(arguments[0].(string))
+		if err != nil { return []any{int64(operational("artifact", err))}, true, nil }
+		program, err := portable.Decode(artifact)
+		if err != nil { return []any{int64(operational("artifact", err))}, true, nil }
+		callArguments := portable.Strings(arguments[2])
+		values := make([]any, len(callArguments))
+		for index, value := range callArguments { values[index] = value }
+		results, err := portable.NewRuntime(program, newPortableHost(nil, host.stdin, host.stdout, host.stderr)).Call(arguments[1].(string), values)
+		if err != nil { return []any{int64(operational("runtime", err))}, true, nil }
+		if len(results) != 1 { return []any{int64(operational("runtime", errors.New("invalid portable result")))}, true, nil }
+		return []any{int64(intPortable(results[0]))}, true, nil
+	case "raw.ArtifactCall":
+		output, diagnostic, status := callPortableCase(arguments[0].(string), arguments[1].(string), arguments[2].(string))
+		return []any{output, diagnostic, int64(status)}, true, nil
+	case "raw.CapabilityGranted":
+		_, ok := authority.Request(arguments[0].(string))
+		return []any{ok}, true, nil
+	case "raw.CapabilityToken":
+		capability, ok := authority.Request(arguments[0].(string))
+		if !ok { return []any{""}, true, nil }
+		if host.caps == nil { host.caps = map[string]authority.Capability{} }
+		digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%p:%d", arguments[0].(string), &host, len(host.caps))))
+		token := fmt.Sprintf("%x", digest[:])
+		host.caps[token] = capability
+		return []any{token}, true, nil
+	case "raw.CapabilityCheck":
+		capability, ok := host.caps[arguments[0].(string)]
+		return []any{ok && authority.Check(capability, arguments[1].(string))}, true, nil
+	case "raw.WireEncode":
+		record, ok := portableWireRecord(arguments[1])
+		if !ok { return []any{[]byte(nil), false}, true, nil }
+		data, encoded := wire.Encode(intPortable(arguments[0]), record)
+		return []any{data, encoded}, true, nil
+	case "raw.WireDecode":
+		decoded := wire.Decode(intPortable(arguments[0]), portable.Bytes(arguments[1]), intPortable(arguments[2]), intPortable(arguments[3]))
+		return []any{portableDecodeResult(decoded)}, true, nil
+	case "raw.PackageResolvePortable":
+		return []any{int64(packageCommand(append([]string{"resolve"}, portableStrings(arguments[0])...)))}, true, nil
+	case "raw.APIPortable":
+		return []any{int64(apiCommand(portableStrings(arguments[0])))}, true, nil
 	case "fs.Open":
 		handle, ok := stdlibfs.Open(arguments[0].(string), arguments[1].(bool))
 		return []any{int64(handle), ok}, true, nil
@@ -206,6 +457,132 @@ func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool
 	}
 	return nil, false, nil
 }
+
+func publishPortableBytes(output string, artifact []byte) int {
+	if _, err := portable.Decode(artifact); err != nil {
+		return operational("backend", err)
+	}
+	if err := available(output); err != nil {
+		return operational("publication", err)
+	}
+	stage, err := os.CreateTemp(filepath.Dir(output), "."+filepath.Base(output)+".axiom-")
+	if err != nil {
+		return operational("publication", err)
+	}
+	stagePath := stage.Name()
+	defer os.Remove(stagePath)
+	if _, err := stage.Write(artifact); err != nil {
+		_ = stage.Close()
+		return operational("publication", err)
+	}
+	if err := errors.Join(stage.Sync(), stage.Close()); err != nil {
+		return operational("publication", err)
+	}
+	if err := os.Link(stagePath, output); err != nil {
+		return operational("publication", err)
+	}
+	return 0
+}
+
+func replaceIfUnchanged(path, before, after string, mode fs.FileMode) bool {
+	current, err := readBounded(path)
+	if err != nil || current != before {
+		return false
+	}
+	stage, err := os.CreateTemp(filepath.Dir(path), ".axiom-format-")
+	if err != nil {
+		return false
+	}
+	stagePath := stage.Name()
+	defer os.Remove(stagePath)
+	_, writeErr := io.WriteString(stage, after)
+	err = errors.Join(writeErr, stage.Chmod(mode), stage.Close())
+	if err != nil {
+		return false
+	}
+	current, err = readBounded(path)
+	if err != nil || current != before {
+		return false
+	}
+	return os.Rename(stagePath, path) == nil
+}
+
+func atomicWriteBytes(path string, data []byte) bool {
+	file, err := os.CreateTemp(filepath.Dir(path), ".axiom-write-")
+	if err != nil { return false }
+	temporary := file.Name()
+	committed := false
+	defer func() {
+		_ = file.Close()
+		if !committed { _ = os.Remove(temporary) }
+	}()
+	_, writeErr := file.Write(data)
+	if errors.Join(writeErr, file.Sync(), file.Close()) != nil { return false }
+	if os.Getenv("AXIOM_STORE_FAIL_BEFORE_RENAME") == "1" { return false }
+	if os.Rename(temporary, path) != nil { return false }
+	committed = true
+	directory, err := os.Open(filepath.Dir(path))
+	if err != nil { return false }
+	return errors.Join(directory.Sync(), directory.Close()) == nil
+}
+
+func portableStrings(value any) []string {
+	return portable.Strings(value)
+}
+
+func callPortableCase(path, name, caseName string) (string, string, int) {
+	artifact, err := os.ReadFile(path)
+	if err != nil {
+		return "", err.Error(), 2
+	}
+	program, err := portable.Decode(artifact)
+	if err != nil {
+		return "", err.Error(), 2
+	}
+	work, err := os.MkdirTemp("", "axiom-case-")
+	if err != nil {
+		return "", err.Error(), 2
+	}
+	defer os.RemoveAll(work)
+	previous, err := os.Getwd()
+	if err != nil {
+		return "", err.Error(), 2
+	}
+	if err := os.Chdir(work); err != nil {
+		return "", err.Error(), 2
+	}
+	defer os.Chdir(previous)
+	var output, diagnostic bytes.Buffer
+	host := newPortableHost([]string{caseName}, strings.NewReader(""), &output, &diagnostic)
+	_, err = portable.NewRuntime(program, host).Call(name, nil)
+	if err == nil {
+		return output.String(), diagnostic.String(), 0
+	}
+	var exit portable.ExitError
+	if errors.As(err, &exit) {
+		return output.String(), diagnostic.String(), exit.Status
+	}
+	return output.String(), err.Error(), 1
+}
+
+func firstCapability(capabilities map[string]authority.Capability, scope string) (authority.Capability, bool) {
+	for _, capability := range capabilities {
+		if authority.Check(capability, scope) {
+			return capability, true
+		}
+	}
+	return authority.Capability{}, false
+}
+
+func portableDecodeResult(decoded wire.DecodeResult) any {
+	return portable.NewRecord("wire.DecodeResult", map[string]any{
+		"Record": portable.NewRecord("wire.Record", map[string]any{
+			"ID": int64(decoded.Record.ID), "Name": decoded.Record.Name, "Active": decoded.Record.Active,
+		}),
+		"Status": int64(decoded.Status),
+	})
+}
+
 
 func (compilerPortableHost) Get(value any, name string) (any, bool, error) {
 	if module, ok := value.(string); ok {

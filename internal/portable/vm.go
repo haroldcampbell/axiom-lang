@@ -72,6 +72,26 @@ type sliceValue struct {
 	items   []any
 	element Type
 }
+
+// Strings copies a portable or host string slice across the host-ABI boundary.
+func Strings(value any) []string {
+	var items []any
+	switch values := value.(type) {
+	case *sliceValue:
+		items = values.items
+	case []any:
+		items = values
+	case []string:
+		return append([]string(nil), values...)
+	default:
+		return nil
+	}
+	result := make([]string, len(items))
+	for index, item := range items {
+		result[index], _ = item.(string)
+	}
+	return result
+}
 type arrayValue struct {
 	items   []any
 	element Type
@@ -621,6 +641,20 @@ func (runtime *Runtime) call(callable any, arguments []any, env *environment, mo
 		if function, ok := runtime.functions[name]; ok {
 			return runtime.callFunction(function, nil, arguments)
 		}
+		var suffixMatch *Function
+		for candidateName, candidate := range runtime.functions {
+			if strings.HasSuffix(candidateName, "."+name) {
+				if suffixMatch != nil {
+					suffixMatch = nil
+					break
+				}
+				copy := candidate
+				suffixMatch = &copy
+			}
+		}
+		if suffixMatch != nil {
+			return runtime.callFunction(*suffixMatch, nil, arguments)
+		}
 		if values, ok, err := runtime.host.Call(name, arguments); ok || err != nil {
 			return values, err
 		}
@@ -1073,7 +1107,21 @@ func slice(value any, low, high int64) (any, error) {
 		}
 		return &sliceValue{items: value.items[low:high], element: value.element}, nil
 	default:
-		return nil, errors.New("value is not sliceable")
+		reflected := reflect.ValueOf(value)
+		if !reflected.IsValid() || (reflected.Kind() != reflect.Slice && reflected.Kind() != reflect.Array) {
+			return nil, errors.New("value is not sliceable")
+		}
+		if high < 0 {
+			high = int64(reflected.Len())
+		}
+		if low < 0 || high < low || high > int64(reflected.Len()) {
+			return nil, errors.New("slice bounds out of range")
+		}
+		result := make([]any, high-low)
+		for index := low; index < high; index++ {
+			result[index-low] = reflected.Index(int(index)).Interface()
+		}
+		return &sliceValue{items: result, element: Type{Kind: "any"}}, nil
 	}
 }
 

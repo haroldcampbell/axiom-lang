@@ -1,0 +1,71 @@
+module package
+use tooling.common
+
+fn BuildCommand(args []text) -> int {
+    var output text = ""
+    var input text = ""
+    var index int = 0
+    for index < len(args) {
+        if args[index] == "-o" && index+1 < len(args) && output == "" {
+            output = args[index+1]
+            index += 2
+        } else if args[index] == "--locked" || args[index] == "--offline" {
+            index++
+        } else if args[index] == "--cache" && index+1 < len(args) {
+            index += 2
+        } else if input == "" && args[index] != "" && args[index][0] != '-' {
+            input = args[index]
+            index++
+        } else {
+            return buildUsage()
+        }
+    }
+    if output == "" || input == "" { return buildUsage() }
+    if raw.IsDir(input) {
+        let entry text = packageEntry(input)
+        if entry == "" {
+            cli.Err(input + ":1:1: AX104: expected src/main.ax with module main\n")
+            return 1
+        }
+        return build(entry, output)
+    }
+    return build(input, output)
+}
+
+fn packageEntry(root text) -> text {
+    let manifestPath text = raw.PathJoin(root, "axiom.json")
+    var manifest text = ""
+    var ok bool = false
+    manifest, ok = raw.ReadText(manifestPath, 1048576)
+    if !ok { return "" }
+    let marker text = "\"source\""
+    let markerAt int = common.Index(manifest, marker)
+    if markerAt < 0 { return "" }
+    var at int = markerAt + len(marker)
+    for at < len(manifest) && manifest[at] != ':' { at++ }
+    if at >= len(manifest) { return "" }
+    at++
+    for at < len(manifest) && common.IsSpace(manifest[at]) { at++ }
+    if at >= len(manifest) || manifest[at] != '"' { return "" }
+    at++
+    let start int = at
+    for at < len(manifest) && manifest[at] != '"' { at++ }
+    if at >= len(manifest) { return "" }
+    let sourceDirectory text = manifest[start:at]
+    let entry text = raw.PathJoin(raw.PathJoin(root, sourceDirectory), "main.ax")
+    if !raw.IsRegular(entry) { return "" }
+    return entry
+}
+
+fn ResolveCommand(args []text) -> int {
+    if len(args) < 2 || args[0] != "resolve" {
+        cli.Err("usage: axiom pkg resolve --repo REPOSITORY --cache CACHE ROOT\n")
+        return 2
+    }
+    return raw.PackageResolvePortable(args[1:])
+}
+
+fn buildUsage() -> int {
+    cli.Err("usage: axiom build -o OUTPUT INPUT.ax\n")
+    return 2
+}

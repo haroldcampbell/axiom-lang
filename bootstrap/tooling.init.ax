@@ -1,0 +1,100 @@
+module init
+use tooling.common
+
+fn Command(args []text) -> int {
+    var packageName text = ""
+    var release text = "0.1.0"
+    var root text = ""
+    var index int = 0
+    for index < len(args) {
+        if args[index] == "--package" && index+1 < len(args) && packageName == "" {
+            packageName = args[index+1]
+            index += 2
+        } else if args[index] == "--release" && index+1 < len(args) && release == "0.1.0" {
+            release = args[index+1]
+            index += 2
+        } else if root == "" && args[index] != "" && args[index][0] != '-' {
+            root = args[index]
+            index++
+        } else {
+            return usage()
+        }
+    }
+    if packageName == "" || root == "" || !validPackage(packageName) || !validRelease(release) {
+        return usage()
+    }
+    let manifestPath text = raw.PathJoin(root, "axiom.json")
+    let sourceDirectory text = raw.PathJoin(root, "src")
+    let sourcePath text = raw.PathJoin(sourceDirectory, "main.ax")
+    if raw.Exists(manifestPath) || raw.Exists(sourcePath) {
+        return common.Operational("init", "path already exists")
+    }
+    var madeRoot bool = false
+    var madeSource bool = false
+    if !raw.Exists(root) {
+        if !raw.Mkdir(root, 493) { return common.Operational("init", "cannot create " + root) }
+        madeRoot = true
+    }
+    if !raw.Exists(sourceDirectory) {
+        if !raw.Mkdir(sourceDirectory, 493) {
+            if madeRoot { raw.Remove(root) }
+            return common.Operational("init", "cannot create " + sourceDirectory)
+        }
+        madeSource = true
+    }
+    let manifest text = "{\n  \"apiViews\": {},\n  \"dependencies\": {},\n  \"package\": \"" + packageName + "\",\n  \"release\": \"" + release + "\",\n  \"schema\": 1,\n  \"source\": \"src\"\n}\n"
+    if !raw.WriteExclusive(manifestPath, manifest, 420) {
+        rollback(manifestPath, sourcePath, root, sourceDirectory, madeRoot, madeSource)
+        return common.Operational("init", "cannot create " + manifestPath)
+    }
+    let source text = "module main\n\nfn main() -> i32 {\n    return 0\n}\n"
+    if !raw.WriteExclusive(sourcePath, source, 420) {
+        rollback(manifestPath, sourcePath, root, sourceDirectory, madeRoot, madeSource)
+        return common.Operational("init", "cannot create " + sourcePath)
+    }
+    return 0
+}
+
+fn rollback(manifest text, source text, root text, sourceDirectory text, madeRoot bool, madeSource bool) {
+    raw.Remove(source)
+    raw.Remove(manifest)
+    if madeSource { raw.Remove(sourceDirectory) }
+    if madeRoot { raw.Remove(root) }
+}
+
+fn usage() -> int {
+    cli.Err("usage: axiom init --package PACKAGE [--release RELEASE] ROOT\n")
+    return 2
+}
+
+fn validRelease(value text) -> bool {
+    var dots int = 0
+    var digits int = 0
+    for index := 0; index < len(value); index++ {
+        if value[index] == '.' {
+            if digits == 0 { return false }
+            dots++
+            digits = 0
+        } else if common.IsDigit(value[index]) {
+            digits++
+        } else { return false }
+    }
+    return dots == 2 && digits > 0
+}
+
+fn validPackage(value text) -> bool {
+    var slash int = 0
+    var segment int = 0
+    for index := 0; index < len(value); index++ {
+        let current byte = value[index]
+        if current == '/' {
+            if segment == 0 || slash != 0 { return false }
+            slash++
+            segment = 0
+        } else if common.IsLower(current) || common.IsDigit(current) || current == '-' || current == '.' {
+            if segment == 0 && (current == '-' || current == '.') { return false }
+            segment++
+        } else { return false }
+    }
+    return slash == 1 && segment > 0 && value[len(value)-1] != '-' && value[len(value)-1] != '.'
+}

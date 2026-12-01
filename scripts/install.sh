@@ -14,8 +14,10 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   exit 2
 fi
 (cd "$release" && shasum -a 256 -c SHA256SUMS >/dev/null)
-mkdir -p "$prefix/lib/axiom" "$prefix/share/axiom"
+mkdir -p "$prefix/lib/axiom/src/stdlib" "$prefix/share/axiom"
 cp "$release/axiom" "$prefix/bin/axiom"
 cp "$release/compiler.axb" "$prefix/lib/axiom/compiler.axb"
+cp "$release/toolchain.axb" "$prefix/lib/axiom/toolchain.axb"
+cp "$release/src/stdlib/"*.ax "$prefix/lib/axiom/src/stdlib/"
 cp "$release/VERSION.json" "$release/PROVENANCE.md" "$release/LICENSE-NOTICE" "$prefix/share/axiom/"
 chmod 755 "$prefix/bin/axiom"

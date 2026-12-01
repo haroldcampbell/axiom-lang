@@ -1,3 +1,3 @@
 module axiom-lang
 
-go 1.28
+go 1.25

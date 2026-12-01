@@ -93,6 +93,12 @@ func Encode(program Program) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode program: %w", err)
 	}
+	return SealJSON(payload)
+}
+
+// SealJSON frames an Axiom-produced canonical ABF payload. Decode performs
+// the structural verification before publication or execution.
+func SealJSON(payload []byte) ([]byte, error) {
 	if len(payload) > MaxArtifactSize-52 {
 		return nil, fmt.Errorf("artifact payload exceeds %d bytes", MaxArtifactSize-52)
 	}
