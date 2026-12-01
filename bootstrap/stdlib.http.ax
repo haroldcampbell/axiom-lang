@@ -3,14 +3,14 @@ use std.authority
 
 type Config struct {
     Address text
-    MaxBodyBytes int
-    ReadTimeoutMS int
-    WriteTimeoutMS int
+    MaxRequestBytes int
+    MaxResponseBytes int
+    MaxConcurrent int
+    HandlerTimeoutMS int
+    ShutdownTimeoutMS int
 }
 
 type Request struct {
-    Method text
-    Path text
     Body []byte
     Handle int
 }
@@ -20,17 +20,55 @@ type Response struct {
     Body []byte
 }
 
-fn Cancelled(request Request) -> bool { return raw.HTTPCancelled(request.Handle) }
-fn MetricsJSON() -> text { return raw.HTTPMetricsJSON() }
+type TransportRequest struct {
+    Method text
+    Body []byte
+    Handle int
+    ReadStatus int
+}
+
+type TransportResponse struct {
+    Status int
+    Body []byte
+}
+
+fn Cancelled(request Request) -> bool {
+    return raw.TransportCancelled(request.Handle)
+}
+
+fn MetricsJSON() -> text {
+    return raw.ProcessMetricsJSON()
+}
+
 fn Wait(request Request, milliseconds int) -> bool {
     if milliseconds < 0 { return false }
-    return raw.HTTPWait(request.Handle, milliseconds)
+    return raw.TransportWait(request.Handle, milliseconds)
 }
 
 fn Serve(capability authority.Capability, config Config, handler fn(Request) -> Response) -> int {
     if !authority.Check(capability, "network") { return http.StatusDenied }
-    if config.Address == "" || config.MaxBodyBytes < 0 || config.MaxBodyBytes > 1048576 || config.ReadTimeoutMS <= 0 || config.WriteTimeoutMS <= 0 {
-        return http.StatusInvalid
+    if config.Address == "" || config.MaxRequestBytes <= 0 || config.MaxRequestBytes > 1048576 ||
+        config.MaxResponseBytes <= 0 || config.MaxResponseBytes > 1048576 || config.MaxConcurrent <= 0 ||
+        config.HandlerTimeoutMS <= 0 || config.ShutdownTimeoutMS <= 0 {
+        return http.StatusInvalidConfig
     }
-    return raw.HTTPServe(config, handler)
+    let transport int = raw.HTTPTransport(config, fn(input TransportRequest) -> TransportResponse {
+        if input.Method != "POST" {
+            return TransportResponse{Status: 405, Body: []byte(`{"error":"method"}`)}
+        }
+        if input.ReadStatus != 0 {
+            return TransportResponse{Status: 413, Body: []byte(`{"error":"request_too_large"}`)}
+        }
+        if !raw.JSONValid(input.Body) {
+            return TransportResponse{Status: 400, Body: []byte(`{"error":"malformed_json"}`)}
+        }
+        let response Response = handler(Request{Body: input.Body, Handle: input.Handle})
+        if response.Status < 100 || response.Status > 599 || len(response.Body) > config.MaxResponseBytes || !raw.JSONValid(response.Body) {
+            return TransportResponse{Status: 500, Body: []byte(`{"error":"invalid_response"}`)}
+        }
+        return TransportResponse{Status: response.Status, Body: response.Body}
+    }, capability.Token)
+    if transport == 0 { return http.StatusOK }
+    if transport == 1 { return http.StatusUnavailable }
+    return http.StatusServeFailed
 }

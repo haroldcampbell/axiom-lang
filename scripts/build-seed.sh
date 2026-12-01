@@ -16,7 +16,7 @@ case "$1" in
   *) output=$PWD/$1 ;;
 esac
 export GOEXPERIMENT= GOTOOLCHAIN=local GOWORK=off
-export GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=
+export GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 GOFLAGS=
 cd "$(dirname "$0")/.."
 host_test_source=$PWD/bootstrap/runtime_test.go.txt
 if [ "${AXIOM_TRANSITION_SEED:-0}" != 1 ]; then

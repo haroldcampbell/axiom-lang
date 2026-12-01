@@ -92,6 +92,7 @@ func Strings(value any) []string {
 	}
 	return result
 }
+
 type arrayValue struct {
 	items   []any
 	element Type
@@ -107,6 +108,9 @@ func NewRuntime(program Program, host Host) *Runtime {
 		host = EmptyHost{}
 	}
 	runtime := &Runtime{program: program, functions: map[string]Function{}, types: map[string]TypeDecl{}, host: host}
+	if aware, ok := host.(interface{ BindRuntime(*Runtime) }); ok {
+		aware.BindRuntime(runtime)
+	}
 	for _, function := range program.Functions {
 		runtime.functions[qualified(function.Module, function.Name)] = function
 	}
@@ -114,6 +118,10 @@ func NewRuntime(program Program, host Host) *Runtime {
 		runtime.types[qualified(declaration.Module, declaration.Name)] = declaration
 	}
 	return runtime
+}
+
+func (runtime *Runtime) CallValue(callable any, arguments []any) ([]any, error) {
+	return runtime.call(callable, arguments, nil, "")
 }
 
 func Run(artifact []byte, host Host, stdout, stderr io.Writer, arguments []string) int {

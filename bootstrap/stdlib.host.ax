@@ -7,6 +7,11 @@ type Result struct {
     Status int
 }
 
+type ForeignResult struct {
+    Output text
+    Outcome int
+}
+
 type ResourceStats struct {
     Opened int
     Closed int
@@ -14,13 +19,16 @@ type ResourceStats struct {
 }
 
 fn Call(capability authority.Capability, operation text, input text) -> Result {
-    if !authority.Check(capability, "host") {
-        return Result{Status: host.StatusDenied}
+    if !authority.Check(capability, "host") { return Result{Status: host.StatusDenied} }
+    if len(input) > 1048576 || operation != "sha256" && operation != "error" && operation != "panic" {
+        return Result{Status: host.StatusError}
     }
-    if operation == "" || len(input) > 1048576 {
-        return Result{Status: host.StatusInvalid}
-    }
-    return raw.HostCall(operation, input)
+    let foreign ForeignResult = raw.ForeignInvoke(operation, input, capability.Token)
+    if foreign.Outcome == 0 { return Result{Output: foreign.Output, Status: host.StatusOK} }
+    if foreign.Outcome == 2 { return Result{Status: host.StatusPanic} }
+    return Result{Status: host.StatusError}
 }
 
-fn Stats() -> ResourceStats { return raw.HostStats() }
+fn Stats() -> ResourceStats {
+    return raw.ForeignResourceCounts()
+}

@@ -12,38 +12,454 @@ type DecodeResult struct {
 }
 
 type Limits struct {
-    MaxStringBytes int
-    MaxNesting int
+    MaxFrames int
     MaxFrameBytes int
     MaxTotalBytes int
+    MaxStringBytes int
+    MaxNesting int
 }
 
 type StreamResult struct {
     Records []Record
     Status int
+    Consumed int
 }
 
 fn Encode(format int, record Record) -> ([]byte, bool) {
-    if format < wire.FormatProtobuf || format > wire.FormatGob {
-        return []byte{}, false
-    }
-    return raw.WireEncode(format, record)
+    if format == wire.FormatProtobuf { return encodeProtobuf(record), true }
+    if format == wire.FormatMessagePack { return encodeMessagePack(record), true }
+    if format == wire.FormatGob { return encodeGob(record), true }
+    return []byte{}, false
 }
 
 fn Decode(format int, data []byte, maxStringBytes int, maxNesting int) -> DecodeResult {
-    if maxStringBytes < 0 || maxNesting < 0 || len(data) > 1048576 {
-        return DecodeResult{Status: wire.StatusLimit}
-    }
-    return raw.WireDecode(format, data, maxStringBytes, maxNesting)
+    if maxStringBytes < 0 || maxNesting < 0 { return DecodeResult{Status: wire.StatusLimit} }
+    if format == wire.FormatProtobuf { return decodeProtobuf(data, maxStringBytes) }
+    if format == wire.FormatMessagePack { return decodeMessagePack(data, maxStringBytes, maxNesting) }
+    if format == wire.FormatGob { return decodeGob(data, maxStringBytes) }
+    return DecodeResult{Status: wire.StatusUnsupported}
 }
 
 fn EncodeStream(format int, records []Record, maxFrameBytes int, maxTotalBytes int) -> ([]byte, bool) {
-    if maxFrameBytes < 0 || maxTotalBytes < 0 {
-        return []byte{}, false
+    if maxFrameBytes < 0 || maxTotalBytes < 0 { return []byte{}, false }
+    var output []byte = []byte{}
+    for index := 0; index < len(records); index++ {
+        var frame []byte = []byte{}
+        var ok bool = false
+        frame, ok = Encode(format, records[index])
+        if !ok || len(frame) > maxFrameBytes || len(output)+4+len(frame) > maxTotalBytes { return []byte{}, false }
+        output = append(output, byte(len(frame)>>24), byte(len(frame)>>16), byte(len(frame)>>8), byte(len(frame)))
+        output = appendBytes(output, frame)
     }
-    return raw.WireEncodeStream(format, records, maxFrameBytes, maxTotalBytes)
+    return output, true
 }
 
 fn DecodeStream(format int, data []byte, limits Limits) -> StreamResult {
-    return raw.WireDecodeStream(format, data, limits)
+    if limits.MaxFrames < 0 || limits.MaxFrameBytes < 0 || limits.MaxTotalBytes < 0 || limits.MaxStringBytes < 0 || limits.MaxNesting < 0 || len(data) > limits.MaxTotalBytes {
+        return StreamResult{Records: []Record{}, Status: wire.StatusLimit}
+    }
+    var result StreamResult = StreamResult{Records: []Record{}}
+    for result.Consumed < len(data) {
+        if len(result.Records) >= limits.MaxFrames {
+            result.Status = wire.StatusLimit
+            return result
+        }
+        if len(data)-result.Consumed < 4 {
+            result.Status = wire.StatusTruncated
+            return result
+        }
+        let length int = int(data[result.Consumed])<<24 | int(data[result.Consumed+1])<<16 | int(data[result.Consumed+2])<<8 | int(data[result.Consumed+3])
+        if length > limits.MaxFrameBytes {
+            result.Status = wire.StatusLimit
+            return result
+        }
+        if len(data)-result.Consumed-4 < length {
+            result.Status = wire.StatusTruncated
+            return result
+        }
+        let frameStart int = result.Consumed+4
+        let decoded DecodeResult = Decode(format, data[frameStart:frameStart+length], limits.MaxStringBytes, limits.MaxNesting)
+        if decoded.Status != wire.StatusOK {
+            result.Status = decoded.Status
+            return result
+        }
+        result.Records = append(result.Records, decoded.Record)
+        result.Consumed = frameStart+length
+    }
+    result.Status = wire.StatusEOF
+    return result
+}
+
+fn encodeProtobuf(record Record) -> []byte {
+    var output []byte = []byte{}
+    output = appendVarint(output, 8)
+    output = appendVarint(output, int(record.ID) & 4294967295)
+    output = appendVarint(output, 18)
+    output = appendVarint(output, len(record.Name))
+    output = appendBytes(output, []byte(record.Name))
+    output = appendVarint(output, 24)
+    if record.Active { output = appendVarint(output, 1) } else { output = appendVarint(output, 0) }
+    return output
+}
+
+fn decodeProtobuf(data []byte, maxString int) -> DecodeResult {
+    var record Record = Record{}
+    var cursor int = 0
+    for cursor < len(data) {
+        var key int = 0
+        var next int = 0
+        var ok bool = false
+        key, next, ok = readVarint(data, cursor)
+        if !ok || key == 0 { return DecodeResult{Status: wire.StatusMalformed} }
+        cursor = next
+        let field int = key>>3
+        let kind int = key&7
+        if field == 1 {
+            var value int = 0
+            value, next, ok = readVarint(data, cursor)
+            if !ok || kind != 0 { return DecodeResult{Status: wire.StatusMalformed} }
+            record.ID = i32(value)
+            cursor = next
+        } else if field == 2 {
+            var value []byte = []byte{}
+            var status int = 0
+            value, next, status = readBytes(data, cursor, maxString)
+            if status != wire.StatusOK {
+                return DecodeResult{Status: status}
+            }
+            if kind != 2 { return DecodeResult{Status: wire.StatusMalformed} }
+            record.Name = text(value)
+            cursor = next
+        } else if field == 3 {
+            var value int = 0
+            value, next, ok = readVarint(data, cursor)
+            if !ok || kind != 0 || value > 1 { return DecodeResult{Status: wire.StatusMalformed} }
+            record.Active = value == 1
+            cursor = next
+        } else {
+            cursor, ok = skipProtobuf(data, cursor, kind)
+            if !ok { return DecodeResult{Status: wire.StatusMalformed} }
+        }
+    }
+    return DecodeResult{Record: record, Status: wire.StatusOK}
+}
+
+fn appendVarint(output []byte, value int) -> []byte {
+    for value >= 128 {
+        output = append(output, byte(value)|128)
+        value = value >> 7
+    }
+    return append(output, byte(value))
+}
+
+fn readVarint(data []byte, cursor int) -> (int, int, bool) {
+    var value int = 0
+    var shift int = 0
+    for shift < 64 && cursor < len(data) {
+        let current byte = data[cursor]
+        cursor++
+        value = value | int(current&127)<<shift
+        if current < 128 { return value, cursor, true }
+        shift += 7
+    }
+    return 0, cursor, false
+}
+
+fn readBytes(data []byte, cursor int, limit int) -> ([]byte, int, int) {
+    var length int = 0
+    var start int = 0
+    var ok bool = false
+    length, start, ok = readVarint(data, cursor)
+    if !ok || length > len(data)-start { return []byte{}, cursor, wire.StatusMalformed }
+    if length > limit { return []byte{}, cursor, wire.StatusLimit }
+    return data[start:start+length], start+length, wire.StatusOK
+}
+
+fn skipProtobuf(data []byte, cursor int, kind int) -> (int, bool) {
+    if kind == 0 {
+        var value int = 0
+        var end int = 0
+        var ok bool = false
+        value, end, ok = readVarint(data, cursor)
+        return end, ok
+    }
+    if kind == 1 { return cursor+8, cursor+8 <= len(data) }
+    if kind == 2 {
+        var length int = 0
+        var start int = 0
+        var ok bool = false
+        length, start, ok = readVarint(data, cursor)
+        return start+length, ok && length <= len(data)-start
+    }
+    if kind == 5 { return cursor+4, cursor+4 <= len(data) }
+    return cursor, false
+}
+
+fn encodeMessagePack(record Record) -> []byte {
+    var output []byte = []byte{131}
+    output = appendString(output, "id")
+    output = append(output, 210, byte(int(record.ID)>>24), byte(int(record.ID)>>16), byte(int(record.ID)>>8), byte(record.ID))
+    output = appendString(output, "name")
+    output = appendString(output, record.Name)
+    output = appendString(output, "active")
+    if record.Active { output = append(output, 195) } else { output = append(output, 194) }
+    return output
+}
+
+fn appendString(output []byte, value text) -> []byte {
+    let length int = len(value)
+    if length < 32 {
+        output = append(output, 160|byte(length))
+    } else if length <= 255 {
+        output = append(output, 217, byte(length))
+    } else if length <= 65535 {
+        output = append(output, 218, byte(length>>8), byte(length))
+    } else {
+        output = append(output, 219, byte(length>>24), byte(length>>16), byte(length>>8), byte(length))
+    }
+    return appendBytes(output, []byte(value))
+}
+
+fn decodeMessagePack(data []byte, maxString int, maxNesting int) -> DecodeResult {
+    if maxNesting < 1 { return DecodeResult{Status: wire.StatusLimit} }
+    var cursor int = 0
+    var count int = 0
+    var ok bool = false
+    count, cursor, ok = mapLength(data, cursor)
+    if !ok { return DecodeResult{Status: wire.StatusMalformed} }
+    var record Record = Record{}
+    for index := 0; index < count; index++ {
+        var key text = ""
+        var status int = 0
+        key, cursor, status = stringValue(data, cursor, maxString)
+        if status != wire.StatusOK { return DecodeResult{Status: status} }
+        if key == "id" {
+            var value int = 0
+            value, cursor, ok = integerValue(data, cursor)
+            if !ok || value < -2147483648 || value > 2147483647 { return DecodeResult{Status: wire.StatusMalformed} }
+            record.ID = i32(value)
+        } else if key == "name" {
+            record.Name, cursor, status = stringValue(data, cursor, maxString)
+            if status != wire.StatusOK { return DecodeResult{Status: status} }
+        } else if key == "active" {
+            if cursor >= len(data) || data[cursor] != 194 && data[cursor] != 195 { return DecodeResult{Status: wire.StatusMalformed} }
+            record.Active = data[cursor] == 195
+            cursor++
+        } else {
+            cursor, status = skipMessagePack(data, cursor, maxNesting-1, maxString)
+            if status != wire.StatusOK { return DecodeResult{Status: status} }
+        }
+    }
+    if cursor != len(data) { return DecodeResult{Status: wire.StatusMalformed} }
+    return DecodeResult{Record: record, Status: wire.StatusOK}
+}
+
+fn mapLength(data []byte, cursor int) -> (int, int, bool) {
+    if cursor >= len(data) { return 0, cursor, false }
+    let tag byte = data[cursor]
+    cursor++
+    if tag&240 == 128 { return int(tag&15), cursor, true }
+    if tag == 222 && cursor+2 <= len(data) { return int(data[cursor])<<8 | int(data[cursor+1]), cursor+2, true }
+    return 0, cursor, false
+}
+
+fn arrayLength(data []byte, cursor int) -> (int, int, bool) {
+    if cursor >= len(data) { return 0, cursor, false }
+    let tag byte = data[cursor]
+    cursor++
+    if tag&240 == 144 { return int(tag&15), cursor, true }
+    if tag == 220 && cursor+2 <= len(data) { return int(data[cursor])<<8 | int(data[cursor+1]), cursor+2, true }
+    return 0, cursor, false
+}
+
+fn stringValue(data []byte, cursor int, limit int) -> (text, int, int) {
+    var length int = 0
+    var ok bool = false
+    length, cursor, ok = stringLength(data, cursor)
+    if !ok || length > len(data)-cursor { return "", cursor, wire.StatusMalformed }
+    if length > limit { return "", cursor, wire.StatusLimit }
+    return text(data[cursor:cursor+length]), cursor+length, wire.StatusOK
+}
+
+fn stringLength(data []byte, cursor int) -> (int, int, bool) {
+    if cursor >= len(data) { return 0, cursor, false }
+    let tag byte = data[cursor]
+    cursor++
+    if tag&224 == 160 { return int(tag&31), cursor, true }
+    var width int = 0
+    if tag == 217 { width = 1 } else if tag == 218 { width = 2 } else if tag == 219 { width = 4 } else { return 0, cursor, false }
+    if cursor+width > len(data) { return 0, cursor, false }
+    var length int = 0
+    for index := 0; index < width; index++ { length = length<<8 | int(data[cursor+index]) }
+    if length > len(data) { return 0, cursor, false }
+    return length, cursor+width, true
+}
+
+fn integerValue(data []byte, cursor int) -> (int, int, bool) {
+    if cursor >= len(data) { return 0, cursor, false }
+    let tag byte = data[cursor]
+    cursor++
+    if tag <= 127 { return int(tag), cursor, true }
+    if tag >= 224 { return int(tag)-256, cursor, true }
+    if tag == 210 && cursor+4 <= len(data) {
+        var value int = int(data[cursor])<<24 | int(data[cursor+1])<<16 | int(data[cursor+2])<<8 | int(data[cursor+3])
+        if value >= 2147483648 { value -= 4294967296 }
+        return value, cursor+4, true
+    }
+    return 0, cursor, false
+}
+
+fn skipMessagePack(data []byte, cursor int, nesting int, maxString int) -> (int, int) {
+    if cursor >= len(data) { return cursor, wire.StatusMalformed }
+    if nesting < 0 { return cursor, wire.StatusLimit }
+    let tag byte = data[cursor]
+    if tag <= 127 || tag >= 224 || tag == 192 || tag == 194 || tag == 195 { return cursor+1, wire.StatusOK }
+    if tag&224 == 160 || tag == 217 || tag == 218 || tag == 219 {
+        var value text = ""
+        var status int = 0
+        value, cursor, status = stringValue(data, cursor, maxString)
+        return cursor, status
+    }
+    if tag == 210 {
+        if cursor+5 > len(data) { return cursor, wire.StatusMalformed }
+        return cursor+5, wire.StatusOK
+    }
+    var count int = 0
+    var next int = 0
+    var ok bool = false
+    count, next, ok = mapLength(data, cursor)
+    if ok {
+        if nesting == 0 { return cursor, wire.StatusLimit }
+        cursor = next
+        for index := 0; index < count*2; index++ {
+            var status int = 0
+            cursor, status = skipMessagePack(data, cursor, nesting-1, maxString)
+            if status != wire.StatusOK { return cursor, status }
+        }
+        return cursor, wire.StatusOK
+    }
+    count, next, ok = arrayLength(data, cursor)
+    if ok {
+        if nesting == 0 { return cursor, wire.StatusLimit }
+        cursor = next
+        for index := 0; index < count; index++ {
+            var status int = 0
+            cursor, status = skipMessagePack(data, cursor, nesting-1, maxString)
+            if status != wire.StatusOK { return cursor, status }
+        }
+        return cursor, wire.StatusOK
+    }
+    return cursor, wire.StatusMalformed
+}
+
+fn encodeGob(record Record) -> []byte {
+    var output []byte = gobPrefix()
+    var value []byte = []byte{255,128}
+    if record.ID != 0 {
+        value = append(value, 1)
+        value = appendGobUint(value, encodeSigned(int(record.ID)))
+    }
+    if record.Name != "" {
+        value = append(value, 1)
+        value = appendGobUint(value, len(record.Name))
+        value = appendBytes(value, []byte(record.Name))
+    }
+    if record.Active {
+        value = append(value, 1, 1)
+    }
+    value = append(value, 0)
+    output = appendGobUint(output, len(value))
+    return appendBytes(output, value)
+}
+
+fn decodeGob(data []byte, maxString int) -> DecodeResult {
+    let prefix []byte = gobPrefix()
+    if len(data) < len(prefix) { return DecodeResult{Status: wire.StatusMalformed} }
+    for index := 0; index < len(prefix); index++ {
+        if data[index] != prefix[index] { return DecodeResult{Status: wire.StatusMalformed} }
+    }
+    var length int = 0
+    var cursor int = 0
+    var ok bool = false
+    length, cursor, ok = readGobUint(data, len(prefix))
+    if !ok || length != len(data)-cursor || cursor+2 > len(data) || data[cursor] != 255 || data[cursor+1] != 128 {
+        return DecodeResult{Status: wire.StatusMalformed}
+    }
+    cursor += 2
+    var record Record = Record{}
+    var field int = -1
+    for cursor < len(data) {
+        var delta int = 0
+        delta, cursor, ok = readGobUint(data, cursor)
+        if !ok { return DecodeResult{Status: wire.StatusMalformed} }
+        if delta == 0 {
+            if cursor != len(data) { return DecodeResult{Status: wire.StatusMalformed} }
+            return DecodeResult{Record: record, Status: wire.StatusOK}
+        }
+        field += delta
+        if field == 0 {
+            var encoded int = 0
+            encoded, cursor, ok = readGobUint(data, cursor)
+            if !ok { return DecodeResult{Status: wire.StatusMalformed} }
+            record.ID = i32(decodeSigned(encoded))
+        } else if field == 1 {
+            var stringLength int = 0
+            stringLength, cursor, ok = readGobUint(data, cursor)
+            if !ok || stringLength > len(data)-cursor { return DecodeResult{Status: wire.StatusMalformed} }
+            if stringLength > maxString { return DecodeResult{Status: wire.StatusLimit} }
+            record.Name = text(data[cursor:cursor+stringLength])
+            cursor += stringLength
+        } else if field == 2 {
+            var active int = 0
+            active, cursor, ok = readGobUint(data, cursor)
+            if !ok || active > 1 { return DecodeResult{Status: wire.StatusMalformed} }
+            record.Active = active == 1
+        } else {
+            return DecodeResult{Status: wire.StatusMalformed}
+        }
+    }
+    return DecodeResult{Status: wire.StatusMalformed}
+}
+
+fn appendGobUint(output []byte, value int) -> []byte {
+    if value < 128 { return append(output, byte(value)) }
+    var bytes []byte = []byte{}
+    for value > 0 {
+        bytes = append(bytes, byte(value))
+        value = value >> 8
+    }
+    output = append(output, byte(256-len(bytes)))
+    for index := len(bytes)-1; index >= 0; index-- { output = append(output, bytes[index]) }
+    return output
+}
+
+fn readGobUint(data []byte, cursor int) -> (int, int, bool) {
+    if cursor >= len(data) { return 0, cursor, false }
+    let first int = int(data[cursor])
+    cursor++
+    if first < 128 { return first, cursor, true }
+    let width int = 256-first
+    if width <= 0 || width > 8 || cursor+width > len(data) { return 0, cursor, false }
+    var value int = 0
+    for index := 0; index < width; index++ { value = value<<8 | int(data[cursor+index]) }
+    return value, cursor+width, true
+}
+
+fn encodeSigned(value int) -> int {
+    if value < 0 { return (-value<<1)-1 }
+    return value<<1
+}
+
+fn decodeSigned(value int) -> int {
+    if value&1 == 1 { return -((value+1)>>1) }
+    return value>>1
+}
+
+fn gobPrefix() -> []byte {
+    return []byte{46,127,3,1,1,6,82,101,99,111,114,100,1,255,128,0,1,3,1,2,73,68,1,4,0,1,4,78,97,109,101,1,12,0,1,6,65,99,116,105,118,101,1,2,0,0,0}
+}
+
+fn appendBytes(output []byte, value []byte) -> []byte {
+    for index := 0; index < len(value); index++ { output = append(output, value[index]) }
+    return output
 }

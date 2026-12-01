@@ -1,9 +1,478 @@
 module api
+use tooling.common
+use tooling.json
+use tooling.package
+
+type Symbol struct {
+    Package text
+    Module text
+    Kind text
+    Name text
+    Signature text
+}
+
+type Baseline struct {
+    Package text
+    Release text
+    View text
+    PayloadDigest text
+    Symbols []Symbol
+}
 
 fn Command(args []text) -> int {
-    if len(args) == 0 {
-        cli.Err("usage: axiom api emit|check [OPTIONS] ROOT\n")
+    if len(args) == 0 || args[0] != "emit" && args[0] != "check" { return usage() }
+    let operation text = args[0]
+    var view text = ""
+    var cache text = ""
+    var baselinePath text = ""
+    var digest text = ""
+    var root text = ""
+    var index int = 1
+    for index < len(args) {
+        if args[index] == "--view" && index+1 < len(args) && view == "" {
+            view = args[index+1]
+            index += 2
+        } else if args[index] == "--cache" && index+1 < len(args) && cache == "" {
+            cache = args[index+1]
+            index += 2
+        } else if args[index] == "--baseline" && index+1 < len(args) && baselinePath == "" {
+            baselinePath = args[index+1]
+            index += 2
+        } else if args[index] == "--digest" && index+1 < len(args) && digest == "" {
+            digest = args[index+1]
+            index += 2
+        } else if root == "" && args[index] != "" && args[index][0] != '-' {
+            root = args[index]
+            index++
+        } else {
+            return usage()
+        }
+    }
+    if root == "" { return usage() }
+    if operation == "emit" {
+        if !validView(view) || baselinePath != "" || digest != "" { return usage() }
+        return emit(root, view)
+    }
+    if view != "" || baselinePath == "" || !validDigest(digest) { return usage() }
+    return check(root, baselinePath, digest)
+}
+
+fn emit(root text, view text) -> int {
+    var packageData package.PackageData = package.PackageData{}
+    var ok bool = false
+    var message text = ""
+    packageData, ok, message = package.Read(root)
+    if !ok { return reject(message) }
+    var output text = ""
+    output, ok, message = interfaceJSON(packageData, view)
+    if !ok { return reject(message) }
+    cli.Out(output)
+    return 0
+}
+
+fn check(root text, baselinePath text, digest text) -> int {
+    var baselineSource text = ""
+    var ok bool = false
+    baselineSource, ok = raw.ReadText(baselinePath, 1048576)
+    if !ok { return common.Operational("API baseline", "unavailable") }
+    let observed text = common.DigestText(baselineSource)
+    if observed != digest {
+        var report text = ""
+        report, ok = json.Canonical("{\"checked\":[],\"expectedDigest\":" + json.Quote(digest) + ",\"observedDigest\":" + json.Quote(observed) + ",\"schema\":1,\"status\":\"baseline-untrusted\"}")
+        if !ok { return common.Operational("API report", "could not render report") }
+        cli.Out(report)
         return 2
     }
-    return raw.APIPortable(args)
+    var baseline Baseline = Baseline{}
+    baseline, ok = parseBaseline(baselineSource)
+    if !ok { return common.Operational("API baseline", "invalid baseline interface") }
+    var packageData package.PackageData = package.PackageData{}
+    var message text = ""
+    packageData, ok, message = package.Read(root)
+    if !ok { return reject(message) }
+    if packageData.Manifest.Package != baseline.Package {
+        return common.Operational("API comparison", "baseline package " + baseline.Package + " does not match " + packageData.Manifest.Package)
+    }
+    var exports []text = []text{}
+    exports, ok = package.Exports(packageData.Manifest, baseline.View)
+    var candidate []Symbol = []Symbol{}
+    var changes []text = []text{}
+    if !ok {
+        changes = append(changes, "{\"change\":\"view-removed\",\"view\":" + json.Quote(baseline.View) + "}")
+    } else {
+        candidate, ok, message = symbolsFor(packageData, exports)
+        if !ok { return reject(message) }
+        changes = compareSymbols(baseline.Symbols, candidate, baseline.View)
+    }
+    var candidateViews []text = package.ViewNames(packageData.Manifest)
+    var candidateOnly []text = []text{}
+    for index := 0; index < len(candidateViews); index++ {
+        if candidateViews[index] != baseline.View { candidateOnly = append(candidateOnly, candidateViews[index]) }
+    }
+    candidateOnly = raw.SortText(candidateOnly)
+    let statusText text = compatibilityStatus(changes)
+    let source text = "{\"baselineDigest\":" + json.Quote(digest) + ",\"candidateOnlyViews\":" + json.RenderStringArray(candidateOnly) + ",\"changes\":" + renderRawArray(changes) + ",\"checked\":[\"presence\",\"kind\",\"source-signature\"],\"schema\":1,\"status\":" + json.Quote(statusText) + ",\"unchecked\":[\"effects\",\"ABI\",\"behavior\",\"layout\",\"frozen-closure\"],\"view\":" + json.Quote(baseline.View) + "}"
+    var report text = ""
+    report, ok = json.Canonical(source)
+    if !ok { return common.Operational("API report", "could not render report") }
+    cli.Out(report)
+    if len(changes) > 0 { return 1 }
+    return 0
+}
+
+fn interfaceJSON(packageData package.PackageData, view text) -> (text, bool, text) {
+    var exports []text = []text{}
+    var ok bool = false
+    exports, ok = package.Exports(packageData.Manifest, view)
+    if !ok { return "", false, packageData.Manifest.Package + "@" + packageData.Manifest.Release + " has no API view " + view }
+    var symbols []Symbol = []Symbol{}
+    var message text = ""
+    symbols, ok, message = symbolsFor(packageData, exports)
+    if !ok { return "", false, message }
+    var encoded []text = []text{}
+    for index := 0; index < len(symbols); index++ { encoded = append(encoded, renderSymbol(symbols[index])) }
+    let source text = "{\"package\":" + json.Quote(packageData.Manifest.Package) + ",\"payloadDigest\":" + json.Quote(packageData.Digest) + ",\"release\":" + json.Quote(packageData.Manifest.Release) + ",\"schema\":1,\"symbols\":" + renderRawArray(encoded) + ",\"view\":" + json.Quote(view) + "}"
+    var canonical text = ""
+    canonical, ok = json.Canonical(source)
+    if !ok { return "", false, "could not render interface" }
+    return canonical, true, ""
+}
+
+fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, bool, text) {
+    let sourceRoot text = raw.PathJoin(packageData.Root, packageData.Manifest.Source)
+    var files []text = []text{}
+    var ok bool = false
+    files, ok = raw.ListTree(sourceRoot)
+    if !ok { return []Symbol{}, false, "could not inspect package source" }
+    var sources []text = []text{}
+    var modules []text = []text{}
+    for index := 0; index < len(files); index++ {
+        if !common.HasSuffix(files[index], ".ax") { continue }
+        var source text = ""
+        source, ok = raw.ReadText(raw.PathJoin(sourceRoot, files[index]), 1048576)
+        if !ok { return []Symbol{}, false, files[index] + ": unavailable" }
+        sources = append(sources, source)
+        modules = append(modules, declaredModule(source))
+    }
+    var symbols []Symbol = []Symbol{}
+    for exportIndex := 0; exportIndex < len(exports); exportIndex++ {
+        let full text = exports[exportIndex]
+        let dot int = common.LastIndexByte(full, '.')
+        let moduleName text = full[0:dot]
+        let name text = full[dot+1:]
+        var found bool = false
+        for sourceIndex := 0; sourceIndex < len(sources); sourceIndex++ {
+            if modules[sourceIndex] != moduleName { continue }
+            var symbol Symbol = Symbol{}
+            var message text = ""
+            symbol, ok, message = declarationSymbol(packageData.Manifest.Package, moduleName, name, sources[sourceIndex], exports)
+            if message != "" { return []Symbol{}, false, "view " + full + ": " + message }
+            if ok {
+                if found { return []Symbol{}, false, "duplicate declaration " + full }
+                symbols = append(symbols, symbol)
+                found = true
+            }
+        }
+        if !found { return []Symbol{}, false, packageData.Manifest.Package + "@" + packageData.Manifest.Release + " view exports missing " + full }
+    }
+    return symbols, true, ""
+}
+
+fn declarationSymbol(packageName text, moduleName text, name text, source text, visible []text) -> (Symbol, bool, text) {
+    let functionNeedle text = "fn " + name + "("
+    let functionAt int = common.Index(source, functionNeedle)
+    if functionAt >= 0 {
+        let parametersStart int = functionAt + len(functionNeedle)
+        let parametersEnd int = closing(source, parametersStart, '(', ')')
+        if parametersEnd < 0 { return Symbol{}, false, "invalid function signature" }
+        var parameters []text = []text{}
+        var ok bool = false
+        var message text = ""
+        parameters, ok, message = signatureList(source[parametersStart:parametersEnd], moduleName, packageName, visible, true)
+        if !ok { return Symbol{}, false, message }
+        var results []text = []text{}
+        var cursor int = parametersEnd+1
+        for cursor < len(source) && common.IsSpace(source[cursor]) { cursor++ }
+        if cursor+1 < len(source) && source[cursor:cursor+2] == "->" {
+            cursor += 2
+            for cursor < len(source) && common.IsSpace(source[cursor]) { cursor++ }
+            var end int = cursor
+            if cursor < len(source) && source[cursor] == '(' {
+                end = closing(source, cursor+1, '(', ')')
+                if end < 0 { return Symbol{}, false, "invalid result signature" }
+                results, ok, message = signatureList(source[cursor+1:end], moduleName, packageName, visible, false)
+            } else {
+                for end < len(source) && source[end] != '{' && source[end] != '\n' { end++ }
+                var result text = ""
+                result, ok, message = signatureType(common.Trim(source[cursor:end]), moduleName, packageName, visible)
+                if ok { results = append(results, result) }
+            }
+            if !ok { return Symbol{}, false, message }
+        }
+        let signature text = "{\"params\":" + json.RenderStringArray(parameters) + ",\"results\":" + json.RenderStringArray(results) + "}"
+        return Symbol{Package: packageName, Module: moduleName, Kind: "function", Name: name, Signature: signature}, true, ""
+    }
+    let typeNeedle text = "type " + name + " struct"
+    let typeAt int = common.Index(source, typeNeedle)
+    if typeAt < 0 { return Symbol{}, false, "" }
+    var brace int = typeAt + len(typeNeedle)
+    for brace < len(source) && source[brace] != '{' { brace++ }
+    if brace >= len(source) { return Symbol{}, false, "invalid record signature" }
+    let end int = closing(source, brace+1, '{', '}')
+    if end < 0 { return Symbol{}, false, "invalid record signature" }
+    let body text = source[brace+1:end]
+    var fields []text = []text{}
+    var lineStart int = 0
+    for cursor := 0; cursor <= len(body); cursor++ {
+        if cursor == len(body) || body[cursor] == '\n' || body[cursor] == ';' {
+            let line text = common.Trim(body[lineStart:cursor])
+            lineStart = cursor+1
+            if line == "" { continue }
+            let split int = firstSpace(line)
+            if split <= 0 { return Symbol{}, false, "unsupported record field" }
+            let fieldName text = common.Trim(line[0:split])
+            var fieldType text = ""
+            var ok bool = false
+            var message text = ""
+            fieldType, ok, message = signatureType(common.Trim(line[split:]), moduleName, packageName, visible)
+            if !ok { return Symbol{}, false, message }
+            fields = append(fields, "{\"name\":" + json.Quote(fieldName) + ",\"type\":" + json.Quote(fieldType) + "}")
+        }
+    }
+    return Symbol{Package: packageName, Module: moduleName, Kind: "record", Name: name, Signature: "{\"fields\":" + renderRawArray(fields) + "}"}, true, ""
+}
+
+fn signatureList(source text, moduleName text, packageName text, visible []text, named bool) -> ([]text, bool, text) {
+    let parts []text = splitTop(source, ',')
+    var result []text = []text{}
+    for index := 0; index < len(parts); index++ {
+        let part text = common.Trim(parts[index])
+        if part == "" { continue }
+        var rawType text = part
+        if named {
+            let split int = firstSpace(part)
+            if split <= 0 { return []text{}, false, "invalid parameter signature" }
+            rawType = common.Trim(part[split:])
+        }
+        var normalized text = ""
+        var ok bool = false
+        var message text = ""
+        normalized, ok, message = signatureType(rawType, moduleName, packageName, visible)
+        if !ok { return []text{}, false, message }
+        result = append(result, normalized)
+    }
+    return result, true, ""
+}
+
+fn signatureType(source text, moduleName text, packageName text, visible []text) -> (text, bool, text) {
+    let value text = common.Trim(source)
+    if value == "i32" { return "I32", true, "" }
+    if value == "int" { return "Int", true, "" }
+    if value == "text" { return "Text", true, "" }
+    if value == "bool" { return "Bool", true, "" }
+    if value == "byte" { return "Byte", true, "" }
+    if value == "char" { return "Char", true, "" }
+    if value == "any" { return "Any", true, "" }
+    if common.HasPrefix(value, "*") {
+        var nested text = ""
+        var ok bool = false
+        var message text = ""
+        nested, ok, message = signatureType(value[1:], moduleName, packageName, visible)
+        return "*" + nested, ok, message
+    }
+    if common.HasPrefix(value, "[]") {
+        var nested text = ""
+        var ok bool = false
+        var message text = ""
+        nested, ok, message = signatureType(value[2:], moduleName, packageName, visible)
+        return "[]" + nested, ok, message
+    }
+    let full text = moduleName + "." + value
+    if common.Contains(visible, full) { return packageName + ":" + full, true, "" }
+    return "", false, "type " + full + " hidden from the view"
+}
+
+fn parseBaseline(source text) -> (Baseline, bool) {
+    var fields []text = []text{}
+    var ok bool = false
+    fields, ok = json.Object(source)
+    if !ok { return Baseline{}, false }
+    var rawValue text = ""
+    var present bool = false
+    var schema int = 0
+    rawValue, present = json.Field(fields, "schema")
+    if present { schema, ok = json.Int(rawValue) }
+    if !present || !ok || schema != 1 { return Baseline{}, false }
+    var packageName text = ""
+    var release text = ""
+    var view text = ""
+    var payloadDigest text = ""
+    rawValue, present = json.Field(fields, "package")
+    if present { packageName, ok = json.String(rawValue) }
+    if !present || !ok { return Baseline{}, false }
+    rawValue, present = json.Field(fields, "release")
+    if present { release, ok = json.String(rawValue) }
+    if !present || !ok { return Baseline{}, false }
+    rawValue, present = json.Field(fields, "view")
+    if present { view, ok = json.String(rawValue) }
+    if !present || !ok { return Baseline{}, false }
+    rawValue, present = json.Field(fields, "payloadDigest")
+    if present { payloadDigest, ok = json.String(rawValue) }
+    if !present || !ok || !validDigest(payloadDigest) { return Baseline{}, false }
+    rawValue, present = json.Field(fields, "symbols")
+    if !present { return Baseline{}, false }
+    var encoded []text = []text{}
+    encoded, ok = json.Array(rawValue)
+    if !ok { return Baseline{}, false }
+    var symbols []Symbol = []Symbol{}
+    for index := 0; index < len(encoded); index++ {
+        var symbolFields []text = []text{}
+        symbolFields, ok = json.Object(encoded[index])
+        if !ok { return Baseline{}, false }
+        rawValue, present = json.Field(symbolFields, "id")
+        var id []text = []text{}
+        if present { id, ok = json.StringArray(rawValue) }
+        if !present || !ok || len(id) != 4 { return Baseline{}, false }
+        var kind text = ""
+        rawValue, present = json.Field(symbolFields, "kind")
+        if present { kind, ok = json.String(rawValue) }
+        if !present || !ok || kind != id[2] { return Baseline{}, false }
+        var signature text = ""
+        signature, present = json.Field(symbolFields, "signature")
+        if !present { return Baseline{}, false }
+        var canonical text = ""
+        canonical, ok = json.Canonical(signature)
+        if !ok { return Baseline{}, false }
+        symbols = append(symbols, Symbol{Package: id[0], Module: id[1], Kind: kind, Name: id[3], Signature: common.Trim(canonical)})
+    }
+    return Baseline{Package: packageName, Release: release, View: view, PayloadDigest: payloadDigest, Symbols: symbols}, true
+}
+
+fn compareSymbols(before []Symbol, after []Symbol, view text) -> []text {
+    var keys []text = []text{}
+    for index := 0; index < len(before); index++ { keys = append(keys, before[index].Module + "." + before[index].Name) }
+    for index := 0; index < len(after); index++ {
+        let key text = after[index].Module + "." + after[index].Name
+        if !common.Contains(keys, key) { keys = append(keys, key) }
+    }
+    keys = raw.SortText(keys)
+    var changes []text = []text{}
+    for keyIndex := 0; keyIndex < len(keys); keyIndex++ {
+        let left int = symbolIndex(before, keys[keyIndex])
+        let right int = symbolIndex(after, keys[keyIndex])
+        if left < 0 {
+            changes = append(changes, renderChange(view, "added", after[right], "", after[right].Signature))
+        } else if right < 0 {
+            changes = append(changes, renderChange(view, "removed", before[left], before[left].Signature, ""))
+        } else if before[left].Kind != after[right].Kind {
+            changes = append(changes, renderChange(view, "kind-changed", before[left], before[left].Signature, after[right].Signature))
+        } else {
+            var leftCanonical text = ""
+            var rightCanonical text = ""
+            var ok bool = false
+            leftCanonical, ok = json.Canonical(before[left].Signature)
+            rightCanonical, ok = json.Canonical(after[right].Signature)
+            if common.Trim(leftCanonical) != common.Trim(rightCanonical) {
+                changes = append(changes, renderChange(view, "signature-changed", before[left], before[left].Signature, after[right].Signature))
+            }
+        }
+    }
+    return changes
+}
+
+fn renderChange(view text, change text, symbol Symbol, before text, after text) -> text {
+    var result text = "{\"change\":" + json.Quote(change) + ",\"id\":[" + json.Quote(symbol.Package) + "," + json.Quote(symbol.Module) + "," + json.Quote(symbol.Kind) + "," + json.Quote(symbol.Name) + "]"
+    if before != "" { result += ",\"before\":" + before }
+    if after != "" { result += ",\"after\":" + after }
+    return result + ",\"view\":" + json.Quote(view) + "}"
+}
+
+fn renderSymbol(symbol Symbol) -> text {
+    return "{\"effects\":\"untracked\",\"id\":[" + json.Quote(symbol.Package) + "," + json.Quote(symbol.Module) + "," + json.Quote(symbol.Kind) + "," + json.Quote(symbol.Name) + "],\"kind\":" + json.Quote(symbol.Kind) + ",\"signature\":" + symbol.Signature + "}"
+}
+
+fn renderRawArray(values []text) -> text {
+    var result text = "["
+    for index := 0; index < len(values); index++ {
+        if index > 0 { result += "," }
+        result += values[index]
+    }
+    return result + "]"
+}
+
+fn splitTop(source text, separator byte) -> []text {
+    var values []text = []text{}
+    var start int = 0
+    var depth int = 0
+    for index := 0; index <= len(source); index++ {
+        if index == len(source) || source[index] == separator && depth == 0 {
+            values = append(values, source[start:index])
+            start = index+1
+        } else if source[index] == '(' || source[index] == '[' {
+            depth++
+        } else if source[index] == ')' || source[index] == ']' {
+            depth--
+        }
+    }
+    return values
+}
+
+fn closing(source text, start int, opening byte, closingByte byte) -> int {
+    var depth int = 1
+    for index := start; index < len(source); index++ {
+        if source[index] == opening { depth++ }
+        if source[index] == closingByte {
+            depth--
+            if depth == 0 { return index }
+        }
+    }
+    return -1
+}
+
+fn firstSpace(value text) -> int {
+    for index := 0; index < len(value); index++ { if common.IsSpace(value[index]) { return index } }
+    return -1
+}
+
+fn declaredModule(source text) -> text {
+    if !common.HasPrefix(source, "module ") { return "" }
+    var end int = 7
+    for end < len(source) && !common.IsSpace(source[end]) { end++ }
+    return source[7:end]
+}
+
+fn symbolIndex(symbols []Symbol, key text) -> int {
+    for index := 0; index < len(symbols); index++ {
+        if symbols[index].Module + "." + symbols[index].Name == key { return index }
+    }
+    return -1
+}
+
+fn compatibilityStatus(changes []text) -> text {
+    if len(changes) == 0 { return "compatible" }
+    return "incompatible"
+}
+
+fn validView(value text) -> bool {
+    if value == "" || value[0] == '0' { return false }
+    for index := 0; index < len(value); index++ { if !common.IsDigit(value[index]) { return false } }
+    return true
+}
+
+fn validDigest(value text) -> bool {
+    if len(value) != 64 { return false }
+    for index := 0; index < len(value); index++ {
+        if !common.IsDigit(value[index]) && !(value[index] >= 'a' && value[index] <= 'f') { return false }
+    }
+    return true
+}
+
+fn reject(message text) -> int {
+    cli.Err(message + "\n")
+    return 1
+}
+
+fn usage() -> int {
+    cli.Err("usage: axiom api emit --view VIEW [--cache DIR] ROOT or axiom api check --baseline FILE --digest SHA256 [--cache DIR] ROOT\n")
+    return 2
 }

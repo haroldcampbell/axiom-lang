@@ -13,7 +13,9 @@ fn Write(capability authority.Capability, path text, value []byte) -> int {
     if path == "" || len(value) > 1048576 {
         return store.StatusInvalid
     }
-    return raw.StoreWrite(path, value)
+    let record []byte = encode(value)
+    if !raw.AtomicWrite(path, record) { return store.StatusUnavailable }
+    return store.StatusOK
 }
 
 fn Read(capability authority.Capability, path text) -> Result {
@@ -23,5 +25,41 @@ fn Read(capability authority.Capability, path text) -> Result {
     if path == "" {
         return Result{Value: []byte{}, Status: store.StatusInvalid}
     }
-    return raw.StoreRead(path)
+    var record []byte = []byte{}
+    var read bool = false
+    record, read = raw.ReadBytes(path, 1048632)
+    if !read { return Result{Value: []byte{}, Status: store.StatusUnavailable} }
+    var value []byte = []byte{}
+    var valid bool = false
+    value, valid = decode(record)
+    if !valid { return Result{Value: []byte{}, Status: store.StatusCorrupt} }
+    return Result{Value: value, Status: store.StatusOK}
+}
+
+fn encode(value []byte) -> []byte {
+    var record []byte = []byte{'A','X','I','O','M','S','1','\n',0,0,0,0,0,0,0,0}
+    var length int = len(value)
+    for index := 15; index >= 8; index-- {
+        record[index] = byte(length & 255)
+        length = length >> 8
+    }
+    let digest []byte = raw.SHA256(value)
+    for index := 0; index < len(digest); index++ { record = append(record, digest[index]) }
+    for index := 0; index < len(value); index++ { record = append(record, value[index]) }
+    return record
+}
+
+fn decode(record []byte) -> ([]byte, bool) {
+    if len(record) < 48 { return []byte{}, false }
+    let magic []byte = []byte{'A','X','I','O','M','S','1','\n'}
+    for index := 0; index < 8; index++ { if record[index] != magic[index] { return []byte{}, false } }
+    var length int = 0
+    for index := 8; index < 16; index++ { length = (length << 8) | int(record[index]) }
+    if length > 1048576 || len(record)-48 != length { return []byte{}, false }
+    let value []byte = record[48:]
+    let digest []byte = raw.SHA256(value)
+    for index := 0; index < 32; index++ { if record[16+index] != digest[index] { return []byte{}, false } }
+    var copied []byte = make([]byte, len(value))
+    for index := 0; index < len(value); index++ { copied[index] = value[index] }
+    return copied, true
 }

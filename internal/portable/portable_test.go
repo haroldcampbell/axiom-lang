@@ -16,6 +16,21 @@ func axiomEntry() int32 {
 }
 `
 
+type runtimeAwareHost struct {
+	EmptyHost
+	runtime *Runtime
+}
+
+func (host *runtimeAwareHost) BindRuntime(runtime *Runtime) { host.runtime = runtime }
+
+func TestNewRuntimeBindsRuntimeAwareHost(t *testing.T) {
+	host := &runtimeAwareHost{}
+	runtime := NewRuntime(Program{}, host)
+	if host.runtime != runtime {
+		t.Fatal("runtime-aware host was not bound")
+	}
+}
+
 func TestCompileRunDeterministic(t *testing.T) {
 	first, err := Compile([]Unit{{Path: "source.go", Source: languageFixture}}, false)
 	if err != nil {

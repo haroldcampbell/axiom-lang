@@ -1,0 +1,142 @@
+module main
+use std.authority
+use std.cli
+use std.collections
+use std.fs
+use std.host
+use std.io
+use std.mem
+use std.path
+use std.python
+use std.sqlite
+use std.store
+use std.text
+use std.wire
+
+fn equalBytes(left []byte, right []byte) -> bool {
+    if len(left) != len(right) { return false }
+    for index := 0; index < len(left); index++ {
+        if left[index] != right[index] { return false }
+    }
+    return true
+}
+
+fn wireGolden(format int) -> []byte {
+    if format == wire.FormatProtobuf { return []byte{8,42,18,8,65,120,105,111,109,32,206,187,24,1} }
+    if format == wire.FormatMessagePack { return []byte{131,162,105,100,210,0,0,0,42,164,110,97,109,101,168,65,120,105,111,109,32,206,187,166,97,99,116,105,118,101,195} }
+    return []byte{46,127,3,1,1,6,82,101,99,111,114,100,1,255,128,0,1,3,1,2,73,68,1,4,0,1,4,78,97,109,101,1,12,0,1,6,65,99,116,105,118,101,1,2,0,0,0,17,255,128,1,84,1,8,65,120,105,111,109,32,206,187,1,1,0}
+}
+
+fn checkWire(format int) -> int {
+    let expected wire.Record = wire.Record{ID: 42, Name: "Axiom λ", Active: true}
+    var encoded []byte = []byte{}
+    var ok bool = false
+    encoded, ok = wire.Encode(format, expected)
+    if !ok { return 1 }
+    if !equalBytes(encoded, wireGolden(format)) { return 10 }
+    let decoded wire.DecodeResult = wire.Decode(format, encoded, 64, 8)
+    if decoded.Status != wire.StatusOK || decoded.Record.ID != expected.ID || decoded.Record.Name != expected.Name || decoded.Record.Active != expected.Active {
+        return 2
+    }
+    if wire.Decode(format, encoded, 2, 8).Status != wire.StatusLimit { return 3 }
+    if format == wire.FormatProtobuf {
+        var withUnknown []byte = append(encoded, byte(72))
+        withUnknown = append(withUnknown, byte(99))
+        let unknown wire.DecodeResult = wire.Decode(format, withUnknown, 64, 8)
+        if unknown.Status != wire.StatusOK || unknown.Record.ID != expected.ID || unknown.Record.Name != expected.Name || !unknown.Record.Active {
+            return 4
+        }
+    }
+    if format == wire.FormatMessagePack {
+        encoded[0] = 132
+        var withUnknown []byte = encoded
+        let suffix []byte = []byte{165, 101, 120, 116, 114, 97, 145, 145, 1}
+        for suffixIndex := 0; suffixIndex < len(suffix); suffixIndex++ { withUnknown = append(withUnknown, suffix[suffixIndex]) }
+        let unknown wire.DecodeResult = wire.Decode(format, withUnknown, 64, 1)
+        if unknown.Status != wire.StatusLimit { return 5 }
+    }
+    let records []wire.Record = []wire.Record{expected, wire.Record{ID: 7, Name: "peer", Active: false}}
+    var stream []byte = []byte{}
+    stream, ok = wire.EncodeStream(format, records, 4096, 16384)
+    if !ok { return 6 }
+    let limits wire.Limits = wire.Limits{MaxFrames: 2, MaxFrameBytes: 4096, MaxTotalBytes: 16384, MaxStringBytes: 64, MaxNesting: 8}
+    let streamed wire.StreamResult = wire.DecodeStream(format, stream, limits)
+    if streamed.Status != wire.StatusEOF || len(streamed.Records) != 2 || streamed.Consumed != len(stream) { return 7 }
+    let truncated wire.StreamResult = wire.DecodeStream(format, stream[:len(stream)-1], limits)
+    if truncated.Status != wire.StatusTruncated || len(truncated.Records) != 1 { return 8 }
+    let limited wire.StreamResult = wire.DecodeStream(format, stream, wire.Limits{MaxFrames: 1, MaxFrameBytes: 4096, MaxTotalBytes: 16384, MaxStringBytes: 64, MaxNesting: 8})
+    if limited.Status != wire.StatusLimit || len(limited.Records) != 1 { return 9 }
+    return 0
+}
+
+fn checkFile(pathValue text) -> bool {
+    var handle int = 0
+    var ok bool = false
+    handle, ok = fs.Open(pathValue, true)
+    if !ok || !io.Write(handle, []byte("axiom")) || !fs.Close(handle) { return false }
+    handle, ok = fs.Open(pathValue, false)
+    if !ok { return false }
+    var value []byte = []byte{}
+    value, ok = io.Read(handle, 16)
+    return ok && fs.Close(handle) && text(value) == "axiom"
+}
+
+fn main() -> i32 {
+    let args []text = cli.Args()
+    if len(args) != 2 { return 2 }
+    let protobufStatus int = checkWire(wire.FormatProtobuf)
+    if protobufStatus != 0 { return 30 + protobufStatus }
+    let messagePackStatus int = checkWire(wire.FormatMessagePack)
+    if messagePackStatus != 0 { return 40 + messagePackStatus }
+    let gobStatus int = checkWire(wire.FormatGob)
+    if gobStatus != 0 { return 50 + gobStatus }
+    var allocated []byte = []byte{}
+    var ok bool = false
+    allocated, ok = mem.Allocate(2)
+    if !ok || len(allocated) != 2 { return 4 }
+    var grown []byte = []byte{}
+    grown, ok = collections.Grow([]byte{1,2}, 3)
+    if !ok || !collections.Set(grown, 2, 3) { return 5 }
+    var item byte = 0
+    item, ok = collections.Get(grown, 2)
+    if !ok || item != 3 || text.ByteLen("λ") != 2 || !text.ValidUTF8("axiom") || !text.Contains("axiom", "x") { return 6 }
+    if !path.WithTemp(checkFile) { return 7 }
+    var storeCapability authority.Capability = authority.Capability{}
+    storeCapability, ok = authority.Request("store")
+    if !ok || store.Write(storeCapability, args[0], []byte("value")) != store.StatusOK { return 8 }
+    let stored store.Result = store.Read(storeCapability, args[0])
+    if stored.Status != store.StatusOK || text(stored.Value) != "value" { return 9 }
+    var hostCapability authority.Capability = authority.Capability{}
+    hostCapability, ok = authority.Request("host")
+    if !ok { return 10 }
+    let hostResult host.Result = host.Call(hostCapability, "sha256", "axiom")
+    if hostResult.Status != host.StatusOK || len(hostResult.Output) != 64 { return 11 }
+    if host.Call(hostCapability, "panic", "").Status != host.StatusPanic { return 12 }
+    let hostStats host.ResourceStats = host.Stats()
+    if hostStats.Opened != hostStats.Closed || hostStats.Active != 0 { return 13 }
+    var database authority.Capability = authority.Capability{}
+    var deniedHandle int = 0
+    var deniedStatus int = 0
+    deniedHandle, deniedStatus = sqlite.Open(database, args[1])
+    if deniedHandle != 0 || deniedStatus != sqlite.StatusDenied { return 14 }
+    database, ok = authority.Request("database")
+    if !ok { return 15 }
+    var databaseHandle int = 0
+    var databaseStatus int = 0
+    databaseHandle, databaseStatus = sqlite.Open(database, args[1])
+    if databaseStatus != sqlite.StatusOK { return 16 }
+    if sqlite.Exec(databaseHandle, "create table values_m61 (value text unique)") != sqlite.StatusOK ||
+        sqlite.Exec(databaseHandle, "insert into values_m61 values ('axiom')") != sqlite.StatusOK { return 17 }
+    if sqlite.Exec(databaseHandle, "not valid sql") != sqlite.StatusSQL { return 18 }
+    let query sqlite.QueryResult = sqlite.QueryText(databaseHandle, "select value from values_m61")
+    if query.Status != sqlite.StatusOK || !query.Value.Valid || query.Value.Value != "axiom" { return 19 }
+    if sqlite.Close(databaseHandle) != sqlite.StatusOK || sqlite.Close(databaseHandle) != sqlite.StatusInvalidHandle { return 20 }
+    let sqliteStats sqlite.ResourceStats = sqlite.Stats()
+    if sqliteStats.DatabasesOpened != sqliteStats.DatabasesClosed || sqliteStats.StatementsOpened != sqliteStats.StatementsClosed { return 21 }
+    var process authority.Capability = authority.Capability{}
+    process, ok = authority.Request("process")
+    if !ok { return 22 }
+    let unavailable python.Result = python.Call(process, "/missing/axiom-python", "module", "function", "{}", 10, 16)
+    if unavailable.Status != python.StatusUnavailable { return 23 }
+    return 0
+}

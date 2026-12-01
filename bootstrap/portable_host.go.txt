@@ -2,16 +2,28 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
+	nethttp "net/http"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unicode/utf8"
 
 	"axiom-lang/internal/portable"
 	"axiom-lang/stdlib/authority"
@@ -20,9 +32,8 @@ import (
 	stdlibio "axiom-lang/stdlib/io"
 	"axiom-lang/stdlib/mem"
 	stdlibpath "axiom-lang/stdlib/path"
-	"axiom-lang/stdlib/store"
+	stdlibsqlite "axiom-lang/stdlib/sqlite"
 	stdlibtext "axiom-lang/stdlib/text"
-	"axiom-lang/stdlib/wire"
 )
 
 const portableRunUsage = "usage: axiom run ARTIFACT [-- ARGS...]"
@@ -83,7 +94,7 @@ func runPortableTest(args []string) int {
 	if err != nil {
 		return operational("artifact", err)
 	}
-	host := compilerPortableHost{args: []string{args[1]}, stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}
+	host := &compilerPortableHost{args: []string{args[1]}, stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}
 	_, err = portable.NewRuntime(program, host).Call(args[1], nil)
 	if err == nil {
 		return 0
@@ -114,7 +125,7 @@ func runPortableCommand(args []string) int {
 		return operational("artifact", err)
 	}
 	if !program.Driver {
-		host := compilerPortableHost{args: programArgs, stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}
+		host := &compilerPortableHost{args: programArgs, stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}
 		return portable.Run(artifact, host, os.Stdout, os.Stderr, programArgs)
 	}
 	if len(programArgs) == 4 && programArgs[0] == "build" && programArgs[1] == "-o" && programArgs[2] != "" && programArgs[3] != "" {
@@ -138,10 +149,20 @@ type compilerPortableHost struct {
 	stdout io.Writer
 	stderr io.Writer
 	caps   map[string]authority.Capability
+	runtime *portable.Runtime
+	requests *portableRequestState
+	foreign *portableForeignState
 }
 
-func newPortableHost(args []string, stdin io.Reader, stdout, stderr io.Writer) compilerPortableHost {
-	return compilerPortableHost{args: args, stdin: stdin, stdout: stdout, stderr: stderr, caps: map[string]authority.Capability{}}
+func newPortableHost(args []string, stdin io.Reader, stdout, stderr io.Writer) *compilerPortableHost {
+	return &compilerPortableHost{args: args, stdin: stdin, stdout: stdout, stderr: stderr, caps: map[string]authority.Capability{}, requests: newPortableRequestState(), foreign: &portableForeignState{}}
+}
+
+func (host *compilerPortableHost) BindRuntime(runtime *portable.Runtime) { host.runtime = runtime }
+
+func (host *compilerPortableHost) hasCapability(token, scope string) bool {
+	capability, ok := host.caps[token]
+	return ok && authority.Check(capability, scope)
 }
 
 func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool, error) {
@@ -342,6 +363,94 @@ func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool
 		sort.Strings(paths)
 		if err != nil { paths = nil }
 		return []any{paths}, true, nil
+	case "raw.ListTree":
+		paths, ok := portableListTree(arguments[0].(string))
+		return []any{paths, ok}, true, nil
+	case "raw.MkdirAll":
+		return []any{os.MkdirAll(arguments[0].(string), fs.FileMode(intPortable(arguments[1]))) == nil}, true, nil
+	case "raw.Getenv":
+		return []any{os.Getenv(arguments[0].(string))}, true, nil
+	case "raw.AppendText":
+		path, value := arguments[0].(string), arguments[1].(string)
+		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+		if err == nil {
+			_, writeErr := io.WriteString(file, value)
+			err = errors.Join(writeErr, file.Close())
+		}
+		return []any{err == nil}, true, nil
+	case "raw.IsAbs":
+		return []any{filepath.IsAbs(arguments[0].(string))}, true, nil
+	case "raw.Hex":
+		return []any{hex.EncodeToString(portable.Bytes(arguments[0]))}, true, nil
+	case "raw.SortText":
+		values := append([]string(nil), portableStrings(arguments[0])...)
+		sort.Strings(values)
+		return []any{values}, true, nil
+	case "raw.JSONObject":
+		fields, ok := portableJSONObject(arguments[0].(string))
+		return []any{fields, ok}, true, nil
+	case "raw.JSONArray":
+		values, ok := portableJSONArray(arguments[0].(string))
+		return []any{values, ok}, true, nil
+	case "raw.JSONString":
+		var value string
+		err := json.Unmarshal([]byte(arguments[0].(string)), &value)
+		return []any{value, err == nil}, true, nil
+	case "raw.JSONInt":
+		var value int64
+		err := json.Unmarshal([]byte(arguments[0].(string)), &value)
+		return []any{value, err == nil}, true, nil
+	case "raw.JSONBool":
+		var value bool
+		err := json.Unmarshal([]byte(arguments[0].(string)), &value)
+		return []any{value, err == nil}, true, nil
+	case "raw.JSONQuote":
+		encoded, _ := json.Marshal(arguments[0].(string))
+		return []any{string(encoded)}, true, nil
+	case "raw.JSONCanonical":
+		value, ok := portableCanonicalJSON(arguments[0].(string))
+		return []any{value, ok}, true, nil
+	case "raw.JSONValid":
+		return []any{json.Valid(portable.Bytes(arguments[0]))}, true, nil
+	case "raw.HTTPTransport":
+		if !host.hasCapability(arguments[2].(string), "network") { return []any{int64(2)}, true, nil }
+		return []any{int64(portableHTTPTransport(&host, arguments[0], arguments[1]))}, true, nil
+	case "raw.TransportCancelled":
+		return []any{host.requests.cancelled(intPortable(arguments[0]))}, true, nil
+	case "raw.TransportWait":
+		return []any{host.requests.wait(intPortable(arguments[0]), intPortable(arguments[1]))}, true, nil
+	case "raw.ProcessMetricsJSON":
+		var usage syscall.Rusage
+		if syscall.Getrusage(syscall.RUSAGE_SELF, &usage) != nil { return []any{"{\"peakRSSBytes\":0}\n"}, true, nil }
+		return []any{fmt.Sprintf("{\"peakRSSBytes\":%d}\n", usage.Maxrss)}, true, nil
+	case "raw.ProcessInvoke":
+		if !host.hasCapability(arguments[6].(string), "process") {
+			return []any{portable.NewRecord("python.ProcessResult", map[string]any{"Output": "", "Diagnostic": "", "Outcome": int64(1)})}, true, nil
+		}
+		result := portableProcessInvoke(arguments[0].(string), portableStrings(arguments[1]), arguments[2].(string), intPortable(arguments[3]), intPortable(arguments[4]), intPortable(arguments[5]))
+		return []any{portable.NewRecord("python.ProcessResult", map[string]any{"Output": result.output, "Diagnostic": result.diagnostic, "Outcome": int64(result.outcome)})}, true, nil
+	case "raw.ForeignInvoke":
+		if !host.hasCapability(arguments[2].(string), "host") {
+			return []any{portable.NewRecord("host.ForeignResult", map[string]any{"Output": "", "Outcome": int64(1)})}, true, nil
+		}
+		result := host.foreign.invoke(arguments[0].(string), arguments[1].(string))
+		return []any{portable.NewRecord("host.ForeignResult", map[string]any{"Output": result.output, "Outcome": int64(result.outcome)})}, true, nil
+	case "raw.ForeignResourceCounts":
+		return []any{portable.NewRecord("host.ResourceStats", map[string]any{"Opened": host.foreign.opened.Load(), "Closed": host.foreign.closed.Load(), "Active": host.foreign.opened.Load() - host.foreign.closed.Load()})}, true, nil
+	case "raw.SQLiteConnectionOpen":
+		if !host.hasCapability(arguments[1].(string), "database") { return []any{int64(0), int64(1)}, true, nil }
+		handle, outcome := stdlibsqlite.PrimitiveOpen(arguments[0].(string))
+		return []any{int64(handle), int64(outcome)}, true, nil
+	case "raw.SQLiteConnectionClose":
+		return []any{int64(stdlibsqlite.PrimitiveClose(intPortable(arguments[0])))}, true, nil
+	case "raw.SQLiteStatementExec":
+		return []any{int64(stdlibsqlite.PrimitiveExec(intPortable(arguments[0]), arguments[1].(string)))}, true, nil
+	case "raw.SQLiteStatementQueryText":
+		result := stdlibsqlite.PrimitiveQueryText(intPortable(arguments[0]), arguments[1].(string))
+		return []any{portable.NewRecord("sqlite.PrimitiveQueryResult", map[string]any{"Value": result.Value.Value, "Valid": result.Value.Valid, "Outcome": int64(result.Outcome)})}, true, nil
+	case "raw.SQLiteResourceCounts":
+		stats := stdlibsqlite.Stats()
+		return []any{portable.NewRecord("sqlite.ResourceStats", map[string]any{"DatabasesOpened": int64(stats.DatabasesOpened), "DatabasesClosed": int64(stats.DatabasesClosed), "StatementsOpened": int64(stats.StatementsOpened), "StatementsClosed": int64(stats.StatementsClosed)})}, true, nil
 	case "raw.FSOpen":
 		handle, ok := stdlibfs.Open(arguments[0].(string), arguments[1].(bool))
 		return []any{int64(handle), ok}, true, nil
@@ -398,18 +507,6 @@ func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool
 	case "raw.CapabilityCheck":
 		capability, ok := host.caps[arguments[0].(string)]
 		return []any{ok && authority.Check(capability, arguments[1].(string))}, true, nil
-	case "raw.WireEncode":
-		record, ok := portableWireRecord(arguments[1])
-		if !ok { return []any{[]byte(nil), false}, true, nil }
-		data, encoded := wire.Encode(intPortable(arguments[0]), record)
-		return []any{data, encoded}, true, nil
-	case "raw.WireDecode":
-		decoded := wire.Decode(intPortable(arguments[0]), portable.Bytes(arguments[1]), intPortable(arguments[2]), intPortable(arguments[3]))
-		return []any{portableDecodeResult(decoded)}, true, nil
-	case "raw.PackageResolvePortable":
-		return []any{int64(packageCommand(append([]string{"resolve"}, portableStrings(arguments[0])...)))}, true, nil
-	case "raw.APIPortable":
-		return []any{int64(apiCommand(portableStrings(arguments[0])))}, true, nil
 	case "fs.Open":
 		handle, ok := stdlibfs.Open(arguments[0].(string), arguments[1].(bool))
 		return []any{int64(handle), ok}, true, nil
@@ -436,24 +533,6 @@ func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool
 	case "authority.Request":
 		capability, ok := authority.Request(arguments[0].(string))
 		return []any{capability, ok}, true, nil
-	case "wire.Encode":
-		record, ok := portableWireRecord(arguments[1])
-		if !ok {
-			return []any{[]byte(nil), false}, true, nil
-		}
-		data, encoded := wire.Encode(intPortable(arguments[0]), record)
-		return []any{data, encoded}, true, nil
-	case "wire.Decode":
-		decoded := wire.Decode(intPortable(arguments[0]), portable.Bytes(arguments[1]), intPortable(arguments[2]), intPortable(arguments[3]))
-		return []any{portable.NewRecord("wire.DecodeResult", map[string]any{
-			"Record": portable.NewRecord("wire.Record", map[string]any{"ID": int64(decoded.Record.ID), "Name": decoded.Record.Name, "Active": decoded.Record.Active}),
-			"Status": int64(decoded.Status),
-		})}, true, nil
-	case "store.Write":
-		return []any{int64(store.Write(arguments[0].(authority.Capability), arguments[1].(string), portable.Bytes(arguments[2])))}, true, nil
-	case "store.Read":
-		result := store.Read(arguments[0].(authority.Capability), arguments[1].(string))
-		return []any{portable.NewRecord("store.Result", map[string]any{"Value": result.Value, "Status": int64(result.Status)})}, true, nil
 	}
 	return nil, false, nil
 }
@@ -526,6 +605,278 @@ func atomicWriteBytes(path string, data []byte) bool {
 	return errors.Join(directory.Sync(), directory.Close()) == nil
 }
 
+func portableListTree(root string) ([]string, bool) {
+	var paths []string
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil { return err }
+		if entry.Type()&fs.ModeSymlink != 0 { return fmt.Errorf("symlink rejected: %s", path) }
+		if entry.IsDir() { return nil }
+		if !entry.Type().IsRegular() { return fmt.Errorf("non-regular file rejected: %s", path) }
+		relative, err := filepath.Rel(root, path)
+		if err != nil { return err }
+		paths = append(paths, filepath.ToSlash(relative))
+		return nil
+	})
+	sort.Strings(paths)
+	return paths, err == nil
+}
+
+func portableJSONObject(source string) ([]string, bool) {
+	if !utf8.ValidString(source) { return nil, false }
+	decoder := json.NewDecoder(strings.NewReader(source))
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('{') { return nil, false }
+	seen := map[string]bool{}
+	var fields []string
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		key, ok := keyToken.(string)
+		if err != nil || !ok || seen[key] { return nil, false }
+		seen[key] = true
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil { return nil, false }
+		fields = append(fields, key, string(value))
+	}
+	closing, err := decoder.Token()
+	if err != nil || closing != json.Delim('}') { return nil, false }
+	if token, err := decoder.Token(); err != io.EOF || token != nil { return nil, false }
+	return fields, true
+}
+
+func portableJSONArray(source string) ([]string, bool) {
+	if !utf8.ValidString(source) { return nil, false }
+	decoder := json.NewDecoder(strings.NewReader(source))
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('[') { return nil, false }
+	var values []string
+	for decoder.More() {
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil { return nil, false }
+		values = append(values, string(value))
+	}
+	closing, err := decoder.Token()
+	if err != nil || closing != json.Delim(']') { return nil, false }
+	if token, err := decoder.Token(); err != io.EOF || token != nil { return nil, false }
+	return values, true
+}
+
+func portableCanonicalJSON(source string) (string, bool) {
+	if !utf8.ValidString(source) { return "", false }
+	decoder := json.NewDecoder(strings.NewReader(source))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil { return "", false }
+	if token, err := decoder.Token(); err != io.EOF || token != nil { return "", false }
+	var output bytes.Buffer
+	encoder := json.NewEncoder(&output)
+	encoder.SetEscapeHTML(false)
+	if encoder.Encode(value) != nil { return "", false }
+	return output.String(), true
+}
+
+type portableRequestState struct {
+	mutex    sync.Mutex
+	runtime  sync.Mutex
+	next     int
+	contexts map[int]context.Context
+}
+
+func newPortableRequestState() *portableRequestState {
+	return &portableRequestState{next: 1, contexts: map[int]context.Context{}}
+}
+
+func (state *portableRequestState) add(value context.Context) int {
+	state.mutex.Lock()
+	defer state.mutex.Unlock()
+	handle := state.next
+	state.next++
+	state.contexts[handle] = value
+	return handle
+}
+
+func (state *portableRequestState) remove(handle int) {
+	state.mutex.Lock()
+	delete(state.contexts, handle)
+	state.mutex.Unlock()
+}
+
+func (state *portableRequestState) context(handle int) context.Context {
+	state.mutex.Lock()
+	defer state.mutex.Unlock()
+	return state.contexts[handle]
+}
+
+func (state *portableRequestState) cancelled(handle int) bool {
+	value := state.context(handle)
+	return value == nil || value.Err() != nil
+}
+
+func (state *portableRequestState) wait(handle, milliseconds int) bool {
+	value := state.context(handle)
+	if value == nil || milliseconds < 0 { return false }
+	timer := time.NewTimer(time.Duration(milliseconds) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-value.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func portableHTTPTransport(host *compilerPortableHost, configValue, callback any) int {
+	_, config, ok := portable.Record(configValue)
+	if !ok || host.runtime == nil || host.requests == nil { return 2 }
+	address, addressOK := config["Address"].(string)
+	maxRequest := intPortable(config["MaxRequestBytes"])
+	maxConcurrent := intPortable(config["MaxConcurrent"])
+	handlerTimeout := intPortable(config["HandlerTimeoutMS"])
+	shutdownTimeout := intPortable(config["ShutdownTimeoutMS"])
+	if !addressOK || maxRequest <= 0 || maxConcurrent <= 0 || handlerTimeout <= 0 || shutdownTimeout <= 0 { return 2 }
+	listener, err := net.Listen("tcp", address)
+	if err != nil { return 1 }
+	root, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	semaphore := make(chan struct{}, maxConcurrent)
+	server := &nethttp.Server{ReadHeaderTimeout: time.Duration(handlerTimeout) * time.Millisecond}
+	server.Handler = nethttp.HandlerFunc(func(output nethttp.ResponseWriter, input *nethttp.Request) {
+		select {
+		case semaphore <- struct{}{}:
+			defer func() { <-semaphore }()
+		default:
+			output.Header().Set("Content-Type", "application/json")
+			output.WriteHeader(nethttp.StatusServiceUnavailable)
+			_, _ = output.Write([]byte(`{"error":"busy"}`))
+			return
+		}
+		body, readErr := io.ReadAll(nethttp.MaxBytesReader(output, input.Body, int64(maxRequest)))
+		closeErr := input.Body.Close()
+		readStatus := int64(0)
+		if readErr != nil || closeErr != nil { readStatus = 1 }
+		requestContext, cancel := context.WithTimeout(input.Context(), time.Duration(handlerTimeout)*time.Millisecond)
+		defer cancel()
+		handle := host.requests.add(requestContext)
+		defer host.requests.remove(handle)
+		request := portable.NewRecord("http.TransportRequest", map[string]any{
+			"Method": input.Method, "Body": body, "Handle": int64(handle), "ReadStatus": readStatus,
+		})
+		host.requests.runtime.Lock()
+		values, callErr := host.runtime.CallValue(callback, []any{request})
+		host.requests.runtime.Unlock()
+		status := int64(nethttp.StatusInternalServerError)
+		responseBody := []byte(`{"error":"handler"}`)
+		if callErr == nil && len(values) == 1 {
+			if _, response, valid := portable.Record(values[0]); valid {
+				status = int64(intPortable(response["Status"]))
+				responseBody = portable.Bytes(response["Body"])
+			}
+		}
+		output.Header().Set("Content-Type", "application/json")
+		output.WriteHeader(int(status))
+		_, _ = output.Write(responseBody)
+	})
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err = <-served:
+		if errors.Is(err, nethttp.ErrServerClosed) { return 0 }
+		return 2
+	case <-root.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), time.Duration(shutdownTimeout)*time.Millisecond)
+		defer cancel()
+		if server.Shutdown(shutdown) != nil { _ = server.Close() }
+		err = <-served
+		if errors.Is(err, nethttp.ErrServerClosed) { return 0 }
+		return 2
+	}
+}
+
+type portableProcessResult struct {
+	output     string
+	diagnostic string
+	outcome    int
+}
+
+type portableLimitedBuffer struct {
+	bytes.Buffer
+	remaining int
+	exceeded  bool
+}
+
+func (buffer *portableLimitedBuffer) Write(value []byte) (int, error) {
+	original := len(value)
+	if len(value) > buffer.remaining {
+		value = value[:buffer.remaining]
+		buffer.exceeded = true
+	}
+	_, _ = buffer.Buffer.Write(value)
+	buffer.remaining -= len(value)
+	return original, nil
+}
+
+func portableProcessInvoke(executable string, arguments []string, input string, timeoutMS, maxOutput, maxDiagnostic int) portableProcessResult {
+	if timeoutMS <= 0 || maxOutput < 0 || maxDiagnostic < 0 { return portableProcessResult{outcome: 1} }
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMS)*time.Millisecond)
+	defer cancel()
+	command := exec.CommandContext(ctx, executable, arguments...)
+	command.Stdin = strings.NewReader(input)
+	stdout := &portableLimitedBuffer{remaining: maxOutput}
+	stderr := &portableLimitedBuffer{remaining: maxDiagnostic}
+	command.Stdout, command.Stderr = stdout, stderr
+	err := command.Run()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return portableProcessResult{diagnostic: stderr.String(), outcome: 3}
+	}
+	if stdout.exceeded {
+		return portableProcessResult{diagnostic: stderr.String(), outcome: 4}
+	}
+	if err != nil {
+		var execError *exec.Error
+		var pathError *os.PathError
+		if errors.Is(err, exec.ErrNotFound) || errors.As(err, &execError) || errors.As(err, &pathError) {
+			return portableProcessResult{diagnostic: stderr.String(), outcome: 1}
+		}
+		return portableProcessResult{diagnostic: stderr.String(), outcome: 2}
+	}
+	return portableProcessResult{output: stdout.String(), diagnostic: stderr.String(), outcome: 0}
+}
+
+type portableForeignResult struct {
+	output  string
+	outcome int
+}
+
+type portableForeignState struct {
+	opened atomic.Int64
+	closed atomic.Int64
+}
+
+func (state *portableForeignState) invoke(operation, input string) (result portableForeignResult) {
+	if state == nil { return portableForeignResult{outcome: 1} }
+	defer func() {
+		if recover() != nil { result = portableForeignResult{outcome: 2} }
+	}()
+	file, err := os.CreateTemp("", "axiom-foreign-")
+	if err != nil { return portableForeignResult{outcome: 1} }
+	state.opened.Add(1)
+	defer func() {
+		_ = os.Remove(file.Name())
+		_ = file.Close()
+		state.closed.Add(1)
+	}()
+	switch operation {
+	case "sha256":
+		digest := sha256.Sum256([]byte(input))
+		return portableForeignResult{output: fmt.Sprintf("%x", digest[:])}
+	case "error":
+		return portableForeignResult{outcome: 1}
+	case "panic":
+		panic("contained foreign panic")
+	default:
+		return portableForeignResult{outcome: 1}
+	}
+}
+
 func portableStrings(value any) []string {
 	return portable.Strings(value)
 }
@@ -574,33 +925,44 @@ func firstCapability(capabilities map[string]authority.Capability, scope string)
 	return authority.Capability{}, false
 }
 
-func portableDecodeResult(decoded wire.DecodeResult) any {
-	return portable.NewRecord("wire.DecodeResult", map[string]any{
-		"Record": portable.NewRecord("wire.Record", map[string]any{
-			"ID": int64(decoded.Record.ID), "Name": decoded.Record.Name, "Active": decoded.Record.Active,
-		}),
-		"Status": int64(decoded.Status),
-	})
-}
-
-
 func (compilerPortableHost) Get(value any, name string) (any, bool, error) {
 	if module, ok := value.(string); ok {
 		constants := map[string]int64{
-			"wire.FormatProtobuf":     int64(wire.FormatProtobuf),
-			"wire.FormatMessagePack":  int64(wire.FormatMessagePack),
-			"wire.FormatGob":          int64(wire.FormatGob),
-			"wire.StatusOK":           int64(wire.StatusOK),
-			"wire.StatusEOF":          int64(wire.StatusEOF),
-			"wire.StatusMalformed":    int64(wire.StatusMalformed),
-			"wire.StatusTruncated":    int64(wire.StatusTruncated),
-			"wire.StatusLimit":        int64(wire.StatusLimit),
-			"wire.StatusUnsupported":  int64(wire.StatusUnsupported),
-			"store.StatusOK":          int64(store.StatusOK),
-			"store.StatusDenied":      int64(store.StatusDenied),
-			"store.StatusInvalid":     int64(store.StatusInvalid),
-			"store.StatusUnavailable": int64(store.StatusUnavailable),
-			"store.StatusCorrupt":     int64(store.StatusCorrupt),
+			"wire.FormatProtobuf":     1,
+			"wire.FormatMessagePack":  2,
+			"wire.FormatGob":          3,
+			"wire.StatusOK":           0,
+			"wire.StatusEOF":          1,
+			"wire.StatusMalformed":    2,
+			"wire.StatusTruncated":    3,
+			"wire.StatusLimit":        4,
+			"wire.StatusUnsupported":  5,
+			"store.StatusOK":          0,
+			"store.StatusDenied":      1,
+			"store.StatusInvalid":     2,
+			"store.StatusUnavailable": 3,
+			"store.StatusCorrupt":     4,
+			"http.StatusOK":           0,
+			"http.StatusDenied":       1,
+			"http.StatusInvalidConfig": 2,
+			"http.StatusUnavailable":  3,
+			"http.StatusServeFailed":  4,
+			"sqlite.StatusOK":         0,
+			"sqlite.StatusDenied":     1,
+			"sqlite.StatusInvalidHandle": 2,
+			"sqlite.StatusUnavailable": 3,
+			"sqlite.StatusSQL":        4,
+			"python.StatusOK":         0,
+			"python.StatusDenied":     1,
+			"python.StatusInvalid":    2,
+			"python.StatusUnavailable": 3,
+			"python.StatusException":  4,
+			"python.StatusTimeout":    5,
+			"python.StatusOutputLimit": 6,
+			"host.StatusOK":           0,
+			"host.StatusDenied":       1,
+			"host.StatusError":        2,
+			"host.StatusPanic":        3,
 		}
 		constant, exists := constants[module+"."+name]
 		return constant, exists, nil
@@ -622,19 +984,6 @@ func (compilerPortableHost) Get(value any, name string) (any, bool, error) {
 		}
 	}
 	return nil, false, nil
-}
-
-func portableWireRecord(value any) (wire.Record, bool) {
-	_, fields, ok := portable.Record(value)
-	if !ok {
-		return wire.Record{}, false
-	}
-	name, nameOK := fields["Name"].(string)
-	active, activeOK := fields["Active"].(bool)
-	if !nameOK || !activeOK {
-		return wire.Record{}, false
-	}
-	return wire.Record{ID: int32(intPortable(fields["ID"])), Name: name, Active: active}, true
 }
 
 func (compilerPortableHost) Set(value any, name string, replacement any) (bool, error) {

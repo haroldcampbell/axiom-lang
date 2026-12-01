@@ -1,6 +1,6 @@
 # Axiom
 
-This repository contains the Axiom compiler and portable VM toolchain. M6
+This repository contains the Axiom compiler and portable VM toolchain. M6.1A
 builds versioned Axiom Binary Format (`.axb`) artifacts by default. The stock
 `darwin/arm64` distribution needs no Go, Python, Apple SDK, native compiler,
 assembler or linker for installation or ordinary use.
@@ -46,8 +46,19 @@ cmp /tmp/a1.axb /tmp/a2.axb
 Run the complete offline/sentinel gate with an empty artifact directory:
 
 ```sh
-./scripts/verify-m6.sh "$(mktemp -d)"
+./scripts/verify-m61.sh "$(mktemp -d)"
 ```
+
+M6.1A implements package resolution, lock/cache validation, API emission and
+compatibility checking in Axiom. Every shipped `std.*` module owns its public
+validation, limits, statuses, framing and diagnostics in Axiom over the
+versioned primitives in `toolchain/host-abi.json`. Rebuild the active portable
+closure with `./scripts/rebuild-m61.sh "$(mktemp -d)"`; the exact inputs are
+listed in `toolchain/active-sources.txt`.
+
+M6.1A does not claim complete frontend equivalence or quarantine the bootstrap
+Go reference sources. Those remain the explicit M6.1B and M6.1C follow-ups;
+they are not read by the stock portable rebuild.
 
 The historical milestone sections below document the bootstrap path and prior
 native backend; they are retained as provenance rather than current setup.
