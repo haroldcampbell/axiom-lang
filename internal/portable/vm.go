@@ -68,7 +68,14 @@ type mapValue struct {
 	entries map[string]any
 }
 
-type sliceValue struct{ items []any }
+type sliceValue struct {
+	items   []any
+	element Type
+}
+type arrayValue struct {
+	items   []any
+	element Type
+}
 
 type flow struct {
 	kind   string
@@ -160,8 +167,23 @@ func (runtime *Runtime) callFunction(function Function, captured *environment, a
 }
 
 func (runtime *Runtime) exec(statements []Stmt, env *environment, module string) (flow, error) {
-	for _, statement := range statements {
+	for index := 0; index < len(statements); index++ {
+		statement := statements[index]
 		result, err := runtime.execStmt(statement, env, module)
+		if result.kind == "goto" && err == nil {
+			target := -1
+			for candidate, item := range statements {
+				if item.Op == "label" && item.Name == result.values[0].(string) {
+					target = candidate
+					break
+				}
+			}
+			if target < 0 {
+				return flow{}, fmt.Errorf("unknown label %s", result.values[0])
+			}
+			index = target - 1
+			continue
+		}
 		if err != nil || result.kind != "" {
 			return result, err
 		}
@@ -188,6 +210,9 @@ func (runtime *Runtime) execStmt(statement Stmt, env *environment, module string
 			var value any
 			if index < len(values) {
 				value = values[index]
+			}
+			if index < len(statement.Types) && statement.Types[index].Kind == "slice" && statement.Types[index].Length >= 0 {
+				value = cloneArray(value)
 			}
 			env.values[name] = &cell{value: value}
 		}
@@ -310,8 +335,9 @@ func (runtime *Runtime) execStmt(statement Stmt, env *environment, module string
 			}
 			target = value
 		}
+		fallingThrough := false
 		for _, branch := range statement.Cases {
-			matched := len(branch.Exprs) == 0
+			matched := fallingThrough || len(branch.Exprs) == 0
 			for _, expression := range branch.Exprs {
 				value, err := runtime.eval(expression, scope, module)
 				if err != nil {
@@ -327,12 +353,21 @@ func (runtime *Runtime) execStmt(statement Stmt, env *environment, module string
 				if result.kind == "break" {
 					return flow{}, err
 				}
+				if result.kind == "fallthrough" && err == nil {
+					fallingThrough = true
+					continue
+				}
 				return result, err
 			}
 		}
 		return flow{}, nil
 	case "branch":
+		if statement.Token == "goto" {
+			return flow{kind: "goto", values: []any{statement.Name}}, nil
+		}
 		return flow{kind: statement.Token}, nil
+	case "label":
+		return runtime.exec(statement.Body, env, module)
 	default:
 		return flow{}, fmt.Errorf("unsupported statement %s", statement.Op)
 	}
@@ -402,6 +437,19 @@ func (runtime *Runtime) eval(expression Expr, env *environment, module string) (
 		}
 		return binaryOp(expression.Token, left, right)
 	case "unary":
+		if expression.Token == "&" && expression.X.Op == "name" {
+			if target, ok := env.find(expression.X.Name); ok {
+				reflected := reflect.ValueOf(target.value)
+				if reflected.IsValid() && reflected.Kind() == reflect.Pointer {
+					return target.value, nil
+				}
+				return target, nil
+			}
+			return nil, fmt.Errorf("unknown address target %s", expression.X.Name)
+		}
+		if expression.Token == "-" && expression.X.Op == "literal" && expression.X.Token == "INT" {
+			return strconv.ParseInt("-"+expression.X.Text, 0, 64)
+		}
 		value, err := runtime.eval(*expression.X, env, module)
 		if err != nil {
 			return nil, err
@@ -413,8 +461,6 @@ func (runtime *Runtime) eval(expression Expr, env *environment, module string) (
 			return -asInteger(value), nil
 		case "+":
 			return asInteger(value), nil
-		case "&":
-			return value, nil
 		default:
 			return nil, fmt.Errorf("unsupported unary operator %s", expression.Token)
 		}
@@ -444,6 +490,10 @@ func (runtime *Runtime) eval(expression Expr, env *environment, module string) (
 		index, err := runtime.eval(*expression.Y, env, module)
 		if err != nil {
 			return nil, err
+		}
+		if expression.Token == "comma-ok" {
+			item, present, err := indexValueOK(value, index)
+			return multiValue{item, present}, err
 		}
 		return indexValue(value, index)
 	case "slice":
@@ -490,8 +540,21 @@ func (runtime *Runtime) eval(expression Expr, env *environment, module string) (
 		function := *expression.Function
 		function.Module = module
 		return closure{function: function, env: env}, nil
-	case "deref", "assert":
-		return runtime.eval(*expression.X, env, module)
+	case "deref":
+		value, err := runtime.eval(*expression.X, env, module)
+		if pointer, ok := value.(*cell); ok {
+			return pointer.value, err
+		}
+		return nil, errors.New("cannot dereference value")
+	case "assert":
+		value, err := runtime.eval(*expression.X, env, module)
+		if err != nil {
+			return nil, err
+		}
+		if matchesType(value, *expression.Type) {
+			return multiValue{convert(*expression.Type, value), true}, nil
+		}
+		return multiValue{zero(*expression.Type), false}, nil
 	case "type":
 		return typeValue{value: *expression.Type}, nil
 	default:
@@ -514,7 +577,7 @@ func (runtime *Runtime) call(callable any, arguments []any, env *environment, mo
 		if values, ok, err := runtime.host.CallMethod(callable.receiver, callable.name, arguments); ok || err != nil {
 			return values, err
 		}
-		return nil, fmt.Errorf("unknown method %s", callable.name)
+		return nil, fmt.Errorf("unknown method %s on %T", callable.name, callable.receiver)
 	case typeValue:
 		if len(arguments) != 1 {
 			return nil, errors.New("conversion expects one argument")
@@ -596,7 +659,11 @@ func (runtime *Runtime) builtin(name string, arguments []any) ([]any, bool, erro
 			if len(arguments) > 1 {
 				length = int(asInteger(arguments[1]))
 			}
-			return []any{&sliceValue{items: make([]any, length)}}, true, nil
+			items := make([]any, length)
+			for index := range items {
+				items[index] = zero(*typed.value.Elem)
+			}
+			return []any{&sliceValue{items: items, element: *typed.value.Elem}}, true, nil
 		default:
 			return nil, true, errors.New("unsupported make type")
 		}
@@ -604,7 +671,14 @@ func (runtime *Runtime) builtin(name string, arguments []any) ([]any, bool, erro
 		if len(arguments) != 1 {
 			return nil, true, errors.New("new expects a type")
 		}
-		return []any{nil}, true, nil
+		typed, ok := arguments[0].(typeValue)
+		if ok {
+			return []any{&cell{value: zero(typed.value)}}, true, nil
+		}
+		if name, ok := arguments[0].(symbol); ok && isTypeName(string(name)) {
+			return []any{&cell{value: zero(Type{Kind: "named", Name: string(name)})}}, true, nil
+		}
+		return nil, true, errors.New("new expects a type")
 	case "append":
 		if len(arguments) < 2 {
 			return nil, true, errors.New("append expects values")
@@ -613,8 +687,26 @@ func (runtime *Runtime) builtin(name string, arguments []any) ([]any, bool, erro
 		if !ok {
 			return nil, true, errors.New("append expects a slice")
 		}
-		slice.items = append(slice.items, arguments[1:]...)
-		return []any{slice}, true, nil
+		items := append(slice.items, arguments[1:]...)
+		return []any{&sliceValue{items: items, element: slice.element}}, true, nil
+	case "cap":
+		if len(arguments) != 1 {
+			return nil, true, errors.New("cap expects one argument")
+		}
+		switch value := arguments[0].(type) {
+		case *sliceValue:
+			return []any{int64(cap(value.items))}, true, nil
+		case *arrayValue:
+			return []any{int64(len(value.items))}, true, nil
+		case []byte:
+			return []any{int64(cap(value))}, true, nil
+		}
+		return []any{int64(0)}, true, nil
+	case "copy":
+		if len(arguments) != 2 {
+			return nil, true, errors.New("copy expects two arguments")
+		}
+		return []any{int64(copyValues(arguments[0], arguments[1]))}, true, nil
 	case "delete":
 		if len(arguments) != 2 {
 			return nil, true, errors.New("delete expects map and key")
@@ -630,7 +722,15 @@ func (runtime *Runtime) builtin(name string, arguments []any) ([]any, bool, erro
 		case *mapValue:
 			clear(value.entries)
 		case *sliceValue:
-			clear(value.items)
+			for index := range value.items {
+				value.items[index] = zero(value.element)
+			}
+		case *arrayValue:
+			for index := range value.items {
+				value.items[index] = zero(value.element)
+			}
+		case []byte:
+			clear(value)
 		}
 		return nil, true, nil
 	}
@@ -655,15 +755,18 @@ func (runtime *Runtime) composite(expression Expr, env *environment, module stri
 		return value, nil
 	}
 	if expression.Type.Kind == "slice" {
-		value := &sliceValue{}
+		items := []any{}
 		for _, element := range expression.Elements {
 			item, err := runtime.eval(element.Value, env, module)
 			if err != nil {
 				return nil, err
 			}
-			value.items = append(value.items, item)
+			items = append(items, item)
 		}
-		return value, nil
+		if expression.Type.Length >= 0 {
+			return &arrayValue{items: items, element: *expression.Type.Elem}, nil
+		}
+		return &sliceValue{items: items, element: *expression.Type.Elem}, nil
 	}
 	declaration, ok := runtime.types[qualified(module, typeName)]
 	if !ok {
@@ -698,6 +801,9 @@ func (runtime *Runtime) assign(target Expr, value any, env *environment, module 
 			return nil
 		}
 		if targetCell, ok := env.find(target.Name); ok {
+			if _, array := targetCell.value.(*arrayValue); array {
+				value = cloneArray(value)
+			}
 			targetCell.value = value
 			return nil
 		}
@@ -733,6 +839,12 @@ func (runtime *Runtime) assign(target Expr, value any, env *environment, module 
 			receiver.items[position] = value
 		case *mapValue:
 			receiver.entries[mapKey(index)] = value
+		case *arrayValue:
+			position := int(asInteger(index))
+			if position < 0 || position >= len(receiver.items) {
+				return errors.New("index out of range")
+			}
+			receiver.items[position] = value
 		default:
 			reflected := reflect.ValueOf(receiver)
 			if reflected.Kind() != reflect.Slice {
@@ -748,6 +860,17 @@ func (runtime *Runtime) assign(target Expr, value any, env *environment, module 
 			}
 			reflected.Index(position).Set(converted)
 		}
+		return nil
+	case "deref":
+		receiver, err := runtime.eval(*target.X, env, module)
+		if err != nil {
+			return err
+		}
+		pointer, ok := receiver.(*cell)
+		if !ok {
+			return errors.New("cannot assign through value")
+		}
+		pointer.value = value
 		return nil
 	default:
 		return errors.New("unsupported assignment target")
@@ -811,6 +934,8 @@ func binaryOp(operator string, left, right any) (any, error) {
 		return asInteger(left) | asInteger(right), nil
 	case "^":
 		return asInteger(left) ^ asInteger(right), nil
+	case "&^":
+		return asInteger(left) &^ asInteger(right), nil
 	case "<<":
 		return asInteger(left) << uint(asInteger(right)), nil
 	case ">>":
@@ -884,6 +1009,12 @@ func indexValue(value, index any) (any, error) {
 			return nil, errors.New("index out of range")
 		}
 		return value.items[position], nil
+	case *arrayValue:
+		position := int(asInteger(index))
+		if position < 0 || position >= len(value.items) {
+			return nil, errors.New("index out of range")
+		}
+		return value.items[position], nil
 	case *mapValue:
 		item, ok := value.entries[mapKey(index)]
 		if !ok {
@@ -903,6 +1034,18 @@ func indexValue(value, index any) (any, error) {
 	}
 }
 
+func indexValueOK(value, index any) (any, bool, error) {
+	if mapping, ok := value.(*mapValue); ok {
+		item, present := mapping.entries[mapKey(index)]
+		if !present {
+			item = zero(mapping.element)
+		}
+		return item, present, nil
+	}
+	item, err := indexValue(value, index)
+	return item, err == nil, err
+}
+
 func slice(value any, low, high int64) (any, error) {
 	switch value := value.(type) {
 	case string:
@@ -917,10 +1060,18 @@ func slice(value any, low, high int64) (any, error) {
 		if high < 0 {
 			high = int64(len(value.items))
 		}
+		if low < 0 || high < low || high > int64(cap(value.items)) {
+			return nil, errors.New("slice bounds out of range")
+		}
+		return &sliceValue{items: value.items[low:high], element: value.element}, nil
+	case *arrayValue:
+		if high < 0 {
+			high = int64(len(value.items))
+		}
 		if low < 0 || high < low || high > int64(len(value.items)) {
 			return nil, errors.New("slice bounds out of range")
 		}
-		return &sliceValue{items: value.items[low:high]}, nil
+		return &sliceValue{items: value.items[low:high], element: value.element}, nil
 	default:
 		return nil, errors.New("value is not sliceable")
 	}
@@ -931,6 +1082,8 @@ func length(value any) int {
 	case string:
 		return len(value)
 	case *sliceValue:
+		return len(value.items)
+	case *arrayValue:
 		return len(value.items)
 	case *mapValue:
 		return len(value.entries)
@@ -946,6 +1099,10 @@ func rangeItems(value any) [][2]any {
 	var result [][2]any
 	switch value := value.(type) {
 	case *sliceValue:
+		for index, item := range value.items {
+			result = append(result, [2]any{int64(index), item})
+		}
+	case *arrayValue:
 		for index, item := range value.items {
 			result = append(result, [2]any{int64(index), item})
 		}
@@ -995,6 +1152,16 @@ func keyValue(value string) any {
 }
 
 func zero(value Type) any {
+	if value.Kind == "pointer" {
+		return (*cell)(nil)
+	}
+	if value.Kind == "slice" && value.Length >= 0 {
+		items := make([]any, value.Length)
+		for index := range items {
+			items[index] = zero(*value.Elem)
+		}
+		return &arrayValue{items: items, element: *value.Elem}
+	}
 	if value.Kind == "named" {
 		switch value.Name {
 		case "bool":
@@ -1004,6 +1171,33 @@ func zero(value Type) any {
 		case "int", "int32", "i32", "byte":
 			return int64(0)
 		}
+	}
+	return nil
+}
+
+func cloneArray(value any) any {
+	array, ok := value.(*arrayValue)
+	if !ok {
+		return value
+	}
+	return &arrayValue{items: append([]any(nil), array.items...), element: array.element}
+}
+
+func copyValues(target, source any) int {
+	if bytes, ok := target.([]byte); ok {
+		return copy(bytes, Bytes(source))
+	}
+	targetItems := valueItems(target)
+	sourceItems := valueItems(source)
+	return copy(targetItems, sourceItems)
+}
+
+func valueItems(value any) []any {
+	switch value := value.(type) {
+	case *sliceValue:
+		return value.items
+	case *arrayValue:
+		return value.items
 	}
 	return nil
 }
@@ -1042,6 +1236,29 @@ func convert(target Type, value any) any {
 		return asInteger(value)
 	}
 	return value
+}
+
+func matchesType(value any, target Type) bool {
+	if value == nil {
+		return target.Kind == "pointer" || target.Kind == "slice" || target.Kind == "map" || target.Kind == "any"
+	}
+	if target.Kind == "any" {
+		return true
+	}
+	switch target.Name {
+	case "string", "text":
+		_, ok := value.(string)
+		return ok
+	case "bool":
+		_, ok := value.(bool)
+		return ok
+	case "byte", "int", "int32", "i32":
+		switch value.(type) {
+		case int, int32, int64, byte:
+			return true
+		}
+	}
+	return false
 }
 
 func reflectedValue(value any, target reflect.Type) (reflect.Value, error) {

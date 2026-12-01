@@ -52,6 +52,7 @@ type Stmt struct {
 	Post  *Stmt    `json:"post,omitempty"`
 	Cases []Case   `json:"cases,omitempty"`
 	Names []string `json:"names,omitempty"`
+	Types []Type   `json:"types,omitempty"`
 }
 
 type Case struct {

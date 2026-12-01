@@ -65,6 +65,31 @@ func TestCompileConvertsTextToBytes(t *testing.T) {
 	}
 }
 
+func TestCompileBootstrapControlForms(t *testing.T) {
+	source := `package main
+func axiomEntry() int32 {
+    var value any = int32(20)
+    number, ok := value.(int32)
+    _, wrong := value.(string)
+    if !ok || wrong { return -1 }
+    switch number { case 20: number++; fallthrough; default: number *= 2 }
+    goto done
+done:
+    return number
+}`
+	artifact, err := Compile([]Unit{{Path: "source.go", Source: source}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if status := Run(artifact, nil, &stdout, &stderr, nil); status != 0 {
+		t.Fatalf("status %d, stderr %s", status, stderr.String())
+	}
+	if stdout.String() != "42\n" {
+		t.Fatalf("stdout %q", stdout.String())
+	}
+}
+
 func TestDecodeRejectsCorruption(t *testing.T) {
 	artifact, err := Compile([]Unit{{Path: "source.go", Source: languageFixture}}, false)
 	if err != nil {

@@ -106,6 +106,9 @@ func compileStmt(statement ast.Stmt) ([]Stmt, error) {
 			return nil, err
 		}
 		right, err := compileExprs(statement.Rhs)
+		if len(left) == 2 && len(right) == 1 && right[0].Op == "index" {
+			right[0].Token = "comma-ok"
+		}
 		return []Stmt{{Op: "assign", Token: statement.Tok.String(), Left: left, Exprs: right}}, err
 	case *ast.IncDecStmt:
 		expression, err := compileExpr(statement.X)
@@ -122,11 +125,23 @@ func compileStmt(statement ast.Stmt) ([]Stmt, error) {
 			if err != nil {
 				return nil, err
 			}
+			if len(value.Names) == 2 && len(expressions) == 1 && expressions[0].Op == "index" {
+				expressions[0].Token = "comma-ok"
+			}
 			names := make([]string, len(value.Names))
+			types := make([]Type, len(value.Names))
+			var declared Type
+			if value.Type != nil {
+				declared, err = compileType(value.Type)
+				if err != nil {
+					return nil, err
+				}
+			}
 			for index, name := range value.Names {
 				names[index] = name.Name
+				types[index] = declared
 			}
-			result = append(result, Stmt{Op: "declare", Names: names, Exprs: expressions})
+			result = append(result, Stmt{Op: "declare", Names: names, Types: types, Exprs: expressions})
 		}
 		return result, nil
 	case *ast.IfStmt:
@@ -218,7 +233,14 @@ func compileStmt(statement ast.Stmt) ([]Stmt, error) {
 		}
 		return []Stmt{{Op: "switch", Expr: expression, Cases: cases, Init: initial}}, nil
 	case *ast.BranchStmt:
-		return []Stmt{{Op: "branch", Token: statement.Tok.String()}}, nil
+		name := ""
+		if statement.Label != nil {
+			name = statement.Label.Name
+		}
+		return []Stmt{{Op: "branch", Token: statement.Tok.String(), Name: name}}, nil
+	case *ast.LabeledStmt:
+		body, err := compileStmt(statement.Stmt)
+		return []Stmt{{Op: "label", Name: statement.Label.Name, Body: body}}, err
 	case *ast.EmptyStmt:
 		return nil, nil
 	default:
@@ -372,7 +394,11 @@ func compileExpr(expression ast.Expr) (Expr, error) {
 		return Expr{Op: "deref", X: &value}, err
 	case *ast.TypeAssertExpr:
 		value, err := compileExpr(expression.X)
-		return Expr{Op: "assert", X: &value}, err
+		if err != nil {
+			return Expr{}, err
+		}
+		asserted, err := compileType(expression.Type)
+		return Expr{Op: "assert", X: &value, Type: &asserted}, err
 	default:
 		if typeExpression, err := compileType(expression); err == nil {
 			return Expr{Op: "type", Type: &typeExpression}, nil
