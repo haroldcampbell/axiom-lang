@@ -1,0 +1,31 @@
+module python
+use std.authority
+
+type Result struct {
+    JSON text
+    Diagnostic text
+    Status int
+}
+
+type ProcessResult struct {
+    Output text
+    Diagnostic text
+    Outcome int
+}
+
+fn Call(capability authority.Capability, executable text, module text, function text, inputJSON text, timeoutMS int, maxOutput int) -> Result {
+    if !authority.Check(capability, "process") { return Result{Status: python.StatusDenied} }
+    if !raw.IsAbs(executable) || module == "" || function == "" || timeoutMS <= 0 || maxOutput < 0 || maxOutput > 1048576 || !raw.JSONValid([]byte(inputJSON)) {
+        return Result{Status: python.StatusInvalid}
+    }
+    let runner text = "import importlib,json,sys\nvalue=json.load(sys.stdin)\nfn=getattr(importlib.import_module(sys.argv[1]),sys.argv[2])\njson.dump(fn(value),sys.stdout,separators=(\",\",\":\"),sort_keys=True)\nsys.stdout.write(\"\\n\")\n"
+    let process ProcessResult = raw.ProcessInvoke(executable, []text{"-c", runner, module, function}, inputJSON, timeoutMS, maxOutput, 4096, capability.Token)
+    if process.Outcome == 0 {
+        if !raw.JSONValid([]byte(process.Output)) { return Result{Diagnostic: "Python returned invalid JSON", Status: python.StatusException} }
+        return Result{JSON: process.Output, Diagnostic: process.Diagnostic, Status: python.StatusOK}
+    }
+    if process.Outcome == 1 { return Result{Diagnostic: process.Diagnostic, Status: python.StatusUnavailable} }
+    if process.Outcome == 3 { return Result{Diagnostic: process.Diagnostic, Status: python.StatusTimeout} }
+    if process.Outcome == 4 { return Result{Diagnostic: process.Diagnostic, Status: python.StatusOutputLimit} }
+    return Result{Diagnostic: process.Diagnostic, Status: python.StatusException}
+}

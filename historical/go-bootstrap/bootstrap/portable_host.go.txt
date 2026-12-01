@@ -27,11 +27,8 @@ import (
 
 	"axiom-lang/internal/portable"
 	"axiom-lang/stdlib/authority"
-	"axiom-lang/stdlib/collections"
 	stdlibfs "axiom-lang/stdlib/fs"
 	stdlibio "axiom-lang/stdlib/io"
-	"axiom-lang/stdlib/mem"
-	stdlibpath "axiom-lang/stdlib/path"
 	stdlibsqlite "axiom-lang/stdlib/sqlite"
 	stdlibtext "axiom-lang/stdlib/text"
 )
@@ -167,41 +164,6 @@ func (host *compilerPortableHost) hasCapability(token, scope string) bool {
 
 func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool, error) {
 	switch name {
-	case "cleanPath":
-		return []any{cleanPath(arguments[0].(string))}, true, nil
-	case "hasPrefix":
-		return []any{hasPrefix(arguments[0].(string), arguments[1].(string))}, true, nil
-	case "trim":
-		return []any{trim(arguments[0].(string))}, true, nil
-	case "moduleName":
-		return []any{moduleName(arguments[0].(string))}, true, nil
-	case "firstContent":
-		return []any{int64(firstContent(arguments[0].(string), intPortable(arguments[1]), intPortable(arguments[2])))}, true, nil
-	case "readSource":
-		value, ok := readSource(arguments[0].(string))
-		return []any{value, ok}, true, nil
-	case "readModule":
-		value, status := readModule(arguments[0].(string))
-		return []any{value, int64(status)}, true, nil
-	case "newProject":
-		value := newProject(arguments[0].(string), arguments[1].(bool))
-		return []any{&value}, true, nil
-	case "newLowered":
-		value := newLowered()
-		return []any{&value}, true, nil
-	case "standardModule":
-		return []any{standardModule(arguments[0].(string))}, true, nil
-	case "publishProject":
-		project := arguments[0].(*Project)
-		return []any{int64(publishProject(*project, arguments[1].(string)))}, true, nil
-	case "text.ByteLen":
-		return []any{int64(len(arguments[0].(string)))}, true, nil
-	case "text.ValidUTF8":
-		return []any{stdlibtext.ValidUTF8(arguments[0].(string))}, true, nil
-	case "text.Contains":
-		return []any{strings.Contains(arguments[0].(string), arguments[1].(string))}, true, nil
-	case "path.Dir":
-		return []any{filepath.Dir(arguments[0].(string))}, true, nil
 	case "raw.ArtifactPublishJSON":
 		payload := []byte(arguments[0].(string))
 		artifact, err := portable.SealJSON(payload)
@@ -212,42 +174,6 @@ func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool
 	case "raw.EmbeddedStandardSource":
 		data, err := payload.ReadFile("payload/src/stdlib/" + arguments[0].(string) + ".ax")
 		return []any{string(data), err == nil}, true, nil
-	case "test.Assert":
-		if !arguments[0].(bool) {
-			return nil, true, errors.New("assertion failed: expected true, got false")
-		}
-		return nil, true, nil
-	case "test.EqualI32":
-		actual, expected := intPortable(arguments[0]), intPortable(arguments[1])
-		if actual != expected {
-			return nil, true, fmt.Errorf("assertion failed: expected %d, got %d", expected, actual)
-		}
-		return nil, true, nil
-	case "test.RunExecutable":
-		artifact, err := os.ReadFile(arguments[0].(string))
-		if err != nil {
-			return []any{"", int64(2)}, true, nil
-		}
-		var output, diagnostic bytes.Buffer
-		status := portable.Run(artifact, compilerPortableHost{stdout: &output, stderr: &diagnostic}, &output, &diagnostic, nil)
-		return []any{output.String(), int64(status)}, true, nil
-	case "cli.Args":
-		return []any{append([]string(nil), host.args...)}, true, nil
-	case "cli.In":
-		limit := intPortable(arguments[0])
-		if limit < 0 || limit > 1<<20 || host.stdin == nil {
-			return []any{[]byte(nil), false}, true, nil
-		}
-		data, err := io.ReadAll(io.LimitReader(host.stdin, int64(limit)+1))
-		return []any{data, err == nil && len(data) <= limit}, true, nil
-	case "cli.Out":
-		_, err := fmt.Fprint(host.stdout, arguments[0].(string))
-		return nil, true, err
-	case "cli.Err":
-		_, err := fmt.Fprint(host.stderr, arguments[0].(string))
-		return nil, true, err
-	case "cli.Exit":
-		return nil, true, portable.ExitError{Status: intPortable(arguments[0])}
 	case "raw.CLIArgs":
 		return []any{append([]string(nil), host.args...)}, true, nil
 	case "raw.CLIIn":
@@ -492,32 +418,6 @@ func (host compilerPortableHost) Call(name string, arguments []any) ([]any, bool
 	case "raw.CapabilityCheck":
 		capability, ok := host.caps[arguments[0].(string)]
 		return []any{ok && authority.Check(capability, arguments[1].(string))}, true, nil
-	case "fs.Open":
-		handle, ok := stdlibfs.Open(arguments[0].(string), arguments[1].(bool))
-		return []any{int64(handle), ok}, true, nil
-	case "fs.Close":
-		return []any{stdlibfs.Close(intPortable(arguments[0]))}, true, nil
-	case "io.Read":
-		data, ok := stdlibio.Read(intPortable(arguments[0]), intPortable(arguments[1]))
-		return []any{data, ok}, true, nil
-	case "io.Write":
-		return []any{stdlibio.Write(intPortable(arguments[0]), portable.Bytes(arguments[1]))}, true, nil
-	case "mem.Allocate":
-		data, ok := mem.Allocate(intPortable(arguments[0]))
-		return []any{data, ok}, true, nil
-	case "collections.Grow":
-		data, ok := collections.Grow(portable.Bytes(arguments[0]), intPortable(arguments[1]))
-		return []any{data, ok}, true, nil
-	case "collections.Get":
-		value, ok := collections.Get(portable.Bytes(arguments[0]), intPortable(arguments[1]))
-		return []any{int64(value), ok}, true, nil
-	case "collections.Set":
-		return []any{collections.Set(portable.Bytes(arguments[0]), intPortable(arguments[1]), byte(intPortable(arguments[2])))}, true, nil
-	case "path.Join":
-		return []any{stdlibpath.Join(arguments[0].(string), arguments[1].(string))}, true, nil
-	case "authority.Request":
-		capability, ok := authority.Request(arguments[0].(string))
-		return []any{capability, ok}, true, nil
 	}
 	return nil, false, nil
 }

@@ -1,0 +1,1459 @@
+module compiler.frontend
+use compiler.diagnostics
+use compiler.driver
+
+type FrontToken struct {
+    Kind text
+    Value text
+    Start int
+    End int
+}
+
+type ImportInfo struct {
+    Name text
+    Alias text
+    Start int
+    End int
+    Path text
+}
+
+type ParameterInfo struct {
+    Name text
+    Type text
+    Start int
+    End int
+}
+
+type FunctionInfo struct {
+    Name text
+    Module text
+    Path text
+    Source text
+    Params []ParameterInfo
+    Results []text
+    Start int
+    NameStart int
+    NameEnd int
+    BodyStart int
+    BodyEnd int
+    Public bool
+}
+
+type FieldInfo struct {
+    Name text
+    Type text
+    Start int
+    End int
+}
+
+type RecordInfo struct {
+    Name text
+    Module text
+    Path text
+    Fields []FieldInfo
+    Start int
+    NameStart int
+    NameEnd int
+    Public bool
+}
+
+type UnitInfo struct {
+    Path text
+    Source text
+    Module text
+    Imports []ImportInfo
+    Functions []FunctionInfo
+    Records []RecordInfo
+    Tokens []FrontToken
+    MaximumNesting int
+    Entry bool
+}
+
+type FrontProgram struct {
+    Units []UnitInfo
+    States map[text]int
+    Failed bool
+    FailurePath text
+    FailureSource text
+    FailureStart int
+    FailureEnd int
+    FailureCode text
+    FailureMessage text
+    FailureStage text
+    TokenCount int
+}
+
+type Cursor struct {
+    Tokens []FrontToken
+    Pos int
+    Failed bool
+    Failure int
+    FailureEnd int
+    Message text
+    Nesting int
+    MaximumNesting int
+}
+
+type BindingInfo struct {
+    Name text
+    Type text
+    Mutable bool
+    Scope int
+    Lambda int
+    Start int
+    End int
+}
+
+type ExpressionInfo struct {
+    Type text
+    Name text
+    Start int
+    End int
+    Assignable bool
+    Mutable bool
+}
+
+type SemanticContext struct {
+    Program FrontProgram
+    Unit UnitInfo
+    Function FunctionInfo
+    Cursor Cursor
+    Bindings []BindingInfo
+    Scope int
+    Lambda int
+    Failed bool
+}
+
+fn Check(path text, source text, requireEntry bool, testing bool) -> int {
+    var program FrontProgram = FrontProgram{Units: []UnitInfo{}, States: make(map[text]int)}
+    Load(program, raw.PathClean(path), source, requireEntry, true)
+    if program.Failed { return report(program) }
+    if len(program.Units) > 1024 {
+        reject(program, raw.PathClean(path), source, 0, tokenEnd(source, 0), "AX105", "module limit exceeds 1024", "resolver")
+        return report(program)
+    }
+    let declarationStatus int = checkDeclarations(program, requireEntry, testing)
+    if declarationStatus != 0 { return declarationStatus }
+    return CheckSemantics(program, requireEntry, testing)
+}
+
+fn Summary(path text, source text) -> (text, int) {
+    var program FrontProgram = FrontProgram{Units: []UnitInfo{}, States: make(map[text]int)}
+    Load(program, raw.PathClean(path), source, false, true)
+    if program.Failed { return "", report(program) }
+    var imports int = 0
+    var functions int = 0
+    var records int = 0
+    var maximumNesting int = 0
+    for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+        imports += len(program.Units[unitIndex].Imports)
+        functions += len(program.Units[unitIndex].Functions)
+        records += len(program.Units[unitIndex].Records)
+        if program.Units[unitIndex].MaximumNesting > maximumNesting { maximumNesting = program.Units[unitIndex].MaximumNesting }
+    }
+    let entry UnitInfo = program.Units[0]
+    return "{\"path\":" + quote(entry.Path) + ",\"module\":" + quote(entry.Module) +
+        ",\"imports\":" + raw.Decimal(imports) + ",\"declarations\":" + raw.Decimal(functions+records) +
+        ",\"functions\":" + raw.Decimal(functions) + ",\"types\":" + raw.Decimal(records) +
+        ",\"tokens\":" + raw.Decimal(program.TokenCount) + ",\"maximum_nesting\":" + raw.Decimal(maximumNesting) +
+        ",\"source_sha256\":" + quote(raw.Hex(raw.SHA256([]byte(source)))) + "}", 0
+}
+
+fn Load(program FrontProgram, path text, source text, requireEntry bool, entry bool) -> bool {
+    let clean text = raw.PathClean(path)
+    if program.States[clean] == 2 { return true }
+    if program.States[clean] == 1 {
+        reject(program, clean, source, 0, tokenEnd(source, 0), "AX104", "import cycle", "resolver")
+        return false
+    }
+    if len(program.Units) >= 1024 {
+        reject(program, clean, source, 0, tokenEnd(source, 0), "AX105", "module limit exceeds 1024", "resolver")
+        return false
+    }
+    program.States[clean] = 1
+    var tokens []FrontToken = []FrontToken{}
+    var lexOK bool = false
+    var lexStart int = 0
+    var lexEnd int = 0
+    var lexMessage text = ""
+    tokens, lexOK, lexStart, lexEnd, lexMessage = lex(source)
+    if lexStart == -1 {
+        reject(program, clean, source, lexStart, lexEnd, "AX105", "token limit exceeds 262144", "lexer")
+        return false
+    }
+    if !lexOK {
+        reject(program, clean, source, lexStart, lexEnd, "AX101", lexMessage, "lexer")
+        return false
+    }
+    program.TokenCount += len(tokens)-1
+    if program.TokenCount > 262144 {
+        reject(program, clean, source, tokens[len(tokens)-1].Start, tokens[len(tokens)-1].End, "AX105", "token limit exceeds 262144", "lexer")
+        return false
+    }
+    var cursor Cursor = Cursor{Tokens: tokens, Pos: 0}
+    if !expect(cursor, "module") {
+        rejectCursor(program, clean, source, cursor, "parser")
+        return false
+    }
+    let moduleStart int = current(cursor).Start
+    let module text = qualified(cursor)
+    if cursor.Failed {
+        rejectCursor(program, clean, source, cursor, "parser")
+        return false
+    }
+    if entry && requireEntry && module != "main" {
+        reject(program, clean, source, moduleStart, currentEnd(tokens, moduleStart), "AX101", "expected module main", "parser")
+        return false
+    }
+    var imports []ImportInfo = []ImportInfo{}
+    var aliases map[text]bool = make(map[text]bool)
+    for value(cursor) == "use" {
+        advance(cursor)
+        let importStart int = current(cursor).Start
+        let dependency text = qualified(cursor)
+        let importEnd int = previousEnd(cursor)
+        if cursor.Failed {
+            rejectCursor(program, clean, source, cursor, "parser")
+            return false
+        }
+        let alias text = finalName(dependency)
+        if aliases[alias] {
+            reject(program, clean, source, importStart, importEnd, "AX103", "invalid or duplicate import", "resolver")
+            return false
+        }
+        aliases[alias] = true
+        imports = append(imports, ImportInfo{Name: dependency, Alias: alias, Start: importStart, End: importEnd})
+    }
+    var functions []FunctionInfo = []FunctionInfo{}
+    var records []RecordInfo = []RecordInfo{}
+    var declarations map[text]bool = make(map[text]bool)
+    for value(cursor) != "eof" && !cursor.Failed {
+        if value(cursor) == "type" {
+            var record RecordInfo = RecordInfo{}
+            record = declarationType(cursor, clean, source, module)
+            if cursor.Failed {
+                rejectCursor(program, clean, source, cursor, "parser")
+                return false
+            }
+            if declarations[record.Name] {
+                reject(program, clean, source, record.NameStart, record.NameEnd, "AX102", "duplicate declaration " + record.Name, "resolver")
+                return false
+            }
+            declarations[record.Name] = true
+            records = append(records, record)
+        } else if value(cursor) == "fn" {
+            var function FunctionInfo = FunctionInfo{}
+            function = declarationFunction(cursor, clean, source, module)
+            if cursor.Failed {
+                rejectCursor(program, clean, source, cursor, "parser")
+                return false
+            }
+            if declarations[function.Name] {
+                reject(program, clean, source, function.NameStart, function.NameEnd, "AX102", "duplicate declaration " + function.Name, "resolver")
+                return false
+            }
+            declarations[function.Name] = true
+            functions = append(functions, function)
+        } else {
+            fail(cursor, current(cursor).Start, current(cursor).End, "expected type or fn declaration")
+        }
+    }
+    if cursor.Failed {
+        rejectCursor(program, clean, source, cursor, "parser")
+        return false
+    }
+    let unitIndex int = len(program.Units)
+    program.Units = append(program.Units, UnitInfo{Path: clean, Source: source, Module: module, Imports: imports, Functions: functions, Records: records, Tokens: tokens, MaximumNesting: cursor.MaximumNesting, Entry: entry})
+    for importIndex := 0; importIndex < len(imports); importIndex++ {
+        let dependency text = imports[importIndex].Name
+        var dependencyPath text = ""
+        var dependencySource text = ""
+        var dependencyStatus int = 0
+        if hasPrefix(dependency, "std.") {
+            var standardOK bool = false
+            dependencyPath, dependencySource, standardOK = driver.Standard(dependency)
+            if !standardOK { dependencyStatus = 1 }
+        } else {
+            dependencyPath, dependencySource, dependencyStatus = Resolve(clean, dependency)
+        }
+        if dependencyStatus == 2 {
+            reject(program, clean, source, imports[importIndex].Start, imports[importIndex].End, "AX104", "unavailable module " + dependency, "resolver")
+            return false
+        }
+        if dependencyStatus != 0 {
+            reject(program, clean, source, imports[importIndex].Start, imports[importIndex].End, "AX104", "missing or invalid module " + dependency, "resolver")
+            return false
+        }
+        program.Units[unitIndex].Imports[importIndex].Path = raw.PathClean(dependencyPath)
+        if !Load(program, dependencyPath, dependencySource, false, false) { return false }
+    }
+    program.States[clean] = 2
+    return true
+}
+
+fn Resolve(input text, dependency text) -> (text, text, int) {
+    let directory text = raw.PathDir(input)
+    let direct text = raw.PathJoin(directory, dependency + ".ax")
+    var source text = ""
+    var status int = 0
+    source, status = driver.ReadModule(direct)
+    if status == 0 { return direct, source, 0 }
+    if status == 2 { return direct, source, 2 }
+    let files []text = raw.ListFiles(directory, ".ax")
+    for index := 0; index < len(files); index++ {
+        var candidate text = ""
+        var candidateStatus int = 0
+        candidate, candidateStatus = driver.ReadModule(files[index])
+        if candidateStatus == 2 { return files[index], candidate, 2 }
+        if candidateStatus == 0 {
+            let declared text = moduleHeader(candidate)
+            if declared == dependency || hasSuffix(declared, "." + dependency) { return files[index], candidate, 0 }
+        }
+    }
+    return direct, "", 1
+}
+
+fn declarationType(cursor Cursor, path text, source text, module text) -> RecordInfo {
+    let start int = current(cursor).Start
+    expect(cursor, "type")
+    let nameStart int = current(cursor).Start
+    let name text = identifier(cursor)
+    let nameEnd int = previousEnd(cursor)
+    expect(cursor, "struct")
+    expect(cursor, "{")
+    var fields []FieldInfo = []FieldInfo{}
+    var seen map[text]bool = make(map[text]bool)
+    for value(cursor) != "}" && value(cursor) != "eof" && !cursor.Failed {
+        let fieldStart int = current(cursor).Start
+        let field text = identifier(cursor)
+        let fieldEnd int = previousEnd(cursor)
+        let fieldType text = parseType(cursor)
+        if seen[field] {
+            fail(cursor, fieldStart, fieldEnd, "duplicate field " + field)
+        }
+        seen[field] = true
+        fields = append(fields, FieldInfo{Name: field, Type: fieldType, Start: fieldStart, End: fieldEnd})
+    }
+    expect(cursor, "}")
+    return RecordInfo{Name: name, Module: module, Path: path, Fields: fields, Start: start, NameStart: nameStart, NameEnd: nameEnd, Public: publicName(name)}
+}
+
+fn declarationFunction(cursor Cursor, path text, source text, module text) -> FunctionInfo {
+    let start int = current(cursor).Start
+    expect(cursor, "fn")
+    let nameStart int = current(cursor).Start
+    let name text = identifier(cursor)
+    let nameEnd int = previousEnd(cursor)
+    expect(cursor, "(")
+    var params []ParameterInfo = []ParameterInfo{}
+    var names map[text]bool = make(map[text]bool)
+    for value(cursor) != ")" && value(cursor) != "eof" && !cursor.Failed {
+        let parameterStart int = current(cursor).Start
+        let parameter text = identifier(cursor)
+        let parameterEnd int = previousEnd(cursor)
+        let parameterType text = parseType(cursor)
+        if names[parameter] { fail(cursor, parameterStart, parameterEnd, "duplicate parameter " + parameter) }
+        names[parameter] = true
+        params = append(params, ParameterInfo{Name: parameter, Type: parameterType, Start: parameterStart, End: parameterEnd})
+        if value(cursor) == "," { advance(cursor) } else { break }
+    }
+    expect(cursor, ")")
+    var results []text = []text{}
+    if value(cursor) == "->" {
+        advance(cursor)
+        if value(cursor) == "(" {
+            advance(cursor)
+            for value(cursor) != ")" && value(cursor) != "eof" && !cursor.Failed {
+                results = append(results, parseType(cursor))
+                if value(cursor) == "," { advance(cursor) } else { break }
+            }
+            expect(cursor, ")")
+        } else if value(cursor) == "{" {
+            fail(cursor, current(cursor).Start, current(cursor).End, "unexpected '->' outside a function result")
+        } else {
+            results = append(results, parseType(cursor))
+        }
+    } else if value(cursor) != "{" {
+        fail(cursor, current(cursor).Start, current(cursor).End, "expected '->' before function result type")
+    }
+    let bodyStart int = current(cursor).Start
+    let bodyEnd int = skipBlock(cursor)
+    return FunctionInfo{Name: name, Module: module, Path: path, Source: source, Params: params, Results: results, Start: start, NameStart: nameStart, NameEnd: nameEnd, BodyStart: bodyStart, BodyEnd: bodyEnd, Public: publicName(name)}
+}
+
+fn parseType(cursor Cursor) -> text {
+    if value(cursor) == "*" {
+        advance(cursor)
+        return "*" + parseType(cursor)
+    }
+    if value(cursor) == "[" {
+        advance(cursor)
+        var size text = ""
+        if current(cursor).Kind == "number" { size = current(cursor).Value; advance(cursor) }
+        expect(cursor, "]")
+        if size == "" { return "[]" + parseType(cursor) }
+        return "[" + size + "]" + parseType(cursor)
+    }
+    if value(cursor) == "map" {
+        advance(cursor)
+        expect(cursor, "[")
+        let key text = parseType(cursor)
+        expect(cursor, "]")
+        let element text = parseType(cursor)
+        return "map[" + key + "]" + element
+    }
+    if value(cursor) == "fn" {
+        advance(cursor)
+        expect(cursor, "(")
+        var params []text = []text{}
+        for value(cursor) != ")" && value(cursor) != "eof" && !cursor.Failed {
+            params = append(params, parseType(cursor))
+            if value(cursor) == "," { advance(cursor) } else { break }
+        }
+        expect(cursor, ")")
+        var results []text = []text{}
+        if value(cursor) == "->" {
+            advance(cursor)
+            if value(cursor) == "(" {
+                advance(cursor)
+                for value(cursor) != ")" && value(cursor) != "eof" && !cursor.Failed {
+                    results = append(results, parseType(cursor))
+                    if value(cursor) == "," { advance(cursor) } else { break }
+                }
+                expect(cursor, ")")
+            } else {
+                results = append(results, parseType(cursor))
+            }
+        }
+        return functionType(params, results)
+    }
+    let name text = qualified(cursor)
+    return normalizeType(name)
+}
+
+fn skipBlock(cursor Cursor) -> int {
+    if !expect(cursor, "{") { return current(cursor).End }
+    var depth int = 1
+    cursor.Nesting++
+    if cursor.Nesting > cursor.MaximumNesting { cursor.MaximumNesting = cursor.Nesting }
+    if cursor.Nesting > 256 {
+        fail(cursor, current(cursor).Start, current(cursor).End, "nesting limit exceeds 256")
+        return current(cursor).End
+    }
+    var end int = previousEnd(cursor)
+    for depth > 0 && value(cursor) != "eof" && !cursor.Failed {
+        if value(cursor) == "{" {
+            depth++
+            cursor.Nesting++
+            if cursor.Nesting > cursor.MaximumNesting { cursor.MaximumNesting = cursor.Nesting }
+            if cursor.Nesting > 256 { fail(cursor, current(cursor).Start, current(cursor).End, "nesting limit exceeds 256") }
+        }
+        if value(cursor) == "}" { depth--; cursor.Nesting-- }
+        end = current(cursor).End
+        advance(cursor)
+    }
+    if depth != 0 && !cursor.Failed { fail(cursor, current(cursor).Start, current(cursor).End, "expected }") }
+    return end
+}
+
+fn lex(source text) -> ([]FrontToken, bool, int, int, text) {
+    var tokens []FrontToken = []FrontToken{}
+    var pos int = 0
+    for pos < len(source) {
+        let currentByte byte = source[pos]
+        if whitespace(currentByte) {
+            pos++
+        } else if currentByte == '/' && pos+1 < len(source) && source[pos+1] == '/' {
+            pos += 2
+            for pos < len(source) && source[pos] != '\n' { pos++ }
+        } else if currentByte == '/' && pos+1 < len(source) && source[pos+1] == '*' {
+            let start int = pos
+            pos += 2
+            for pos+1 < len(source) && !(source[pos] == '*' && source[pos+1] == '/') { pos++ }
+            if pos+1 >= len(source) { return tokens, false, start, len(source), "unterminated block comment" }
+            pos += 2
+        } else if letter(currentByte) {
+            let start int = pos
+            pos++
+            for pos < len(source) && (letter(source[pos]) || digit(source[pos])) { pos++ }
+            tokens = append(tokens, FrontToken{Kind: "identifier", Value: source[start:pos], Start: start, End: pos})
+        } else if digit(currentByte) {
+            let start int = pos
+            pos++
+            for pos < len(source) && (letter(source[pos]) || digit(source[pos])) { pos++ }
+            tokens = append(tokens, FrontToken{Kind: "number", Value: source[start:pos], Start: start, End: pos})
+        } else if currentByte == '"' || currentByte == '\'' || currentByte == '`' {
+            let start int = pos
+            let quoteByte byte = currentByte
+            pos++
+            var closed bool = false
+            for pos < len(source) {
+                let valueByte byte = source[pos]
+                pos++
+                if valueByte == quoteByte { closed = true; break }
+                if quoteByte != '`' && valueByte == '\\' && pos < len(source) { pos++ }
+            }
+            if !closed { return tokens, false, start, len(source), "unterminated literal" }
+            var kind text = "string"
+            if quoteByte == '\'' { kind = "char" }
+            tokens = append(tokens, FrontToken{Kind: kind, Value: source[start:pos], Start: start, End: pos})
+        } else {
+            let start int = pos
+            pos++
+            var symbol text = source[start:pos]
+            if pos < len(source) {
+                let pair text = source[start:pos+1]
+                if pair == "->" || pair == ":=" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == "&&" || pair == "||" || pair == "++" || pair == "--" || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" || pair == "%=" || pair == "<<" || pair == ">>" || pair == "&^" {
+                    pos++
+                    symbol = pair
+                }
+            }
+            tokens = append(tokens, FrontToken{Kind: "symbol", Value: symbol, Start: start, End: pos})
+        }
+        if len(tokens) > 262144 { return tokens, false, -1, pos, "token limit exceeds 262144" }
+    }
+    tokens = append(tokens, FrontToken{Kind: "eof", Value: "eof", Start: len(source), End: len(source)})
+    return tokens, true, 0, 0, ""
+}
+
+fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> int {
+    var declarations map[text]bool = make(map[text]bool)
+    for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+        let unit UnitInfo = program.Units[unitIndex]
+        for recordIndex := 0; recordIndex < len(unit.Records); recordIndex++ {
+            let record RecordInfo = unit.Records[recordIndex]
+            let key text = record.Module + "." + record.Name
+            if declarations[key] {
+                reject(program, record.Path, unit.Source, record.NameStart, record.NameEnd, "AX102", "duplicate declaration " + record.Name, "resolver")
+                return report(program)
+            }
+            declarations[key] = true
+        }
+        for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex++ {
+            let function FunctionInfo = unit.Functions[functionIndex]
+            let key text = function.Module + "." + function.Name
+            if declarations[key] {
+                reject(program, function.Path, unit.Source, function.NameStart, function.NameEnd, "AX102", "duplicate declaration " + function.Name, "resolver")
+                return report(program)
+            }
+            declarations[key] = true
+            if !unit.Entry && function.Name == "main" && requireEntry {
+                reject(program, function.Path, unit.Source, function.NameStart, function.NameEnd, "AX102", "fn main is reserved for module main", "checker")
+                return report(program)
+            }
+        }
+    }
+    if requireEntry && !testing {
+        let driverEntry bool = contains(program.Units[0].Source, "// axiom:driver")
+        var found bool = false
+        for functionIndex := 0; functionIndex < len(program.Units[0].Functions); functionIndex++ {
+            let function FunctionInfo = program.Units[0].Functions[functionIndex]
+            if function.Name == "main" && !driverEntry {
+                found = true
+                if len(function.Params) != 0 || len(function.Results) != 1 || function.Results[0] != "i32" {
+                    reject(program, function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", "expected fn main() -> i32", "checker")
+                    return report(program)
+                }
+            } else if function.Name == "build" && driverEntry {
+                found = true
+                if len(function.Params) != 2 || function.Params[0].Type != "text" || function.Params[1].Type != "text" || len(function.Results) != 1 || function.Results[0] != "int" {
+                    reject(program, function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", "expected driver build(text, text) -> int", "checker")
+                    return report(program)
+                }
+            } else if function.Name == "command" && driverEntry {
+                found = true
+                if len(function.Params) != 1 || function.Params[0].Type != "[]text" || len(function.Results) != 1 || function.Results[0] != "int" {
+                    reject(program, function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", "expected driver command([]text) -> int", "checker")
+                    return report(program)
+                }
+            }
+        }
+        if !found {
+            let unit UnitInfo = program.Units[0]
+            reject(program, unit.Path, unit.Source, 0, tokenEnd(unit.Source, 0), "AX102", "expected fn main() -> i32", "checker")
+            return report(program)
+        }
+    }
+    return 0
+}
+
+fn rejectCursor(program FrontProgram, path text, source text, cursor Cursor, stage text) {
+    if cursor.Message == "nesting limit exceeds 256" {
+        reject(program, path, source, cursor.Failure, cursor.FailureEnd, "AX105", cursor.Message, stage)
+    } else {
+        reject(program, path, source, cursor.Failure, cursor.FailureEnd, "AX101", cursor.Message, stage)
+    }
+}
+
+fn reject(program FrontProgram, path text, source text, start int, end int, code text, message text, stage text) {
+    if !program.Failed {
+        program.Failed = true
+        program.FailurePath = path
+        program.FailureSource = source
+        program.FailureStart = start
+        program.FailureEnd = end
+        program.FailureCode = code
+        program.FailureMessage = message
+        program.FailureStage = stage
+    }
+}
+
+fn report(program FrontProgram) -> int {
+    return diagnostics.Report(program.FailurePath, program.FailureSource, program.FailureStart, program.FailureEnd, program.FailureCode, program.FailureMessage, program.FailureStage)
+}
+
+fn current(cursor Cursor) -> FrontToken {
+    if cursor.Pos >= len(cursor.Tokens) { return cursor.Tokens[len(cursor.Tokens)-1] }
+    return cursor.Tokens[cursor.Pos]
+}
+
+fn value(cursor Cursor) -> text { return current(cursor).Value }
+
+fn advance(cursor Cursor) {
+    if cursor.Pos < len(cursor.Tokens)-1 { cursor.Pos++ }
+}
+
+fn previousEnd(cursor Cursor) -> int {
+    if cursor.Pos == 0 { return current(cursor).End }
+    return cursor.Tokens[cursor.Pos-1].End
+}
+
+fn expect(cursor Cursor, expected text) -> bool {
+    if value(cursor) != expected {
+        fail(cursor, current(cursor).Start, current(cursor).End, "expected " + expected)
+        return false
+    }
+    advance(cursor)
+    return true
+}
+
+fn identifier(cursor Cursor) -> text {
+    if current(cursor).Kind != "identifier" {
+        fail(cursor, current(cursor).Start, current(cursor).End, "expected identifier")
+        return ""
+    }
+    let result text = value(cursor)
+    advance(cursor)
+    return result
+}
+
+fn qualified(cursor Cursor) -> text {
+    var result text = identifier(cursor)
+    for value(cursor) == "." {
+        advance(cursor)
+        result += "." + identifier(cursor)
+    }
+    return result
+}
+
+fn fail(cursor Cursor, start int, end int, message text) {
+    if !cursor.Failed {
+        cursor.Failed = true
+        cursor.Failure = start
+        cursor.FailureEnd = end
+        cursor.Message = message
+    }
+}
+
+fn normalizeType(value text) -> text {
+    if value == "I32" || value == "int32" { return "i32" }
+    if value == "Int" { return "int" }
+    if value == "Bool" { return "bool" }
+    if value == "Byte" { return "byte" }
+    if value == "Text" || value == "string" { return "text" }
+    if value == "Char" || value == "axiomtypes.Char" { return "char" }
+    if value == "Any" { return "any" }
+    return value
+}
+
+fn functionType(params []text, results []text) -> text {
+    var result text = "fn("
+    for index := 0; index < len(params); index++ {
+        if index > 0 { result += "," }
+        result += params[index]
+    }
+    result += ")->("
+    for index := 0; index < len(results); index++ {
+        if index > 0 { result += "," }
+        result += results[index]
+    }
+    return result + ")"
+}
+
+fn finalName(value text) -> text {
+    var start int = 0
+    for index := 0; index < len(value); index++ { if value[index] == '.' { start = index+1 } }
+    return value[start:]
+}
+
+fn moduleHeader(source text) -> text {
+    if !hasPrefix(source, "module ") { return "" }
+    var end int = 7
+    for end < len(source) && !whitespace(source[end]) { end++ }
+    return source[7:end]
+}
+
+fn publicName(value text) -> bool { return len(value) > 0 && value[0] >= 'A' && value[0] <= 'Z' }
+
+fn whitespace(value byte) -> bool { return value == ' ' || value == '\t' || value == '\n' || value == '\r' }
+fn letter(value byte) -> bool { return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' || value == '_' }
+fn digit(value byte) -> bool { return value >= '0' && value <= '9' }
+fn hasPrefix(value text, prefix text) -> bool { return len(value) >= len(prefix) && value[:len(prefix)] == prefix }
+fn hasSuffix(value text, suffix text) -> bool { return len(value) >= len(suffix) && value[len(value)-len(suffix):] == suffix }
+
+fn tokenEnd(source text, start int) -> int {
+    var end int = start
+    for end < len(source) && !whitespace(source[end]) { end++ }
+    if end == start && end < len(source) { end++ }
+    return end
+}
+
+fn currentEnd(tokens []FrontToken, start int) -> int {
+    for index := 0; index < len(tokens); index++ { if tokens[index].Start == start { return tokens[index].End } }
+    return start
+}
+
+fn quote(value text) -> text {
+    var result text = "\""
+    for index := 0; index < len(value); index++ {
+        if value[index] == '"' || value[index] == '\\' { result += "\\" }
+        result += value[index:index+1]
+    }
+    return result + "\""
+}
+
+fn CheckSemantics(program FrontProgram, requireEntry bool, testing bool) -> int {
+    for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+        let unit UnitInfo = program.Units[unitIndex]
+        for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex++ {
+            let function FunctionInfo = unit.Functions[functionIndex]
+            var cursor Cursor = Cursor{Tokens: unit.Tokens, Pos: tokenIndex(unit.Tokens, function.BodyStart)}
+            var context SemanticContext = SemanticContext{Program: program, Unit: unit, Function: function, Cursor: cursor, Bindings: []BindingInfo{}, Scope: 0, Lambda: 0}
+            for parameterIndex := 0; parameterIndex < len(function.Params); parameterIndex++ {
+                let parameter ParameterInfo = function.Params[parameterIndex]
+                context.Bindings = append(context.Bindings, BindingInfo{Name: parameter.Name, Type: parameter.Type, Mutable: false, Scope: 0, Lambda: 0, Start: parameter.Start, End: parameter.End})
+            }
+            let returned bool = semanticBlock(context)
+            if program.Failed { return report(program) }
+            if len(function.Results) > 0 && !returned {
+                let at int = function.BodyEnd-1
+                reject(program, function.Path, function.Source, at, at+1, "AX102", "missing return", "checker")
+                return report(program)
+            }
+        }
+    }
+    return 0
+}
+
+fn semanticBlock(context SemanticContext) -> bool {
+    if !expect(context.Cursor, "{") {
+        semanticCursorFailure(context)
+        return false
+    }
+    context.Scope++
+    let scope int = context.Scope
+    var returned bool = false
+    for value(context.Cursor) != "}" && value(context.Cursor) != "eof" && !context.Cursor.Failed && !context.Program.Failed {
+        if semanticStatement(context) { returned = true }
+        if value(context.Cursor) == ";" { advance(context.Cursor) }
+    }
+    if !expect(context.Cursor, "}") { semanticCursorFailure(context) }
+    trimBindings(context, scope)
+    context.Scope--
+    return returned
+}
+
+fn semanticStatement(context SemanticContext) -> bool {
+    if value(context.Cursor) == "return" {
+        let start int = current(context.Cursor).Start
+        advance(context.Cursor)
+        var expressions []ExpressionInfo = []ExpressionInfo{}
+        if value(context.Cursor) != "}" && value(context.Cursor) != ";" { expressions = semanticExpressionList(context) }
+        expressions = expandExpressions(expressions)
+        expressions = fitUnknown(expressions, len(context.Function.Results))
+        if len(expressions) != len(context.Function.Results) {
+            reject(context.Program, context.Function.Path, context.Function.Source, start, current(context.Cursor).Start, "AX102", "wrong return value count", "checker")
+            return true
+        }
+        for resultIndex := 0; resultIndex < len(expressions); resultIndex++ {
+            if context.Function.Results[resultIndex] == "i32" && expressions[resultIndex].Type == "int" && decimalLiteral(context.Function.Source[expressions[resultIndex].Start:expressions[resultIndex].End]) {
+                reject(context.Program, context.Function.Path, context.Function.Source, expressions[resultIndex].Start, expressions[resultIndex].End, "AX102", "integer literal out of i32 range", "checker")
+                return true
+            }
+            if !assignable(context.Function.Results[resultIndex], expressions[resultIndex].Type) {
+                reject(context.Program, context.Function.Path, context.Function.Source, expressions[resultIndex].Start, expressions[resultIndex].End, "AX102", "cannot use " + expressions[resultIndex].Type + " as " + context.Function.Results[resultIndex] + " in return", "checker")
+                return true
+            }
+        }
+        return true
+    }
+    if value(context.Cursor) == "let" || value(context.Cursor) == "var" {
+        let mutable bool = value(context.Cursor) == "var"
+        advance(context.Cursor)
+        var names []FrontToken = []FrontToken{}
+        names = append(names, current(context.Cursor))
+        identifier(context.Cursor)
+        for value(context.Cursor) == "," {
+            advance(context.Cursor)
+            names = append(names, current(context.Cursor))
+            identifier(context.Cursor)
+        }
+        var declared text = ""
+        if value(context.Cursor) != "=" && value(context.Cursor) != ";" && value(context.Cursor) != "}" { declared = parseType(context.Cursor) }
+        var values []ExpressionInfo = []ExpressionInfo{}
+        if value(context.Cursor) == "=" {
+            advance(context.Cursor)
+            values = semanticExpressionList(context)
+        }
+        values = expandExpressions(values)
+        values = fitUnknown(values, len(names))
+        if len(values) > 0 && len(values) != len(names) {
+            if len(values) != 1 || !hasPrefix(values[0].Type, "tuple(") {
+                reject(context.Program, context.Function.Path, context.Function.Source, names[0].Start, names[len(names)-1].End, "AX102", "assignment count mismatch", "checker")
+                return false
+            }
+        }
+        for nameIndex := 0; nameIndex < len(names); nameIndex++ {
+            var bindingType text = declared
+            if bindingType == "" && nameIndex < len(values) { bindingType = values[nameIndex].Type }
+            if bindingType == "" { bindingType = "any" }
+            if nameIndex < len(values) && declared != "" && !assignable(declared, values[nameIndex].Type) {
+                reject(context.Program, context.Function.Path, context.Function.Source, values[nameIndex].Start, values[nameIndex].End, "AX102", "cannot use " + values[nameIndex].Type + " as " + declared, "checker")
+                return false
+            }
+            bind(context, names[nameIndex], bindingType, mutable)
+        }
+        return false
+    }
+    if value(context.Cursor) == "if" {
+        advance(context.Cursor)
+        let condition ExpressionInfo = semanticExpression(context, 1)
+        if !assignable("bool", condition.Type) {
+            reject(context.Program, context.Function.Path, context.Function.Source, condition.Start, condition.End, "AX102", "non-boolean condition", "checker")
+            return false
+        }
+        let bodyReturned bool = semanticBlock(context)
+        var elseReturned bool = false
+        if value(context.Cursor) == "else" {
+            advance(context.Cursor)
+            if value(context.Cursor) == "if" { elseReturned = semanticStatement(context) } else { elseReturned = semanticBlock(context) }
+        }
+        return bodyReturned && elseReturned
+    }
+    if value(context.Cursor) == "for" {
+        advance(context.Cursor)
+        context.Scope++
+        let loopScope int = context.Scope
+        if value(context.Cursor) == "{" {
+            semanticBlock(context)
+            trimBindings(context, loopScope)
+            context.Scope--
+            return false
+        }
+        let first ExpressionInfo = semanticExpression(context, 1)
+        if assignmentOperator(value(context.Cursor)) { semanticSimpleStatement(context, first) }
+        if value(context.Cursor) == ";" {
+            advance(context.Cursor)
+            if value(context.Cursor) != ";" {
+                let condition ExpressionInfo = semanticExpression(context, 1)
+                if !assignable("bool", condition.Type) {
+                    reject(context.Program, context.Function.Path, context.Function.Source, condition.Start, condition.End, "AX102", "non-boolean condition", "checker")
+                    return false
+                }
+            }
+            expect(context.Cursor, ";")
+            semanticSimpleStatement(context, semanticExpression(context, 1))
+        } else if !assignable("bool", first.Type) {
+            reject(context.Program, context.Function.Path, context.Function.Source, first.Start, first.End, "AX102", "non-boolean condition", "checker")
+            return false
+        }
+        semanticBlock(context)
+        trimBindings(context, loopScope)
+        context.Scope--
+        return false
+    }
+    if value(context.Cursor) == "break" || value(context.Cursor) == "continue" {
+        advance(context.Cursor)
+        return false
+    }
+    if value(context.Cursor) == "{" { return semanticBlock(context) }
+    let first ExpressionInfo = semanticExpression(context, 1)
+    semanticSimpleStatement(context, first)
+    return false
+}
+
+fn semanticSimpleStatement(context SemanticContext, first ExpressionInfo) {
+    var left []ExpressionInfo = []ExpressionInfo{first}
+    for value(context.Cursor) == "," {
+        advance(context.Cursor)
+        left = append(left, semanticExpression(context, 1))
+    }
+    let operator text = value(context.Cursor)
+    if operator == "=" || operator == ":=" || operator == "+=" || operator == "-=" || operator == "*=" || operator == "/=" || operator == "%=" {
+        advance(context.Cursor)
+        var right []ExpressionInfo = semanticExpressionList(context)
+        right = expandExpressions(right)
+        right = fitUnknown(right, len(left))
+        if len(left) != len(right) && !(len(right) == 1 && hasPrefix(right[0].Type, "tuple(")) {
+            reject(context.Program, context.Function.Path, context.Function.Source, first.Start, first.End, "AX102", "assignment count mismatch", "checker")
+        }
+        for index := 0; index < len(left) && index < len(right); index++ {
+            if operator == ":=" {
+                bindToken(context, left[index], right[index].Type, true)
+            } else {
+                requireMutable(context, left[index])
+                if !assignable(left[index].Type, right[index].Type) {
+                    reject(context.Program, context.Function.Path, context.Function.Source, right[index].Start, right[index].End, "AX102", "assignment type mismatch", "checker")
+                }
+            }
+        }
+    } else if operator == "++" || operator == "--" {
+        advance(context.Cursor)
+        requireMutable(context, first)
+        if !numeric(first.Type) {
+            reject(context.Program, context.Function.Path, context.Function.Source, first.Start, first.End, "AX102", "increment requires a numeric value", "checker")
+        }
+    }
+}
+
+fn semanticExpressionList(context SemanticContext) -> []ExpressionInfo {
+    var values []ExpressionInfo = []ExpressionInfo{semanticExpression(context, 1)}
+    for value(context.Cursor) == "," {
+        advance(context.Cursor)
+        values = append(values, semanticExpression(context, 1))
+    }
+    return values
+}
+
+fn expandExpressions(values []ExpressionInfo) -> []ExpressionInfo {
+    if len(values) != 1 || !hasPrefix(values[0].Type, "tuple(") { return values }
+    let types []text = splitTypes(values[0].Type[6:len(values[0].Type)-1])
+    var expanded []ExpressionInfo = []ExpressionInfo{}
+    for index := 0; index < len(types); index++ {
+        expanded = append(expanded, ExpressionInfo{Type: types[index], Start: values[0].Start, End: values[0].End})
+    }
+    return expanded
+}
+
+fn fitUnknown(values []ExpressionInfo, count int) -> []ExpressionInfo {
+    if len(values) != 1 || values[0].Type != "any" || count <= 1 { return values }
+    var expanded []ExpressionInfo = []ExpressionInfo{}
+    for index := 0; index < count; index++ { expanded = append(expanded, values[0]) }
+    return expanded
+}
+
+fn semanticExpression(context SemanticContext, minimum int) -> ExpressionInfo {
+    var left ExpressionInfo = semanticUnary(context)
+    for semanticPrecedence(value(context.Cursor)) >= minimum && !context.Program.Failed {
+        let operator FrontToken = current(context.Cursor)
+        let precedence int = semanticPrecedence(operator.Value)
+        advance(context.Cursor)
+        let right ExpressionInfo = semanticExpression(context, precedence+1)
+        left = binaryExpression(context, left, operator, right)
+    }
+    return left
+}
+
+fn semanticUnary(context SemanticContext) -> ExpressionInfo {
+    if value(context.Cursor) == "!" || value(context.Cursor) == "-" || value(context.Cursor) == "+" || value(context.Cursor) == "&" || value(context.Cursor) == "*" {
+        let operator FrontToken = current(context.Cursor)
+        advance(context.Cursor)
+        var result ExpressionInfo = semanticUnary(context)
+        if operator.Value == "!" {
+            if !assignable("bool", result.Type) { reject(context.Program, context.Function.Path, context.Function.Source, result.Start, result.End, "AX102", "operator ! requires bool", "checker") }
+            result.Type = "bool"
+        } else if operator.Value == "&" {
+            if !result.Mutable { reject(context.Program, context.Function.Path, context.Function.Source, result.Start, result.End, "AX102", "cannot take the address of a let binding", "checker") }
+            result.Type = "*" + result.Type
+        } else if operator.Value == "*" {
+            if hasPrefix(result.Type, "*") { result.Type = result.Type[1:] } else { result.Type = "any" }
+        } else if !numeric(result.Type) {
+            reject(context.Program, context.Function.Path, context.Function.Source, result.Start, result.End, "AX102", "numeric unary operator requires a number", "checker")
+        }
+        result.Start = operator.Start
+        result.Assignable = false
+        return result
+    }
+    return semanticPostfix(context, semanticPrimary(context))
+}
+
+fn semanticPrimary(context SemanticContext) -> ExpressionInfo {
+    let token FrontToken = current(context.Cursor)
+    if token.Kind == "number" {
+        advance(context.Cursor)
+        let numericValue int = decimal(token.Value)
+        if numericValue > 2147483647 { return ExpressionInfo{Type: "int", Start: token.Start, End: token.End} }
+        return ExpressionInfo{Type: "number", Start: token.Start, End: token.End}
+    }
+    if token.Kind == "string" { advance(context.Cursor); return ExpressionInfo{Type: "text", Start: token.Start, End: token.End} }
+    if token.Kind == "char" { advance(context.Cursor); return ExpressionInfo{Type: "char", Start: token.Start, End: token.End} }
+    if token.Value == "true" || token.Value == "false" { advance(context.Cursor); return ExpressionInfo{Type: "bool", Start: token.Start, End: token.End} }
+    if token.Value == "fn" { return semanticFunctionLiteral(context) }
+    if token.Value == "(" {
+        advance(context.Cursor)
+        var result ExpressionInfo = semanticExpression(context, 1)
+        expect(context.Cursor, ")")
+        result.Start = token.Start
+        result.End = previousEnd(context.Cursor)
+        return result
+    }
+    if token.Value == "[" || token.Value == "map" {
+        let compositeType text = parseType(context.Cursor)
+        if hasPrefix(compositeType, "map[") && !comparable(mapKey(compositeType)) {
+            reject(context.Program, context.Function.Path, context.Function.Source, token.Start, previousEnd(context.Cursor), "AX102", "map key must be comparable", "checker")
+        }
+        if value(context.Cursor) == "{" { return semanticComposite(context, compositeType, token.Start) }
+        return ExpressionInfo{Type: "type:" + compositeType, Start: token.Start, End: previousEnd(context.Cursor)}
+    }
+    if token.Kind == "identifier" {
+        var name text = identifier(context.Cursor)
+        let localBinding bool = findBinding(context, name) >= 0
+        for !localBinding && value(context.Cursor) == "." && current(context.Cursor).End == context.Cursor.Tokens[context.Cursor.Pos+1].Start {
+            advance(context.Cursor)
+            name += "." + identifier(context.Cursor)
+        }
+        if value(context.Cursor) == "{" && recordExists(context.Program, context.Unit.Module, name) { return semanticComposite(context, normalizeType(name), token.Start) }
+        let savedPosition int = context.Cursor.Pos
+        var result ExpressionInfo = resolveName(context, name, token.Start, previousEnd(context.Cursor))
+        context.Cursor.Pos = savedPosition
+        return result
+    }
+    fail(context.Cursor, token.Start, token.End, "expected expression")
+    semanticCursorFailure(context)
+    return ExpressionInfo{Type: "any", Start: token.Start, End: token.End}
+}
+
+fn semanticPostfix(context SemanticContext, initial ExpressionInfo) -> ExpressionInfo {
+    var result ExpressionInfo = initial
+    for !context.Program.Failed {
+        if value(context.Cursor) == "(" {
+            let callStart int = result.Start
+            advance(context.Cursor)
+            var arguments []ExpressionInfo = []ExpressionInfo{}
+            if value(context.Cursor) != ")" { arguments = semanticExpressionList(context) }
+            expect(context.Cursor, ")")
+            result = callExpression(context, result, arguments, callStart, previousEnd(context.Cursor))
+        } else if value(context.Cursor) == "." {
+            advance(context.Cursor)
+            let field FrontToken = current(context.Cursor)
+            let fieldName text = identifier(context.Cursor)
+            result = selectExpression(context, result, fieldName, field.Start, field.End)
+        } else if value(context.Cursor) == "[" {
+            let start int = result.Start
+            advance(context.Cursor)
+            var index ExpressionInfo = ExpressionInfo{Type: "int", Start: current(context.Cursor).Start, End: current(context.Cursor).End}
+            var sliced bool = false
+            if value(context.Cursor) != ":" && value(context.Cursor) != "]" { index = semanticExpression(context, 1) }
+            if value(context.Cursor) == ":" {
+                sliced = true
+                advance(context.Cursor)
+                if value(context.Cursor) != "]" { semanticExpression(context, 1) }
+            }
+            expect(context.Cursor, "]")
+            var element text = indexedType(result.Type)
+            if sliced { element = result.Type }
+            if element == "" { element = "any" }
+            result = ExpressionInfo{Type: element, Start: start, End: previousEnd(context.Cursor), Assignable: true, Mutable: true}
+        } else {
+            break
+        }
+    }
+    return result
+}
+
+fn semanticFunctionLiteral(context SemanticContext) -> ExpressionInfo {
+    let start int = current(context.Cursor).Start
+    advance(context.Cursor)
+    expect(context.Cursor, "(")
+    var params []ParameterInfo = []ParameterInfo{}
+    var paramTypes []text = []text{}
+    for value(context.Cursor) != ")" && value(context.Cursor) != "eof" {
+        let parameterToken FrontToken = current(context.Cursor)
+        let parameter text = identifier(context.Cursor)
+        let parameterType text = parseType(context.Cursor)
+        params = append(params, ParameterInfo{Name: parameter, Type: parameterType, Start: parameterToken.Start, End: parameterToken.End})
+        paramTypes = append(paramTypes, parameterType)
+        if value(context.Cursor) == "," { advance(context.Cursor) } else { break }
+    }
+    expect(context.Cursor, ")")
+    var results []text = []text{}
+    if value(context.Cursor) == "->" { advance(context.Cursor); results = append(results, parseType(context.Cursor)) }
+    let saved FunctionInfo = context.Function
+    context.Function = FunctionInfo{Path: saved.Path, Source: saved.Source, Results: results}
+    context.Lambda++
+    let scope int = context.Scope+1
+    for parameterIndex := 0; parameterIndex < len(params); parameterIndex++ {
+        let parameter ParameterInfo = params[parameterIndex]
+        context.Bindings = append(context.Bindings, BindingInfo{Name: parameter.Name, Type: parameter.Type, Mutable: false, Scope: scope, Lambda: context.Lambda, Start: parameter.Start, End: parameter.End})
+    }
+    let returned bool = semanticBlock(context)
+    if len(results) > 0 && !returned {
+        reject(context.Program, saved.Path, saved.Source, previousEnd(context.Cursor)-1, previousEnd(context.Cursor), "AX102", "missing return", "checker")
+    }
+    context.Lambda--
+    context.Function = saved
+    return ExpressionInfo{Type: functionType(paramTypes, results), Start: start, End: previousEnd(context.Cursor)}
+}
+
+fn semanticComposite(context SemanticContext, compositeType text, start int) -> ExpressionInfo {
+    expect(context.Cursor, "{")
+    for value(context.Cursor) != "}" && value(context.Cursor) != "eof" && !context.Program.Failed {
+        let first ExpressionInfo = semanticExpression(context, 1)
+        if value(context.Cursor) == ":" { advance(context.Cursor); semanticExpression(context, 1) }
+        if value(context.Cursor) == "," { advance(context.Cursor) } else if value(context.Cursor) != "}" { break }
+    }
+    expect(context.Cursor, "}")
+    return ExpressionInfo{Type: compositeType, Start: start, End: previousEnd(context.Cursor)}
+}
+
+fn resolveName(context SemanticContext, name text, start int, end int) -> ExpressionInfo {
+    let bindingIndex int = findBinding(context, name)
+    if bindingIndex >= 0 {
+        let binding BindingInfo = context.Bindings[bindingIndex]
+        if context.Lambda > binding.Lambda && binding.Mutable {
+            reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "closure cannot capture a mutable binding", "checker")
+        }
+        return ExpressionInfo{Type: binding.Type, Name: name, Start: start, End: end, Assignable: true, Mutable: binding.Mutable}
+    }
+    if name == "len" { return ExpressionInfo{Type: "builtin:len", Name: name, Start: start, End: end} }
+    if name == "append" { return ExpressionInfo{Type: "builtin:append", Name: name, Start: start, End: end} }
+    if name == "make" { return ExpressionInfo{Type: "builtin:make", Name: name, Start: start, End: end} }
+    if primitive(name) || recordExists(context.Program, context.Unit.Module, name) { return ExpressionInfo{Type: "type:" + normalizeType(name), Name: name, Start: start, End: end} }
+    var matches []FunctionInfo = functionMatches(context.Program, context.Unit, name)
+    if len(matches) > 1 {
+        reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "ambiguous name " + finalName(name), "checker")
+        return ExpressionInfo{Type: "any", Name: name, Start: start, End: end}
+    }
+    if len(matches) == 1 {
+        let match FunctionInfo = matches[0]
+        if match.Module != context.Unit.Module && !match.Public {
+            reject(context.Program, context.Function.Path, context.Function.Source, start+len(name)-len(finalName(name)), end, "AX102", "unresolved or private name " + name, "checker")
+        }
+        return ExpressionInfo{Type: signatureType(match), Name: name, Start: start, End: end}
+    }
+    if hasPrefix(name, "raw.") || hasPrefix(name, "std.") || publicName(finalName(name)) {
+        return ExpressionInfo{Type: "any", Name: name, Start: start, End: end}
+    }
+    return ExpressionInfo{Type: "any", Name: name, Start: start, End: end}
+}
+
+fn callExpression(context SemanticContext, callable ExpressionInfo, arguments []ExpressionInfo, start int, end int) -> ExpressionInfo {
+    if callable.Type == "builtin:len" { return ExpressionInfo{Type: "int", Start: start, End: end} }
+    if callable.Type == "builtin:append" {
+        if len(arguments) == 0 { return ExpressionInfo{Type: "any", Start: start, End: end} }
+        return ExpressionInfo{Type: arguments[0].Type, Start: start, End: end}
+    }
+    if callable.Type == "builtin:make" {
+        if len(arguments) == 0 { return ExpressionInfo{Type: "any", Start: start, End: end} }
+        if hasPrefix(arguments[0].Type, "type:") { return ExpressionInfo{Type: arguments[0].Type[5:], Start: start, End: end} }
+        return ExpressionInfo{Type: "any", Start: start, End: end}
+    }
+    if hasPrefix(callable.Type, "type:") {
+        if len(arguments) != 1 {
+            reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "conversion requires one argument", "checker")
+        }
+        return ExpressionInfo{Type: callable.Type[5:], Start: start, End: end}
+    }
+    if hasPrefix(callable.Type, "fn(") {
+        let expected []text = functionParameters(callable.Type)
+        let results []text = functionResults(callable.Type)
+        if len(arguments) != len(expected) {
+            reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "wrong argument count", "checker")
+        } else {
+            for index := 0; index < len(arguments); index++ {
+                if !assignable(expected[index], arguments[index].Type) {
+                    reject(context.Program, context.Function.Path, context.Function.Source, arguments[index].Start, arguments[index].End, "AX102", "cannot use " + arguments[index].Type + " as " + expected[index] + " argument", "checker")
+                }
+            }
+        }
+        if len(results) == 0 { return ExpressionInfo{Type: "void", Start: start, End: end} }
+        if len(results) == 1 { return ExpressionInfo{Type: results[0], Start: start, End: end} }
+        return ExpressionInfo{Type: "tuple(" + join(results) + ")", Start: start, End: end}
+    }
+    return ExpressionInfo{Type: "any", Start: start, End: end}
+}
+
+fn selectExpression(context SemanticContext, base ExpressionInfo, field text, start int, end int) -> ExpressionInfo {
+    let fieldType text = recordField(context.Program, context.Unit, base.Type, field)
+    if fieldType != "" { return ExpressionInfo{Type: fieldType, Name: base.Name + "." + field, Start: base.Start, End: end, Assignable: true, Mutable: true} }
+    return resolveName(context, base.Name + "." + field, base.Start, end)
+}
+
+fn binaryExpression(context SemanticContext, left ExpressionInfo, operator FrontToken, right ExpressionInfo) -> ExpressionInfo {
+    let start int = left.Start
+    let end int = right.End
+    if operator.Value == "&&" || operator.Value == "||" {
+        if !assignable("bool", left.Type) || !assignable("bool", right.Type) {
+            reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "logical operator requires bool", "checker")
+        }
+        return ExpressionInfo{Type: "bool", Start: start, End: end}
+    }
+    if operator.Value == "==" || operator.Value == "!=" || operator.Value == "<" || operator.Value == "<=" || operator.Value == ">" || operator.Value == ">=" {
+        return ExpressionInfo{Type: "bool", Start: start, End: end}
+    }
+    if operator.Value == "+" && (left.Type == "text" || right.Type == "text") { return ExpressionInfo{Type: "text", Start: start, End: end} }
+    if numeric(left.Type) && numeric(right.Type) {
+        if left.Type == "number" && right.Type == "number" && operator.Value == "+" {
+            let sum int = decimal(context.Function.Source[left.Start:left.End]) + decimal(context.Function.Source[right.Start:right.End])
+            if sum > 2147483647 { reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "constant overflows i32", "checker") }
+        }
+        var resultType text = left.Type
+        if resultType == "number" { resultType = right.Type }
+        if resultType == "number" { resultType = "i32" }
+        return ExpressionInfo{Type: resultType, Start: start, End: end}
+    }
+    if left.Type != "any" && right.Type != "any" {
+        reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "operator type mismatch", "checker")
+    }
+    return ExpressionInfo{Type: "any", Start: start, End: end}
+}
+
+fn functionMatches(program FrontProgram, unit UnitInfo, name text) -> []FunctionInfo {
+    var matches []FunctionInfo = []FunctionInfo{}
+    let qualifiedName bool = contains(name, ".")
+    let target text = finalName(name)
+    let prefix text = prefixName(name)
+    for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+        let candidateUnit UnitInfo = program.Units[unitIndex]
+        var visible bool = candidateUnit.Module == unit.Module
+        if !visible {
+            for importIndex := 0; importIndex < len(unit.Imports); importIndex++ {
+                let imported ImportInfo = unit.Imports[importIndex]
+                if imported.Path == candidateUnit.Path {
+                    if !qualifiedName || prefix == imported.Alias || prefix == imported.Name || hasSuffix(prefix, "." + imported.Alias) { visible = true }
+                }
+            }
+        }
+        if visible {
+            for functionIndex := 0; functionIndex < len(candidateUnit.Functions); functionIndex++ {
+                let function FunctionInfo = candidateUnit.Functions[functionIndex]
+                if function.Name == target && (candidateUnit.Module == unit.Module || function.Public || qualifiedName) { matches = append(matches, function) }
+            }
+        }
+    }
+    return matches
+}
+
+fn signatureType(function FunctionInfo) -> text {
+    var params []text = []text{}
+    for index := 0; index < len(function.Params); index++ { params = append(params, function.Params[index].Type) }
+    return functionType(params, function.Results)
+}
+
+fn recordExists(program FrontProgram, module text, name text) -> bool {
+    for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+        let unit UnitInfo = program.Units[unitIndex]
+        for recordIndex := 0; recordIndex < len(unit.Records); recordIndex++ {
+            if unit.Records[recordIndex].Name == finalName(name) {
+                if contains(name, ".") && finalName(unit.Module) == finalName(prefixName(name)) { return true }
+                if !contains(name, ".") && unit.Module == module { return true }
+            }
+        }
+    }
+    return false
+}
+
+fn recordField(program FrontProgram, unit UnitInfo, typeName text, field text) -> text {
+    for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+        let candidate UnitInfo = program.Units[unitIndex]
+        for recordIndex := 0; recordIndex < len(candidate.Records); recordIndex++ {
+            let record RecordInfo = candidate.Records[recordIndex]
+            if record.Name == finalName(typeName) {
+                for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex++ { if record.Fields[fieldIndex].Name == field { return record.Fields[fieldIndex].Type } }
+            }
+        }
+    }
+    return ""
+}
+
+fn findBinding(context SemanticContext, name text) -> int {
+    for offset := 0; offset < len(context.Bindings); offset++ {
+        let index int = len(context.Bindings)-1-offset
+        if context.Bindings[index].Name == name { return index }
+    }
+    return -1
+}
+
+fn bind(context SemanticContext, token FrontToken, bindingType text, mutable bool) {
+    for offset := 0; offset < len(context.Bindings); offset++ {
+        let index int = len(context.Bindings)-1-offset
+        if context.Bindings[index].Scope < context.Scope { break }
+        if context.Bindings[index].Name == token.Value {
+            reject(context.Program, context.Function.Path, context.Function.Source, token.Start, token.End, "AX102", "duplicate declaration " + token.Value, "checker")
+        }
+    }
+    context.Bindings = append(context.Bindings, BindingInfo{Name: token.Value, Type: bindingType, Mutable: mutable, Scope: context.Scope, Lambda: context.Lambda, Start: token.Start, End: token.End})
+}
+
+fn bindToken(context SemanticContext, expression ExpressionInfo, bindingType text, mutable bool) {
+    let token FrontToken = FrontToken{Value: expression.Name, Start: expression.Start, End: expression.End}
+    bind(context, token, bindingType, mutable)
+}
+
+fn trimBindings(context SemanticContext, scope int) {
+    var keep int = len(context.Bindings)
+    for keep > 0 && context.Bindings[keep-1].Scope >= scope { keep-- }
+    context.Bindings = context.Bindings[:keep]
+}
+
+fn requireMutable(context SemanticContext, expression ExpressionInfo) {
+    if !expression.Assignable || !expression.Mutable {
+        reject(context.Program, context.Function.Path, context.Function.Source, expression.Start, expression.End, "AX102", "cannot assign to a let binding", "checker")
+    }
+}
+
+fn semanticCursorFailure(context SemanticContext) {
+    if context.Cursor.Failed && !context.Program.Failed {
+        reject(context.Program, context.Function.Path, context.Function.Source, context.Cursor.Failure, context.Cursor.FailureEnd, "AX101", context.Cursor.Message, "semantic-parser")
+    }
+}
+
+fn assignable(wanted text, got text) -> bool {
+    if wanted == got || wanted == "any" || got == "any" { return true }
+    if hasPrefix(wanted, "[]") && hasPrefix(got, "[]") { return assignable(wanted[2:], got[2:]) }
+    if hasPrefix(wanted, "*") && hasPrefix(got, "*") { return assignable(wanted[1:], got[1:]) }
+    if hasPrefix(wanted, "map[") && hasPrefix(got, "map[") {
+        return assignable(mapKey(wanted), mapKey(got)) && assignable(indexedType(wanted), indexedType(got))
+    }
+    if hasPrefix(wanted, "fn(") && hasPrefix(got, "fn(") {
+        let wantedParams []text = functionParameters(wanted)
+        let gotParams []text = functionParameters(got)
+        let wantedResults []text = functionResults(wanted)
+        let gotResults []text = functionResults(got)
+        if len(wantedParams) != len(gotParams) || len(wantedResults) != len(gotResults) { return false }
+        for index := 0; index < len(wantedParams); index++ { if !assignable(wantedParams[index], gotParams[index]) { return false } }
+        for index := 0; index < len(wantedResults); index++ { if !assignable(wantedResults[index], gotResults[index]) { return false } }
+        return true
+    }
+    if finalName(wanted) == finalName(got) { return true }
+    if wanted == "number" && numeric(got) { return true }
+    if got == "number" && numeric(wanted) { return true }
+    if wanted == "int" && (got == "i32" || got == "byte") { return true }
+    if wanted == "i32" && got == "int" { return true }
+    if wanted == "i32" && got == "byte" { return true }
+    if wanted == "byte" && got == "char" { return true }
+    return false
+}
+
+fn numeric(value text) -> bool { return value == "number" || value == "i32" || value == "int" || value == "byte" || value == "char" }
+fn primitive(value text) -> bool { let normalized text = normalizeType(value); return normalized == "i32" || normalized == "int" || normalized == "bool" || normalized == "byte" || normalized == "char" || normalized == "text" || normalized == "any" }
+fn comparable(value text) -> bool { return !hasPrefix(value, "[]") && !hasPrefix(value, "map[") && !hasPrefix(value, "fn(") }
+
+fn indexedType(value text) -> text {
+    if hasPrefix(value, "[]") { return value[2:] }
+    if hasPrefix(value, "[") {
+        for index := 1; index < len(value); index++ { if value[index] == ']' { return value[index+1:] } }
+    }
+    if hasPrefix(value, "map[") {
+        var depth int = 1
+        for index := 4; index < len(value); index++ {
+            if value[index] == '[' { depth++ }
+            if value[index] == ']' { depth--; if depth == 0 { return value[index+1:] } }
+        }
+    }
+    if value == "text" { return "byte" }
+    return ""
+}
+
+fn mapKey(value text) -> text {
+    if !hasPrefix(value, "map[") { return "" }
+    var depth int = 1
+    for index := 4; index < len(value); index++ {
+        if value[index] == '[' { depth++ }
+        if value[index] == ']' { depth--; if depth == 0 { return value[4:index] } }
+    }
+    return ""
+}
+
+fn functionParameters(value text) -> []text {
+    let arrow int = functionArrow(value)
+    if arrow < 0 { return []text{} }
+    return splitTypes(value[3:arrow])
+}
+
+fn functionResults(value text) -> []text {
+    let arrow int = functionArrow(value)
+    if arrow < 0 || len(value) < arrow+4 { return []text{} }
+    return splitTypes(value[arrow+4:len(value)-1])
+}
+
+fn functionArrow(value text) -> int {
+    var depth int = 0
+    for index := 0; index+3 < len(value); index++ {
+        if value[index] == '(' {
+            depth++
+        } else if value[index] == ')' {
+            if depth == 1 && value[index:index+4] == ")->(" { return index }
+            depth--
+        }
+    }
+    return -1
+}
+
+fn splitTypes(value text) -> []text {
+    var result []text = []text{}
+    if value == "" { return result }
+    var start int = 0
+    var depth int = 0
+    for index := 0; index <= len(value); index++ {
+        if index == len(value) || value[index] == ',' && depth == 0 {
+            result = append(result, value[start:index])
+            start = index+1
+        } else if value[index] == '(' || value[index] == '[' {
+            depth++
+        } else if value[index] == ')' || value[index] == ']' {
+            depth--
+        }
+    }
+    return result
+}
+
+fn join(values []text) -> text {
+    var result text = ""
+    for index := 0; index < len(values); index++ { if index > 0 { result += "," }; result += values[index] }
+    return result
+}
+
+fn contains(value text, fragment text) -> bool { return textIndex(value, fragment) >= 0 }
+
+fn textIndex(value text, fragment text) -> int {
+    if fragment == "" { return 0 }
+    for index := 0; index+len(fragment) <= len(value); index++ { if value[index:index+len(fragment)] == fragment { return index } }
+    return -1
+}
+
+fn prefixName(value text) -> text {
+    let suffix text = finalName(value)
+    if len(suffix) == len(value) { return "" }
+    return value[:len(value)-len(suffix)-1]
+}
+
+fn semanticPrecedence(operator text) -> int {
+    if operator == "||" { return 1 }
+    if operator == "&&" { return 2 }
+    if operator == "==" || operator == "!=" || operator == "<" || operator == "<=" || operator == ">" || operator == ">=" { return 3 }
+    if operator == "+" || operator == "-" || operator == "|" || operator == "^" { return 4 }
+    if operator == "*" || operator == "/" || operator == "%" || operator == "<<" || operator == ">>" || operator == "&" || operator == "&^" { return 5 }
+    return 0
+}
+
+fn assignmentOperator(operator text) -> bool {
+    return operator == "=" || operator == ":=" || operator == "+=" || operator == "-=" || operator == "*=" || operator == "/=" || operator == "%=" || operator == "++" || operator == "--"
+}
+
+fn decimal(value text) -> int {
+    var result int = 0
+    for index := 0; index < len(value); index++ { if digit(value[index]) { result = result*10 + int(value[index]-'0') } }
+    return result
+}
+
+fn decimalLiteral(value text) -> bool {
+    if len(value) == 0 { return false }
+    for index := 0; index < len(value); index++ { if !digit(value[index]) { return false } }
+    return true
+}
+
+fn tokenIndex(tokens []FrontToken, start int) -> int {
+    for index := 0; index < len(tokens); index++ { if tokens[index].Start == start { return index } }
+    return len(tokens)-1
+}

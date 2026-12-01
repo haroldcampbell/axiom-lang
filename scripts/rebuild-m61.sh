@@ -5,33 +5,97 @@ if [ "$#" -ne 1 ]; then
   echo 'usage: scripts/rebuild-m61.sh EMPTY_OUTPUT_DIRECTORY' >&2
   exit 2
 fi
+
 mkdir -p "$1"
-output=$(cd "$1" && pwd)
+output=$(cd "$1" && pwd -P)
 [ -z "$(ls -A "$output")" ] || { echo 'output directory must be empty' >&2; exit 2; }
 
-cd "$(dirname "$0")/.."
-runner=$PWD/release/darwin-arm64/axiom
+script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd -P)
+root=$(cd "$script_dir/.." && pwd -P)
+release=
+if [ -x "$root/release/darwin-arm64/axiom" ]; then
+  release=$root/release/darwin-arm64
+elif [ -x "$root/axiom" ]; then
+  release=$root
+elif [ -x "$root/../../bin/axiom" ]; then
+  release=$root/../..
+elif [ -z "${AXIOM_RUNNER:-}" ] || [ -z "${AXIOM_BUILDER:-}" ]; then
+  echo 'rebuild: stage-0 runner not found' >&2
+  exit 2
+fi
+
+runner=${AXIOM_RUNNER:-}
+builder=${AXIOM_BUILDER:-}
+if [ -z "$runner" ]; then
+  if [ -x "$release/axiom" ]; then runner=$release/axiom; else runner=$release/bin/axiom; fi
+fi
+if [ -z "$builder" ]; then
+  if [ -f "$release/compiler.axb" ]; then builder=$release/compiler.axb; else builder=$release/lib/axiom/compiler.axb; fi
+fi
 test -x "$runner"
-manifest=$PWD/toolchain/active-sources.txt
+test -f "$builder"
+
+manifest=$root/toolchain/active-sources.txt
+stage0=$root/toolchain/stage0.json
+test -f "$manifest"
+test -f "$stage0"
+expected_runner=$(sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p' "$stage0")
+observed_runner=$(shasum -a 256 "$runner" | cut -d' ' -f1)
+[ "$observed_runner" = "$expected_runner" ] || { echo 'rebuild: stage-0 runner checksum mismatch' >&2; exit 2; }
+
+trace=${AXIOM_REBUILD_TRACE:-/dev/null}
+: > "$trace"
+printf 'runner darwin/arm64 %s\n' "$observed_runner" >> "$trace"
+printf 'builder %s\n' "$(shasum -a 256 "$builder" | cut -d' ' -f1)" >> "$trace"
+
 while IFS= read -r record; do
   source=${record%% ->*}
   case "$source" in
-    *.ax|toolchain/host-abi.json) ;;
-    *) echo "active source has forbidden implementation type: $source" >&2; exit 1 ;;
+    ''|'#'*) continue ;;
+    /*|../*|*/../*) echo "invalid active source path: $source" >&2; exit 1 ;;
+    *.go|*.go.txt|*.py|*.c|*.h|*.m|*.mm|*.swift|*.rs)
+      echo "active source has forbidden implementation type: $source" >&2
+      exit 1
+      ;;
   esac
-  test -f "$source" || { echo "missing active source: $source" >&2; exit 1; }
+  test -f "$root/$source" || { echo "missing active source: $source" >&2; exit 1; }
+  destination=$output/$source
+  mkdir -p "$(dirname "$destination")"
+  cp "$root/$source" "$destination"
+  printf 'read %s\nwrite %s\n' "$source" "$source" >> "$trace"
 done < "$manifest"
-for required in bootstrap/compiler.ax bootstrap/toolchain.ax bootstrap/tooling.json.ax toolchain/host-abi.json; do
+
+for required in bootstrap/compiler.ax bootstrap/toolchain.ax scripts/rebuild-m61.sh toolchain/active-sources.txt toolchain/host-abi.json toolchain/runner-dispatch.txt toolchain/stage0.json; do
   grep -Fq "$required ->" "$manifest" || { echo "undeclared active source: $required" >&2; exit 1; }
 done
+
+printf 'invoke runner compiler build compiler.axb\n' >> "$trace"
+"$runner" run "$builder" -- build -o "$output/compiler.axb" "$root/bootstrap/compiler.ax"
+printf 'invoke runner compiler build toolchain.axb\n' >> "$trace"
+"$runner" run "$builder" -- build -o "$output/toolchain.axb" "$root/bootstrap/toolchain.ax"
+
 mkdir -p "$output/src/stdlib"
-"$runner" build -o "$output/compiler.axb" bootstrap/compiler.ax
-"$runner" build -o "$output/toolchain.axb" bootstrap/toolchain.ax
 sed -n 's/^\(bootstrap\/stdlib\.[^ ]*\.ax\) ->.*/\1/p' "$manifest" | while IFS= read -r source; do
   name=${source#bootstrap/stdlib.}
-  cp "$source" "$output/src/stdlib/$name"
+  cp "$root/$source" "$output/src/stdlib/$name"
 done
 cp "$manifest" "$output/ACTIVE-SOURCES.txt"
-cp toolchain/host-abi.json "$output/HOST-ABI.json"
+cp "$root/toolchain/host-abi.json" "$output/HOST-ABI.json"
+cp "$root/toolchain/release/VERSION.json" "$output/VERSION.json"
+cp "$root/toolchain/release/PROVENANCE.md" "$output/PROVENANCE.md"
+cp "$root/toolchain/release/LICENSE-NOTICE" "$output/LICENSE-NOTICE"
+chmod 755 "$output/scripts/rebuild-m61.sh"
 
+manifest_hash=$(shasum -a 256 "$manifest" | cut -d' ' -f1)
+builder_hash=$(shasum -a 256 "$builder" | cut -d' ' -f1)
+compiler_hash=$(shasum -a 256 "$output/compiler.axb" | cut -d' ' -f1)
+toolchain_hash=$(shasum -a 256 "$output/toolchain.axb" | cut -d' ' -f1)
+stage0_revision=$(sed -n 's/.*"provenanceRevision":"\([0-9a-f]*\)".*/\1/p' "$stage0")
+dispatch_hash=$(shasum -a 256 "$root/toolchain/runner-dispatch.txt" | cut -d' ' -f1)
+cat > "$output/PROVENANCE.json" <<EOF
+{"schema":1,"sourceManifestSHA256":"$manifest_hash","runner":{"target":"darwin/arm64","provenanceRevision":"$stage0_revision","sha256":"$observed_runner","dispatchSHA256":"$dispatch_hash"},"payloads":{"compiler.axb":{"builderSHA256":"$builder_hash","sha256":"$compiler_hash"},"toolchain.axb":{"builderSHA256":"$builder_hash","sha256":"$toolchain_hash"}}}
+EOF
+
+(cd "$output" && find . -type f ! -name SHA256SUMS -print | sed 's#^./##' | LC_ALL=C sort | while IFS= read -r path; do shasum -a 256 "$path"; done > SHA256SUMS)
+printf 'write compiler.axb\nwrite toolchain.axb\nwrite release-metadata\n' >> "$trace"
 echo 'rebuilt M6.1 portable toolchain'

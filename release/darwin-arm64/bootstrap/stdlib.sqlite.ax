@@ -1,0 +1,65 @@
+module sqlite
+use std.authority
+
+type NullableText struct {
+    Value text
+    Valid bool
+}
+
+type QueryResult struct {
+    Value NullableText
+    Status int
+}
+
+type PrimitiveQueryResult struct {
+    Value text
+    Valid bool
+    Outcome int
+}
+
+type ResourceStats struct {
+    DatabasesOpened int
+    DatabasesClosed int
+    StatementsOpened int
+    StatementsClosed int
+}
+
+fn Open(capability authority.Capability, path text) -> (int, int) {
+    if !authority.Check(capability, "database") { return 0, sqlite.StatusDenied }
+    if path == "" { return 0, sqlite.StatusUnavailable }
+    var handle int = 0
+    var outcome int = 0
+    handle, outcome = raw.SQLiteConnectionOpen(path, capability.Token)
+    return handle, status(outcome)
+}
+
+fn Close(handle int) -> int {
+    if handle <= 0 { return sqlite.StatusInvalidHandle }
+    return status(raw.SQLiteConnectionClose(handle))
+}
+
+fn Exec(handle int, sql text) -> int {
+    if handle <= 0 { return sqlite.StatusInvalidHandle }
+    if sql == "" { return sqlite.StatusSQL }
+    return status(raw.SQLiteStatementExec(handle, sql))
+}
+
+fn QueryText(handle int, sql text) -> QueryResult {
+    if handle <= 0 { return QueryResult{Status: sqlite.StatusInvalidHandle} }
+    if sql == "" { return QueryResult{Status: sqlite.StatusSQL} }
+    let primitive PrimitiveQueryResult = raw.SQLiteStatementQueryText(handle, sql)
+    let mapped int = status(primitive.Outcome)
+    if mapped != sqlite.StatusOK { return QueryResult{Status: mapped} }
+    return QueryResult{Value: NullableText{Value: primitive.Value, Valid: primitive.Valid}, Status: sqlite.StatusOK}
+}
+
+fn Stats() -> ResourceStats {
+    return raw.SQLiteResourceCounts()
+}
+
+fn status(outcome int) -> int {
+    if outcome == 0 { return sqlite.StatusOK }
+    if outcome == 1 { return sqlite.StatusUnavailable }
+    if outcome == 2 { return sqlite.StatusInvalidHandle }
+    return sqlite.StatusSQL
+}

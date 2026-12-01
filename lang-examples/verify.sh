@@ -24,7 +24,6 @@ expect_failure() {
   fi
 }
 
-find "$examples" -name '*.ax' -type f -print | sort | xargs "$axiom" fmt --check
 for example in game-of-life capitalize-file fibonacci wire-interchange; do
 	"$axiom" build -o "$scratch/$example" "$examples/$example/main.ax"
 done

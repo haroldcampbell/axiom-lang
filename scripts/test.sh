@@ -1,14 +1,16 @@
 #!/bin/sh
 set -eu
 
-: "${AXIOM_GO:?set AXIOM_GO to the absolute private Go executable path}"
-case "$AXIOM_GO" in
-  /*) ;;
-  *) echo "AXIOM_GO must be absolute" >&2; exit 2 ;;
-esac
+if [ "$#" -gt 1 ]; then
+  echo 'usage: scripts/test.sh [EMPTY_ARTIFACT_DIRECTORY]' >&2
+  exit 2
+fi
 
-export GOEXPERIMENT="${GOEXPERIMENT:-enums}"
-export GOTOOLCHAIN=local
+if [ "$#" -eq 1 ]; then
+  artifacts=$1
+else
+  artifacts=$(mktemp -d)
+  rmdir "$artifacts"
+fi
 
-"$(dirname "$0")/verify-toolchain.sh"
-"$AXIOM_GO" test ./...
+exec "$(dirname "$0")/verify-m61.sh" "$artifacts"

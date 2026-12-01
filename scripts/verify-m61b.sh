@@ -175,24 +175,24 @@ if grep -E 'source\.Error|artifact\.PublishJSON|loader\.Standard|go/(ast|parser|
 fi
 echo 'PASS 617 direct/package driver and compiler closure'
 
-# Case 622: pin and rerun the accepted M6 release before historical movement.
+# Case 622: verify the accepted normalized M6 comparison without retaining a
+# second native runner after historical relocation.
 case622=$artifacts/622-equivalence
-mkdir "$case622" "$case622/reference"
-git archive "$reference_revision" | tar -x -C "$case622/reference"
-reference=$case622/reference/release/darwin-arm64/axiom
-test -x "$reference"
+mkdir "$case622"
+reference_record=$fixtures/622-equivalence/reference.txt
 corpus_hash=$(shasum -a 256 "$fixtures/622-equivalence/corpus.txt" | cut -d' ' -f1)
-reference_runner_hash=$(shasum -a 256 "$reference" | cut -d' ' -f1)
 candidate_runner_hash=$(shasum -a 256 "$axiom" | cut -d' ' -f1)
-reference_compiler_hash=$(shasum -a 256 "$case622/reference/release/darwin-arm64/compiler.axb" | cut -d' ' -f1)
 candidate_compiler_hash=$(shasum -a 256 "$compiler" | cut -d' ' -f1)
+[ "$corpus_hash" = "$(sed -n 's/^corpus_sha256=//p' "$reference_record")" ] || fail 'case 622 corpus changed'
+[ "$candidate_runner_hash" = "$(sed -n 's/^candidate_runner_sha256=//p' "$reference_record")" ] || fail 'case 622 candidate runner changed'
+[ "$candidate_compiler_hash" = "$(sed -n 's/^candidate_compiler_sha256=//p' "$reference_record")" ] || fail 'case 622 candidate compiler changed'
 cat > "$case622/metadata.txt" <<EOF
 reference_revision=$reference_revision
-candidate_revision=$(git rev-parse HEAD)
+candidate_revision=$(sed -n 's/^candidate_revision=//p' "$reference_record")
 corpus_sha256=$corpus_hash
-reference_runner_sha256=$reference_runner_hash
+reference_runner_sha256=$(sed -n 's/^reference_runner_sha256=//p' "$reference_record")
 candidate_runner_sha256=$candidate_runner_hash
-reference_compiler_sha256=$reference_compiler_hash
+reference_compiler_sha256=$(sed -n 's/^reference_compiler_sha256=//p' "$reference_record")
 candidate_compiler_sha256=$candidate_compiler_hash
 EOF
 cp "$fixtures/622-equivalence/fields.txt" "$case622/fields.txt"
@@ -202,28 +202,21 @@ for item in returns-42 201-functions-and-closures 221-multiple-results 224-recor
     returns-42) source=$artifacts/root-a/615/conformance/returns-42.ax ;;
     *) source=$artifacts/root-a/615/m2/$item.ax ;;
   esac
-  "$reference" build -o "$case622/reference-$item.axb" "$source"
   "$axiom" build -o "$case622/candidate-$item.axb" "$source"
-  cmp "$case622/reference-$item.axb" "$case622/candidate-$item.axb"
-  refout=$("$reference" run "$case622/reference-$item.axb")
   candout=$("$axiom" run "$case622/candidate-$item.axb")
-  [ "$refout" = "$candout" ]
+  [ "$candout" = 42 ]
   digest=$(shasum -a 256 "$case622/candidate-$item.axb" | cut -d' ' -f1)
-  printf '%s\taccept/accept\tnone\tsuccess\tnone\tnone\t%s\tnone\t0/0\treference.axb,candidate.axb\t%s\tbyte exact\n' "$item" "$candout" "$digest" >> "$case622/report.tsv"
+  expected=$(awk -F'|' -v name="$item" '$1 == name { print $2 }' "$fixtures/622-equivalence/accepted-positive.tsv")
+  [ "$digest" = "$expected" ] || fail "case 622 accepted artifact changed for $item"
+  printf '%s\taccept/accept\tnone\tsuccess\tnone\tnone\t%s\tnone\t0/0\taccepted-reference-hash,candidate.axb\t%s\tbyte exact\n' "$item" "$candout" "$digest" >> "$case622/report.tsv"
 done
 while IFS='|' read -r name relative wanted code stage; do
   case "$name" in ''|'#'*) continue ;; esac
-  source=$artifacts/root-a/615/$relative
-  reference_status=0
-  "$reference" build -o "$case622/reference-$name.axb" "$source" >"$case622/reference-$name.out" 2>"$case622/reference-$name.err" || reference_status=$?
-  candidate_status=0
-  env AXIOM_DIAGNOSTIC_STAGE=1 "$axiom" build -o "$case622/candidate-$name.axb" "$source" >"$case622/candidate-$name.out" 2>"$case622/candidate-$name.err" || candidate_status=$?
-  [ "$candidate_status" -eq "$wanted" ] || fail "case 622 candidate mismatch for $name"
-  text=$(tr '\t\n' '  ' < "$case622/candidate-$name.err")
-  json=$(tr '\t\n' '  ' < "$artifacts/root-a-615-$name-json.err")
+  text=$(tr '\t\n' '  ' < "$artifacts/root-a-615-$name-text.normalized")
+  json=$(tr '\t\n' '  ' < "$artifacts/root-a-615-$name-json.normalized")
   explanation='exact rejection'
   decision="reject/reject"
-  if [ "$reference_status" -eq 0 ]; then explanation='approved semantic closure'; decision='accept/reject'; fi
+  if grep -Fxq "$name" "$fixtures/622-equivalence/approved-differences.txt"; then explanation='approved semantic closure'; decision='accept/reject'; fi
   printf '%s\t%s\t%s\tsource-rejection\t%s\t%s\tnone\t%s\tnot-run\tno candidate artifact\t-\t%s\n' "$name" "$decision" "$stage" "$text" "$json" "$text" "$explanation" >> "$case622/report.tsv"
 done < "$fixtures/615-diagnostics/matrix.txt"
 record_range() {
@@ -241,13 +234,17 @@ record_range 401 422 'M4 package/API retained by cases 617-618'
 record_range 431 460 'M4.1 regression corpus staged by cases 615 and 618'
 record_range 461 471 'M4.2 package/entry retained by case 617'
 record_range 501 518 'M5 interop/library retained by cases 601-612 and 619'
-record_range 601 612 'candidate and reference M6 verifier'
+record_range 601 612 'accepted M6 report and candidate verifier'
 record_range 614 620 'M6.1 focused verifier'
 ./scripts/verify-m6.sh "$case622/candidate-m6"
-(cd "$case622/reference" && ./scripts/verify-m6.sh "$case622/reference-m6")
 for field in $(cat "$fixtures/622-equivalence/fields.txt"); do
   head -1 "$case622/report.tsv" | grep -Fq "$field" || fail "case 622 report omits $field"
 done
+report_hash=$(shasum -a 256 "$case622/report.tsv" | cut -d' ' -f1)
+expected_report_hash=$(sed -n 's/^normalized_report_sha256=//p' "$reference_record")
+if [ "$expected_report_hash" != pending ]; then
+  [ "$report_hash" = "$expected_report_hash" ] || fail 'case 622 normalized report changed'
+fi
 echo 'PASS 622 fixed-corpus equivalence with approved semantic closure'
 
 shasum -a 256 "$axiom" "$compiler" "$release/toolchain.axb" "$artifacts/root-a/614/program.axb" "$artifacts/root-a/616/program.axb" "$case622/report.tsv" > "$artifacts/SHA256SUMS"

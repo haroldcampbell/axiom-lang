@@ -8,3 +8,9 @@ The case-622 reference is child revision
 `21487c1102476acdb93eeb49e881cf757daca2f6`. M6.1B intentionally closes the
 transition frontend's known semantic gaps; those approved differences are
 reported explicitly while unchanged portable ABF outputs remain byte exact.
+
+Cases 613, 621, 623 and 624 are owned by M6.1C. Their fixtures define the
+trust-anchor, complete rebuild, historical-classification and clean-copy
+evidence schemas. Run all M6.1 cases with
+`scripts/verify-m61.sh EMPTY_DIRECTORY`; the closing gate reruns the active
+suite with Git and `historical/` absent.

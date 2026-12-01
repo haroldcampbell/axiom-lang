@@ -153,7 +153,7 @@ if grep '"class":"' toolchain/host-abi.json | grep -Ev '"class":"(vm|bounded-os|
   fail 'host ABI has an unclassified operation'
 fi
 while IFS= read -r symbol; do
-  if grep -F "$symbol" bootstrap/*.ax bootstrap/portable_host.go.txt >/dev/null; then
+  if grep -F "$symbol" bootstrap/*.ax toolchain/host-abi.json >/dev/null; then
     fail "forbidden policy operation remains: $symbol"
   fi
 done < "$fixtures/620-boundary/forbidden-symbols.txt"
@@ -171,14 +171,11 @@ cp toolchain/active-sources.txt toolchain/host-abi.json "$closure/toolchain/"
 cp -R release/darwin-arm64 "$closure/release/"
 while IFS= read -r record; do
   source=${record%% ->*}
-  case "$source" in
-    *.ax)
-      mkdir -p "$closure/$(dirname "$source")"
-      cp "$source" "$closure/$source"
-      ;;
-  esac
+  mkdir -p "$closure/$(dirname "$source")"
+  cp "$source" "$closure/$source"
 done < toolchain/active-sources.txt
-printf 'poison historical source\n' > "$closure/bootstrap/packages.go.txt"
+mkdir -p "$closure/inactive/bootstrap"
+printf 'poison inactive source\n' > "$closure/inactive/bootstrap/packages.go.txt"
 printf 'poison optional adapter\n' > "$closure/bootstrap/python.py"
 sentinels=$case620/sentinels
 mkdir "$sentinels"
@@ -203,10 +200,19 @@ for source in "$release"/src/stdlib/*.ax; do
 done
 for source in "$case620/rebuilt"/src/stdlib/*.ax; do basename "$source"; done | sort > "$case620/rebuilt-modules.txt"
 cmp "$fixtures/619-library/modules.txt" "$case620/rebuilt-modules.txt"
+while IFS= read -r record; do
+  source=${record%% ->*}
+  cmp "$source" "$case620/rebuilt/$source"
+done < toolchain/active-sources.txt
 echo 'PASS 620 primitive ABI and active-source closure'
 
 shasum -a 256 "$axiom" "$release/compiler.axb" "$release/toolchain.axb" toolchain/host-abi.json "$case618/client.axb" "$case619/library.axb" > "$artifacts/SHA256SUMS"
 echo 'PASS M6.1A portable policy closure cases 618-620'
 
 ./scripts/verify-m61b.sh "$artifacts/m61b"
-echo 'PASS M6.1A-M6.1B cases 614-620 and 622'
+./scripts/verify-m61c.sh "$artifacts/m61c"
+if [ "${AXIOM_M61C_INNER:-0}" = 1 ]; then
+  echo 'PASS M6.1 cases 613-623 with history unavailable'
+else
+  echo 'PASS M6.1 cases 613-624'
+fi

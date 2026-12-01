@@ -1,0 +1,167 @@
+module format
+use tooling.common
+
+type Token struct {
+    Value text
+    Kind text
+    Start int
+    End int
+}
+
+type Pending struct {
+    Path text
+    Before text
+    After text
+    Mode int
+}
+
+fn Command(input []text) -> int {
+    var checkOnly bool = false
+    var args []text = input
+    if len(args) > 0 && args[0] == "--check" {
+        checkOnly = true
+        args = args[1:]
+    }
+    if len(args) == 0 {
+        return common.Operational("usage", "axiom fmt [--check] FILE.ax ...")
+    }
+    var pending []Pending = make([]Pending, 0)
+    var seen map[text]bool = make(map[text]bool)
+    for index := 0; index < len(args); index++ {
+        let file text = raw.PathClean(args[index])
+        if common.HasPrefix(file, "-") || !common.HasSuffix(file, ".ax") {
+            return common.Operational("usage", "expected an .ax path, got " + file)
+        }
+        if seen[file] { continue }
+        seen[file] = true
+        if !raw.IsRegular(file) { return common.Operational("format", file + " must be a regular file") }
+        var source text = ""
+        var ok bool = false
+        source, ok = raw.ReadText(file, 1048576)
+        if !ok { return common.Operational("format", "cannot read " + file) }
+        if check(file) != 0 { return 2 }
+        let formatted text = canonical(source)
+        if formatted != source {
+            pending = append(pending, Pending{Path: file, Before: source, After: formatted, Mode: raw.Mode(file)})
+        }
+    }
+    if checkOnly {
+        for index := 0; index < len(pending); index++ { cli.Out(pending[index].Path + "\n") }
+        if len(pending) > 0 { return 1 }
+        return 0
+    }
+    for index := 0; index < len(pending); index++ {
+        let item Pending = pending[index]
+        if !raw.ReplaceIfUnchanged(item.Path, item.Before, item.After, item.Mode) {
+            return common.Operational("format", "cannot replace " + item.Path)
+        }
+    }
+    return 0
+}
+
+fn canonical(source text) -> text {
+    let tokens []Token = scan(source)
+    var output text = ""
+    var level int = 0
+    var previous Token
+    var unary bool = false
+    for index := 0; index < len(tokens); index++ {
+        let current Token = tokens[index]
+        if current.Value == "}" && level > 0 { level-- }
+        var newlines int = 0
+        if index > 0 {
+            for at := previous.End; at < current.Start; at++ {
+                if source[at] == '\n' { newlines++ }
+            }
+        }
+        if index == 0 || newlines > 0 {
+            if index > 0 {
+                output += "\n"
+                if newlines > 1 { output += "\n" }
+            }
+            for indent := 0; indent < level; indent++ { output += "\t" }
+        } else if needsSpace(previous, current, unary) {
+            output += " "
+        }
+        output += current.Value
+        if current.Value == "{" { level++ }
+        unary = unaryOperator(previous, current)
+        previous = current
+    }
+    return output + "\n"
+}
+
+fn scan(source text) -> []Token {
+    var result []Token = make([]Token, 0)
+    var at int = 0
+    for at < len(source) {
+        if common.IsSpace(source[at]) { at++; continue }
+        let start int = at
+        if source[at] == '/' && at+1 < len(source) && source[at+1] == '/' {
+            at += 2
+            for at < len(source) && source[at] != '\n' { at++ }
+            result = append(result, Token{Value: source[start:at], Kind: "comment", Start: start, End: at})
+            continue
+        }
+        if source[at] == '/' && at+1 < len(source) && source[at+1] == '*' {
+            at += 2
+            for at+1 < len(source) && !(source[at] == '*' && source[at+1] == '/') { at++ }
+            if at+1 < len(source) { at += 2 }
+            result = append(result, Token{Value: source[start:at], Kind: "comment", Start: start, End: at})
+            continue
+        }
+        if source[at] == '"' || source[at] == '\'' || source[at] == '`' {
+            let quote byte = source[at]
+            at++
+            for at < len(source) {
+                let current byte = source[at]
+                at++
+                if current == quote { break }
+                if quote != '`' && current == '\\' && at < len(source) { at++ }
+            }
+            result = append(result, Token{Value: source[start:at], Kind: "literal", Start: start, End: at})
+            continue
+        }
+        if common.IsLetter(source[at]) {
+            at++
+            for at < len(source) && (common.IsLetter(source[at]) || common.IsDigit(source[at])) { at++ }
+            result = append(result, Token{Value: source[start:at], Kind: "word", Start: start, End: at})
+            continue
+        }
+        if common.IsDigit(source[at]) {
+            at++
+            for at < len(source) && (common.IsLetter(source[at]) || common.IsDigit(source[at]) || source[at] == '_') { at++ }
+            result = append(result, Token{Value: source[start:at], Kind: "number", Start: start, End: at})
+            continue
+        }
+        at++
+        var value text = source[start:at]
+        if at < len(source) {
+            let pair text = source[start:at+1]
+            if pair == "->" || pair == ":=" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == "&&" || pair == "||" || pair == "++" || pair == "--" || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" || pair == "%=" || pair == "<<" || pair == ">>" || pair == "&^" {
+                at++
+                value = pair
+            }
+        }
+        result = append(result, Token{Value: value, Kind: "symbol", Start: start, End: at})
+    }
+    return result
+}
+
+fn needsSpace(previous Token, current Token, previousUnary bool) -> bool {
+    if previous.Value == "" { return false }
+    if current.Kind == "comment" { return true }
+    if previous.Kind == "comment" { return false }
+    if current.Value == "," || current.Value == ")" || current.Value == "]" || current.Value == "}" || current.Value == ";" || current.Value == "." { return false }
+    if previous.Value == "(" || previous.Value == "[" || previous.Value == "." { return false }
+    if current.Value == "(" && (previous.Kind == "word" || previous.Value == ")" || previous.Value == "]") { return false }
+    if current.Value == "[" && (previous.Kind == "word" || previous.Value == ")" || previous.Value == "]") { return false }
+    if current.Value == "{" && (previous.Value == "]" || previous.Kind == "word" && common.IsUpper(previous.Value[0])) { return false }
+    if unaryOperator(previous, current) || previousUnary { return false }
+    return true
+}
+
+fn unaryOperator(previous Token, current Token) -> bool {
+    if current.Value != "!" && current.Value != "^" && current.Value != "&" && current.Value != "*" && current.Value != "+" && current.Value != "-" { return false }
+    return previous.Kind == "" || previous.Value == "(" || previous.Value == "[" || previous.Value == "{" || previous.Value == "," || previous.Value == "=" || previous.Value == ":=" || previous.Value == "return"
+}

@@ -1,23 +1,22 @@
-# Axiom M6.1B seed provenance
+# Axiom M6.1C seed provenance
 
-The native `axiom` VM/launcher is the trusted `darwin/arm64` stage-0 runner.
-The portable `compiler.axb` is built from `bootstrap/compiler.ax`. The
-portable `toolchain.axb` is built from `bootstrap/toolchain.ax`, the
-`bootstrap/tooling.*.ax` command modules and the same compiler source. Shipped
-standard-library sources are under `src/stdlib/` and are compiled into user
-artifacts on demand. `ACTIVE-SOURCES.txt` declares the complete portable
-closure and `HOST-ABI.json` declares every native primitive. All portable
-components rebuild with the stage-0 runner. The compiler's lexer, parser,
-module resolver, semantic checker, diagnostic selection and direct ABF IR are
-maintained Axiom modules declared in that closure.
+The checked-in `darwin/arm64` `axiom` executable is the sole stage-0 native
+runner. It verifies and executes ABF version 1, supplies host ABI version 1
+and embeds the accepted portable compiler and toolchain payloads. Its exact
+target, last active implementation revision and SHA-256 are recorded in
+`toolchain/stage0.json` and the release `PROVENANCE.json`. The runner's
+callable operation inventory is `toolchain/runner-dispatch.txt`; its digest is
+recorded beside the runner digest and equals the declared host ABI operation
+set exactly.
 
-The native runner verifies and executes ABF and supplies the versioned host
-ABI, including atomic artifact publication. Command parsing, initialization,
-formatting, test discovery, package resolution, API compatibility, compiler
-coordination, frontend checking, direct ABF generation and standard-library
-policy are portable Axiom source. M6.1B proves the fixed M1–M6 semantic and
-artifact corpus before historical relocation. It does not claim
-bootstrap-source quarantine or a seedless rebuild of the runner; those remain
-M6.1C and M6.2 work. Stock installation, portable-toolchain rebuild and
-ordinary workflows invoke no external compiler, interpreter, assembler,
-linker, Go toolchain, Python runtime or Apple SDK.
+All active compiler, command, package, API and standard-library policy is
+maintained in the Axiom sources declared by `ACTIVE-SOURCES.txt`. Running
+`scripts/rebuild-m61.sh` with the stage-0 runner and a declared compiler
+payload creates a complete portable release tree. Repeating that command with
+the rebuilt compiler produces byte-identical T1 and T2 trees without Go,
+Python, an Apple SDK, a compiler, assembler, linker or network access.
+
+Superseded Go bootstrap implementation is retained only under
+`historical/go-bootstrap/` and is not read by installation, rebuilding,
+verification, examples or packaging. M6.2 is the separate approved milestone
+that replaces the Go-origin runner itself with an Axiom-source native runner.

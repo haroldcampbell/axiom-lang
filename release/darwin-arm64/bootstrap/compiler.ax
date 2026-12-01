@@ -1,0 +1,930 @@
+module main
+// axiom:driver
+use compiler.backend
+use compiler.diagnostics
+use compiler.driver
+use compiler.frontend
+
+type Token struct {
+    Kind text
+    Value text
+    Start int
+}
+
+type Parser struct {
+    Source text
+    Pos int
+    Current Token
+    Failed bool
+    Failure int
+    Message text
+}
+
+type BuildState struct {
+    Functions []text
+    Types []text
+    Seen map[text]bool
+    Driver bool
+    Entry text
+}
+
+fn build(path text, output text) -> int {
+    return compile(path, output, true, false)
+}
+
+fn buildTest(path text, output text) -> int {
+    return compile(path, output, false, true)
+}
+
+fn buildPackage(path text, output text) -> int {
+    return compile(path, output, true, false)
+}
+
+fn check(path text) -> int {
+    let input text = raw.PathClean(path)
+    var source text = ""
+    var ok bool = false
+    source, ok = driver.Read(input)
+    if !ok { return 2 }
+    let frontendStatus int = frontend.Check(input, source, false, false)
+    if frontendStatus != 0 { return frontendStatus }
+    var state BuildState = BuildState{
+        Functions: make([]text, 0), Types: make([]text, 0),
+        Seen: make(map[text]bool), Driver: false, Entry: "",
+    }
+    return parseUnit(state, input, source, false)
+}
+
+fn inspect(path text) -> int {
+    let input text = raw.PathClean(path)
+    var source text = ""
+    var ok bool = false
+    source, ok = driver.Read(input)
+    if !ok { return 2 }
+    var summary text = ""
+    var status int = 0
+    summary, status = frontend.Summary(input, source)
+    if status != 0 { return status }
+    raw.CLIOut(summary + "\n")
+    return 0
+}
+
+fn compile(path text, output text, requireEntry bool, testing bool) -> int {
+    let input text = raw.PathClean(path)
+    var source text = ""
+    var ok bool = false
+    source, ok = driver.Read(input)
+    if !ok {
+        return 2
+    }
+    let frontendStatus int = frontend.Check(input, source, requireEntry, testing)
+    if frontendStatus != 0 { return frontendStatus }
+    var state BuildState = BuildState{
+        Functions: make([]text, 0),
+        Types: make([]text, 0),
+        Seen: make(map[text]bool),
+        Driver: raw.TextContains(source, "// axiom:driver"),
+        Entry: "",
+    }
+    let status int = parseUnit(state, input, source, requireEntry)
+    if status != 0 {
+        return status
+    }
+    var entry text = chooseEntry(state.Driver)
+    if testing {
+        entry = state.Entry
+    }
+    if entry == "" {
+        return diagnostics.Report(input, source, 0, tokenEnd(source, 0), "AX102", "missing executable declaration", "checker")
+    }
+    let payload text = "{\"schema\":1,\"hostABI\":1,\"driver\":" + boolJSON(state.Driver) +
+        ",\"entry\":" + quote(entry) + ",\"functions\":" + arrayJSON(state.Functions) +
+        ",\"types\":" + nullableArray(state.Types) + "}"
+    return backend.Publish(payload, output)
+}
+
+fn chooseEntry(driver bool) -> text {
+    if driver {
+        return "build"
+    }
+    return "axiomEntry"
+}
+
+fn hasPrefix(value text, prefix text) -> bool {
+    return len(value) >= len(prefix) && value[:len(prefix)] == prefix
+}
+
+fn parseUnit(state BuildState, input text, source text, entry bool) -> int {
+    let normalized text = raw.PathClean(input)
+    if state.Seen[normalized] {
+        return 0
+    }
+    state.Seen[normalized] = true
+    var parser Parser = newParser(source)
+    if !expect(parser, "module") {
+        return report(input, parser)
+    }
+    let declared text = takeQualified(parser)
+    if parser.Failed {
+        return report(input, parser)
+    }
+    if entry && declared != "main" {
+        fail(parser, parser.Current.Start, "expected module main")
+        return report(input, parser)
+    }
+    for parser.Current.Kind == "use" {
+        advance(parser)
+        let dependency text = takeQualified(parser)
+        if parser.Failed {
+            return report(input, parser)
+        }
+        if hasPrefix(dependency, "std.") {
+            var standardPath text = ""
+            var standardSource text = ""
+            var standardOK bool = false
+            standardPath, standardSource, standardOK = driver.Standard(dependency)
+            if !standardOK {
+                fail(parser, parser.Current.Start, "missing standard module " + dependency)
+                return report(input, parser)
+            }
+            let imported int = parseUnit(state, standardPath, standardSource, false)
+            if imported != 0 {
+                return imported
+            }
+        } else {
+            var modulePath text = ""
+            var moduleSource text = ""
+            var moduleStatus int = 0
+            modulePath, moduleSource, moduleStatus = resolveDependency(input, dependency)
+            if moduleStatus == 2 {
+                return 2
+            }
+            if moduleStatus != 0 {
+                fail(parser, parser.Current.Start, "missing or invalid module " + dependency)
+                return report(input, parser)
+            }
+            let imported int = parseUnit(state, modulePath, moduleSource, false)
+            if imported != 0 {
+                return imported
+            }
+        }
+    }
+    for parser.Current.Kind != "eof" && !parser.Failed {
+        if parser.Current.Kind == "type" {
+            let declaration text = parseTypeDeclaration(parser, declared)
+            if declaration != "" {
+                state.Types = append(state.Types, declaration)
+            }
+        } else if parser.Current.Kind == "fn" {
+            let declaredName text = pendingFunctionName(parser)
+            let function text = parseFunction(parser, declared, entry, state.Driver, false)
+            if function != "" {
+                state.Functions = append(state.Functions, function)
+                if declaredName == "main" {
+                    if declared == "main" {
+                        state.Entry = declaredName
+                    } else {
+                        state.Entry = declared + "." + declaredName
+                    }
+                } else if state.Entry == "" && declaredName != "" {
+                    if declared == "main" {
+                        state.Entry = declaredName
+                    } else {
+                        state.Entry = declared + "." + declaredName
+                    }
+                }
+            }
+        } else {
+            fail(parser, parser.Current.Start, "expected type or fn declaration")
+        }
+    }
+    if parser.Failed {
+        return report(input, parser)
+    }
+    return 0
+}
+
+fn resolveDependency(input text, dependency text) -> (text, text, int) {
+    let directory text = raw.PathDir(input)
+    let direct text = raw.PathJoin(directory, dependency + ".ax")
+    var source text = ""
+    var status int = 0
+    source, status = driver.ReadModule(direct)
+    if status == 0 { return direct, source, 0 }
+    if status == 2 { return direct, source, 2 }
+    let files []text = raw.ListFiles(directory, ".ax")
+    for index := 0; index < len(files); index++ {
+        var candidate text = ""
+        var candidateStatus int = 0
+        candidate, candidateStatus = driver.ReadModule(files[index])
+        if candidateStatus == 2 { return files[index], candidate, 2 }
+        if candidateStatus == 0 {
+            let declared text = declaredModule(candidate)
+            if declared == dependency || hasSuffix(declared, "." + dependency) {
+                return files[index], candidate, 0
+            }
+        }
+    }
+    return direct, "", 1
+}
+
+fn declaredModule(source text) -> text {
+    if !hasPrefix(source, "module ") { return "" }
+    var end int = 7
+    for end < len(source) && !whitespace(source[end]) { end++ }
+    return source[7:end]
+}
+
+fn hasSuffix(value text, suffix text) -> bool {
+    return len(value) >= len(suffix) && value[len(value)-len(suffix):] == suffix
+}
+
+fn pendingFunctionName(parser Parser) -> text {
+    var at int = parser.Current.Start + 2
+    for at < len(parser.Source) && whitespace(parser.Source[at]) {
+        at++
+    }
+    let start int = at
+    for at < len(parser.Source) && (letter(parser.Source[at]) || digit(parser.Source[at])) {
+        at++
+    }
+    return parser.Source[start:at]
+}
+
+fn newParser(source text) -> Parser {
+    var parser Parser = Parser{Source: source, Pos: 0, Failed: false, Failure: 0}
+    advance(parser)
+    return parser
+}
+
+fn report(input text, parser Parser) -> int {
+    return diagnostics.Report(input, parser.Source, parser.Failure, tokenEnd(parser.Source, parser.Failure), "AX101", parser.Message, "parser")
+}
+
+fn tokenEnd(source text, start int) -> int {
+    var end int = start
+    for end < len(source) && !whitespace(source[end]) && source[end] != ')' && source[end] != '}' && source[end] != ']' && source[end] != ',' && source[end] != ';' {
+        end++
+    }
+    if end == start && end < len(source) { end++ }
+    return end
+}
+
+fn fail(parser Parser, at int, message text) {
+    if !parser.Failed {
+        parser.Failed = true
+        parser.Failure = at
+        parser.Message = message
+    }
+}
+
+fn advance(parser Parser) {
+    parser.Current = scan(parser)
+}
+
+fn scan(parser Parser) -> Token {
+    let length int = len(parser.Source)
+    for parser.Pos < length {
+        let c byte = parser.Source[parser.Pos]
+        if whitespace(c) {
+            parser.Pos++
+        } else if c == '/' && parser.Pos+1 < length && parser.Source[parser.Pos+1] == '/' {
+            parser.Pos += 2
+            for parser.Pos < length && parser.Source[parser.Pos] != '\n' {
+                parser.Pos++
+            }
+        } else if c == '/' && parser.Pos+1 < length && parser.Source[parser.Pos+1] == '*' {
+            parser.Pos += 2
+            for parser.Pos+1 < length && !(parser.Source[parser.Pos] == '*' && parser.Source[parser.Pos+1] == '/') {
+                parser.Pos++
+            }
+            if parser.Pos+1 < length {
+                parser.Pos += 2
+            }
+        } else {
+            break
+        }
+    }
+    if parser.Pos >= length {
+        return Token{Kind: "eof", Value: "", Start: length}
+    }
+    let start int = parser.Pos
+    let first byte = parser.Source[parser.Pos]
+    if letter(first) {
+        parser.Pos++
+        for parser.Pos < length && (letter(parser.Source[parser.Pos]) || digit(parser.Source[parser.Pos])) {
+            parser.Pos++
+        }
+        let word text = parser.Source[start:parser.Pos]
+        return Token{Kind: word, Value: word, Start: start}
+    }
+    if digit(first) {
+        parser.Pos++
+        for parser.Pos < length && numberPart(parser.Source[parser.Pos]) {
+            parser.Pos++
+        }
+        return Token{Kind: "number", Value: parser.Source[start:parser.Pos], Start: start}
+    }
+    if first == '"' || first == '\'' || first == '`' {
+        parser.Pos++
+        for parser.Pos < length {
+            let c byte = parser.Source[parser.Pos]
+            parser.Pos++
+            if c == first {
+                break
+            }
+            if first != '`' && c == '\\' && parser.Pos < length {
+                parser.Pos++
+            }
+        }
+        return Token{Kind: literalKind(first), Value: parser.Source[start:parser.Pos], Start: start}
+    }
+    parser.Pos++
+    var value text = parser.Source[start:parser.Pos]
+    if parser.Pos < length {
+        let pair text = parser.Source[start:parser.Pos+1]
+        if pair == "->" || pair == ":=" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" ||
+            pair == "&&" || pair == "||" || pair == "++" || pair == "--" || pair == "+=" || pair == "-=" ||
+            pair == "*=" || pair == "/=" || pair == "%=" || pair == "<<" || pair == ">>" || pair == "&^" {
+            parser.Pos++
+            value = pair
+        }
+    }
+    return Token{Kind: value, Value: value, Start: start}
+}
+
+fn literalKind(value byte) -> text {
+    if value == '\'' {
+        return "char"
+    }
+    return "string"
+}
+
+fn whitespace(value byte) -> bool {
+    return value == ' ' || value == '\t' || value == '\n' || value == '\r'
+}
+
+fn letter(value byte) -> bool {
+    return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' || value == '_'
+}
+
+fn digit(value byte) -> bool {
+    return value >= '0' && value <= '9'
+}
+
+fn numberPart(value byte) -> bool {
+    return digit(value) || letter(value) || value == '_'
+}
+
+fn expect(parser Parser, kind text) -> bool {
+    if parser.Current.Kind != kind {
+        fail(parser, parser.Current.Start, "expected " + kind)
+        return false
+    }
+    advance(parser)
+    return true
+}
+
+fn takeIdentifier(parser Parser) -> text {
+    if !letterToken(parser.Current.Value) {
+        fail(parser, parser.Current.Start, "expected identifier")
+        return ""
+    }
+    let value text = parser.Current.Value
+    advance(parser)
+    return value
+}
+
+fn letterToken(value text) -> bool {
+    return len(value) > 0 && letter(value[0])
+}
+
+fn takeQualified(parser Parser) -> text {
+    var value text = takeIdentifier(parser)
+    for parser.Current.Kind == "." {
+        advance(parser)
+        value += "." + takeIdentifier(parser)
+    }
+    return value
+}
+
+fn parseTypeDeclaration(parser Parser, module text) -> text {
+    expect(parser, "type")
+    let name text = takeIdentifier(parser)
+    if !expect(parser, "struct") || !expect(parser, "{") {
+        return ""
+    }
+    var fields []text = make([]text, 0)
+    for parser.Current.Kind != "}" && parser.Current.Kind != "eof" {
+        let field text = takeIdentifier(parser)
+        parseType(parser)
+        fields = append(fields, quote(field))
+    }
+    expect(parser, "}")
+    return "{\"name\":" + quote(name) + ",\"module\":" + quote(module) + ",\"fields\":" + arrayJSON(fields) + "}"
+}
+
+fn parseFunction(parser Parser, module text, entry bool, driver bool, literal bool) -> text {
+    expect(parser, "fn")
+    var name text = ""
+    if !literal {
+        name = takeIdentifier(parser)
+    }
+    expect(parser, "(")
+    var params []text = make([]text, 0)
+    for parser.Current.Kind != ")" && parser.Current.Kind != "eof" {
+        let parameter text = takeIdentifier(parser)
+        parseType(parser)
+        params = append(params, quote(parameter))
+        if parser.Current.Kind == "," {
+            advance(parser)
+        } else {
+            break
+        }
+    }
+    expect(parser, ")")
+    if parser.Current.Kind == "->" {
+        advance(parser)
+        if parser.Current.Kind == "(" {
+            advance(parser)
+            for parser.Current.Kind != ")" && parser.Current.Kind != "eof" {
+                parseType(parser)
+                if parser.Current.Kind == "," {
+                    advance(parser)
+                }
+            }
+            expect(parser, ")")
+        } else {
+            parseType(parser)
+        }
+    }
+    let body text = parseBlock(parser)
+    if entry && !driver && name == "main" {
+        name = "axiomEntry"
+    }
+    return "{\"name\":" + quote(name) + ",\"module\":" + quote(module) + ",\"params\":" + nullableArray(params) + ",\"body\":" + body + "}"
+}
+
+fn parseType(parser Parser) -> text {
+    if parser.Current.Kind == "*" {
+        advance(parser)
+        let element text = parseType(parser)
+        return "{\"kind\":\"pointer\",\"elem\":" + element + "}"
+    }
+    if parser.Current.Kind == "[" {
+        advance(parser)
+        var length int = -1
+        if parser.Current.Kind == "number" {
+            length = decimal(parser.Current.Value)
+            advance(parser)
+        }
+        expect(parser, "]")
+        let element text = parseType(parser)
+        return "{\"kind\":\"slice\",\"elem\":" + element + ",\"length\":" + ("" + length) + "}"
+    }
+    if parser.Current.Kind == "map" {
+        advance(parser)
+        expect(parser, "[")
+        let key text = parseType(parser)
+        expect(parser, "]")
+        let element text = parseType(parser)
+        return "{\"kind\":\"map\",\"key\":" + key + ",\"elem\":" + element + "}"
+    }
+    if parser.Current.Kind == "fn" {
+        advance(parser)
+        skipSignature(parser)
+        return "{\"kind\":\"function\"}"
+    }
+    if parser.Current.Kind == "any" {
+        advance(parser)
+        return "{\"kind\":\"any\"}"
+    }
+    let name text = normalizeType(takeQualified(parser))
+    return "{\"kind\":\"named\",\"name\":" + quote(name) + "}"
+}
+
+fn skipSignature(parser Parser) {
+    expect(parser, "(")
+    var depth int = 1
+    for depth > 0 && parser.Current.Kind != "eof" {
+        if parser.Current.Kind == "(" {
+            depth++
+        } else if parser.Current.Kind == ")" {
+            depth--
+        }
+        advance(parser)
+    }
+    if parser.Current.Kind == "->" {
+        advance(parser)
+        parseType(parser)
+    }
+}
+
+fn normalizeType(name text) -> text {
+    if name == "i32" { return "int32" }
+    if name == "text" { return "string" }
+    if name == "byte" { return "byte" }
+    if name == "char" { return "axiomtypes.Char" }
+    return name
+}
+
+fn parseBlock(parser Parser) -> text {
+    expect(parser, "{")
+    var statements []text = make([]text, 0)
+    for parser.Current.Kind != "}" && parser.Current.Kind != "eof" && !parser.Failed {
+        let statement text = parseStatement(parser)
+        if statement != "" {
+            statements = append(statements, statement)
+        }
+        if parser.Current.Kind == ";" {
+            advance(parser)
+        }
+    }
+    expect(parser, "}")
+    return arrayJSON(statements)
+}
+
+fn parseStatement(parser Parser) -> text {
+    if parser.Current.Kind == "return" {
+        advance(parser)
+        let values []text = parseExpressionList(parser)
+        return "{\"op\":\"return\",\"exprs\":" + nullableArray(values) + "}"
+    }
+    if parser.Current.Kind == "let" || parser.Current.Kind == "var" {
+        advance(parser)
+        var names []text = make([]text, 0)
+        names = append(names, quote(takeIdentifier(parser)))
+        for parser.Current.Kind == "," {
+            advance(parser)
+            names = append(names, quote(takeIdentifier(parser)))
+        }
+        var types []text = make([]text, 0)
+        if parser.Current.Kind != "=" {
+            let declared text = parseType(parser)
+            for nameIndex := 0; nameIndex < len(names); nameIndex++ {
+                types = append(types, declared)
+            }
+        }
+        var values []text = make([]text, 0)
+        if parser.Current.Kind == "=" {
+            advance(parser)
+            values = parseExpressionList(parser)
+        }
+        if len(values) == 0 {
+            return "{\"op\":\"declare\",\"names\":" + arrayJSON(names) + ",\"types\":" + nullableArray(types) + "}"
+        }
+        return "{\"op\":\"declare\",\"exprs\":" + nullableArray(values) + ",\"names\":" + arrayJSON(names) + ",\"types\":" + nullableArray(types) + "}"
+    }
+    if parser.Current.Kind == "if" {
+        advance(parser)
+        let condition text = parseExpression(parser, 1)
+        let body text = parseBlock(parser)
+        var result text = "{\"op\":\"if\",\"expr\":" + condition + ",\"body\":" + body
+        if parser.Current.Kind == "else" {
+            advance(parser)
+            if parser.Current.Kind == "if" {
+                result += ",\"else\":[" + parseStatement(parser) + "]"
+            } else {
+                result += ",\"else\":" + parseBlock(parser)
+            }
+        }
+        return result + "}"
+    }
+    if parser.Current.Kind == "for" {
+        advance(parser)
+        if parser.Current.Kind == "{" {
+            return "{\"op\":\"for\",\"body\":" + parseBlock(parser) + "}"
+        }
+        let first text = parseSimpleStatement(parser)
+        if parser.Current.Kind == ";" {
+            advance(parser)
+            var condition text = ""
+            if parser.Current.Kind != ";" {
+                condition = parseExpression(parser, 1)
+            }
+            expect(parser, ";")
+            let post text = parseSimpleStatement(parser)
+            let body text = parseBlock(parser)
+            var result text = "{\"op\":\"for\",\"body\":" + body + ",\"init\":" + first + ",\"post\":" + post
+            if condition != "" {
+                result += ",\"expr\":" + condition
+            }
+            return result + "}"
+        }
+        if hasPrefix(first, "{\"op\":\"expr\",\"expr\":") && parser.Current.Kind == "{" {
+            let condition text = first[20:len(first)-1]
+            return "{\"op\":\"for\",\"expr\":" + condition + ",\"body\":" + parseBlock(parser) + "}"
+        }
+        fail(parser, parser.Current.Start, "unsupported for clause")
+        return ""
+    }
+    if parser.Current.Kind == "break" || parser.Current.Kind == "continue" {
+        let token text = parser.Current.Kind
+        advance(parser)
+        return "{\"op\":\"branch\",\"token\":" + quote(token) + "}"
+    }
+    if parser.Current.Kind == "{" {
+        return "{\"op\":\"block\",\"body\":" + parseBlock(parser) + "}"
+    }
+    return parseSimpleStatement(parser)
+}
+
+fn parseSimpleStatement(parser Parser) -> text {
+    let left []text = parseExpressionList(parser)
+    let token text = parser.Current.Kind
+    if token == "=" || token == ":=" || token == "+=" || token == "-=" || token == "*=" || token == "/=" || token == "%=" {
+        advance(parser)
+        let right []text = parseExpressionList(parser)
+        return "{\"op\":\"assign\",\"token\":" + quote(token) + ",\"exprs\":" + arrayJSON(right) + ",\"left\":" + arrayJSON(left) + "}"
+    }
+    if token == "++" || token == "--" {
+        advance(parser)
+        return "{\"op\":\"incdec\",\"token\":" + quote(token) + ",\"expr\":" + left[0] + "}"
+    }
+    return "{\"op\":\"expr\",\"expr\":" + left[0] + "}"
+}
+
+fn parseExpressionList(parser Parser) -> []text {
+    var values []text = make([]text, 0)
+    values = append(values, parseExpression(parser, 1))
+    for parser.Current.Kind == "," {
+        advance(parser)
+        values = append(values, parseExpression(parser, 1))
+    }
+    return values
+}
+
+fn parseExpression(parser Parser, minimum int) -> text {
+    var left text = parseUnary(parser)
+    for precedence(parser.Current.Kind) >= minimum {
+        let operator text = parser.Current.Kind
+        let level int = precedence(operator)
+        advance(parser)
+        let right text = parseExpression(parser, level+1)
+        left = "{\"op\":\"binary\",\"token\":" + quote(operator) + ",\"x\":" + left + ",\"y\":" + right + "}"
+    }
+    return left
+}
+
+fn parseUnary(parser Parser) -> text {
+    if parser.Current.Kind == "!" || parser.Current.Kind == "-" || parser.Current.Kind == "+" || parser.Current.Kind == "&" || parser.Current.Kind == "*" {
+        let operator text = parser.Current.Kind
+        advance(parser)
+        let value text = parseUnary(parser)
+        if operator == "*" {
+            return "{\"op\":\"deref\",\"x\":" + value + "}"
+        }
+        return "{\"op\":\"unary\",\"token\":" + quote(operator) + ",\"x\":" + value + "}"
+    }
+    return parsePostfix(parser, parsePrimary(parser))
+}
+
+fn parsePrimary(parser Parser) -> text {
+    if parser.Current.Kind == "number" {
+        let value text = parser.Current.Value
+        advance(parser)
+        return literal("INT", value)
+    }
+    if parser.Current.Kind == "string" {
+        let value text = base64(unquote(parser.Current.Value))
+        advance(parser)
+        return literal("STRING_BASE64", value)
+    }
+    if parser.Current.Kind == "char" {
+        let value text = unquote(parser.Current.Value)
+        advance(parser)
+        return literal("CHAR", value)
+    }
+    if parser.Current.Kind == "fn" {
+        let function text = parseFunction(parser, "", false, false, true)
+        return "{\"op\":\"function\",\"function\":" + function + "}"
+    }
+    if parser.Current.Kind == "(" {
+        advance(parser)
+        let value text = parseExpression(parser, 1)
+        expect(parser, ")")
+        return value
+    }
+    if parser.Current.Kind == "[" || parser.Current.Kind == "map" {
+        let valueType text = parseType(parser)
+        if parser.Current.Kind == "{" {
+            return parseComposite(parser, valueType)
+        }
+        return "{\"op\":\"type\",\"type\":" + valueType + "}"
+    }
+    if letterToken(parser.Current.Value) {
+        var name text = takeIdentifier(parser)
+        let baseName text = name
+        var finalName text = name
+        var value text = "{\"op\":\"name\",\"name\":" + quote(name) + "}"
+        if parser.Current.Kind == "(" {
+            value = "{\"op\":\"name\",\"name\":" + quote(normalizeType(name)) + "}"
+        }
+        for parser.Current.Kind == "." {
+            advance(parser)
+            finalName = takeIdentifier(parser)
+            name += "." + finalName
+            value = "{\"op\":\"select\",\"name\":" + quote(finalName) + ",\"x\":" + value + "}"
+        }
+        if parser.Current.Kind == "{" && finalName[0] >= 'A' && finalName[0] <= 'Z' &&
+            (baseName[0] >= 'A' && baseName[0] <= 'Z' || knownComposite(name)) {
+            let valueType text = "{\"kind\":\"named\",\"name\":" + quote(normalizeType(name)) + "}"
+            value = parseComposite(parser, valueType)
+        }
+        return value
+    }
+    fail(parser, parser.Current.Start, "expected expression")
+    return "{\"op\":\"name\",\"name\":\"invalid\"}"
+}
+
+fn knownComposite(name text) -> bool {
+    return name == "wire.Record" || name == "wire.DecodeResult" || name == "wire.Limits" || name == "wire.StreamResult" ||
+        name == "store.Result" || name == "authority.Capability" || name == "http.Config" || name == "http.Request" ||
+        name == "http.Response" || name == "http.TransportRequest" || name == "http.TransportResponse" ||
+        name == "sqlite.NullableText" || name == "sqlite.QueryResult" || name == "sqlite.PrimitiveQueryResult" || name == "sqlite.ResourceStats" ||
+        name == "python.Result" || name == "python.ProcessResult" || name == "host.Result" || name == "host.ForeignResult" || name == "host.ResourceStats"
+}
+
+fn parsePostfix(parser Parser, initial text) -> text {
+    var value text = initial
+    for !parser.Failed {
+        if parser.Current.Kind == "(" {
+            advance(parser)
+            var arguments []text = make([]text, 0)
+            if parser.Current.Kind != ")" {
+                arguments = parseExpressionList(parser)
+            }
+            expect(parser, ")")
+            value = "{\"op\":\"call\",\"x\":" + value + ",\"args\":" + nullableArray(arguments) + "}"
+        } else if parser.Current.Kind == "." {
+            advance(parser)
+            let name text = takeIdentifier(parser)
+            value = "{\"op\":\"select\",\"name\":" + quote(name) + ",\"x\":" + value + "}"
+        } else if parser.Current.Kind == "[" {
+            advance(parser)
+            var low text = "{\"op\":\"missing\"}"
+            var high text = "{\"op\":\"missing\"}"
+            if parser.Current.Kind != ":" && parser.Current.Kind != "]" {
+                low = parseExpression(parser, 1)
+            }
+            if parser.Current.Kind == ":" {
+                advance(parser)
+                if parser.Current.Kind != "]" {
+                    high = parseExpression(parser, 1)
+                }
+                expect(parser, "]")
+                value = "{\"op\":\"slice\",\"x\":" + value + ",\"args\":[" + low + "," + high + "]}"
+            } else {
+                expect(parser, "]")
+                value = "{\"op\":\"index\",\"x\":" + value + ",\"y\":" + low + "}"
+            }
+        } else {
+            break
+        }
+    }
+    return value
+}
+
+fn parseComposite(parser Parser, valueType text) -> text {
+    expect(parser, "{")
+    var elements []text = make([]text, 0)
+    for parser.Current.Kind != "}" && parser.Current.Kind != "eof" {
+        let first text = parseExpression(parser, 1)
+        if parser.Current.Kind == ":" {
+            advance(parser)
+            let value text = parseExpression(parser, 1)
+            elements = append(elements, "{\"key\":" + first + ",\"value\":" + value + "}")
+        } else {
+            elements = append(elements, "{\"value\":" + first + "}")
+        }
+        if parser.Current.Kind == "," {
+            advance(parser)
+        } else {
+            break
+        }
+    }
+    expect(parser, "}")
+    return "{\"op\":\"composite\",\"type\":" + valueType + ",\"elements\":" + nullableArray(elements) + "}"
+}
+
+fn precedence(operator text) -> int {
+    if operator == "||" { return 1 }
+    if operator == "&&" { return 2 }
+    if operator == "==" || operator == "!=" || operator == "<" || operator == "<=" || operator == ">" || operator == ">=" { return 3 }
+    if operator == "+" || operator == "-" || operator == "|" || operator == "^" { return 4 }
+    if operator == "*" || operator == "/" || operator == "%" || operator == "<<" || operator == ">>" || operator == "&" || operator == "&^" { return 5 }
+    return 0
+}
+
+fn literal(kind text, value text) -> text {
+    return "{\"op\":\"literal\",\"token\":" + quote(kind) + ",\"text\":" + quote(value) + "}"
+}
+
+fn decimal(value text) -> int {
+    var result int = 0
+    for index := 0; index < len(value); index++ {
+        if digit(value[index]) {
+            result = result*10 + int(value[index]-'0')
+        }
+    }
+    return result
+}
+
+fn unquote(raw text) -> text {
+    if len(raw) < 2 { return "" }
+    var result text = ""
+    let quoteByte byte = raw[0]
+    for index := 1; index < len(raw)-1; index++ {
+        if quoteByte != '`' && raw[index] == '\\' && index+1 < len(raw)-1 {
+            index++
+            let escaped byte = raw[index]
+            if escaped == 'n' { result += "\n" } else if escaped == 'r' { result += "\r" } else if escaped == 't' { result += "\t" } else if escaped == 'x' && index+2 < len(raw)-1 {
+                let high int = hexValue(raw[index+1])
+                let low int = hexValue(raw[index+2])
+                if high >= 0 && low >= 0 {
+                    let bytes []byte = []byte{byte(high*16 + low)}
+                    result += text(bytes)
+                    index += 2
+                }
+            } else { result += raw[index:index+1] }
+        } else {
+            result += raw[index:index+1]
+        }
+    }
+    return result
+}
+
+fn hexValue(value byte) -> int {
+    if value >= '0' && value <= '9' { return int(value-'0') }
+    if value >= 'a' && value <= 'f' { return int(value-'a') + 10 }
+    if value >= 'A' && value <= 'F' { return int(value-'A') + 10 }
+    return -1
+}
+
+fn base64(value text) -> text {
+    let alphabet text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var result text = ""
+    for index := 0; index < len(value); index += 3 {
+        let first int = int(value[index])
+        var second int = 0
+        var third int = 0
+        if index+1 < len(value) { second = int(value[index+1]) }
+        if index+2 < len(value) { third = int(value[index+2]) }
+        let a int = first >> 2
+        let b int = ((first & 3) << 4) | (second >> 4)
+        result += alphabet[a:a+1] + alphabet[b:b+1]
+        if index+1 < len(value) {
+            let c int = ((second & 15) << 2) | (third >> 6)
+            result += alphabet[c:c+1]
+        }
+        if index+2 < len(value) {
+            let d int = third & 63
+            result += alphabet[d:d+1]
+        }
+    }
+    return result
+}
+
+fn quote(value text) -> text {
+    var result text = "\""
+    for index := 0; index < len(value); index++ {
+        if value[index] == '\n' {
+            result += "\\n"
+        } else if value[index] == '\r' {
+            result += "\\r"
+        } else if value[index] == '\t' {
+            result += "\\t"
+        } else if value[index] == '<' {
+            result += "\\u003c"
+        } else if value[index] == '>' {
+            result += "\\u003e"
+        } else if value[index] == '&' {
+            result += "\\u0026"
+        } else if value[index] == '"' || value[index] == '\\' {
+            result += "\\"
+            result += value[index:index+1]
+        } else {
+            result += value[index:index+1]
+        }
+    }
+    return result + "\""
+}
+
+fn boolJSON(value bool) -> text {
+    if value { return "true" }
+    return "false"
+}
+
+fn arrayJSON(values []text) -> text {
+    var result text = "["
+    for index := 0; index < len(values); index++ {
+        if index > 0 { result += "," }
+        result += values[index]
+    }
+    return result + "]"
+}
+
+fn nullableArray(values []text) -> text {
+    if len(values) == 0 { return "null" }
+    return arrayJSON(values)
+}
