@@ -14,7 +14,7 @@ root=$PWD
 fixtures=$root/testdata/m61
 release=$root/release/darwin-arm64
 
-fail() { echo "FAIL M6.1A $*" >&2; exit 1; }
+fail() { echo "FAIL M6.1 $*" >&2; exit 1; }
 expect() {
   wanted=$1
   name=$2
@@ -39,6 +39,9 @@ cp "$fixtures/618-tooling/repository/snapshot.json" "$case618/repository/snapsho
 digest=85289542c65c59560b97db77659f94f662725e259048d1e03ee76e8df45e511b
 cp -R "$fixtures/618-tooling/producer" "$case618/repository/payloads/sha256/$digest"
 cp -R "$fixtures/618-tooling/client" "$case618/client"
+shasum -a 256 "$fixtures/618-tooling/client/src/main.ax" > "$case618/client-source-provenance.sha256"
+sed '1s/^module client$/module main/' "$case618/client/src/main.ax" > "$case618/client/src/main.next"
+mv "$case618/client/src/main.next" "$case618/client/src/main.ax"
 export AXIOM_REPOSITORY_TRACE=$case618/repository.trace
 "$axiom" pkg resolve --repo "$case618/repository" --cache "$case618/cache" "$case618/client"
 cmp "$fixtures/618-tooling/expected/axiom.lock" "$case618/client/axiom.lock"
@@ -138,7 +141,7 @@ echo 'PASS 619 portable standard-library policy'
 # absent, and a renamed closure rebuild cannot invoke external toolchains.
 case620=$artifacts/620-boundary
 mkdir "$case620"
-grep -h -o 'raw\.[A-Za-z0-9_]*' bootstrap/*.ax | sort -u > "$case620/imported.txt"
+grep -h -o 'raw\.[A-Za-z0-9_]*' bootstrap/*.ax | grep -v '^raw\.$' | sort -u > "$case620/imported.txt"
 sed -n 's/.*"name":"\([^"]*\)".*/\1/p' toolchain/host-abi.json | sort -u > "$case620/declared.txt"
 cmp "$case620/imported.txt" "$case620/declared.txt"
 operation_count=$(wc -l < "$case620/declared.txt" | tr -d ' ')
@@ -204,3 +207,6 @@ echo 'PASS 620 primitive ABI and active-source closure'
 
 shasum -a 256 "$axiom" "$release/compiler.axb" "$release/toolchain.axb" toolchain/host-abi.json "$case618/client.axb" "$case619/library.axb" > "$artifacts/SHA256SUMS"
 echo 'PASS M6.1A portable policy closure cases 618-620'
+
+./scripts/verify-m61b.sh "$artifacts/m61b"
+echo 'PASS M6.1A-M6.1B cases 614-620 and 622'

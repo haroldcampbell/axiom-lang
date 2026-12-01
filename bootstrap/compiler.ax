@@ -1,5 +1,9 @@
 module main
 // axiom:driver
+use compiler.backend
+use compiler.diagnostics
+use compiler.driver
+use compiler.frontend
 
 type Token struct {
     Kind text
@@ -33,15 +37,17 @@ fn buildTest(path text, output text) -> int {
 }
 
 fn buildPackage(path text, output text) -> int {
-    return compile(path, output, false, true)
+    return compile(path, output, true, false)
 }
 
 fn check(path text) -> int {
-    let input text = cleanPath(path)
+    let input text = raw.PathClean(path)
     var source text = ""
     var ok bool = false
-    source, ok = readSource(input)
+    source, ok = driver.Read(input)
     if !ok { return 2 }
+    let frontendStatus int = frontend.Check(input, source, false, false)
+    if frontendStatus != 0 { return frontendStatus }
     var state BuildState = BuildState{
         Functions: make([]text, 0), Types: make([]text, 0),
         Seen: make(map[text]bool), Driver: false, Entry: "",
@@ -49,14 +55,30 @@ fn check(path text) -> int {
     return parseUnit(state, input, source, false)
 }
 
-fn compile(path text, output text, requireEntry bool, testing bool) -> int {
-    let input text = cleanPath(path)
+fn inspect(path text) -> int {
+    let input text = raw.PathClean(path)
     var source text = ""
     var ok bool = false
-    source, ok = readSource(input)
+    source, ok = driver.Read(input)
+    if !ok { return 2 }
+    var summary text = ""
+    var status int = 0
+    summary, status = frontend.Summary(input, source)
+    if status != 0 { return status }
+    raw.CLIOut(summary + "\n")
+    return 0
+}
+
+fn compile(path text, output text, requireEntry bool, testing bool) -> int {
+    let input text = raw.PathClean(path)
+    var source text = ""
+    var ok bool = false
+    source, ok = driver.Read(input)
     if !ok {
         return 2
     }
+    let frontendStatus int = frontend.Check(input, source, requireEntry, testing)
+    if frontendStatus != 0 { return frontendStatus }
     var state BuildState = BuildState{
         Functions: make([]text, 0),
         Types: make([]text, 0),
@@ -73,12 +95,12 @@ fn compile(path text, output text, requireEntry bool, testing bool) -> int {
         entry = state.Entry
     }
     if entry == "" {
-        return source.Error(input, source, 0, "AX102", "missing executable declaration")
+        return diagnostics.Report(input, source, 0, tokenEnd(source, 0), "AX102", "missing executable declaration", "checker")
     }
     let payload text = "{\"schema\":1,\"hostABI\":1,\"driver\":" + boolJSON(state.Driver) +
         ",\"entry\":" + quote(entry) + ",\"functions\":" + arrayJSON(state.Functions) +
-        ",\"types\":" + arrayJSON(state.Types) + "}"
-    return artifact.PublishJSON(payload, output)
+        ",\"types\":" + nullableArray(state.Types) + "}"
+    return backend.Publish(payload, output)
 }
 
 fn chooseEntry(driver bool) -> text {
@@ -89,7 +111,7 @@ fn chooseEntry(driver bool) -> text {
 }
 
 fn parseUnit(state BuildState, input text, source text, entry bool) -> int {
-    let normalized text = cleanPath(input)
+    let normalized text = raw.PathClean(input)
     if state.Seen[normalized] {
         return 0
     }
@@ -116,7 +138,7 @@ fn parseUnit(state BuildState, input text, source text, entry bool) -> int {
             var standardPath text = ""
             var standardSource text = ""
             var standardOK bool = false
-            standardPath, standardSource, standardOK = loader.Standard(dependency)
+            standardPath, standardSource, standardOK = driver.Standard(dependency)
             if !standardOK {
                 fail(parser, parser.Current.Start, "missing standard module " + dependency)
                 return report(input, parser)
@@ -179,18 +201,18 @@ fn parseUnit(state BuildState, input text, source text, entry bool) -> int {
 }
 
 fn resolveDependency(input text, dependency text) -> (text, text, int) {
-    let directory text = path.Dir(input)
-    let direct text = path.Join(directory, dependency + ".ax")
+    let directory text = raw.PathDir(input)
+    let direct text = raw.PathJoin(directory, dependency + ".ax")
     var source text = ""
     var status int = 0
-    source, status = readModule(direct)
+    source, status = driver.ReadModule(direct)
     if status == 0 { return direct, source, 0 }
     if status == 2 { return direct, source, 2 }
     let files []text = raw.ListFiles(directory, ".ax")
     for index := 0; index < len(files); index++ {
         var candidate text = ""
         var candidateStatus int = 0
-        candidate, candidateStatus = readModule(files[index])
+        candidate, candidateStatus = driver.ReadModule(files[index])
         if candidateStatus == 2 { return files[index], candidate, 2 }
         if candidateStatus == 0 {
             let declared text = declaredModule(candidate)
@@ -232,7 +254,16 @@ fn newParser(source text) -> Parser {
 }
 
 fn report(input text, parser Parser) -> int {
-    return source.Error(input, parser.Source, parser.Failure, "AX101", parser.Message)
+    return diagnostics.Report(input, parser.Source, parser.Failure, tokenEnd(parser.Source, parser.Failure), "AX101", parser.Message, "parser")
+}
+
+fn tokenEnd(source text, start int) -> int {
+    var end int = start
+    for end < len(source) && !whitespace(source[end]) && source[end] != ')' && source[end] != '}' && source[end] != ']' && source[end] != ',' && source[end] != ';' {
+        end++
+    }
+    if end == start && end < len(source) { end++ }
+    return end
 }
 
 fn fail(parser Parser, at int, message text) {
@@ -535,6 +566,9 @@ fn parseStatement(parser Parser) -> text {
             advance(parser)
             values = parseExpressionList(parser)
         }
+        if len(values) == 0 {
+            return "{\"op\":\"declare\",\"names\":" + arrayJSON(names) + ",\"types\":" + nullableArray(types) + "}"
+        }
         return "{\"op\":\"declare\",\"exprs\":" + nullableArray(values) + ",\"names\":" + arrayJSON(names) + ",\"types\":" + nullableArray(types) + "}"
     }
     if parser.Current.Kind == "if" {
@@ -679,6 +713,9 @@ fn parsePrimary(parser Parser) -> text {
         let baseName text = name
         var finalName text = name
         var value text = "{\"op\":\"name\",\"name\":" + quote(name) + "}"
+        if parser.Current.Kind == "(" {
+            value = "{\"op\":\"name\",\"name\":" + quote(normalizeType(name)) + "}"
+        }
         for parser.Current.Kind == "." {
             advance(parser)
             finalName = takeIdentifier(parser)
@@ -853,6 +890,12 @@ fn quote(value text) -> text {
             result += "\\r"
         } else if value[index] == '\t' {
             result += "\\t"
+        } else if value[index] == '<' {
+            result += "\\u003c"
+        } else if value[index] == '>' {
+            result += "\\u003e"
+        } else if value[index] == '&' {
+            result += "\\u0026"
         } else if value[index] == '"' || value[index] == '\\' {
             result += "\\"
             result += value[index:index+1]

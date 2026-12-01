@@ -145,24 +145,27 @@ fn decodeProtobuf(data []byte, maxString int) -> DecodeResult {
 }
 
 fn appendVarint(output []byte, value int) -> []byte {
-    for value >= 128 {
-        output = append(output, byte(value)|128)
-        value = value >> 7
+    var result []byte = output
+    var remaining int = value
+    for remaining >= 128 {
+        result = append(result, byte(remaining)|128)
+        remaining = remaining >> 7
     }
-    return append(output, byte(value))
+    return append(result, byte(remaining))
 }
 
 fn readVarint(data []byte, cursor int) -> (int, int, bool) {
     var value int = 0
     var shift int = 0
-    for shift < 64 && cursor < len(data) {
-        let current byte = data[cursor]
-        cursor++
+    var position int = cursor
+    for shift < 64 && position < len(data) {
+        let current byte = data[position]
+        position++
         value = value | int(current&127)<<shift
-        if current < 128 { return value, cursor, true }
+        if current < 128 { return value, position, true }
         shift += 7
     }
-    return 0, cursor, false
+    return 0, position, false
 }
 
 fn readBytes(data []byte, cursor int, limit int) -> ([]byte, int, int) {
@@ -208,16 +211,17 @@ fn encodeMessagePack(record Record) -> []byte {
 
 fn appendString(output []byte, value text) -> []byte {
     let length int = len(value)
+    var result []byte = output
     if length < 32 {
-        output = append(output, 160|byte(length))
+        result = append(result, 160|byte(length))
     } else if length <= 255 {
-        output = append(output, 217, byte(length))
+        result = append(result, 217, byte(length))
     } else if length <= 65535 {
-        output = append(output, 218, byte(length>>8), byte(length))
+        result = append(result, 218, byte(length>>8), byte(length))
     } else {
-        output = append(output, 219, byte(length>>24), byte(length>>16), byte(length>>8), byte(length))
+        result = append(result, 219, byte(length>>24), byte(length>>16), byte(length>>8), byte(length))
     }
-    return appendBytes(output, []byte(value))
+    return appendBytes(result, []byte(value))
 }
 
 fn decodeMessagePack(data []byte, maxString int, maxNesting int) -> DecodeResult {
@@ -257,56 +261,57 @@ fn decodeMessagePack(data []byte, maxString int, maxNesting int) -> DecodeResult
 fn mapLength(data []byte, cursor int) -> (int, int, bool) {
     if cursor >= len(data) { return 0, cursor, false }
     let tag byte = data[cursor]
-    cursor++
-    if tag&240 == 128 { return int(tag&15), cursor, true }
-    if tag == 222 && cursor+2 <= len(data) { return int(data[cursor])<<8 | int(data[cursor+1]), cursor+2, true }
-    return 0, cursor, false
+    let position int = cursor+1
+    if tag&240 == 128 { return int(tag&15), position, true }
+    if tag == 222 && position+2 <= len(data) { return int(data[position])<<8 | int(data[position+1]), position+2, true }
+    return 0, position, false
 }
 
 fn arrayLength(data []byte, cursor int) -> (int, int, bool) {
     if cursor >= len(data) { return 0, cursor, false }
     let tag byte = data[cursor]
-    cursor++
-    if tag&240 == 144 { return int(tag&15), cursor, true }
-    if tag == 220 && cursor+2 <= len(data) { return int(data[cursor])<<8 | int(data[cursor+1]), cursor+2, true }
-    return 0, cursor, false
+    let position int = cursor+1
+    if tag&240 == 144 { return int(tag&15), position, true }
+    if tag == 220 && position+2 <= len(data) { return int(data[position])<<8 | int(data[position+1]), position+2, true }
+    return 0, position, false
 }
 
 fn stringValue(data []byte, cursor int, limit int) -> (text, int, int) {
     var length int = 0
     var ok bool = false
-    length, cursor, ok = stringLength(data, cursor)
-    if !ok || length > len(data)-cursor { return "", cursor, wire.StatusMalformed }
-    if length > limit { return "", cursor, wire.StatusLimit }
-    return text(data[cursor:cursor+length]), cursor+length, wire.StatusOK
+    var position int = 0
+    length, position, ok = stringLength(data, cursor)
+    if !ok || length > len(data)-position { return "", position, wire.StatusMalformed }
+    if length > limit { return "", position, wire.StatusLimit }
+    return text(data[position:position+length]), position+length, wire.StatusOK
 }
 
 fn stringLength(data []byte, cursor int) -> (int, int, bool) {
     if cursor >= len(data) { return 0, cursor, false }
     let tag byte = data[cursor]
-    cursor++
-    if tag&224 == 160 { return int(tag&31), cursor, true }
+    let position int = cursor+1
+    if tag&224 == 160 { return int(tag&31), position, true }
     var width int = 0
-    if tag == 217 { width = 1 } else if tag == 218 { width = 2 } else if tag == 219 { width = 4 } else { return 0, cursor, false }
-    if cursor+width > len(data) { return 0, cursor, false }
+    if tag == 217 { width = 1 } else if tag == 218 { width = 2 } else if tag == 219 { width = 4 } else { return 0, position, false }
+    if position+width > len(data) { return 0, position, false }
     var length int = 0
-    for index := 0; index < width; index++ { length = length<<8 | int(data[cursor+index]) }
-    if length > len(data) { return 0, cursor, false }
-    return length, cursor+width, true
+    for index := 0; index < width; index++ { length = length<<8 | int(data[position+index]) }
+    if length > len(data) { return 0, position, false }
+    return length, position+width, true
 }
 
 fn integerValue(data []byte, cursor int) -> (int, int, bool) {
     if cursor >= len(data) { return 0, cursor, false }
     let tag byte = data[cursor]
-    cursor++
-    if tag <= 127 { return int(tag), cursor, true }
-    if tag >= 224 { return int(tag)-256, cursor, true }
-    if tag == 210 && cursor+4 <= len(data) {
-        var value int = int(data[cursor])<<24 | int(data[cursor+1])<<16 | int(data[cursor+2])<<8 | int(data[cursor+3])
+    let position int = cursor+1
+    if tag <= 127 { return int(tag), position, true }
+    if tag >= 224 { return int(tag)-256, position, true }
+    if tag == 210 && position+4 <= len(data) {
+        var value int = int(data[position])<<24 | int(data[position+1])<<16 | int(data[position+2])<<8 | int(data[position+3])
         if value >= 2147483648 { value -= 4294967296 }
-        return value, cursor+4, true
+        return value, position+4, true
     }
-    return 0, cursor, false
+    return 0, position, false
 }
 
 fn skipMessagePack(data []byte, cursor int, nesting int, maxString int) -> (int, int) {
@@ -317,8 +322,9 @@ fn skipMessagePack(data []byte, cursor int, nesting int, maxString int) -> (int,
     if tag&224 == 160 || tag == 217 || tag == 218 || tag == 219 {
         var value text = ""
         var status int = 0
-        value, cursor, status = stringValue(data, cursor, maxString)
-        return cursor, status
+        var position int = 0
+        value, position, status = stringValue(data, cursor, maxString)
+        return position, status
     }
     if tag == 210 {
         if cursor+5 > len(data) { return cursor, wire.StatusMalformed }
@@ -330,24 +336,24 @@ fn skipMessagePack(data []byte, cursor int, nesting int, maxString int) -> (int,
     count, next, ok = mapLength(data, cursor)
     if ok {
         if nesting == 0 { return cursor, wire.StatusLimit }
-        cursor = next
+        var position int = next
         for index := 0; index < count*2; index++ {
             var status int = 0
-            cursor, status = skipMessagePack(data, cursor, nesting-1, maxString)
-            if status != wire.StatusOK { return cursor, status }
+            position, status = skipMessagePack(data, position, nesting-1, maxString)
+            if status != wire.StatusOK { return position, status }
         }
-        return cursor, wire.StatusOK
+        return position, wire.StatusOK
     }
     count, next, ok = arrayLength(data, cursor)
     if ok {
         if nesting == 0 { return cursor, wire.StatusLimit }
-        cursor = next
+        var position int = next
         for index := 0; index < count; index++ {
             var status int = 0
-            cursor, status = skipMessagePack(data, cursor, nesting-1, maxString)
-            if status != wire.StatusOK { return cursor, status }
+            position, status = skipMessagePack(data, position, nesting-1, maxString)
+            if status != wire.StatusOK { return position, status }
         }
-        return cursor, wire.StatusOK
+        return position, wire.StatusOK
     }
     return cursor, wire.StatusMalformed
 }
@@ -424,25 +430,26 @@ fn decodeGob(data []byte, maxString int) -> DecodeResult {
 fn appendGobUint(output []byte, value int) -> []byte {
     if value < 128 { return append(output, byte(value)) }
     var bytes []byte = []byte{}
-    for value > 0 {
-        bytes = append(bytes, byte(value))
-        value = value >> 8
+    var remaining int = value
+    for remaining > 0 {
+        bytes = append(bytes, byte(remaining))
+        remaining = remaining >> 8
     }
-    output = append(output, byte(256-len(bytes)))
-    for index := len(bytes)-1; index >= 0; index-- { output = append(output, bytes[index]) }
-    return output
+    var result []byte = append(output, byte(256-len(bytes)))
+    for index := len(bytes)-1; index >= 0; index-- { result = append(result, bytes[index]) }
+    return result
 }
 
 fn readGobUint(data []byte, cursor int) -> (int, int, bool) {
     if cursor >= len(data) { return 0, cursor, false }
     let first int = int(data[cursor])
-    cursor++
-    if first < 128 { return first, cursor, true }
+    let position int = cursor+1
+    if first < 128 { return first, position, true }
     let width int = 256-first
-    if width <= 0 || width > 8 || cursor+width > len(data) { return 0, cursor, false }
+    if width <= 0 || width > 8 || position+width > len(data) { return 0, position, false }
     var value int = 0
-    for index := 0; index < width; index++ { value = value<<8 | int(data[cursor+index]) }
-    return value, cursor+width, true
+    for index := 0; index < width; index++ { value = value<<8 | int(data[position+index]) }
+    return value, position+width, true
 }
 
 fn encodeSigned(value int) -> int {
@@ -460,6 +467,7 @@ fn gobPrefix() -> []byte {
 }
 
 fn appendBytes(output []byte, value []byte) -> []byte {
-    for index := 0; index < len(value); index++ { output = append(output, value[index]) }
-    return output
+    var result []byte = output
+    for index := 0; index < len(value); index++ { result = append(result, value[index]) }
+    return result
 }
