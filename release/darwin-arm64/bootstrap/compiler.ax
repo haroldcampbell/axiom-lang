@@ -7,16 +7,6 @@ use compiler.driver
 use compiler.frontend
 use compiler.profile
 
-type Parser struct {
-    Source text
-    Tokens []frontend.FrontToken
-    Pos int
-    Current frontend.FrontToken
-    Failed bool
-    Failure int
-    Message text
-}
-
 type BuildState struct {
     Functions []text
     Types []text
@@ -80,8 +70,8 @@ fn compile(path text, output text, requireEntry bool, testing bool, allowReuse b
             reuse = cachePlan.Reuse
         }
     }
-    status = frontend.CheckSemantics(program, reuse)
-    times.Check = profile.Elapsed(times)
+    status = frontend.CheckSemantics(program, reuse, requireEntry || testing)
+    times.Check = profile.Elapsed(times) - program.BodyParseMillis
     if status == 0 { status = compileChecked(program, times, output, requireEntry, testing) }
     if status == 0 && len(reuse) > 0 { cache.Save(cachePlan) }
     if trace != "" { profile.Write(times, program, reuse, status) }
@@ -91,17 +81,16 @@ fn compile(path text, output text, requireEntry bool, testing bool, allowReuse b
 fn compileChecked(program frontend.FrontProgram, times profile.Times, output text, requireEntry bool, testing bool) -> int {
     let root frontend.UnitInfo = program.Units[0]
     let emit bool = requireEntry || testing
+    if !emit { return 0 }
     let state BuildState = BuildState{
         Functions: []text{}, Types: []text{}, Entry: "",
-        Driver: emit && raw.TextContains(root.Source, "// axiom:driver"),
+        Driver: raw.TextContains(root.Source, "// axiom:driver"),
     }
     for index := 0; index < len(program.EmitOrder); index++ {
-        let status int = lowerUnit(state, program.Units[program.EmitOrder[index]], requireEntry, emit)
-        if status != 0 { return status }
-        if program.Profile && emit { times.Lowered++ }
+        lowerUnit(state, program.Units[program.EmitOrder[index]], requireEntry)
+        if program.Profile { times.Lowered++ }
     }
     times.Lower = profile.Elapsed(times)
-    if !emit { return 0 }
     var entry text = "axiomEntry"
     if state.Driver { entry = "build" }
     if testing { entry = state.Entry }
@@ -117,8 +106,8 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
     return status
 }
 
-fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool, emit bool) -> int {
-    for index := 0; emit && index < len(unit.Records); index++ {
+fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool) {
+    for index := 0; index < len(unit.Records); index++ {
         let record frontend.RecordInfo = unit.Records[index]
         var fields []text = []text{}
         for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex++ {
@@ -128,15 +117,8 @@ fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool, emit b
     }
     for index := 0; index < len(unit.Functions); index++ {
         let function frontend.FunctionInfo = unit.Functions[index]
-        let parser Parser = Parser{Source: unit.Source, Tokens: unit.Tokens, Pos: function.BodyToken}
-        advance(parser)
-        let body text = parseBlock(parser)
-        if parser.Failed { return report(unit.Path, parser) }
-        if !emit { continue }
-        var params []text = []text{}
-        for parameterIndex := 0; parameterIndex < len(function.Params); parameterIndex++ {
-            params = append(params, quoteName(function.Params[parameterIndex].Name))
-        }
+        let body text = lowerBlock(function.Body)
+        let params []text = lowerParameters(function.Params)
         var name text = function.Name
         if requireEntry && unit.Entry && !state.Driver && name == "main" { name = "axiomEntry" }
         state.Functions = append(state.Functions, encodeFunction(name, unit.Module, params, body))
@@ -145,7 +127,6 @@ fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool, emit b
             if unit.Module != "main" { state.Entry = unit.Module + "." + function.Name }
         }
     }
-    return 0
 }
 
 fn encodeFunction(name text, module text, params []text, body text) -> text {
@@ -154,14 +135,6 @@ fn encodeFunction(name text, module text, params []text, body text) -> text {
 
 // Identifier, keyword and qualified-name spellings have no JSON escapes.
 fn quoteName(value text) -> text { return "\"" + value + "\"" }
-
-fn hasPrefix(value text, prefix text) -> bool {
-    return len(value) >= len(prefix) && value[:len(prefix)] == prefix
-}
-
-fn report(input text, parser Parser) -> int {
-    return diagnostics.Report(input, parser.Source, parser.Failure, tokenEnd(parser.Source, parser.Failure), "AX101", parser.Message, "parser")
-}
 
 fn tokenEnd(source text, start int) -> int {
     var end int = start
@@ -172,456 +145,185 @@ fn tokenEnd(source text, start int) -> int {
     return end
 }
 
-fn fail(parser Parser, at int, message text) {
-    if !parser.Failed {
-        parser.Failed = true
-        parser.Failure = at
-        parser.Message = message
-    }
-}
-
-fn advance(parser Parser) {
-    parser.Current = parser.Tokens[parser.Pos]
-    if parser.Pos < len(parser.Tokens)-1 { parser.Pos++ }
-}
-
 fn whitespace(value byte) -> bool {
     return value == ' ' || value == '\t' || value == '\n' || value == '\r'
-}
-
-fn letter(value byte) -> bool {
-    return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' || value == '_'
-}
-
-fn digit(value byte) -> bool {
-    return value >= '0' && value <= '9'
-}
-
-fn expect(parser Parser, kind text) -> bool {
-    if parser.Current.Kind != kind {
-        fail(parser, parser.Current.Start, "expected " + kind)
-        return false
-    }
-    advance(parser)
-    return true
-}
-
-fn takeIdentifier(parser Parser) -> text {
-    if parser.Current.Class != "identifier" {
-        fail(parser, parser.Current.Start, "expected identifier")
-        return ""
-    }
-    let value text = parser.Current.Value
-    advance(parser)
-    return value
-}
-
-fn takeQualified(parser Parser) -> text {
-    var value text = takeIdentifier(parser)
-    for parser.Current.Kind == "." {
-        advance(parser)
-        value += "." + takeIdentifier(parser)
-    }
-    return value
-}
-
-fn parseFunction(parser Parser, module text, entry bool, driver bool, literal bool) -> text {
-    expect(parser, "fn")
-    var name text = ""
-    if !literal {
-        name = takeIdentifier(parser)
-    }
-    expect(parser, "(")
-    var params []text = make([]text, 0)
-    for parser.Current.Kind != ")" && parser.Current.Kind != "eof" {
-        let parameter text = takeIdentifier(parser)
-        parseType(parser)
-        params = append(params, quoteName(parameter))
-        if parser.Current.Kind == "," {
-            advance(parser)
-        } else {
-            break
-        }
-    }
-    expect(parser, ")")
-    if parser.Current.Kind == "->" {
-        advance(parser)
-        if parser.Current.Kind == "(" {
-            advance(parser)
-            for parser.Current.Kind != ")" && parser.Current.Kind != "eof" {
-                parseType(parser)
-                if parser.Current.Kind == "," {
-                    advance(parser)
-                }
-            }
-            expect(parser, ")")
-        } else {
-            parseType(parser)
-        }
-    }
-    let body text = parseBlock(parser)
-    if entry && !driver && name == "main" {
-        name = "axiomEntry"
-    }
-    return encodeFunction(name, module, params, body)
-}
-
-fn parseType(parser Parser) -> text {
-    if parser.Current.Kind == "*" {
-        advance(parser)
-        let element text = parseType(parser)
-        return "{\"kind\":\"pointer\",\"elem\":" + element + "}"
-    }
-    if parser.Current.Kind == "[" {
-        advance(parser)
-        var length int = -1
-        if parser.Current.Kind == "number" {
-            length = decimal(parser.Current.Value)
-            advance(parser)
-        }
-        expect(parser, "]")
-        let element text = parseType(parser)
-        return "{\"kind\":\"slice\",\"elem\":" + element + ",\"length\":" + ("" + length) + "}"
-    }
-    if parser.Current.Kind == "map" {
-        advance(parser)
-        expect(parser, "[")
-        let key text = parseType(parser)
-        expect(parser, "]")
-        let element text = parseType(parser)
-        return "{\"kind\":\"map\",\"key\":" + key + ",\"elem\":" + element + "}"
-    }
-    if parser.Current.Kind == "fn" {
-        advance(parser)
-        skipSignature(parser)
-        return "{\"kind\":\"function\"}"
-    }
-    if parser.Current.Kind == "any" {
-        advance(parser)
-        return "{\"kind\":\"any\"}"
-    }
-    let name text = normalizeType(takeQualified(parser))
-    return "{\"kind\":\"named\",\"name\":" + quoteName(name) + "}"
-}
-
-fn skipSignature(parser Parser) {
-    expect(parser, "(")
-    var depth int = 1
-    for depth > 0 && parser.Current.Kind != "eof" {
-        if parser.Current.Kind == "(" {
-            depth++
-        } else if parser.Current.Kind == ")" {
-            depth--
-        }
-        advance(parser)
-    }
-    if parser.Current.Kind == "->" {
-        advance(parser)
-        parseType(parser)
-    }
 }
 
 fn normalizeType(name text) -> text {
     if name == "i32" { return "int32" }
     if name == "text" { return "string" }
-    if name == "byte" { return "byte" }
     if name == "char" { return "axiomtypes.Char" }
     return name
 }
 
-fn parseBlock(parser Parser) -> text {
-    expect(parser, "{")
-    var statements []text = make([]text, 0)
-    for parser.Current.Kind != "}" && parser.Current.Kind != "eof" && !parser.Failed {
-        let statement text = parseStatement(parser)
-        if statement != "" {
-            statements = append(statements, statement)
-        }
-        if parser.Current.Kind == ";" {
-            advance(parser)
-        }
+fn lowerType(node frontend.TypeSyntax) -> text {
+    if node.Kind == "pointer" {
+        return "{\"kind\":\"pointer\",\"elem\":" + lowerType(node.Arguments[0]) + "}"
     }
-    expect(parser, "}")
+    if node.Kind == "slice" {
+        return "{\"kind\":\"slice\",\"elem\":" + lowerType(node.Arguments[0]) + ",\"length\":" + raw.Decimal(node.Length) + "}"
+    }
+    if node.Kind == "map" {
+        return "{\"kind\":\"map\",\"key\":" + lowerType(node.Arguments[0]) + ",\"elem\":" + lowerType(node.Arguments[1]) + "}"
+    }
+    if node.Kind == "function" || node.Kind == "any" {
+        return "{\"kind\":" + quoteName(node.Kind) + "}"
+    }
+    return "{\"kind\":\"named\",\"name\":" + quoteName(normalizeType(node.Spelling)) + "}"
+}
+
+fn lowerParameters(parameters []frontend.ParameterInfo) -> []text {
+    var result []text = []text{}
+    for index := 0; index < len(parameters); index++ {
+        result = append(result, quoteName(parameters[index].Name))
+    }
+    return result
+}
+
+fn lowerBlock(node frontend.BodyNode) -> text {
+    var statements []text = []text{}
+    for index := 0; index < len(node.Operands); index++ {
+        statements = append(statements, lowerStatement(node.Operands[index]))
+    }
     return arrayJSON(statements)
 }
 
-fn parseStatement(parser Parser) -> text {
-    if parser.Current.Kind == "return" {
-        advance(parser)
-        let values []text = parseExpressionList(parser)
-        return "{\"op\":\"return\",\"exprs\":" + nullableArray(values) + "}"
+fn lowerStatement(node frontend.BodyNode) -> text {
+    if node.Kind == "return" {
+        return "{\"op\":\"return\",\"exprs\":" + nullableArray(lowerExpressions(node.Operands)) + "}"
     }
-    if parser.Current.Kind == "let" || parser.Current.Kind == "var" {
-        advance(parser)
-        var names []text = make([]text, 0)
-        names = append(names, quoteName(takeIdentifier(parser)))
-        for parser.Current.Kind == "," {
-            advance(parser)
-            names = append(names, quoteName(takeIdentifier(parser)))
-        }
-        var types []text = make([]text, 0)
-        if parser.Current.Kind != "=" {
-            let declared text = parseType(parser)
-            for nameIndex := 0; nameIndex < len(names); nameIndex++ {
-                types = append(types, declared)
-            }
-        }
-        var values []text = make([]text, 0)
-        if parser.Current.Kind == "=" {
-            advance(parser)
-            values = parseExpressionList(parser)
-        }
-        if len(values) == 0 {
-            return "{\"op\":\"declare\",\"names\":" + arrayJSON(names) + ",\"types\":" + nullableArray(types) + "}"
-        }
-        return "{\"op\":\"declare\",\"exprs\":" + nullableArray(values) + ",\"names\":" + arrayJSON(names) + ",\"types\":" + nullableArray(types) + "}"
-    }
-    if parser.Current.Kind == "if" {
-        advance(parser)
-        let condition text = parseExpression(parser, 1)
-        let body text = parseBlock(parser)
-        var result text = "{\"op\":\"if\",\"expr\":" + condition + ",\"body\":" + body
-        if parser.Current.Kind == "else" {
-            advance(parser)
-            if parser.Current.Kind == "if" {
-                result += ",\"else\":[" + parseStatement(parser) + "]"
+    if node.Kind == "declare" { return lowerDeclaration(node) }
+    if node.Kind == "if" {
+        var result text = "{\"op\":\"if\",\"expr\":" + lowerExpression(node.Operands[0]) + ",\"body\":" + lowerBlock(node.Operands[1])
+        if len(node.Operands) == 3 {
+            let alternate frontend.BodyNode = node.Operands[2]
+            if alternate.Kind == "if" {
+                result += ",\"else\":[" + lowerStatement(alternate) + "]"
             } else {
-                result += ",\"else\":" + parseBlock(parser)
+                result += ",\"else\":" + lowerBlock(alternate)
             }
         }
         return result + "}"
     }
-    if parser.Current.Kind == "for" {
-        advance(parser)
-        if parser.Current.Kind == "{" {
-            return "{\"op\":\"for\",\"body\":" + parseBlock(parser) + "}"
-        }
-        let first text = parseSimpleStatement(parser)
-        if parser.Current.Kind == ";" {
-            advance(parser)
-            var condition text = ""
-            if parser.Current.Kind != ";" {
-                condition = parseExpression(parser, 1)
-            }
-            expect(parser, ";")
-            let post text = parseSimpleStatement(parser)
-            let body text = parseBlock(parser)
-            var result text = "{\"op\":\"for\",\"body\":" + body + ",\"init\":" + first + ",\"post\":" + post
-            if condition != "" {
-                result += ",\"expr\":" + condition
-            }
-            return result + "}"
-        }
-        if hasPrefix(first, "{\"op\":\"expr\",\"expr\":") && parser.Current.Kind == "{" {
-            let condition text = first[20:len(first)-1]
-            return "{\"op\":\"for\",\"expr\":" + condition + ",\"body\":" + parseBlock(parser) + "}"
-        }
-        fail(parser, parser.Current.Start, "unsupported for clause")
-        return ""
+    if node.Kind == "for" || node.Kind == "for-condition" || node.Kind == "for-clause" { return lowerLoop(node) }
+    if node.Kind == "branch" {
+        return "{\"op\":\"branch\",\"token\":" + quoteName(node.Token.Value) + "}"
     }
-    if parser.Current.Kind == "break" || parser.Current.Kind == "continue" {
-        let token text = parser.Current.Kind
-        advance(parser)
-        return "{\"op\":\"branch\",\"token\":" + quoteName(token) + "}"
+    if node.Kind == "block" {
+        return "{\"op\":\"block\",\"body\":" + lowerBlock(node) + "}"
     }
-    if parser.Current.Kind == "{" {
-        return "{\"op\":\"block\",\"body\":" + parseBlock(parser) + "}"
+    if node.Kind == "assign" {
+        let values text = arrayJSON(lowerExpressions(node.Operands[1].Operands))
+        let left text = arrayJSON(lowerExpressions(node.Operands[0].Operands))
+        return "{\"op\":\"assign\",\"token\":" + quoteName(node.Token.Value) + ",\"exprs\":" + values + ",\"left\":" + left + "}"
     }
-    return parseSimpleStatement(parser)
+    if node.Kind == "incdec" {
+        return "{\"op\":\"incdec\",\"token\":" + quoteName(node.Token.Value) + ",\"expr\":" + lowerExpression(node.Operands[0]) + "}"
+    }
+    return "{\"op\":\"expr\",\"expr\":" + lowerExpression(node.Operands[0]) + "}"
 }
 
-fn parseSimpleStatement(parser Parser) -> text {
-    let left []text = parseExpressionList(parser)
-    let token text = parser.Current.Kind
-    if token == "=" || token == ":=" || token == "+=" || token == "-=" || token == "*=" || token == "/=" || token == "%=" {
-        advance(parser)
-        let right []text = parseExpressionList(parser)
-        return "{\"op\":\"assign\",\"token\":" + quote(token) + ",\"exprs\":" + arrayJSON(right) + ",\"left\":" + arrayJSON(left) + "}"
+fn lowerDeclaration(node frontend.BodyNode) -> text {
+    var names []text = []text{}
+    var types []text = []text{}
+    var declared text = ""
+    if node.Declared.Kind != "" { declared = lowerType(node.Declared) }
+    for index := 0; index < len(node.Names); index++ {
+        names = append(names, quoteName(node.Names[index].Value))
+        if declared != "" { types = append(types, declared) }
     }
-    if token == "++" || token == "--" {
-        advance(parser)
-        return "{\"op\":\"incdec\",\"token\":" + quote(token) + ",\"expr\":" + left[0] + "}"
-    }
-    return "{\"op\":\"expr\",\"expr\":" + left[0] + "}"
+    var encoded text = "{\"op\":\"declare\""
+    if len(node.Operands) > 0 { encoded += ",\"exprs\":" + nullableArray(lowerExpressions(node.Operands)) }
+    return encoded + ",\"names\":" + arrayJSON(names) + ",\"types\":" + nullableArray(types) + "}"
 }
 
-fn parseExpressionList(parser Parser) -> []text {
-    var values []text = make([]text, 0)
-    values = append(values, parseExpression(parser, 1))
-    for parser.Current.Kind == "," {
-        advance(parser)
-        values = append(values, parseExpression(parser, 1))
+fn lowerLoop(node frontend.BodyNode) -> text {
+    if node.Kind == "for" { return "{\"op\":\"for\",\"body\":" + lowerBlock(node.Operands[0]) + "}" }
+    if node.Kind == "for-condition" {
+        return "{\"op\":\"for\",\"expr\":" + lowerExpression(node.Operands[0].Operands[0]) + ",\"body\":" + lowerBlock(node.Operands[1]) + "}"
     }
+    var result text = "{\"op\":\"for\",\"body\":" + lowerBlock(node.Operands[3]) +
+        ",\"init\":" + lowerStatement(node.Operands[0]) + ",\"post\":" + lowerStatement(node.Operands[2])
+    if node.Operands[1].Kind != "missing" { result += ",\"expr\":" + lowerExpression(node.Operands[1]) }
+    return result + "}"
+}
+
+fn lowerExpressions(nodes []frontend.BodyNode) -> []text {
+    var values []text = []text{}
+    for index := 0; index < len(nodes); index++ { values = append(values, lowerExpression(nodes[index])) }
     return values
 }
 
-fn parseExpression(parser Parser, minimum int) -> text {
-    var left text = parseUnary(parser)
-    for parser.Current.Precedence >= minimum && !parser.Failed {
-        let operator text = parser.Current.Kind
-        let level int = parser.Current.Precedence
-        advance(parser)
-        let right text = parseExpression(parser, level+1)
-        left = "{\"op\":\"binary\",\"token\":" + quote(operator) + ",\"x\":" + left + ",\"y\":" + right + "}"
+fn lowerExpression(node frontend.BodyNode) -> text {
+    let kind text = node.Kind
+    if kind == "missing" { return "{\"op\":\"missing\"}" }
+    let token text = node.Token.Value
+    if kind == "literal" {
+        if node.Token.Class == "number" { return literal("INT", token) }
+        if node.Token.Class == "string" { return literal("STRING_BASE64", base64(unquote(token))) }
+        return literal("CHAR", unquote(token))
     }
-    return left
-}
-
-fn parseUnary(parser Parser) -> text {
-    if parser.Current.Kind == "!" || parser.Current.Kind == "-" || parser.Current.Kind == "+" || parser.Current.Kind == "&" || parser.Current.Kind == "*" {
-        let operator text = parser.Current.Kind
-        advance(parser)
-        let value text = parseUnary(parser)
-        if operator == "*" {
-            return "{\"op\":\"deref\",\"x\":" + value + "}"
+    if kind == "name" { return lowerName(token) }
+    if kind == "parentheses" { return lowerExpression(node.Operands[0]) }
+    if kind == "binary" {
+        var result text = lowerExpression(node.Operands[0])
+        for index := 0; index < len(node.Operators); index++ {
+            result = "{\"op\":\"binary\",\"token\":" + quote(node.Operators[index].Value) + ",\"x\":" + result +
+                ",\"y\":" + lowerExpression(node.Operands[index+1]) + "}"
         }
-        return "{\"op\":\"unary\",\"token\":" + quote(operator) + ",\"x\":" + value + "}"
+        return result
     }
-    return parsePostfix(parser, parsePrimary(parser))
-}
-
-fn parsePrimary(parser Parser) -> text {
-    if parser.Current.Kind == "number" {
-        let value text = parser.Current.Value
-        advance(parser)
-        return literal("INT", value)
+    if kind == "unary" {
+        let x text = lowerExpression(node.Operands[0])
+        if token == "*" { return "{\"op\":\"deref\",\"x\":" + x + "}" }
+        return "{\"op\":\"unary\",\"token\":" + quote(token) + ",\"x\":" + x + "}"
     }
-    if parser.Current.Kind == "string" {
-        let value text = base64(unquote(parser.Current.Value))
-        advance(parser)
-        return literal("STRING_BASE64", value)
+    if kind == "call" {
+        let callee frontend.BodyNode = node.Operands[0]
+        var x text = ""
+        if callee.Kind == "name" { x = lowerName(normalizeType(callee.Token.Value)) } else { x = lowerExpression(callee) }
+        return "{\"op\":\"call\",\"x\":" + x + ",\"args\":" + nullableArray(lowerExpressions(node.Operands[1:])) + "}"
     }
-    if parser.Current.Kind == "char" {
-        let value text = unquote(parser.Current.Value)
-        advance(parser)
-        return literal("CHAR", value)
+    if kind == "select" {
+        return "{\"op\":\"select\",\"name\":" + quoteName(token) + ",\"x\":" + lowerExpression(node.Operands[0]) + "}"
     }
-    if parser.Current.Kind == "fn" {
-        let function text = parseFunction(parser, "", false, false, true)
+    if kind == "index" {
+        return "{\"op\":\"index\",\"x\":" + lowerExpression(node.Operands[0]) + ",\"y\":" + lowerExpression(node.Operands[1]) + "}"
+    }
+    if kind == "slice" {
+        return "{\"op\":\"slice\",\"x\":" + lowerExpression(node.Operands[0]) + ",\"args\":" + arrayJSON(lowerExpressions(node.Operands[1:])) + "}"
+    }
+    if kind == "function" {
+        let function text = encodeFunction("", "", lowerParameters(node.Params), lowerBlock(node.Operands[0]))
         return "{\"op\":\"function\",\"function\":" + function + "}"
     }
-    if parser.Current.Kind == "(" {
-        advance(parser)
-        let value text = parseExpression(parser, 1)
-        expect(parser, ")")
-        return value
+    if kind == "type" { return "{\"op\":\"type\",\"type\":" + lowerType(node.Declared) + "}" }
+    if kind == "composite" {
+        return "{\"op\":\"composite\",\"type\":" + lowerType(node.Declared) +
+            ",\"elements\":" + nullableArray(lowerElements(node.Operands[1].Operands)) + "}"
     }
-    if parser.Current.Kind == "[" || parser.Current.Kind == "map" {
-        let valueType text = parseType(parser)
-        if parser.Current.Kind == "{" {
-            return parseComposite(parser, valueType)
-        }
-        return "{\"op\":\"type\",\"type\":" + valueType + "}"
-    }
-    if parser.Current.Class == "identifier" {
-        var name text = takeIdentifier(parser)
-        let baseName text = name
-        var finalName text = name
-        var value text = "{\"op\":\"name\",\"name\":" + quoteName(name) + "}"
-        if parser.Current.Kind == "(" {
-            value = "{\"op\":\"name\",\"name\":" + quoteName(normalizeType(name)) + "}"
-        }
-        for parser.Current.Kind == "." {
-            advance(parser)
-            finalName = takeIdentifier(parser)
-            name += "." + finalName
-            value = "{\"op\":\"select\",\"name\":" + quoteName(finalName) + ",\"x\":" + value + "}"
-        }
-        if parser.Current.Kind == "{" && finalName[0] >= 'A' && finalName[0] <= 'Z' &&
-            (baseName[0] >= 'A' && baseName[0] <= 'Z' || knownComposite(name)) {
-            let valueType text = "{\"kind\":\"named\",\"name\":" + quoteName(normalizeType(name)) + "}"
-            value = parseComposite(parser, valueType)
-        }
-        return value
-    }
-    fail(parser, parser.Current.Start, "expected expression")
-    return "{\"op\":\"name\",\"name\":\"invalid\"}"
+    return "{\"op\":\"missing\"}"
 }
 
-fn knownComposite(name text) -> bool {
-    return name == "wire.Record" || name == "wire.DecodeResult" || name == "wire.Limits" || name == "wire.StreamResult" ||
-        name == "store.Result" || name == "authority.Capability" || name == "http.Config" || name == "http.Request" ||
-        name == "http.Response" || name == "http.TransportRequest" || name == "http.TransportResponse" ||
-        name == "sqlite.NullableText" || name == "sqlite.QueryResult" || name == "sqlite.PrimitiveQueryResult" || name == "sqlite.ResourceStats" ||
-        name == "python.Result" || name == "python.ProcessResult" || name == "host.Result" || name == "host.ForeignResult" || name == "host.ResourceStats"
-}
+fn lowerName(name text) -> text { return "{\"op\":\"name\",\"name\":" + quoteName(name) + "}" }
 
-fn parsePostfix(parser Parser, initial text) -> text {
-    var value text = initial
-    for !parser.Failed {
-        if parser.Current.Kind == "(" {
-            advance(parser)
-            var arguments []text = make([]text, 0)
-            if parser.Current.Kind != ")" {
-                arguments = parseExpressionList(parser)
-            }
-            expect(parser, ")")
-            value = "{\"op\":\"call\",\"x\":" + value + ",\"args\":" + nullableArray(arguments) + "}"
-        } else if parser.Current.Kind == "." {
-            advance(parser)
-            let name text = takeIdentifier(parser)
-            value = "{\"op\":\"select\",\"name\":" + quoteName(name) + ",\"x\":" + value + "}"
-        } else if parser.Current.Kind == "[" {
-            advance(parser)
-            var low text = "{\"op\":\"missing\"}"
-            var high text = "{\"op\":\"missing\"}"
-            if parser.Current.Kind != ":" && parser.Current.Kind != "]" {
-                low = parseExpression(parser, 1)
-            }
-            if parser.Current.Kind == ":" {
-                advance(parser)
-                if parser.Current.Kind != "]" {
-                    high = parseExpression(parser, 1)
-                }
-                expect(parser, "]")
-                value = "{\"op\":\"slice\",\"x\":" + value + ",\"args\":[" + low + "," + high + "]}"
-            } else {
-                expect(parser, "]")
-                value = "{\"op\":\"index\",\"x\":" + value + ",\"y\":" + low + "}"
-            }
+fn lowerElements(nodes []frontend.BodyNode) -> []text {
+    var values []text = []text{}
+    for index := 0; index < len(nodes); index++ {
+        let node frontend.BodyNode = nodes[index]
+        if node.Kind == "keyed" {
+            values = append(values, "{\"key\":" + lowerExpression(node.Operands[0]) + ",\"value\":" + lowerExpression(node.Operands[1]) + "}")
         } else {
-            break
+            values = append(values, "{\"value\":" + lowerExpression(node) + "}")
         }
     }
-    return value
-}
-
-fn parseComposite(parser Parser, valueType text) -> text {
-    expect(parser, "{")
-    var elements []text = make([]text, 0)
-    for parser.Current.Kind != "}" && parser.Current.Kind != "eof" {
-        let first text = parseExpression(parser, 1)
-        if parser.Current.Kind == ":" {
-            advance(parser)
-            let value text = parseExpression(parser, 1)
-            elements = append(elements, "{\"key\":" + first + ",\"value\":" + value + "}")
-        } else {
-            elements = append(elements, "{\"value\":" + first + "}")
-        }
-        if parser.Current.Kind == "," {
-            advance(parser)
-        } else {
-            break
-        }
-    }
-    expect(parser, "}")
-    return "{\"op\":\"composite\",\"type\":" + valueType + ",\"elements\":" + nullableArray(elements) + "}"
+    return values
 }
 
 fn literal(kind text, value text) -> text {
     var encoded text = ""
     if kind == "CHAR" { encoded = quote(value) } else { encoded = quoteName(value) }
     return "{\"op\":\"literal\",\"token\":" + quoteName(kind) + ",\"text\":" + encoded + "}"
-}
-
-fn decimal(value text) -> int {
-    var result int = 0
-    for index := 0; index < len(value); index++ {
-        if digit(value[index]) {
-            result = result*10 + int(value[index]-'0')
-        }
-    }
-    return result
 }
 
 fn unquote(raw text) -> text {

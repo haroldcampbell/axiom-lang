@@ -71,6 +71,8 @@ grep -Eq '/left\.ax","to":"[^"]*/leaf\.ax"}$' "$evidence/first.jsonl" || fail 'm
 grep -Eq '/right\.ax","to":"[^"]*/leaf\.ax"}$' "$evidence/first.jsonl" || fail 'missing right → leaf edge'
 compiled noop
 summary noop '"checked":0,"reused":5'
+summary first '"body_parses":6,'
+summary noop '"body_parses":6,'
 
 cp "$fixtures/private-body.ax" "$work/leaf.ax"
 compiled private-edit
@@ -112,4 +114,39 @@ summary full-check '"checked":5,"reused":0'
 empty_status=0
 "$axiom" run "$compiler" -- build -o '' "$entry" || empty_status=$?
 [ "$empty_status" -eq 2 ] || fail 'compiler build with an empty destination is an operational error'
-printf 'PASS M6.3 focused graph, incremental analysis and ABF equivalence\n'
+
+bodies=$root/testdata/m63/634-shared-bodies
+"$axiom" build -o "$scratch/braces.axb" "$bodies/main.ax"
+[ "$(shasum -a 256 "$scratch/braces.axb" | cut -d' ' -f1)" = \
+  'b7937e8942d89b4ac132790f038f6014a53f20f06962294121c010ac60e479b1' ] || fail 'record and block fixture changed ABF bytes'
+[ "$("$axiom" run "$scratch/braces.axb")" = 42 ] || fail 'record and block fixture result'
+AXIOM_COMPILER_TRACE="$evidence/closure.jsonl" "$axiom" build -o "$scratch/closure.axb" "$bodies/closure.ax"
+summary closure '"body_parses":2,'
+[ "$("$axiom" run "$scratch/closure.axb")" = 42 ] || fail 'closure result'
+
+resolved=$bodies/resolved-braces/main.ax
+"$axiom" check "$resolved"
+AXIOM_COMPILER_TRACE="$evidence/resolved-braces.jsonl" "$axiom" build -o "$scratch/resolved.axb" "$resolved"
+"$axiom" build -o "$scratch/resolved-repeat.axb" "$resolved"
+summary resolved-braces '"body_parses":1,'
+cmp "$scratch/resolved.axb" "$scratch/resolved-repeat.axb"
+[ "$("$axiom" run "$scratch/resolved.axb")" = 42 ] || fail 'resolved braces result'
+
+rejected_body() {
+  name=$1
+  diagnostic=$2
+  check_result=0
+  build_result=0
+  AXIOM_DIAGNOSTIC_STAGE=1 "$axiom" check "$bodies/$name.ax" 2>"$evidence/$name.check.err" || check_result=$?
+  AXIOM_DIAGNOSTIC_STAGE=1 "$axiom" build -o "$scratch/$name.axb" "$bodies/$name.ax" \
+    2>"$evidence/$name.build.err" || build_result=$?
+  [ "$check_result:$build_result" = 1:1 ] || fail "$name must reject check and build"
+  [ ! -e "$scratch/$name.axb" ] || fail "$name published an artifact"
+  cmp "$evidence/$name.check.err" "$evidence/$name.build.err"
+  printf '%s:%s\n' "$bodies/$name.ax" "$diagnostic" >"$scratch/$name.expected.err"
+  cmp "$scratch/$name.expected.err" "$evidence/$name.check.err"
+}
+rejected_body type-before-syntax '4:21: AX102: checker: cannot use bool as i32'
+rejected_body nested-type-before-syntax '5:25: AX102: checker: cannot use bool as i32'
+rejected_body bare-return '5:1: AX101: parser: expected expression'
+printf 'PASS M6.3 shared bodies, graph, incremental analysis and ABF equivalence\n'

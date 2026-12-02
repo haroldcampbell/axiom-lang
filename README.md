@@ -99,7 +99,9 @@ cmp "$work/first.axb" "$work/repeat.axb"
 tail -1 "$work/repeat.jsonl"
 ```
 
-The pilot reuses successful semantic checks for direct-file graphs of
+The trace fields `body_parses` and `body_parse_ms` count and time entries into
+the shared function-body parser, including function literals. The pilot
+reuses successful semantic checks for direct-file graphs of
 distinct modules with function interfaces in one directory. It resolves
 and reads the graph on each invocation. A private body edit can change the
 artifact while preserving the checks of its importers. A changed function
