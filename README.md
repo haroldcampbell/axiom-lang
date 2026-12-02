@@ -81,3 +81,36 @@ into an empty prefix and rebuilds from the stock archive. No Go source or Go
 module remains in the maintained checkout or distribution. The accepted M6.1
 transition seed is preserved by revision and hash in provenance, not as a
 current-tree input.
+
+## Measure and reuse compiler analysis
+
+Set `AXIOM_COMPILER_TRACE` to a fresh output path to record the resolved
+import graph, per-unit analysis decisions, counts and phase milliseconds as
+JSON lines. The trace uses exclusive publication. Choose a new path for each
+invocation.
+
+```sh
+work=$(mktemp -d)
+AXIOM_COMPILER_TRACE="$work/first.jsonl" AXIOM_COMPILER_CACHE="$work/cache" \
+  "$axiom" build -o "$work/first.axb" testdata/m63/636-incremental/base/main.ax
+AXIOM_COMPILER_TRACE="$work/repeat.jsonl" AXIOM_COMPILER_CACHE="$work/cache" \
+  "$axiom" build -o "$work/repeat.axb" testdata/m63/636-incremental/base/main.ax
+cmp "$work/first.axb" "$work/repeat.axb"
+tail -1 "$work/repeat.jsonl"
+```
+
+The pilot reuses successful semantic checks for direct-file graphs of
+distinct modules with function interfaces in one directory. It resolves
+and reads the graph on each invocation. A private body edit can change the
+artifact while preserving the checks of its importers. A changed function
+signature causes affected importers to be checked again. Package, standard
+library, driver, test and record-bearing graphs use full analysis. Keep the
+cache in a local directory you control. Missing, stale and unreadable entries
+fall back to checking from source.
+
+Run the edit matrix with `sh scripts/verify-m63.sh EMPTY_EVIDENCE_DIR`.
+On Apple Silicon macOS, `bash scripts/benchmark-m63.sh TOOLCHAIN_CHECKOUT
+EMPTY_EVIDENCE_DIR REVISION WORKLOAD_CHECKOUT` records five samples per
+command against the same workload checkout for baseline and candidate.
+`sh scripts/compare-m63.sh BASELINE_EVIDENCE CANDIDATE_EVIDENCE` compares
+median wall time and peak resident memory against the milestone budgets.
