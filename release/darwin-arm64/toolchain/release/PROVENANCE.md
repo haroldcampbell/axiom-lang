@@ -1,4 +1,4 @@
-# Axiom M6.2 seed provenance
+# Axiom M6.3 seed provenance
 
 The checked-in `darwin/arm64` `axiom` executable is the sole Axiom-native
 runner seed. It verifies and executes ABF version 1 and supplies host ABI
@@ -7,6 +7,10 @@ recorded in `toolchain/stage0.json` and the release `PROVENANCE.json`. The
 runner's callable operation inventory is `toolchain/runner-dispatch.txt`; its
 digest is recorded beside the runner digest and equals the declared host ABI
 operation set exactly.
+
+M6.3 retains the ABF and host ABI version 1 encodings. The runner supplies
+the monotonic clock and verified artifact fingerprint primitives used by
+opt-in compiler measurements and analysis reuse.
 
 All active compiler, command, package, API, native-runner and standard-library
 policy is maintained in the Axiom sources declared by `ACTIVE-SOURCES.txt`.

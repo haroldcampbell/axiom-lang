@@ -1,0 +1,70 @@
+module compiler.cache
+use compiler.frontend
+
+type Plan struct {
+    Keys []text
+    Reuse []bool
+    Directory text
+}
+
+fn Prepare(directory text, program frontend.FrontProgram, requireEntry bool) -> Plan {
+    let plan Plan = Plan{Keys: []text{}, Reuse: []bool{}}
+    let root text = raw.PathDir(program.Units[0].Path)
+    let modules map[text]bool = make(map[text]bool)
+    var interfaces []text = []text{}
+    for index := 0; index < len(program.Units); index++ {
+        let unit frontend.UnitInfo = program.Units[index]
+        // Record lookup can depend on other units in the closure. The pilot
+        // accepts direct-file modules with distinct names and function APIs.
+        if len(unit.Records) != 0 || raw.PathDir(unit.Path) != root || modules[unit.Module] ||
+            raw.TextContains(unit.Source, "// axiom:driver") { return plan }
+        modules[unit.Module] = true
+        interfaces = append(interfaces, interfaceHash(unit))
+    }
+    if !raw.MkdirAll(directory, 448) { return plan }
+    let compiler text = raw.ArtifactFingerprint()
+    if compiler == "" { return plan }
+    plan.Directory = directory
+    var context text = "AXIOM-ANALYSIS-1\n" + frame(compiler) + frame("darwin/arm64") + frame(raw.Getenv("AXIOM_STDLIB"))
+    if requireEntry { context += "build\n" } else { context += "check\n" }
+    for index := 0; index < len(program.Units); index++ {
+        let unit frontend.UnitInfo = program.Units[index]
+        var keyInput text = context + frame(unit.Path) + frame(unit.Module) + digest(unit.Source)
+        for edge := 0; edge < len(unit.Imports); edge++ {
+            let imported frontend.ImportInfo = unit.Imports[edge]
+            let child int = program.UnitByPath[imported.Path]-1
+            keyInput += frame(imported.Name) + frame(imported.Path) + interfaces[child]
+        }
+        let key text = digest(keyInput)
+        var cached text = ""
+        var ok bool = false
+        cached, ok = raw.ReadText(raw.PathJoin(directory, key), 256)
+        plan.Keys = append(plan.Keys, key)
+        plan.Reuse = append(plan.Reuse, ok && cached == marker(key))
+    }
+    return plan
+}
+
+fn Save(plan Plan) {
+    for index := 0; index < len(plan.Keys); index++ {
+        if !plan.Reuse[index] {
+            let key text = plan.Keys[index]
+            raw.AtomicWrite(raw.PathJoin(plan.Directory, key), []byte(marker(key)))
+        }
+    }
+}
+
+fn interfaceHash(unit frontend.UnitInfo) -> text {
+    var declarations text = frame(unit.Module)
+    for index := 0; index < len(unit.Functions); index++ {
+        let function frontend.FunctionInfo = unit.Functions[index]
+        declarations += frame(function.Name) + frame(function.Signature)
+    }
+    return digest(declarations)
+}
+
+fn frame(value text) -> text { return raw.Decimal(len(value)) + ":" + value }
+
+fn digest(value text) -> text { return raw.Hex(raw.SHA256([]byte(value))) }
+
+fn marker(key text) -> text { return "AXIOM-ANALYSIS-1\n" + key + "\n" }

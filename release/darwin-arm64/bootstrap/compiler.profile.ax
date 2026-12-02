@@ -1,0 +1,58 @@
+module compiler.profile
+use compiler.frontend
+
+type Times struct {
+    Path text
+    Last int
+    Load int
+    Check int
+    Lower int
+    Lowered int
+    Encode int
+    Publish int
+}
+
+fn Start(path text) -> Times {
+    let times Times = Times{Path: path, Last: 0, Load: 0, Check: 0, Lower: 0, Lowered: 0, Encode: 0, Publish: 0}
+    if path != "" { times.Last = raw.MonotonicMillis() }
+    return times
+}
+
+fn Elapsed(times Times) -> int {
+    if times.Path == "" { return 0 }
+    let now int = raw.MonotonicMillis()
+    let elapsed int = now-times.Last
+    times.Last = now
+    return elapsed
+}
+
+fn Write(times Times, program frontend.FrontProgram, reuse []bool, status int) {
+    var result text = ""
+    var checked int = 0
+    var reused int = 0
+    var reverseEdges int = 0
+    for index := 0; index < len(program.Units); index++ {
+        let unit frontend.UnitInfo = program.Units[index]
+        reverseEdges += len(program.Parents[unit.Path])
+        var action text = "unvisited"
+        if unit.Checked { action = "checked"; checked++ }
+        if index < len(reuse) && reuse[index] { action = "reused"; reused++ }
+        result += "{\"unit\":" + raw.JSONQuote(unit.Path) + ",\"analysis\":" + raw.JSONQuote(action) + "}\n"
+        for edge := 0; edge < len(unit.Imports); edge++ {
+            let imported frontend.ImportInfo = unit.Imports[edge]
+            if imported.Path != "" {
+                result += "{\"from\":" + raw.JSONQuote(unit.Path) + ",\"to\":" + raw.JSONQuote(imported.Path) + "}\n"
+            }
+        }
+    }
+    let units text = raw.Decimal(len(program.Units))
+    result += "{\"status\":" + raw.Decimal(status) + ",\"loaded\":" + units + ",\"parsed\":" + units +
+        ",\"checked\":" + raw.Decimal(checked) + ",\"reused\":" + raw.Decimal(reused) + ",\"lowered\":" + raw.Decimal(times.Lowered) +
+        ",\"load_ms\":" + raw.Decimal(times.Load) + ",\"lex_ms\":" + raw.Decimal(program.LexMillis) +
+        ",\"parse_ms\":" + raw.Decimal(program.ParseMillis) + ",\"resolve_ms\":" + raw.Decimal(program.ResolveMillis) +
+        ",\"import_source_reads\":" + raw.Decimal(program.SourceReads) + ",\"import_source_hits\":" + raw.Decimal(program.SourceHits) +
+        ",\"reverse_edges\":" + raw.Decimal(reverseEdges) +
+        ",\"check_ms\":" + raw.Decimal(times.Check) + ",\"lower_ms\":" + raw.Decimal(times.Lower) +
+        ",\"encode_ms\":" + raw.Decimal(times.Encode) + ",\"publish_ms\":" + raw.Decimal(times.Publish) + "}\n"
+    raw.WriteExclusive(times.Path, result, 384)
+}
