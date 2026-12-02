@@ -1,0 +1,154 @@
+module native.listing
+
+fn x(register int) -> text {
+    if register == 31 { return "xzr" }
+    return "x" + raw.Decimal(register)
+}
+
+fn w(register int) -> text {
+    if register == 31 { return "wzr" }
+    return "w" + raw.Decimal(register)
+}
+
+fn base(register int) -> text {
+    if register == 31 { return "sp" }
+    return x(register)
+}
+
+fn immediate(value int) -> text { return "#" + raw.Decimal(value) }
+
+fn signed(value int, bits int) -> int {
+    let sign int = 1 << (bits-1)
+    if value >= sign { return value - (sign << 1) }
+    return value
+}
+
+fn condition(value int) -> text {
+    if value == 0 { return "eq" }
+    if value == 1 { return "ne" }
+    if value == 10 { return "ge" }
+    if value == 11 { return "lt" }
+    if value == 12 { return "gt" }
+    if value == 13 { return "le" }
+    let names []text = []text{"eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"}
+    return names[value]
+}
+
+fn wordAt(code []byte, offset int) -> int {
+    return int(code[offset]) | int(code[offset+1]) << 8 | int(code[offset+2]) << 16 | int(code[offset+3]) << 24
+}
+
+fn wordHex(word int) -> text {
+    return raw.Hex([]byte{byte(word >> 24), byte(word >> 16), byte(word >> 8), byte(word)})
+}
+
+fn threeRegisters(rd int, rn int, rm int) -> text { return x(rd) + ", " + x(rn) + ", " + x(rm) }
+
+fn memory(rt text, rn int, offset int) -> text {
+    if offset == 0 { return rt + ", [" + base(rn) + "]" }
+    return rt + ", [" + base(rn) + ", " + immediate(offset) + "]"
+}
+
+fn decode(word int, offset int) -> (text, text, text) {
+    let rd int = word & 31
+    let rn int = word >> 5 & 31
+    let rm int = word >> 16 & 31
+    let imm12 int = word >> 10 & 4095
+    let imm16 int = word >> 5 & 65535
+
+    let branch int = word & 4227858432
+    if branch == 335544320 || branch == 2483027968 {
+        let target text = raw.Decimal(offset + signed(word & 67108863, 26)*4)
+        if branch == 2483027968 { return "bl", target, target }
+        return "b", target, target
+    }
+    if word & 4278190096 == 1409286144 {
+        let target text = raw.Decimal(offset + signed(word >> 5 & 524287, 19)*4)
+        return "b." + condition(word & 15), target, target
+    }
+    if word & 2667577344 == 2415919104 {
+        let pages int = signed((word >> 5 & 524287) << 2 | (word >> 29 & 3), 21)
+        return "adrp", x(rd) + ", " + immediate(pages) + " pages", ""
+    }
+    if word & 4294966303 == 3594452992 { return "blr", x(rn), "" }
+    if word == 3596551104 { return "ret", "", "" }
+
+    let triple int = word & 4292934656
+    if triple == 2332033024 { return "add", threeRegisters(rd, rn, rm), "" }
+    if triple == 2332036096 { return "add", threeRegisters(rd, rn, rm) + ", lsl #3", "" }
+    if triple == 3405774848 { return "sub", threeRegisters(rd, rn, rm), "" }
+    if triple == 2315255808 { return "and", threeRegisters(rd, rn, rm), "" }
+    if triple == 2852126720 {
+        if rn == 31 { return "mov", x(rd) + ", " + x(rm), "" }
+        return "orr", threeRegisters(rd, rn, rm), ""
+    }
+    if triple == 3388997632 { return "eor", threeRegisters(rd, rn, rm), "" }
+    if triple == 2600500224 { return "mul", threeRegisters(rd, rn, rm), "" }
+    if triple == 2596277248 { return "sdiv", threeRegisters(rd, rn, rm), "" }
+    if triple == 2596282368 { return "lsl", threeRegisters(rd, rn, rm), "" }
+    if triple == 2596284416 { return "asr", threeRegisters(rd, rn, rm), "" }
+    if triple == 3942645760 { return "cmp", x(rn) + ", " + x(rm), "" }
+    if triple == 4167071744 { return "ldr", x(rd) + ", [" + base(rn) + ", " + x(rm) + ", lsl #3]", "" }
+    if word & 4294966272 == 2470575104 { return "asr", x(rd) + ", " + x(rn) + ", #1", "" }
+    if word & 4294905824 == 2594113504 { return "cset", x(rd) + ", " + condition((word >> 12 & 15) ^ 1), "" }
+
+    let immediateForm int = word & 4290772992
+    if immediateForm == 2432696320 { return "add", base(rd) + ", " + base(rn) + ", " + immediate(imm12), "" }
+    if immediateForm == 3506438144 { return "sub", base(rd) + ", " + base(rn) + ", " + immediate(imm12), "" }
+    if immediateForm == 3510632448 { return "sub", base(rd) + ", " + base(rn) + ", " + immediate(imm12) + ", lsl #12", "" }
+    if immediateForm == 4043309056 { return "cmp", base(rn) + ", " + immediate(imm12), "" }
+    if immediateForm == 1895825408 { return "cmp", w(rn) + ", " + immediate(imm12), "" }
+    if immediateForm == 4181721088 { return "ldr", memory(x(rd), rn, imm12*8), "" }
+    if immediateForm == 4177526784 { return "str", memory(x(rd), rn, imm12*8), "" }
+    if immediateForm == 960495616 { return "ldrb", memory(w(rd), rn, imm12), "" }
+    if immediateForm == 956301312 { return "strb", memory(w(rd), rn, imm12), "" }
+    if immediateForm == 2034237440 { return "ldrh", memory(w(rd), rn, imm12*2), "" }
+    if immediateForm == 2030043136 { return "strh", memory(w(rd), rn, imm12*2), "" }
+
+    let wide int = word & 4292870144
+    if wide == 3531603968 { return "movz", x(rd) + ", " + immediate(imm16), "" }
+    if wide == 4070572032 { return "movk", x(rd) + ", " + immediate(imm16) + ", lsl #16", "" }
+    if wide == 2457862144 { return "movn", x(rd) + ", " + immediate(imm16), "" }
+    let pair int = word & 4294935520
+    if pair == 2847867872 { return "stp", x(rd) + ", " + x(word >> 10 & 31) + ", [sp, #-16]!", "" }
+    if pair == 2831221728 { return "ldp", x(rd) + ", " + x(word >> 10 & 31) + ", [sp], #16", "" }
+    return "", "", ""
+}
+
+fn join(chunks []text, start int, end int) -> text {
+    if end-start == 1 { return chunks[start] }
+    if start == end { return "" }
+    let middle int = start+(end-start)/2
+    return join(chunks, start, middle) + join(chunks, middle, end)
+}
+
+fn Render(code []byte, labels map[int]text) -> (text, bool) {
+    var chunks []text = []text{"# axiom-native-listing-v1\noffset\tword\tmnemonic\toperands\tlabels\ttarget\n"}
+    var chunk text = ""
+    let formatted map[int]text = make(map[int]text)
+    let size int = len(code)
+    for offset := 0; offset < size; offset += 4 {
+        let word int = wordAt(code, offset)
+        var row text = formatted[word]
+        var target text = ""
+        if row == "" {
+            var mnemonic text = ""
+            var operands text = ""
+            mnemonic, operands, target = decode(word, offset)
+            if mnemonic == "" {
+                raw.CLIErr("native listing: unknown word " + wordHex(word) + " at offset " + raw.Decimal(offset) + "\n")
+                return "", false
+            }
+            row = wordHex(word) + "\t" + mnemonic + "\t" + operands
+            // PC-relative branches need an offset-specific target.
+            if target == "" { formatted[word] = row }
+        }
+        chunk += raw.Decimal(offset) + "\t" + row + "\t" + labels[offset] + "\t" + target + "\n"
+        if offset % 256 == 252 {
+            chunks = append(chunks, chunk)
+            chunk = ""
+        }
+    }
+    chunks = append(chunks, chunk)
+    return join(chunks, 0, len(chunks)), true
+}

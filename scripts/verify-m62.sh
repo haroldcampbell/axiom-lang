@@ -208,7 +208,8 @@ tree_inventory "$release" "$case625/stock.inventory"
 if grep -E '(^|/)([^/]+\.go(\.txt)?|go\.(mod|sum))  *$' "$case625/stock.inventory" >/dev/null; then
   fail 'case 625 stock inventory contains Go'
 fi
-shasum -a 256 bootstrap/native.backend.ax bootstrap/native.runner.ax > "$case625/native-sources.inventory"
+sed -n 's/^\(bootstrap\/native\.[^ ]*\.ax\) -> axiom$/\1/p' toolchain/active-sources.txt |
+  while IFS= read -r source; do shasum -a 256 "$source"; done > "$case625/native-sources.inventory"
 seed_hash=$(sha "$runner")
 expected_seed=$(sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p' toolchain/stage0.json)
 [ "$seed_hash" = "$expected_seed" ] || fail 'case 625 seed provenance mismatch'

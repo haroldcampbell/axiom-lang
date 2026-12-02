@@ -39,6 +39,23 @@ This builds the native backend and runner ABFs with the checked-in Axiom
 system, emits a successor runner, uses that runner to repeat the build, and
 requires byte-identical executables before rebuilding the portable payloads.
 
+For a single native build, the backend can write an assembly listing to a
+fresh destination. Build the two ABFs with the same toolchain, then set
+`AXIOM_NATIVE_LISTING` for the native invocation.
+
+```sh
+work=$(mktemp -d)
+axiom="$PWD/release/darwin-arm64/axiom"
+"$axiom" build -o "$work/backend.axb" bootstrap/native.backend.ax
+"$axiom" build -o "$work/runner.axb" bootstrap/native.runner.ax
+AXIOM_NATIVE_LISTING="$work/runner.tsv" \
+  "$axiom" run "$work/backend.axb" -- build -o "$work/runner" "$work/runner.axb"
+```
+
+Listing offsets and branch targets are relative to `__text`. Each row shows
+the final instruction word, mnemonic and operands. Run
+`sh scripts/verify-m64.sh EMPTY_EVIDENCE_DIR` for the focused native probes.
+
 ## Rebuild the complete toolchain
 
 From the source checkout:

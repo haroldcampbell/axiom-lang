@@ -1,0 +1,317 @@
+module native.macho
+
+type LayoutInfo struct {
+    PageSize int
+    CodeOffset int
+    TextSize int
+    DataOffset int
+    DataPrefix int
+    GlobalOffset int
+    LinkeditOffset int
+    ImageBase int
+}
+
+fn Layout() -> LayoutInfo {
+    return LayoutInfo{
+        PageSize: 4096, CodeOffset: 4096, TextSize: 1048576, DataOffset: 1048576,
+        DataPrefix: 544, GlobalOffset: 32, LinkeditOffset: 2097152, ImageBase: 4294967296,
+    }
+}
+
+fn appendU16(output []byte, value int) -> []byte {
+    return append(output, byte(value), byte(value >> 8))
+}
+
+fn appendU32(output []byte, value int) -> []byte {
+    return append(output,
+        byte(value), byte(value >> 8), byte(value >> 16), byte(value >> 24))
+}
+
+fn appendU64(output []byte, value int) -> []byte {
+    var result []byte = output
+    for shift := 0; shift < 64; shift += 8 {
+        result = append(result, byte(value >> shift))
+    }
+    return result
+}
+
+fn appendBE32(output []byte, value int) -> []byte {
+    return append(output,
+        byte(value >> 24), byte(value >> 16), byte(value >> 8), byte(value))
+}
+
+fn appendName(output []byte, value text) -> []byte {
+    var result []byte = output
+    let encoded []byte = []byte(value)
+    for index := 0; index < 16; index++ {
+        if index < len(encoded) { result = append(result, encoded[index]) } else { result = append(result, 0) }
+    }
+    return result
+}
+
+fn padTo(output []byte, size int) -> []byte {
+    if len(output) >= size { return output }
+    var result []byte = make([]byte, size)
+    copy(result, output)
+    return result
+}
+
+fn segment(output []byte, name text, address int, size int, fileOffset int, fileSize int, maximum int, initial int, sections int) -> []byte {
+    let segment64Command int = 25 // LC_SEGMENT_64
+    var result []byte = appendU32(output, segment64Command)
+    result = appendU32(result, 72 + sections*80)
+    result = appendName(result, name)
+    result = appendU64(result, address)
+    result = appendU64(result, size)
+    result = appendU64(result, fileOffset)
+    result = appendU64(result, fileSize)
+    result = appendU32(result, maximum)
+    result = appendU32(result, initial)
+    result = appendU32(result, sections)
+    return appendU32(result, 0)
+}
+
+fn section(output []byte, name text, segmentName text, address int, size int, offset int, flags int) -> []byte {
+    var result []byte = appendName(output, name)
+    result = appendName(result, segmentName)
+    result = appendU64(result, address)
+    result = appendU64(result, size)
+    result = appendU32(result, offset)
+    result = appendU32(result, 2)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    result = appendU32(result, flags)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    return appendU32(result, 0)
+}
+
+fn dylinker(output []byte) -> []byte {
+    let target int = len(output)+32
+    let loadDylinker int = 14 // LC_LOAD_DYLINKER
+    var result []byte = appendU32(output, loadDylinker)
+    result = appendU32(result, 32)
+    result = appendU32(result, 12)
+    let path []byte = []byte("/usr/lib/dyld\x00")
+    for index := 0; index < len(path); index++ { result = append(result, path[index]) }
+    return padTo(result, target)
+}
+
+fn dylib(output []byte) -> []byte {
+    let target int = len(output)+56
+    let loadDylib int = 12 // LC_LOAD_DYLIB
+    var result []byte = appendU32(output, loadDylib)
+    result = appendU32(result, 56)
+    result = appendU32(result, 24)
+    result = appendU32(result, 2)
+    result = appendU32(result, 87556096)
+    result = appendU32(result, 65536)
+    let path []byte = []byte("/usr/lib/libSystem.B.dylib\x00")
+    for index := 0; index < len(path); index++ { result = append(result, path[index]) }
+    return padTo(result, target)
+}
+
+fn dyldInfo(output []byte, bindOffset int, bindSize int) -> []byte {
+    let dyldInfoOnly int = 2147483682 // LC_DYLD_INFO_ONLY
+    var result []byte = appendU32(output, dyldInfoOnly)
+    result = appendU32(result, 48)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    result = appendU32(result, bindOffset)
+    result = appendU32(result, bindSize)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    return appendU32(result, 0)
+}
+
+fn bindPointer(symbol text, segmentIndex int, segmentOffset int) -> []byte {
+    var result []byte = []byte{17, 64}
+    let name []byte = []byte(symbol)
+    for index := 0; index < len(name); index++ { result = append(result, name[index]) }
+    result = append(result, 0, 81, byte(112 | segmentIndex))
+    var remaining int = segmentOffset
+    for remaining >= 128 {
+        result = append(result, byte(remaining & 127) | 128)
+        remaining = remaining >> 7
+    }
+    return append(result, byte(remaining), 144, 0)
+}
+
+fn codeSignatureCommand(output []byte, offset int, size int) -> []byte {
+    let signatureCommand int = 29 // LC_CODE_SIGNATURE
+    var result []byte = appendU32(output, signatureCommand)
+    result = appendU32(result, 16)
+    result = appendU32(result, offset)
+    return appendU32(result, size)
+}
+
+fn symbolTableCommand(output []byte, symbolOffset int, symbols int, stringOffset int, stringSize int) -> []byte {
+    let symtabCommand int = 2 // LC_SYMTAB
+    var result []byte = appendU32(output, symtabCommand)
+    result = appendU32(result, 24)
+    result = appendU32(result, symbolOffset)
+    result = appendU32(result, symbols)
+    result = appendU32(result, stringOffset)
+    return appendU32(result, stringSize)
+}
+
+fn dynamicSymbolTableCommand(output []byte, symbols int) -> []byte {
+    let dysymtabCommand int = 11 // LC_DYSYMTAB
+    var result []byte = appendU32(output, dysymtabCommand)
+    result = appendU32(result, 80)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    result = appendU32(result, 0)
+    result = appendU32(result, symbols)
+    for index := 0; index < 12; index++ { result = appendU32(result, 0) }
+    return result
+}
+
+fn adHocSignature(unsigned []byte, identifier text) -> []byte {
+    let identifierBytes []byte = []byte(identifier)
+    let slots int = (len(unsigned) + 4095) / 4096
+    let directoryLength int = 52 + len(identifierBytes) + 1 + slots*32
+    let signatureLength int = 20 + directoryLength
+    var directory []byte = []byte{}
+    directory = appendBE32(directory, 4208856066)
+    directory = appendBE32(directory, directoryLength)
+    directory = appendBE32(directory, 131584)
+    directory = appendBE32(directory, 2)
+    directory = appendBE32(directory, 52 + len(identifierBytes) + 1)
+    directory = appendBE32(directory, 52)
+    directory = appendBE32(directory, 0)
+    directory = appendBE32(directory, slots)
+    directory = appendBE32(directory, len(unsigned))
+    directory = append(directory, 32, 2, 0, 12)
+    directory = appendBE32(directory, 0)
+    directory = appendBE32(directory, 0)
+    directory = appendBE32(directory, 0)
+    for index := 0; index < len(identifierBytes); index++ { directory = append(directory, identifierBytes[index]) }
+    directory = append(directory, 0)
+    for slot := 0; slot < slots; slot++ {
+        let start int = slot*4096
+        var end int = start+4096
+        if end > len(unsigned) { end = len(unsigned) }
+        let digest []byte = raw.SHA256(unsigned[start:end])
+        for index := 0; index < len(digest); index++ { directory = append(directory, digest[index]) }
+    }
+    var result []byte = []byte{}
+    result = appendBE32(result, 4208856256)
+    result = appendBE32(result, signatureLength)
+    result = appendBE32(result, 1)
+    result = appendBE32(result, 0)
+    result = appendBE32(result, 20)
+    for index := 0; index < len(directory); index++ { result = append(result, directory[index]) }
+    return result
+}
+
+// Image layout for the runner's fixed imports and code signature.
+fn Build(layout LayoutInfo, code []byte, data []byte) -> []byte {
+    let codeOffset int = layout.CodeOffset
+    let textSize int = layout.TextSize
+    let dataOffset int = layout.DataOffset
+    let linkeditOffset int = layout.LinkeditOffset
+    let imageBase int = layout.ImageBase
+    let symbolOffset int = linkeditOffset + 256
+    let stringOffset int = symbolOffset + 4*16
+    let signatureOffset int = stringOffset + 32
+    let identifier text = "org.axiom.native"
+    let signatureSlots int = (signatureOffset+4095)/4096
+    let signatureSize int = 20 + 52 + len(identifier) + 1 + signatureSlots*32
+    var binding []byte = bindPointer("_write", 2, 0)
+    binding = binding[:len(binding)-1]
+    let strcmpBinding []byte = bindPointer("_strcmp", 2, 8)
+    for index := 0; index+1 < len(strcmpBinding); index++ { binding = append(binding, strcmpBinding[index]) }
+    let dlopenBinding []byte = bindPointer("_dlopen", 2, 16)
+    for index := 0; index+1 < len(dlopenBinding); index++ { binding = append(binding, dlopenBinding[index]) }
+    let dlsymBinding []byte = bindPointer("_dlsym", 2, 24)
+    for index := 0; index < len(dlsymBinding); index++ { binding = append(binding, dlsymBinding[index]) }
+    let machMagic64 int = 4277009103
+    let cpuTypeArm64 int = 16777228
+    let machExecutable int = 2
+    let loadCommandCount int = 12
+    let loadCommandBytes int = 752
+    let machFlags int = 2097285 // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    var output []byte = []byte{}
+    output = appendU32(output, machMagic64)
+    output = appendU32(output, cpuTypeArm64)
+    output = appendU32(output, 0)
+    output = appendU32(output, machExecutable)
+    output = appendU32(output, loadCommandCount)
+    output = appendU32(output, loadCommandBytes)
+    output = appendU32(output, machFlags)
+    output = appendU32(output, 0)
+
+    let vmRead int = 1
+    let vmWrite int = 2
+    let vmExecute int = 4
+    let instructions int = 2147484672 // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    let dataSize int = linkeditOffset - dataOffset
+    output = segment(output, "__PAGEZERO", 0, imageBase, 0, 0, 0, 0, 0)
+    output = segment(output, "__TEXT", imageBase, textSize, 0, textSize, vmRead | vmExecute, vmRead | vmExecute, 1)
+    output = section(output, "__text", "__TEXT", imageBase+codeOffset, len(code), codeOffset, instructions)
+    output = segment(output, "__DATA", imageBase+dataOffset, dataSize, dataOffset, dataSize, vmRead | vmWrite, vmRead | vmWrite, 1)
+    output = section(output, "__data", "__DATA", imageBase+dataOffset, layout.DataPrefix+len(data), dataOffset, 0)
+    output = segment(output, "__LINKEDIT", imageBase+linkeditOffset, 65536, linkeditOffset, signatureOffset-linkeditOffset+signatureSize, vmRead, vmRead, 0)
+    output = dyldInfo(output, linkeditOffset, len(binding))
+    output = dylinker(output)
+
+    let buildVersionCommand int = 50 // LC_BUILD_VERSION
+    output = appendU32(output, buildVersionCommand)
+    output = appendU32(output, 24)
+    output = appendU32(output, 1)
+    output = appendU32(output, 851968)
+    output = appendU32(output, 0)
+    output = appendU32(output, 0)
+
+    let mainCommand int = 2147483688 // LC_MAIN
+    output = appendU32(output, mainCommand)
+    output = appendU32(output, 24)
+    output = appendU64(output, codeOffset)
+    output = appendU64(output, 0)
+    output = dylib(output)
+    output = symbolTableCommand(output, symbolOffset, 4, stringOffset, 32)
+    output = dynamicSymbolTableCommand(output, 4)
+    output = codeSignatureCommand(output, signatureOffset, signatureSize)
+
+    output = padTo(output, codeOffset)
+    for index := 0; index < len(code); index++ { output = append(output, code[index]) }
+    output = padTo(output, dataOffset)
+    output = appendU64(output, 0)
+    output = appendU64(output, 0)
+    output = appendU64(output, 0)
+    output = appendU64(output, 0)
+    for index := 0; index < 64; index++ { output = appendU64(output, 0) }
+    for index := 0; index < len(data); index++ { output = append(output, data[index]) }
+    output = padTo(output, linkeditOffset)
+    for index := 0; index < len(binding); index++ { output = append(output, binding[index]) }
+    output = padTo(output, symbolOffset)
+    output = appendU32(output, 1)
+    output = append(output, 1, 0)
+    output = appendU16(output, 256)
+    output = appendU64(output, 0)
+    output = appendU32(output, 8)
+    output = append(output, 1, 0)
+    output = appendU16(output, 256)
+    output = appendU64(output, 0)
+    output = appendU32(output, 16)
+    output = append(output, 1, 0)
+    output = appendU16(output, 256)
+    output = appendU64(output, 0)
+    output = appendU32(output, 24)
+    output = append(output, 1, 0)
+    output = appendU16(output, 256)
+    output = appendU64(output, 0)
+    output = padTo(output, stringOffset)
+    let stringTable []byte = []byte{0,'_','w','r','i','t','e',0,'_','s','t','r','c','m','p',0,'_','d','l','o','p','e','n',0,'_','d','l','s','y','m',0}
+    for index := 0; index < len(stringTable); index++ { output = append(output, stringTable[index]) }
+    output = padTo(output, signatureOffset)
+    let signature []byte = adHocSignature(output, identifier)
+    for index := 0; index < len(signature); index++ { output = append(output, signature[index]) }
+    return output
+}

@@ -1,190 +1,9 @@
 module main
 // axiom:driver
 
-fn appendU16(output []byte, value int) -> []byte {
-    return append(output, byte(value), byte(value >> 8))
-}
-
-fn appendU32(output []byte, value int) -> []byte {
-    return append(output,
-        byte(value), byte(value >> 8), byte(value >> 16), byte(value >> 24))
-}
-
-fn appendU64(output []byte, value int) -> []byte {
-    var result []byte = output
-    for shift := 0; shift < 64; shift += 8 {
-        result = append(result, byte(value >> shift))
-    }
-    return result
-}
-
-fn appendBE32(output []byte, value int) -> []byte {
-    return append(output,
-        byte(value >> 24), byte(value >> 16), byte(value >> 8), byte(value))
-}
-
-fn appendName(output []byte, value text) -> []byte {
-    var result []byte = output
-    let encoded []byte = []byte(value)
-    for index := 0; index < 16; index++ {
-        if index < len(encoded) { result = append(result, encoded[index]) } else { result = append(result, 0) }
-    }
-    return result
-}
-
-fn padTo(output []byte, size int) -> []byte {
-    if len(output) >= size { return output }
-    var result []byte = make([]byte, size)
-    copy(result, output)
-    return result
-}
-
-fn segment(output []byte, name text, address int, size int, fileOffset int, fileSize int, maximum int, initial int, sections int) -> []byte {
-    var result []byte = appendU32(output, 25)
-    result = appendU32(result, 72 + sections*80)
-    result = appendName(result, name)
-    result = appendU64(result, address)
-    result = appendU64(result, size)
-    result = appendU64(result, fileOffset)
-    result = appendU64(result, fileSize)
-    result = appendU32(result, maximum)
-    result = appendU32(result, initial)
-    result = appendU32(result, sections)
-    return appendU32(result, 0)
-}
-
-fn section(output []byte, name text, segmentName text, address int, size int, offset int, flags int) -> []byte {
-    var result []byte = appendName(output, name)
-    result = appendName(result, segmentName)
-    result = appendU64(result, address)
-    result = appendU64(result, size)
-    result = appendU32(result, offset)
-    result = appendU32(result, 2)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    result = appendU32(result, flags)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    return appendU32(result, 0)
-}
-
-fn dylinker(output []byte) -> []byte {
-    let target int = len(output)+32
-    var result []byte = appendU32(output, 14)
-    result = appendU32(result, 32)
-    result = appendU32(result, 12)
-    let path []byte = []byte("/usr/lib/dyld\x00")
-    for index := 0; index < len(path); index++ { result = append(result, path[index]) }
-    return padTo(result, target)
-}
-
-fn dylib(output []byte) -> []byte {
-    let target int = len(output)+56
-    var result []byte = appendU32(output, 12)
-    result = appendU32(result, 56)
-    result = appendU32(result, 24)
-    result = appendU32(result, 2)
-    result = appendU32(result, 87556096)
-    result = appendU32(result, 65536)
-    let path []byte = []byte("/usr/lib/libSystem.B.dylib\x00")
-    for index := 0; index < len(path); index++ { result = append(result, path[index]) }
-    return padTo(result, target)
-}
-
-fn dyldInfo(output []byte, bindOffset int, bindSize int) -> []byte {
-    var result []byte = appendU32(output, 2147483682)
-    result = appendU32(result, 48)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    result = appendU32(result, bindOffset)
-    result = appendU32(result, bindSize)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    return appendU32(result, 0)
-}
-
-fn bindPointer(symbol text, segmentIndex int, segmentOffset int) -> []byte {
-    var result []byte = []byte{17, 64}
-    let name []byte = []byte(symbol)
-    for index := 0; index < len(name); index++ { result = append(result, name[index]) }
-    result = append(result, 0, 81, byte(112 | segmentIndex))
-    var remaining int = segmentOffset
-    for remaining >= 128 {
-        result = append(result, byte(remaining & 127) | 128)
-        remaining = remaining >> 7
-    }
-    return append(result, byte(remaining), 144, 0)
-}
-
-fn codeSignatureCommand(output []byte, offset int, size int) -> []byte {
-    var result []byte = appendU32(output, 29)
-    result = appendU32(result, 16)
-    result = appendU32(result, offset)
-    return appendU32(result, size)
-}
-
-fn symbolTableCommand(output []byte, symbolOffset int, symbols int, stringOffset int, stringSize int) -> []byte {
-    var result []byte = appendU32(output, 2)
-    result = appendU32(result, 24)
-    result = appendU32(result, symbolOffset)
-    result = appendU32(result, symbols)
-    result = appendU32(result, stringOffset)
-    return appendU32(result, stringSize)
-}
-
-fn dynamicSymbolTableCommand(output []byte, symbols int) -> []byte {
-    var result []byte = appendU32(output, 11)
-    result = appendU32(result, 80)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    result = appendU32(result, 0)
-    result = appendU32(result, symbols)
-    for index := 0; index < 12; index++ { result = appendU32(result, 0) }
-    return result
-}
-
-fn adHocSignature(unsigned []byte, identifier text) -> []byte {
-    let identifierBytes []byte = []byte(identifier)
-    let slots int = (len(unsigned) + 4095) / 4096
-    let directoryLength int = 52 + len(identifierBytes) + 1 + slots*32
-    let signatureLength int = 20 + directoryLength
-    var directory []byte = []byte{}
-    directory = appendBE32(directory, 4208856066)
-    directory = appendBE32(directory, directoryLength)
-    directory = appendBE32(directory, 131584)
-    directory = appendBE32(directory, 2)
-    directory = appendBE32(directory, 52 + len(identifierBytes) + 1)
-    directory = appendBE32(directory, 52)
-    directory = appendBE32(directory, 0)
-    directory = appendBE32(directory, slots)
-    directory = appendBE32(directory, len(unsigned))
-    directory = append(directory, 32, 2, 0, 12)
-    directory = appendBE32(directory, 0)
-    directory = appendBE32(directory, 0)
-    directory = appendBE32(directory, 0)
-    for index := 0; index < len(identifierBytes); index++ { directory = append(directory, identifierBytes[index]) }
-    directory = append(directory, 0)
-    for slot := 0; slot < slots; slot++ {
-        let start int = slot*4096
-        var end int = start+4096
-        if end > len(unsigned) { end = len(unsigned) }
-        let digest []byte = raw.SHA256(unsigned[start:end])
-        for index := 0; index < len(digest); index++ { directory = append(directory, digest[index]) }
-    }
-    var result []byte = []byte{}
-    result = appendBE32(result, 4208856256)
-    result = appendBE32(result, signatureLength)
-    result = appendBE32(result, 1)
-    result = appendBE32(result, 0)
-    result = appendBE32(result, 20)
-    for index := 0; index < len(directory); index++ { result = append(result, directory[index]) }
-    return result
-}
+use native.arm64
+use native.macho
+use native.listing
 
 type Symbol struct {
     Name text
@@ -204,6 +23,8 @@ type NativeCompiler struct {
     Symbols []Symbol
     Patches []Patch
     Serial int
+    Layout macho.LayoutInfo
+    EncodingFailed bool
 }
 
 fn base64Digit(value byte) -> int {
@@ -243,28 +64,26 @@ fn dataCString(compiler NativeCompiler, value []byte) -> int {
 }
 
 fn dataAddress(compiler NativeCompiler, offset int, register int) {
-    let pcPage int = (4096+len(compiler.Code))/4096
-    let target int = 1048576+544+offset
-    let targetPage int = target/4096
-    let delta int = targetPage-pcPage
-    emit(compiler, 2415919104 | (delta & 3) << 29 | ((delta>>2) & 524287) << 5 | register)
-    emit(compiler, 2432696320 | (target & 4095) << 10 | register << 5 | register)
+    address(compiler, compiler.Layout.DataPrefix+offset, register)
 }
 
 fn globalAddress(compiler NativeCompiler, slot int, register int) {
-    let pcPage int = (4096+len(compiler.Code))/4096
-    let target int = 1048576+32+slot*8
-    let targetPage int = target/4096
-    let delta int = targetPage-pcPage
-    emit(compiler, 2415919104 | (delta & 3) << 29 | ((delta>>2) & 524287) << 5 | register)
-    emit(compiler, 2432696320 | (target & 4095) << 10 | register << 5 | register)
+    address(compiler, compiler.Layout.GlobalOffset+slot*8, register)
+}
+
+fn address(compiler NativeCompiler, dataOffset int, register int) {
+    let pageSize int = compiler.Layout.PageSize
+    let pcPage int = (compiler.Layout.CodeOffset+len(compiler.Code))/pageSize
+    let target int = compiler.Layout.DataOffset+dataOffset
+    emit(compiler, arm64.AddressPage(register, target/pageSize-pcPage))
+    emit(compiler, arm64.AddImmediate(register, register, target%pageSize))
 }
 
 fn importPointer(compiler NativeCompiler, index int, register int) {
-    let pcPage int = (4096+len(compiler.Code))/4096
-    let delta int = 256-pcPage
-    emit(compiler, 2415919104 | (delta & 3) << 29 | ((delta>>2) & 524287) << 5 | register)
-    emit(compiler, 4181721088 | index << 10 | register << 5 | register)
+    let pageSize int = compiler.Layout.PageSize
+    let pcPage int = (compiler.Layout.CodeOffset+len(compiler.Code))/pageSize
+    emit(compiler, arm64.AddressPage(register, compiler.Layout.DataOffset/pageSize-pcPage))
+    emit(compiler, arm64.Load64(register, register, index*8))
 }
 
 type Frame struct {
@@ -326,7 +145,12 @@ fn decimal(source text) -> int {
 }
 
 fn emit(compiler NativeCompiler, instruction int) {
-    compiler.Code = appendU32(compiler.Code, instruction)
+    if instruction < 0 {
+        compiler.EncodingFailed = true
+    } else {
+        compiler.Code = append(compiler.Code, byte(instruction), byte(instruction >> 8),
+            byte(instruction >> 16), byte(instruction >> 24))
+    }
 }
 
 fn mark(compiler NativeCompiler, name text) {
@@ -335,12 +159,12 @@ fn mark(compiler NativeCompiler, name text) {
 
 fn branch(compiler NativeCompiler, name text, link bool) {
     compiler.Patches = append(compiler.Patches, Patch{Name: name, Position: len(compiler.Code), Link: link, Condition: -1})
-    if link { emit(compiler, 2483027968) } else { emit(compiler, 335544320) }
+    emit(compiler, arm64.Branch(0, link))
 }
 
 fn conditionalBranch(compiler NativeCompiler, name text, condition int) {
     compiler.Patches = append(compiler.Patches, Patch{Name: name, Position: len(compiler.Code), Condition: condition})
-    emit(compiler, 1409286144 | condition)
+    emit(compiler, arm64.ConditionalBranch(0, condition))
 }
 
 fn setU32(output []byte, position int, value int) {
@@ -351,35 +175,43 @@ fn setU32(output []byte, position int, value int) {
 }
 
 fn resolve(compiler NativeCompiler) -> bool {
+    // One-based offsets reserve zero for a missing label, even at entry.
+    let labels map[text]int = make(map[text]int)
+    for index := 0; index < len(compiler.Symbols); index++ {
+        let symbol Symbol = compiler.Symbols[index]
+        labels[symbol.Name] = symbol.Position + 1
+    }
     for patchIndex := 0; patchIndex < len(compiler.Patches); patchIndex++ {
         let patch Patch = compiler.Patches[patchIndex]
-        var target int = -1
-        for symbolIndex := 0; symbolIndex < len(compiler.Symbols); symbolIndex++ {
-            if compiler.Symbols[symbolIndex].Name == patch.Name { target = compiler.Symbols[symbolIndex].Position }
+        let target int = labels[patch.Name] - 1
+        if target < 0 {
+            raw.CLIErr("native backend: unresolved branch target " + patch.Name + "\n")
+            return false
         }
-        if target < 0 { return false }
+        let displacement int = target - patch.Position
+        var word int = -1
         if patch.Condition >= 0 {
-            let conditionalDisplacement int = (target-patch.Position)/4 & 524287
-            setU32(compiler.Code, patch.Position, 1409286144 | conditionalDisplacement << 5 | patch.Condition)
+            word = arm64.ConditionalBranch(displacement, patch.Condition)
         } else {
-            let displacement int = (target-patch.Position)/4 & 67108863
-            if patch.Link { setU32(compiler.Code, patch.Position, 2483027968 | displacement) } else { setU32(compiler.Code, patch.Position, 335544320 | displacement) }
+            word = arm64.Branch(displacement, patch.Link)
         }
+        if word < 0 { return false }
+        setU32(compiler.Code, patch.Position, word)
     }
     return true
 }
 
 fn movImmediate(compiler NativeCompiler, register int, value int) {
-    emit(compiler, 3531603968 | (value & 65535) << 5 | register)
+    emit(compiler, arm64.MoveLow(register, value & 65535))
     if value > 65535 {
-        emit(compiler, 4070572032 | ((value >> 16) & 65535) << 5 | register)
+        emit(compiler, arm64.MoveHigh(register, value >> 16 & 65535))
     }
 }
 
 fn booleanResult(compiler NativeCompiler, condition int) {
-    emit(compiler, 2594113504 | ((condition ^ 1) & 15) << 12)
-    emit(compiler, 2332033024)
-    emit(compiler, 2432697344)
+    emit(compiler, arm64.SetCondition(0, condition))
+    emit(compiler, arm64.AddRegister(0, 0, 0))
+    emit(compiler, arm64.AddImmediate(0, 0, 1))
 }
 
 fn compileNativeCall(compiler NativeCompiler, frame Frame, name text, arguments []text) -> bool {
@@ -393,93 +225,93 @@ fn compileNativeCall(compiler NativeCompiler, frame Frame, name text, arguments 
         if slot < 0 || slot >= 64 { return false }
         if name == "GlobalLoad" && len(arguments) == 1 {
             globalAddress(compiler, slot, 0)
-            emit(compiler, 4181721088)
+            emit(compiler, arm64.Load64(0, 0, 0))
             return true
         }
         if name == "GlobalStore" && len(arguments) == 2 {
             if !compileExpression(compiler, frame, arguments[1]) { return false }
             let valueOffset int = addLocal(frame, "", 1)
-            stur(compiler, 0, valueOffset)
+            storeFrame(compiler, 0, valueOffset)
             globalAddress(compiler, slot, 1)
-            ldur(compiler, 0, valueOffset)
-            emit(compiler, 4177526816)
+            loadFrame(compiler, 0, valueOffset)
+            emit(compiler, arm64.Store64(0, 1))
             return true
         }
         return false
     }
     if name == "ArgCount" && len(arguments) == 0 {
-        emit(compiler, 2853372896)
+        emit(compiler, arm64.Move(0, 19))
         return true
     }
     if name == "Arg" && len(arguments) == 1 {
         if !compileExpression(compiler, frame, arguments[0]) { return false }
-        emit(compiler, 2470575104)
-        emit(compiler, 4167072384)
+        emit(compiler, arm64.ShiftRightOne(0, 0))
+        emit(compiler, arm64.LoadIndexed64(0, 20, 0))
         return true
     }
     if name == "Tag" && len(arguments) == 1 {
         if !compileExpression(compiler, frame, arguments[0]) { return false }
-        emit(compiler, 2332033024)
-        emit(compiler, 2432697344)
+        emit(compiler, arm64.AddRegister(0, 0, 0))
+        emit(compiler, arm64.AddImmediate(0, 0, 1))
         return true
     }
     if name == "Untag" && len(arguments) == 1 {
         if !compileExpression(compiler, frame, arguments[0]) { return false }
-        emit(compiler, 2470575104)
+        emit(compiler, arm64.ShiftRightOne(0, 0))
         return true
     }
     if name == "PointerAdd" && len(arguments) == 2 {
         if !compileExpression(compiler, frame, arguments[0]) { return false }
         let pointerOffset int = addLocal(frame, "", 1)
-        stur(compiler, 0, pointerOffset)
+        storeFrame(compiler, 0, pointerOffset)
         if !compileExpression(compiler, frame, arguments[1]) { return false }
-        emit(compiler, 2470575104)
-        ldur(compiler, 1, pointerOffset)
-        emit(compiler, 2332033056)
+        emit(compiler, arm64.ShiftRightOne(0, 0))
+        loadFrame(compiler, 1, pointerOffset)
+        emit(compiler, arm64.AddRegister(0, 1, 0))
         return true
     }
     if (name == "LoadU8" || name == "LoadU16" || name == "LoadU64") && len(arguments) == 1 {
         if !compileExpression(compiler, frame, arguments[0]) { return false }
-        if name == "LoadU8" { emit(compiler, 960495616) }
-        if name == "LoadU16" { emit(compiler, 2034237440) }
-        if name == "LoadU64" { emit(compiler, 4181721088) }
-        emit(compiler, 2332033024)
-        emit(compiler, 2432697344)
+        if name == "LoadU8" { emit(compiler, arm64.LoadByte(0, 0)) }
+        if name == "LoadU16" { emit(compiler, arm64.LoadHalfword(0, 0)) }
+        if name == "LoadU64" { emit(compiler, arm64.Load64(0, 0, 0)) }
+        emit(compiler, arm64.AddRegister(0, 0, 0))
+        emit(compiler, arm64.AddImmediate(0, 0, 1))
         return true
     }
     if name == "StoreU8" && len(arguments) == 2 {
         if !compileExpression(compiler, frame, arguments[0]) { return false }
         let pointerOffset int = addLocal(frame, "", 1)
-        stur(compiler, 0, pointerOffset)
+        storeFrame(compiler, 0, pointerOffset)
         if !compileExpression(compiler, frame, arguments[1]) { return false }
-        emit(compiler, 2470575104)
-        ldur(compiler, 1, pointerOffset)
-        emit(compiler, 956301344)
+        emit(compiler, arm64.ShiftRightOne(0, 0))
+        loadFrame(compiler, 1, pointerOffset)
+        emit(compiler, arm64.StoreByte(0, 1))
         return true
     }
     if (name == "StoreU16" || name == "StoreU64") && len(arguments) == 2 {
         if !compileExpression(compiler, frame, arguments[0]) { return false }
         let pointerOffset int = addLocal(frame, "", 1)
-        stur(compiler, 0, pointerOffset)
+        storeFrame(compiler, 0, pointerOffset)
         if !compileExpression(compiler, frame, arguments[1]) { return false }
-        emit(compiler, 2470575104)
-        ldur(compiler, 1, pointerOffset)
-        if name == "StoreU16" { emit(compiler, 2030043168) } else { emit(compiler, 4177526816) }
+        emit(compiler, arm64.ShiftRightOne(0, 0))
+        loadFrame(compiler, 1, pointerOffset)
+        if name == "StoreU16" { emit(compiler, arm64.StoreHalfword(0, 1)) } else { emit(compiler, arm64.Store64(0, 1)) }
         return true
     }
     if name == "OpenLibrary" && len(arguments) == 1 {
         if !compileExpression(compiler, frame, arguments[0]) { return false }
         movImmediate(compiler, 1, 1)
         importPointer(compiler, 2, 16)
-        emit(compiler, 3594453504)
+        emit(compiler, arm64.CallRegister(16))
         return true
     }
     if name == "Symbol" && len(arguments) == 1 {
         if !compileExpression(compiler, frame, arguments[0]) { return false }
-        emit(compiler, 2852127713)
-        emit(compiler, 2457862176)
+        emit(compiler, arm64.Move(1, 0))
+        emit(compiler, arm64.MoveNot(0, 1))
         importPointer(compiler, 3, 16)
-        emit(compiler, 3594453504)
+        emit(compiler, arm64.CallRegister(16))
         return true
     }
     if len(name) == 5 && name[:4] == "Call" && name[4] >= '0' && name[4] <= '6' {
@@ -487,32 +319,32 @@ fn compileNativeCall(compiler NativeCompiler, frame Frame, name text, arguments 
         if len(arguments) != count+1 { return false }
         if !compileExpression(compiler, frame, arguments[0]) { return false }
         let functionOffset int = addLocal(frame, "", 1)
-        stur(compiler, 0, functionOffset)
+        storeFrame(compiler, 0, functionOffset)
         var argumentOffsets []int = []int{}
         for index := 0; index < count; index++ {
             if !compileExpression(compiler, frame, arguments[index+1]) { return false }
             let argumentOffset int = addLocal(frame, "", 1)
             argumentOffsets = append(argumentOffsets, argumentOffset)
-            stur(compiler, 0, argumentOffset)
+            storeFrame(compiler, 0, argumentOffset)
         }
-        for index := 0; index < count; index++ { ldur(compiler, index, argumentOffsets[index]) }
-        ldur(compiler, 16, functionOffset)
-        emit(compiler, 3594453504)
+        for index := 0; index < count; index++ { loadFrame(compiler, index, argumentOffsets[index]) }
+        loadFrame(compiler, 16, functionOffset)
+        emit(compiler, arm64.CallRegister(16))
         return true
     }
     return false
 }
 
-fn stur(compiler NativeCompiler, register int, offset int) {
+fn storeFrame(compiler NativeCompiler, register int, offset int) {
     movImmediate(compiler, 9, offset)
-    emit(compiler, 3406365609)
-    emit(compiler, 4177526784 | 9 << 5 | register)
+    emit(compiler, arm64.SubRegister(9, 29, 9))
+    emit(compiler, arm64.Store64(register, 9))
 }
 
-fn ldur(compiler NativeCompiler, register int, offset int) {
+fn loadFrame(compiler NativeCompiler, register int, offset int) {
     movImmediate(compiler, 9, offset)
-    emit(compiler, 3406365609)
-    emit(compiler, 4181721088 | 9 << 5 | register)
+    emit(compiler, arm64.SubRegister(9, 29, 9))
+    emit(compiler, arm64.Load64(register, 9, 0))
 }
 
 fn addLocal(frame Frame, name text, slots int) -> int {
@@ -559,7 +391,7 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
         if name == "false" { movImmediate(compiler, 0, 1); return true }
         let offset int = localOffset(frame, stringField(expression, "name"))
         if offset < 0 { return false }
-        ldur(compiler, 0, offset)
+        loadFrame(compiler, 0, offset)
         return true
     }
     if operation == "binary" {
@@ -569,53 +401,53 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
         left, ok = objectField(expression, "x")
         if !ok || !compileExpression(compiler, frame, left) { return false }
         let leftOffset int = addLocal(frame, "", 1)
-        stur(compiler, 0, leftOffset)
+        storeFrame(compiler, 0, leftOffset)
         right, ok = objectField(expression, "y")
         if !ok || !compileExpression(compiler, frame, right) { return false }
-        ldur(compiler, 1, leftOffset)
+        loadFrame(compiler, 1, leftOffset)
         let token text = stringField(expression, "token")
         if token == "+" {
-            emit(compiler, 2332033056)
-            emit(compiler, 3506439168)
+            emit(compiler, arm64.AddRegister(0, 1, 0))
+            emit(compiler, arm64.SubImmediate(0, 0, 1))
             return true
         }
-        if token == "-" { emit(compiler, 3405774880); emit(compiler, 2432697344); return true }
+        if token == "-" { emit(compiler, arm64.SubRegister(0, 1, 0)); emit(compiler, arm64.AddImmediate(0, 0, 1)); return true }
         if token == "*" {
-            emit(compiler, 2470575137)
-            emit(compiler, 2470575104)
-            emit(compiler, 2600500256)
-            emit(compiler, 2332033024)
-            emit(compiler, 2432697344)
+            emit(compiler, arm64.ShiftRightOne(1, 1))
+            emit(compiler, arm64.ShiftRightOne(0, 0))
+            emit(compiler, arm64.Mul(0, 1, 0))
+            emit(compiler, arm64.AddRegister(0, 0, 0))
+            emit(compiler, arm64.AddImmediate(0, 0, 1))
             return true
         }
         if token == "/" {
-            emit(compiler, 2470575137)
-            emit(compiler, 2470575104)
-            emit(compiler, 2596277280)
-            emit(compiler, 2332033024)
-            emit(compiler, 2432697344)
+            emit(compiler, arm64.ShiftRightOne(1, 1))
+            emit(compiler, arm64.ShiftRightOne(0, 0))
+            emit(compiler, arm64.SignedDiv(0, 1, 0))
+            emit(compiler, arm64.AddRegister(0, 0, 0))
+            emit(compiler, arm64.AddImmediate(0, 0, 1))
             return true
         }
         if token == "&" || token == "|" || token == "^" || token == "<<" || token == ">>" {
-            emit(compiler, 2470575137)
-            emit(compiler, 2470575104)
-            if token == "&" { emit(compiler, 2315255840) }
-            if token == "|" { emit(compiler, 2852126752) }
-            if token == "^" { emit(compiler, 3388997664) }
-            if token == "<<" { emit(compiler, 2596282400) }
-            if token == ">>" { emit(compiler, 2596284448) }
-            emit(compiler, 2332033024)
-            emit(compiler, 2432697344)
+            emit(compiler, arm64.ShiftRightOne(1, 1))
+            emit(compiler, arm64.ShiftRightOne(0, 0))
+            if token == "&" { emit(compiler, arm64.And(0, 1, 0)) }
+            if token == "|" { emit(compiler, arm64.Or(0, 1, 0)) }
+            if token == "^" { emit(compiler, arm64.Xor(0, 1, 0)) }
+            if token == "<<" { emit(compiler, arm64.ShiftLeft(0, 1, 0)) }
+            if token == ">>" { emit(compiler, arm64.ShiftRightSigned(0, 1, 0)) }
+            emit(compiler, arm64.AddRegister(0, 0, 0))
+            emit(compiler, arm64.AddImmediate(0, 0, 1))
             return true
         }
         if token == "==" || token == "!=" || token == "<" || token == "<=" || token == ">" || token == ">=" {
-            emit(compiler, 3942645823)
-            if token == "==" { booleanResult(compiler, 0) }
-            if token == "!=" { booleanResult(compiler, 1) }
-            if token == "<" { booleanResult(compiler, 11) }
-            if token == "<=" { booleanResult(compiler, 13) }
-            if token == ">" { booleanResult(compiler, 12) }
-            if token == ">=" { booleanResult(compiler, 10) }
+            emit(compiler, arm64.Compare(1, 0))
+            if token == "==" { booleanResult(compiler, arm64.Eq()) }
+            if token == "!=" { booleanResult(compiler, arm64.Ne()) }
+            if token == "<" { booleanResult(compiler, arm64.Lt()) }
+            if token == "<=" { booleanResult(compiler, arm64.Le()) }
+            if token == ">" { booleanResult(compiler, arm64.Gt()) }
+            if token == ">=" { booleanResult(compiler, arm64.Ge()) }
             return true
         }
         return false
@@ -627,14 +459,14 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
         if !ok || !compileExpression(compiler, frame, operand) { return false }
         let token text = stringField(expression, "token")
         if token == "!" {
-            emit(compiler, 4043310111)
-            booleanResult(compiler, 0)
+            emit(compiler, arm64.CompareImmediate(0, 1))
+            booleanResult(compiler, arm64.Eq())
             return true
         }
         if token == "-" {
-            emit(compiler, 3531604001)
-            emit(compiler, 3405774880)
-            emit(compiler, 2432697344)
+            emit(compiler, arm64.MoveLow(1, 1))
+            emit(compiler, arm64.SubRegister(0, 1, 0))
+            emit(compiler, arm64.AddImmediate(0, 0, 1))
             return true
         }
         return false
@@ -646,12 +478,12 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
         base, ok = objectField(expression, "x")
         if !ok || !compileExpression(compiler, frame, base) { return false }
         let baseOffset int = addLocal(frame, "", 1)
-        stur(compiler, 0, baseOffset)
+        storeFrame(compiler, 0, baseOffset)
         index, ok = objectField(expression, "y")
         if !ok || !compileExpression(compiler, frame, index) { return false }
-        emit(compiler, 2470575105)
-        ldur(compiler, 0, baseOffset)
-        emit(compiler, 4167137280)
+        emit(compiler, arm64.ShiftRightOne(1, 0))
+        loadFrame(compiler, 0, baseOffset)
+        emit(compiler, arm64.LoadIndexed64(0, 0, 1))
         return true
     }
     if operation == "call" {
@@ -668,24 +500,24 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
             if stringField(receiver, "name") == "native" { return compileNativeCall(compiler, frame, targetName, arguments) }
             if stringField(receiver, "name") != "raw" { return false }
             if targetName == "NativeArgCount" && len(arguments) == 0 {
-                emit(compiler, 2853372896)
+                emit(compiler, arm64.Move(0, 19))
                 return true
             }
             if targetName == "NativeArgEquals" && len(arguments) == 2 {
                 if !compileExpression(compiler, frame, arguments[0]) { return false }
-                emit(compiler, 2470575104)
-                emit(compiler, 4167072384)
+                emit(compiler, arm64.ShiftRightOne(0, 0))
+                emit(compiler, arm64.LoadIndexed64(0, 20, 0))
                 let argumentOffset int = addLocal(frame, "", 1)
-                stur(compiler, 0, argumentOffset)
+                storeFrame(compiler, 0, argumentOffset)
                 if !compileExpression(compiler, frame, arguments[1]) { return false }
-                emit(compiler, 2852127713)
-                ldur(compiler, 0, argumentOffset)
+                emit(compiler, arm64.Move(1, 0))
+                loadFrame(compiler, 0, argumentOffset)
                 importPointer(compiler, 1, 16)
-                emit(compiler, 3594453504)
-                emit(compiler, 1895825439)
-                emit(compiler, 2594117600)
-                emit(compiler, 2332033024)
-                emit(compiler, 2432697344)
+                emit(compiler, arm64.CallRegister(16))
+                emit(compiler, arm64.CompareImmediate32(0, 0))
+                emit(compiler, arm64.SetCondition(0, arm64.Eq()))
+                emit(compiler, arm64.AddRegister(0, 0, 0))
+                emit(compiler, arm64.AddImmediate(0, 0, 1))
                 return true
             }
             return false
@@ -701,9 +533,9 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
             if !compileExpression(compiler, frame, arguments[index]) { return false }
             let argumentOffset int = addLocal(frame, "", 1)
             argumentOffsets = append(argumentOffsets, argumentOffset)
-            stur(compiler, 0, argumentOffset)
+            storeFrame(compiler, 0, argumentOffset)
         }
-        for index := 0; index < len(arguments); index++ { ldur(compiler, index, argumentOffsets[index]) }
+        for index := 0; index < len(arguments); index++ { loadFrame(compiler, index, argumentOffsets[index]) }
         branch(compiler, targetName, true)
         return true
     }
@@ -713,8 +545,8 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
 fn conditionFalse(compiler NativeCompiler, frame Frame, expression text, target text) -> bool {
     if stringField(expression, "op") != "binary" {
         if !compileExpression(compiler, frame, expression) { return false }
-        emit(compiler, 4043312159)
-        conditionalBranch(compiler, target, 1)
+        emit(compiler, arm64.CompareImmediate(0, 3))
+        conditionalBranch(compiler, target, arm64.Ne())
         return true
     }
     var left text = ""
@@ -723,18 +555,18 @@ fn conditionFalse(compiler NativeCompiler, frame Frame, expression text, target 
     left, ok = objectField(expression, "x")
     if !ok || !compileExpression(compiler, frame, left) { return false }
     let leftOffset int = addLocal(frame, "", 1)
-    stur(compiler, 0, leftOffset)
+    storeFrame(compiler, 0, leftOffset)
     right, ok = objectField(expression, "y")
     if !ok || !compileExpression(compiler, frame, right) { return false }
-    ldur(compiler, 1, leftOffset)
-    emit(compiler, 3942645823)
+    loadFrame(compiler, 1, leftOffset)
+    emit(compiler, arm64.Compare(1, 0))
     let token text = stringField(expression, "token")
-    if token == "==" { conditionalBranch(compiler, target, 1); return true }
-    if token == "!=" { conditionalBranch(compiler, target, 0); return true }
-    if token == "<" { conditionalBranch(compiler, target, 10); return true }
-    if token == "<=" { conditionalBranch(compiler, target, 12); return true }
-    if token == ">" { conditionalBranch(compiler, target, 13); return true }
-    if token == ">=" { conditionalBranch(compiler, target, 11); return true }
+    if token == "==" { conditionalBranch(compiler, target, arm64.Ne()); return true }
+    if token == "!=" { conditionalBranch(compiler, target, arm64.Eq()); return true }
+    if token == "<" { conditionalBranch(compiler, target, arm64.Ge()); return true }
+    if token == "<=" { conditionalBranch(compiler, target, arm64.Gt()); return true }
+    if token == ">" { conditionalBranch(compiler, target, arm64.Le()); return true }
+    if token == ">=" { conditionalBranch(compiler, target, arm64.Lt()); return true }
     return false
 }
 
@@ -750,9 +582,9 @@ fn compileMake(compiler NativeCompiler, frame Frame, expression text) -> (int, b
     if count <= 0 || count > 16 { return 0, false }
     let backing int = addLocal(frame, "", count)
     movImmediate(compiler, 0, 1)
-    for index := 0; index < count; index++ { stur(compiler, 0, backing+(count-1-index)*8) }
+    for index := 0; index < count; index++ { storeFrame(compiler, 0, backing+(count-1-index)*8) }
     let pointerOffset int = backing+(count-1)*8
-    emit(compiler, 3506438144 | pointerOffset << 10 | 29 << 5)
+    emit(compiler, arm64.SubImmediate(0, 29, pointerOffset))
     return backing, true
 }
 
@@ -775,10 +607,10 @@ fn compileComposite(compiler NativeCompiler, frame Frame, expression text) -> (i
         var ok bool = false
         value, ok = objectField(elements[index], "value")
         if !ok || !compileExpression(compiler, frame, value) { return 0, false }
-        stur(compiler, 0, backing+(len(elements)-1-index)*8)
+        storeFrame(compiler, 0, backing+(len(elements)-1-index)*8)
     }
     let pointerOffset int = backing+(len(elements)-1)*8
-    emit(compiler, 3506438144 | pointerOffset << 10 | 29 << 5)
+    emit(compiler, arm64.SubImmediate(0, 29, pointerOffset))
     return backing, true
 }
 
@@ -798,7 +630,7 @@ fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> boo
             if !ok && !compileExpression(compiler, frame, expressions[0]) { return false }
         } else if !compileExpression(compiler, frame, expressions[0]) { return false }
         let local int = addLocal(frame, stringValue(names[0]), 1)
-        stur(compiler, 0, local)
+        storeFrame(compiler, 0, local)
         return true
     }
     if operation == "return" {
@@ -820,35 +652,35 @@ fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> boo
             }
             if offset < 0 || !compileExpression(compiler, frame, expressions[0]) { return false }
             if token == "+=" {
-                ldur(compiler, 1, offset)
-                emit(compiler, 2332033056)
-                emit(compiler, 3506439168)
+                loadFrame(compiler, 1, offset)
+                emit(compiler, arm64.AddRegister(0, 1, 0))
+                emit(compiler, arm64.SubImmediate(0, 0, 1))
             } else if token == "-=" {
-                ldur(compiler, 1, offset)
-                emit(compiler, 3405774880)
-                emit(compiler, 2432697344)
+                loadFrame(compiler, 1, offset)
+                emit(compiler, arm64.SubRegister(0, 1, 0))
+                emit(compiler, arm64.AddImmediate(0, 0, 1))
             } else if token != "=" && token != ":=" { return false }
-            stur(compiler, 0, offset)
+            storeFrame(compiler, 0, offset)
             return true
         }
         if stringField(left[0], "op") == "index" && token == "=" {
             if !compileExpression(compiler, frame, expressions[0]) { return false }
             let valueOffset int = addLocal(frame, "", 1)
-            stur(compiler, 0, valueOffset)
+            storeFrame(compiler, 0, valueOffset)
             var base text = ""
             var index text = ""
             var ok bool = false
             base, ok = objectField(left[0], "x")
             if !ok || !compileExpression(compiler, frame, base) { return false }
             let baseOffset int = addLocal(frame, "", 1)
-            stur(compiler, 0, baseOffset)
+            storeFrame(compiler, 0, baseOffset)
             index, ok = objectField(left[0], "y")
             if !ok || !compileExpression(compiler, frame, index) { return false }
-            emit(compiler, 2470575105)
-            ldur(compiler, 0, baseOffset)
-            emit(compiler, 2332101632)
-            ldur(compiler, 2, valueOffset)
-            emit(compiler, 4177526786)
+            emit(compiler, arm64.ShiftRightOne(1, 0))
+            loadFrame(compiler, 0, baseOffset)
+            emit(compiler, arm64.AddScaled8(0, 0, 1))
+            loadFrame(compiler, 2, valueOffset)
+            emit(compiler, arm64.Store64(2, 0))
             return true
         }
         return false
@@ -860,13 +692,13 @@ fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> boo
         if !ok || stringField(expression, "op") != "name" { return false }
         let offset int = localOffset(frame, stringField(expression, "name"))
         if offset < 0 { return false }
-        ldur(compiler, 0, offset)
+        loadFrame(compiler, 0, offset)
         if stringField(statement, "token") == "++" {
-            emit(compiler, 2432698368)
+            emit(compiler, arm64.AddImmediate(0, 0, 2))
         } else if stringField(statement, "token") == "--" {
-            emit(compiler, 3506440192)
+            emit(compiler, arm64.SubImmediate(0, 0, 2))
         } else { return false }
-        stur(compiler, 0, offset)
+        storeFrame(compiler, 0, offset)
         return true
     }
     if operation == "if" {
@@ -928,12 +760,12 @@ fn compileFunction(compiler NativeCompiler, function text) -> bool {
     let returnLabel text = "$return-" + raw.Decimal(compiler.Serial)
     var frame Frame = Frame{Names: []text{}, Offsets: []int{}, ReturnLabel: returnLabel}
     mark(compiler, name)
-    emit(compiler, 2847898621)
-    emit(compiler, 2432697341)
-    emit(compiler, 3510635519)
+    emit(compiler, arm64.PushPair(29, 30))
+    emit(compiler, arm64.AddImmediate(29, 31, 0))
+    emit(compiler, arm64.SubImmediatePages(31, 31, 2))
     for index := 0; index < len(params); index++ {
         let offset int = addLocal(frame, stringValue(params[index]), 1)
-        stur(compiler, index, offset)
+        storeFrame(compiler, index, offset)
     }
     if !compileStatements(compiler, frame, body) { return false }
     if frame.NextOffset > 7900 {
@@ -942,128 +774,40 @@ fn compileFunction(compiler NativeCompiler, function text) -> bool {
     }
     movImmediate(compiler, 0, 1)
     mark(compiler, returnLabel)
-    emit(compiler, 2432697279)
-    emit(compiler, 2831252477)
-    emit(compiler, 3596551104)
+    emit(compiler, arm64.AddImmediate(31, 29, 0))
+    emit(compiler, arm64.PopPair(29, 30))
+    emit(compiler, arm64.Return())
     return true
 }
 
-fn compileProgram(payload text) -> ([]byte, []byte, bool) {
+fn compileProgram(payload text) -> (NativeCompiler, bool) {
     let functions []text = arrayField(payload, "functions")
     let entry text = stringField(payload, "entry")
-    if len(functions) == 0 || entry == "" { return []byte{}, []byte{}, false }
-    var compiler NativeCompiler = NativeCompiler{Code: []byte{}, Data: []byte{}, Symbols: []Symbol{}, Patches: []Patch{}}
+    var compiler NativeCompiler = NativeCompiler{Code: []byte{}, Data: []byte{}, Symbols: []Symbol{}, Patches: []Patch{}, Layout: macho.Layout()}
+    if len(functions) == 0 || entry == "" { return compiler, false }
     mark(compiler, "$native-entry")
-    emit(compiler, 2847898621)
-    emit(compiler, 2432697341)
-    emit(compiler, 2847888371)
-    emit(compiler, 2852193268)
-    emit(compiler, 2332033043)
-    emit(compiler, 2432697971)
+    emit(compiler, arm64.PushPair(29, 30))
+    emit(compiler, arm64.AddImmediate(29, 31, 0))
+    emit(compiler, arm64.PushPair(19, 20))
+    emit(compiler, arm64.Move(20, 1))
+    emit(compiler, arm64.AddRegister(19, 0, 0))
+    emit(compiler, arm64.AddImmediate(19, 19, 1))
     branch(compiler, entry, true)
-    emit(compiler, 2470575104)
-    emit(compiler, 2831242227)
-    emit(compiler, 2831252477)
-    emit(compiler, 3596551104)
+    emit(compiler, arm64.ShiftRightOne(0, 0))
+    emit(compiler, arm64.PopPair(19, 20))
+    emit(compiler, arm64.PopPair(29, 30))
+    emit(compiler, arm64.Return())
     for index := 0; index < len(functions); index++ {
         if !compileFunction(compiler, functions[index]) {
             raw.CLIErr("native backend: while compiling " + stringField(functions[index], "name") + "\n")
-            return []byte{}, []byte{}, false
+            return compiler, false
         }
     }
-    if !resolve(compiler) { return []byte{}, []byte{}, false }
-    return compiler.Code, compiler.Data, true
-}
-
-fn executable(code []byte, data []byte) -> []byte {
-    let codeOffset int = 4096
-    let textSize int = 1048576
-    let dataOffset int = 1048576
-    let linkeditOffset int = 2097152
-    let symbolOffset int = 2097408
-    let stringOffset int = 2097472
-    let signatureOffset int = 2097504
-    let identifier text = "org.axiom.native"
-    let signatureSlots int = (signatureOffset+4095)/4096
-    let signatureSize int = 20 + 52 + len(identifier) + 1 + signatureSlots*32
-    var binding []byte = bindPointer("_write", 2, 0)
-    binding = binding[:len(binding)-1]
-    let strcmpBinding []byte = bindPointer("_strcmp", 2, 8)
-    for index := 0; index+1 < len(strcmpBinding); index++ { binding = append(binding, strcmpBinding[index]) }
-    let dlopenBinding []byte = bindPointer("_dlopen", 2, 16)
-    for index := 0; index+1 < len(dlopenBinding); index++ { binding = append(binding, dlopenBinding[index]) }
-    let dlsymBinding []byte = bindPointer("_dlsym", 2, 24)
-    for index := 0; index < len(dlsymBinding); index++ { binding = append(binding, dlsymBinding[index]) }
-    var output []byte = []byte{}
-    output = appendU32(output, 4277009103)
-    output = appendU32(output, 16777228)
-    output = appendU32(output, 0)
-    output = appendU32(output, 2)
-    output = appendU32(output, 12)
-    output = appendU32(output, 752)
-    output = appendU32(output, 2097285)
-    output = appendU32(output, 0)
-
-    output = segment(output, "__PAGEZERO", 0, 4294967296, 0, 0, 0, 0, 0)
-    output = segment(output, "__TEXT", 4294967296, textSize, 0, textSize, 5, 5, 1)
-    output = section(output, "__text", "__TEXT", 4294967296+codeOffset, len(code), codeOffset, 2147484672)
-    output = segment(output, "__DATA", 4296015872, 1048576, dataOffset, 1048576, 3, 3, 1)
-    output = section(output, "__data", "__DATA", 4296015872, 544+len(data), dataOffset, 0)
-    output = segment(output, "__LINKEDIT", 4297064448, 65536, linkeditOffset, signatureOffset-linkeditOffset+signatureSize, 1, 1, 0)
-    output = dyldInfo(output, linkeditOffset, len(binding))
-    output = dylinker(output)
-
-    output = appendU32(output, 50)
-    output = appendU32(output, 24)
-    output = appendU32(output, 1)
-    output = appendU32(output, 851968)
-    output = appendU32(output, 0)
-    output = appendU32(output, 0)
-
-    output = appendU32(output, 2147483688)
-    output = appendU32(output, 24)
-    output = appendU64(output, codeOffset)
-    output = appendU64(output, 0)
-    output = dylib(output)
-    output = symbolTableCommand(output, symbolOffset, 4, stringOffset, 32)
-    output = dynamicSymbolTableCommand(output, 4)
-    output = codeSignatureCommand(output, signatureOffset, signatureSize)
-
-    output = padTo(output, codeOffset)
-    for index := 0; index < len(code); index++ { output = append(output, code[index]) }
-    output = padTo(output, dataOffset)
-    output = appendU64(output, 0)
-    output = appendU64(output, 0)
-    output = appendU64(output, 0)
-    output = appendU64(output, 0)
-    for index := 0; index < 64; index++ { output = appendU64(output, 0) }
-    for index := 0; index < len(data); index++ { output = append(output, data[index]) }
-    output = padTo(output, linkeditOffset)
-    for index := 0; index < len(binding); index++ { output = append(output, binding[index]) }
-    output = padTo(output, symbolOffset)
-    output = appendU32(output, 1)
-    output = append(output, 1, 0)
-    output = appendU16(output, 256)
-    output = appendU64(output, 0)
-    output = appendU32(output, 8)
-    output = append(output, 1, 0)
-    output = appendU16(output, 256)
-    output = appendU64(output, 0)
-    output = appendU32(output, 16)
-    output = append(output, 1, 0)
-    output = appendU16(output, 256)
-    output = appendU64(output, 0)
-    output = appendU32(output, 24)
-    output = append(output, 1, 0)
-    output = appendU16(output, 256)
-    output = appendU64(output, 0)
-    output = padTo(output, stringOffset)
-    let stringTable []byte = []byte{0,'_','w','r','i','t','e',0,'_','s','t','r','c','m','p',0,'_','d','l','o','p','e','n',0,'_','d','l','s','y','m',0}
-    for index := 0; index < len(stringTable); index++ { output = append(output, stringTable[index]) }
-    output = padTo(output, signatureOffset)
-    let signature []byte = adHocSignature(output, identifier)
-    for index := 0; index < len(signature); index++ { output = append(output, signature[index]) }
-    return output
+    if compiler.EncodingFailed {
+        raw.CLIErr("native backend: instruction operands do not fit the AArch64 form\n")
+        return compiler, false
+    }
+    return compiler, resolve(compiler)
 }
 
 fn littleU64(data []byte, start int) -> int {
@@ -1086,20 +830,36 @@ fn decodeABF(data []byte) -> (text, bool) {
     return text(payload), true
 }
 
+fn writeListing(compiler NativeCompiler, path text) -> bool {
+    let labels map[int]text = make(map[int]text)
+    for index := 0; index < len(compiler.Symbols); index++ {
+        let symbol Symbol = compiler.Symbols[index]
+        let previous text = labels[symbol.Position]
+        if previous == "" {
+            labels[symbol.Position] = symbol.Name
+        } else {
+            labels[symbol.Position] = previous + "," + symbol.Name
+        }
+    }
+    var contents text = ""
+    var ok bool = false
+    contents, ok = listing.Render(compiler.Code, labels)
+    return ok && raw.WriteExclusive(path, contents, 384)
+}
+
 fn build(input text, output text) -> int {
     var artifact []byte = []byte{}
     var ok bool = false
     artifact, ok = raw.ReadBytes(input, 16777216)
     var payload text = ""
     if ok { payload, ok = decodeABF(artifact) }
-    var code []byte = []byte{}
-    var data []byte = []byte{}
-    if ok { code, data, ok = compileProgram(payload) }
+    var compiler NativeCompiler
+    if ok { compiler, ok = compileProgram(payload) }
     if !ok {
         raw.CLIErr("native backend: invalid or unsupported Axiom runner artifact\n")
         return 1
     }
-    if len(code) > 900000 {
+    if len(compiler.Code) > 900000 {
         raw.CLIErr("native backend: code exceeds native text-segment limit\n")
         return 1
     }
@@ -1107,7 +867,14 @@ fn build(input text, output text) -> int {
         raw.CLIErr("native publication: output exists or could not be written\n")
         return 2
     }
-    if !raw.ReplaceIfUnchanged(output, "", text(executable(code, data)), 493) {
+    let listingPath text = raw.Getenv("AXIOM_NATIVE_LISTING")
+    if listingPath != "" && !writeListing(compiler, listingPath) {
+        raw.Remove(output)
+        raw.CLIErr("native publication: listing exists or could not be written\n")
+        return 2
+    }
+    if !raw.ReplaceIfUnchanged(output, "", text(macho.Build(compiler.Layout, compiler.Code, compiler.Data)), 493) {
+        if listingPath != "" { raw.Remove(listingPath) }
         raw.Remove(output)
         raw.CLIErr("native publication: atomic replacement failed\n")
         return 2
