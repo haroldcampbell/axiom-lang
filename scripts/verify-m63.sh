@@ -47,6 +47,19 @@ summary() {
 unit_action() {
   grep -Fq "/$2.ax\",\"analysis\":\"$3\"}" "$evidence/$1.jsonl" || fail "$1 $2 $3"
 }
+reject_signature() {
+  label=$1
+  clean_status=0
+  reuse_status=0
+  AXIOM_DIAGNOSTIC_FORMAT=json "$axiom" build -o "$scratch/$label.clean.axb" "$entry" \
+    2>"$evidence/$label.clean.err" || clean_status=$?
+  AXIOM_DIAGNOSTIC_FORMAT=json AXIOM_COMPILER_CACHE="$cache" AXIOM_COMPILER_TRACE="$evidence/$label.jsonl" \
+    "$axiom" build -o "$scratch/$label.reuse.axb" "$entry" \
+    2>"$evidence/$label.reuse.err" || reuse_status=$?
+  [ "$clean_status:$reuse_status" = 1:1 ] || fail "$label must reject both builds"
+  cmp "$evidence/$label.clean.err" "$evidence/$label.reuse.err"
+  [ ! -e "$scratch/$label.clean.axb" ] && [ ! -e "$scratch/$label.reuse.axb" ] || fail "$label published output"
+}
 
 compiled first
 [ "$(cat "$evidence/first.out")" = 42 ] || fail 'baseline result'
@@ -69,17 +82,15 @@ unit_action private-edit right reused
 unit_action private-edit sibling reused
 
 cp "$fixtures/exported-signature.ax" "$work/leaf.ax"
-clean_status=0
-reuse_status=0
-AXIOM_DIAGNOSTIC_FORMAT=json "$axiom" build -o "$scratch/bad.clean.axb" "$entry" 2>"$evidence/signature.clean.err" || clean_status=$?
-AXIOM_DIAGNOSTIC_FORMAT=json AXIOM_COMPILER_CACHE="$cache" AXIOM_COMPILER_TRACE="$evidence/signature.jsonl" \
-  "$axiom" build -o "$scratch/bad.reuse.axb" "$entry" 2>"$evidence/signature.reuse.err" || reuse_status=$?
-[ "$clean_status:$reuse_status" = 1:1 ] || fail 'exported signature must reject both builds'
-cmp "$evidence/signature.clean.err" "$evidence/signature.reuse.err"
-[ ! -e "$scratch/bad.clean.axb" ] && [ ! -e "$scratch/bad.reuse.axb" ] || fail 'rejected signature published output'
+reject_signature signature
 unit_action signature left checked
 unit_action signature right unvisited
 unit_action signature sibling reused
+
+sed 's/leaf.Value()/leaf.Value(0)/' "$base/left.ax" > "$work/left.ax"
+reject_signature signature-right
+unit_action signature-right right checked
+unit_action signature-right sibling reused
 
 cp "$base/leaf.ax" "$work/leaf.ax"
 cp "$fixtures/import-edge.ax" "$work/left.ax"
