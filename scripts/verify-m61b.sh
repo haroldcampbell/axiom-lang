@@ -192,19 +192,29 @@ candidate_runner_hash=$(shasum -a 256 "$axiom" | cut -d' ' -f1)
 candidate_compiler_hash=$(shasum -a 256 "$compiler" | cut -d' ' -f1)
 [ "$corpus_hash" = "$(sed -n 's/^corpus_sha256=//p' "$reference_record")" ] || fail 'case 622 corpus changed'
 accepted_runner_hash=$(sed -n 's/^candidate_runner_sha256=//p' "$reference_record")
-if [ "$candidate_runner_hash" != "$accepted_runner_hash" ] && [ "${AXIOM_M62_NATIVE_CANDIDATE:-0}" != 1 ]; then
-  fail 'case 622 candidate runner changed'
+accepted_compiler_hash=$(sed -n 's/^candidate_compiler_sha256=//p' "$reference_record")
+accepted_candidate_revision=$(sed -n 's/^candidate_revision=//p' "$reference_record")
+if [ "${AXIOM_M62_NATIVE_CANDIDATE:-0}" = 1 ]; then
+  # Installation verifies the release manifest, and case 617 checks the rebuild.
+  released_compiler_hash=$(awk '$2 == "compiler.axb" { print $1 }' "$release/SHA256SUMS")
+  [ "$candidate_compiler_hash" = "$released_compiler_hash" ] || fail 'case 622 installed compiler differs from release manifest'
+  candidate_revision=${AXIOM_CHILD_REVISION:-unrecorded}
+else
+  [ "$candidate_runner_hash" = "$accepted_runner_hash" ] || fail 'case 622 candidate runner changed'
+  [ "$candidate_compiler_hash" = "$accepted_compiler_hash" ] || fail 'case 622 candidate compiler changed'
+  candidate_revision=$accepted_candidate_revision
 fi
-[ "$candidate_compiler_hash" = "$(sed -n 's/^candidate_compiler_sha256=//p' "$reference_record")" ] || fail 'case 622 candidate compiler changed'
 cat > "$case622/metadata.txt" <<EOF
 reference_revision=$reference_revision
-candidate_revision=$(sed -n 's/^candidate_revision=//p' "$reference_record")
+candidate_revision=$candidate_revision
+accepted_m61_candidate_revision=$accepted_candidate_revision
 corpus_sha256=$corpus_hash
 reference_runner_sha256=$(sed -n 's/^reference_runner_sha256=//p' "$reference_record")
 candidate_runner_sha256=$candidate_runner_hash
 accepted_m61_runner_sha256=$accepted_runner_hash
 reference_compiler_sha256=$(sed -n 's/^reference_compiler_sha256=//p' "$reference_record")
 candidate_compiler_sha256=$candidate_compiler_hash
+accepted_m61_compiler_sha256=$accepted_compiler_hash
 EOF
 cp "$fixtures/622-equivalence/fields.txt" "$case622/fields.txt"
 printf 'case\taccept_or_reject\trejecting_stage\tstatus_class\tnormalized_text_diagnostic\tnormalized_json_diagnostic\tstdout\tstderr\truntime_result\tartifact_inventory\tartifact_sha256_when_format_unchanged\texplanation\n' > "$case622/report.tsv"
