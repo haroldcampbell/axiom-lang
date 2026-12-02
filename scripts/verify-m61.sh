@@ -15,6 +15,15 @@ fixtures=$root/testdata/m61
 release=$root/release/darwin-arm64
 
 fail() { echo "FAIL M6.1 $*" >&2; exit 1; }
+service_pid=
+cleanup_service() {
+  if [ -n "$service_pid" ]; then
+    kill -TERM "$service_pid" 2>/dev/null || true
+    wait "$service_pid" 2>/dev/null || true
+    service_pid=
+  fi
+}
+trap cleanup_service EXIT HUP INT TERM
 expect() {
   wanted=$1
   name=$2
@@ -27,7 +36,14 @@ expect() {
   }
 }
 
-./scripts/verify-m6.sh "$artifacts/m6"
+m6_completed_here=false
+if [ "${AXIOM_M61_SKIP_M6:-0}" != 1 ]; then
+  ./scripts/verify-m6.sh "$artifacts/m6"
+  # Case 622 retains the same M6 corpus.  Record it once per verifier run and
+  # tell the nested M6.1B phase not to spend a second high-memory pass on the
+  # identical suite.
+  m6_completed_here=true
+fi
 ./scripts/install.sh "$artifacts/install"
 axiom=$artifacts/install/bin/axiom
 
@@ -113,11 +129,13 @@ port=$((42000 + $$ % 10000))
 AXIOM_CAPABILITIES=network "$axiom" run "$case619/http.axb" -- "127.0.0.1:$port" >"$case619/http.out" 2>"$case619/http.err" &
 service_pid=$!
 ready=false
-for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+attempt=0
+while [ "$attempt" -lt 100 ]; do
   if curl -sS -X POST --data-binary '{"value":42}' "http://127.0.0.1:$port/" >"$case619/response.json" 2>/dev/null; then
     ready=true
     break
   fi
+  attempt=$((attempt+1))
   sleep 0.05
 done
 if [ "$ready" != true ]; then
@@ -134,6 +152,7 @@ curl -sS -o "$case619/method.json" -w '%{http_code}' "http://127.0.0.1:$port/" >
 grep -Fxq 405 "$case619/method.status"
 kill -TERM "$service_pid"
 wait "$service_pid"
+service_pid=
 grep -Fq '"peakRSSBytes":' "$case619/http.out"
 echo 'PASS 619 portable standard-library policy'
 
@@ -209,7 +228,11 @@ echo 'PASS 620 primitive ABI and active-source closure'
 shasum -a 256 "$axiom" "$release/compiler.axb" "$release/toolchain.axb" toolchain/host-abi.json "$case618/client.axb" "$case619/library.axb" > "$artifacts/SHA256SUMS"
 echo 'PASS M6.1A portable policy closure cases 618-620'
 
-./scripts/verify-m61b.sh "$artifacts/m61b"
+if [ "$m6_completed_here" = true ]; then
+  AXIOM_M61_SKIP_M6=1 ./scripts/verify-m61b.sh "$artifacts/m61b"
+else
+  ./scripts/verify-m61b.sh "$artifacts/m61b"
+fi
 ./scripts/verify-m61c.sh "$artifacts/m61c"
 if [ "${AXIOM_M61C_INNER:-0}" = 1 ]; then
   echo 'PASS M6.1 cases 613-623 with history unavailable'

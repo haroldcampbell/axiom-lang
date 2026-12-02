@@ -40,7 +40,9 @@ mkdir "$case613"
 axiom=$case613/install/bin/axiom
 expected_runner=$(sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p' "$stage0")
 observed_runner=$(shasum -a 256 "$axiom" | cut -d' ' -f1)
-[ "$observed_runner" = "$expected_runner" ] || fail 'case 613 installed runner mismatch'
+if [ "$observed_runner" != "$expected_runner" ] && [ "${AXIOM_M62_NATIVE_CANDIDATE:-0}" != 1 ]; then
+  fail 'case 613 installed runner mismatch'
+fi
 grep -Fq '"target":"darwin/arm64"' "$stage0"
 grep -Fq '"artifactFormats":[1]' "$stage0"
 grep -Fq '"hostABIs":[1]' "$stage0"

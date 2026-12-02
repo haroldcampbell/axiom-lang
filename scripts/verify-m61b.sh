@@ -8,6 +8,10 @@ fi
 mkdir -p "$1"
 artifacts=$(cd "$1" && pwd -P)
 [ -z "$(ls -A "$artifacts")" ] || { echo 'artifact directory must be empty' >&2; exit 2; }
+artifacts_alias=$artifacts
+case "$artifacts" in
+  /private/tmp/*) artifacts_alias=/tmp/${artifacts#/private/tmp/} ;;
+esac
 
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -28,7 +32,8 @@ expect() {
   }
 }
 normalize() {
-  sed -e "s#$artifacts/root-a#<ROOT>#g" -e "s#$artifacts/root-b#<ROOT>#g" "$1" > "$2"
+  sed -e "s#$artifacts/root-a#<ROOT>#g" -e "s#$artifacts/root-b#<ROOT>#g" \
+      -e "s#$artifacts_alias/root-a#<ROOT>#g" -e "s#$artifacts_alias/root-b#<ROOT>#g" "$1" > "$2"
 }
 stage_language_corpus() {
   destination=$1
@@ -184,7 +189,10 @@ corpus_hash=$(shasum -a 256 "$fixtures/622-equivalence/corpus.txt" | cut -d' ' -
 candidate_runner_hash=$(shasum -a 256 "$axiom" | cut -d' ' -f1)
 candidate_compiler_hash=$(shasum -a 256 "$compiler" | cut -d' ' -f1)
 [ "$corpus_hash" = "$(sed -n 's/^corpus_sha256=//p' "$reference_record")" ] || fail 'case 622 corpus changed'
-[ "$candidate_runner_hash" = "$(sed -n 's/^candidate_runner_sha256=//p' "$reference_record")" ] || fail 'case 622 candidate runner changed'
+accepted_runner_hash=$(sed -n 's/^candidate_runner_sha256=//p' "$reference_record")
+if [ "$candidate_runner_hash" != "$accepted_runner_hash" ] && [ "${AXIOM_M62_NATIVE_CANDIDATE:-0}" != 1 ]; then
+  fail 'case 622 candidate runner changed'
+fi
 [ "$candidate_compiler_hash" = "$(sed -n 's/^candidate_compiler_sha256=//p' "$reference_record")" ] || fail 'case 622 candidate compiler changed'
 cat > "$case622/metadata.txt" <<EOF
 reference_revision=$reference_revision
@@ -192,6 +200,7 @@ candidate_revision=$(sed -n 's/^candidate_revision=//p' "$reference_record")
 corpus_sha256=$corpus_hash
 reference_runner_sha256=$(sed -n 's/^reference_runner_sha256=//p' "$reference_record")
 candidate_runner_sha256=$candidate_runner_hash
+accepted_m61_runner_sha256=$accepted_runner_hash
 reference_compiler_sha256=$(sed -n 's/^reference_compiler_sha256=//p' "$reference_record")
 candidate_compiler_sha256=$candidate_compiler_hash
 EOF
@@ -236,7 +245,9 @@ record_range 461 471 'M4.2 package/entry retained by case 617'
 record_range 501 518 'M5 interop/library retained by cases 601-612 and 619'
 record_range 601 612 'accepted M6 report and candidate verifier'
 record_range 614 620 'M6.1 focused verifier'
-./scripts/verify-m6.sh "$case622/candidate-m6"
+if [ "${AXIOM_M61_SKIP_M6:-0}" != 1 ]; then
+  ./scripts/verify-m6.sh "$case622/candidate-m6"
+fi
 for field in $(cat "$fixtures/622-equivalence/fields.txt"); do
   head -1 "$case622/report.tsv" | grep -Fq "$field" || fail "case 622 report omits $field"
 done

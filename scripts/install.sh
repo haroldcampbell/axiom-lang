@@ -14,8 +14,10 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   exit 2
 fi
 (cd "$release" && shasum -a 256 -c SHA256SUMS >/dev/null)
+runner_source=${AXIOM_INSTALL_RUNNER:-$release/axiom}
+test -x "$runner_source"
 mkdir -p "$prefix/lib/axiom/src/stdlib" "$prefix/share/axiom"
-cp "$release/axiom" "$prefix/bin/axiom"
+cp "$runner_source" "$prefix/bin/axiom"
 cp "$release/compiler.axb" "$prefix/lib/axiom/compiler.axb"
 cp "$release/toolchain.axb" "$prefix/lib/axiom/toolchain.axb"
 cp "$release/src/stdlib/"*.ax "$prefix/lib/axiom/src/stdlib/"
