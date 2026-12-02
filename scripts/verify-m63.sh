@@ -19,9 +19,11 @@ unset AXIOM_COMPILER_CACHE AXIOM_COMPILER_TRACE AXIOM_STDLIB
 
 if [ -n "${AXIOM_M63_RUNNER:-}" ]; then
   axiom=$AXIOM_M63_RUNNER
+  compiler=$(dirname "$axiom")/compiler.axb
 else
   ./scripts/install.sh "$scratch/prefix"
   axiom=$scratch/prefix/bin/axiom
+  compiler=$scratch/prefix/lib/axiom/compiler.axb
 fi
 base=$root/testdata/m63/636-incremental/base
 fixtures=$root/testdata/m63/636-incremental
@@ -96,4 +98,7 @@ cmp "$scratch/options.axb" "$scratch/import-edge.clean.axb"
 
 AXIOM_COMPILER_TRACE="$evidence/full-check.jsonl" "$axiom" check "$entry"
 summary full-check '"checked":5,"reused":0'
+empty_status=0
+"$axiom" run "$compiler" -- build -o '' "$entry" || empty_status=$?
+[ "$empty_status" -eq 2 ] || fail 'compiler build with an empty destination is an operational error'
 printf 'PASS M6.3 focused graph, incremental analysis and ABF equivalence\n'
