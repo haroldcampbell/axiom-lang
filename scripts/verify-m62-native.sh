@@ -35,7 +35,7 @@ compile_abf() {
   "$runner" run "$compiler" -- build -o "$output" "$source"
 }
 
-compile_abf "$root/bootstrap/native.backend.ax" "$artifacts/native-backend.axb"
+compile_abf "$root/bootstrap/native.backend.ax" "$scratch/native-backend.axb"
 
 sentinels=$scratch/sentinels
 mkdir "$sentinels"
@@ -52,7 +52,7 @@ for tool in go gofmt cgo python python3 clang cc gcc ld xcrun swift swiftc zig r
 done
 
 for variant in renamed-alpha renamed-omega; do
-  root_out=$artifacts/$variant
+  root_out=$scratch/$variant
   mkdir "$root_out"
   for source in \
     "$root/testdata/m62/627-native-backend/main.ax" \
@@ -65,27 +65,30 @@ for variant in renamed-alpha renamed-omega; do
     compile_abf "$source" "$root_out/$name.axb"
     env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C \
       PATH="$sentinels:/usr/bin:/bin" \
-      "$runner" run "$artifacts/native-backend.axb" -- build -o "$root_out/$name" "$root_out/$name.axb"
+      "$runner" run "$scratch/native-backend.axb" -- build -o "$root_out/$name" "$root_out/$name.axb"
     observed=0
     "$root_out/$name" || observed=$?
     [ "$observed" -eq 42 ] || fail "$name returned $observed"
   done
 done
 
-diff -ru "$artifacts/renamed-alpha" "$artifacts/renamed-omega"
+diff -ru "$scratch/renamed-alpha" "$scratch/renamed-omega"
 [ ! -s "$sentinel_log" ] || fail 'backend invoked a banned implementation tool'
+(cd "$scratch/renamed-alpha" && find . -type f -print | LC_ALL=C sort | while IFS= read -r path; do shasum -a 256 "$path"; done) > "$artifacts/renamed-alpha.inventory"
+(cd "$scratch/renamed-omega" && find . -type f -print | LC_ALL=C sort | while IFS= read -r path; do shasum -a 256 "$path"; done) > "$artifacts/renamed-omega.inventory"
+cmp "$artifacts/renamed-alpha.inventory" "$artifacts/renamed-omega.inventory"
 
-unsupported=$artifacts/unsupported.axb
+unsupported=$scratch/unsupported.axb
 compile_abf "$root/testdata/m62/627-aarch64/unsupported.ax" "$unsupported"
 observed=0
 env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C \
   PATH="$sentinels:/usr/bin:/bin" \
-  "$runner" run "$artifacts/native-backend.axb" -- build -o "$artifacts/unsupported" "$unsupported" \
+  "$runner" run "$scratch/native-backend.axb" -- build -o "$scratch/unsupported" "$unsupported" \
   >"$artifacts/unsupported.out" 2>"$artifacts/unsupported.err" || observed=$?
 [ "$observed" -eq 1 ] || fail "unsupported input returned $observed"
-[ ! -e "$artifacts/unsupported" ] || fail 'unsupported input published an executable'
+[ ! -e "$scratch/unsupported" ] || fail 'unsupported input published an executable'
 
-probe=$artifacts/renamed-alpha/627-native-backend-main
+probe=$scratch/renamed-alpha/627-native-backend-main
 file "$probe" | grep -Fq 'Mach-O 64-bit executable arm64'
 otool -l "$probe" > "$artifacts/macho.layout"
 for field in $(cat "$root/testdata/m62/628-macho/layout.txt"); do

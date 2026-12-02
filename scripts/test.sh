@@ -13,4 +13,4 @@ else
   rmdir "$artifacts"
 fi
 
-exec "$(dirname "$0")/verify-m61.sh" "$artifacts"
+exec "$(dirname "$0")/verify-m62.sh" "$artifacts"

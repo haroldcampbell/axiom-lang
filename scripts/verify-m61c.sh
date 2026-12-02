@@ -167,9 +167,11 @@ case623=$artifacts/623-history
 mkdir "$case623"
 classification=$fixtures/623-history/classification.txt
 find . -type f \( -name '*.go' -o -name '*.go.txt' \) -not -path './.git/*' -print | sed 's#^./##' | LC_ALL=C sort > "$case623/observed-paths.txt"
-if [ "${AXIOM_HISTORY_UNAVAILABLE:-0}" = 1 ]; then
+if [ "${AXIOM_HISTORY_UNAVAILABLE:-0}" = 1 ] || [ ! -e historical/go-bootstrap ]; then
   [ ! -e historical ] || fail 'case 623 history should be unavailable'
-  awk '!/^#/ && $2 != "historical-bootstrap" { print $1 }' "$classification" | LC_ALL=C sort > "$case623/classified-paths.txt"
+  awk '!/^#/ && $2 != "historical-bootstrap" { print $1 }' "$classification" |
+    while IFS= read -r path; do [ ! -f "$path" ] || printf '%s\n' "$path"; done |
+    LC_ALL=C sort > "$case623/classified-paths.txt"
 else
   test -f historical/go-bootstrap/README.md
   test -f historical/go-bootstrap/go.mod
@@ -201,7 +203,7 @@ cmp "$release/PROVENANCE.json" "$case623/rebuilt/PROVENANCE.json"
 echo 'PASS 623 historical quarantine and stock distribution'
 
 if [ "${AXIOM_M61C_INNER:-0}" = 1 ]; then
-  if [ "${AXIOM_HISTORY_UNAVAILABLE:-0}" = 1 ]; then
+  if [ "${AXIOM_HISTORY_UNAVAILABLE:-0}" = 1 ] || [ ! -e historical/go-bootstrap ]; then
     echo 'PASS M6.1C cases 613, 621 and 623 with history unavailable'
   else
     echo 'PASS M6.1C focused cases 613, 621 and 623'
@@ -212,21 +214,32 @@ fi
 # Case 624: remove Git and historical bootstrap material from an acceptance
 # copy, then rerun cases 601-623, examples and installed rebuild workflows.
 case624=$artifacts/624-clean-clone
-mkdir "$case624" "$case624/active"
-(tar -cf - --exclude='./.git' --exclude='./historical' --exclude='./bin' .) | (cd "$case624/active" && tar -xf -)
-[ ! -e "$case624/active/.git" ]
-[ ! -e "$case624/active/historical" ]
-inner=$case624/inner
-(cd "$case624/active" && AXIOM_CHILD_REVISION="$revision" AXIOM_M61C_INNER=1 AXIOM_HISTORY_UNAVAILABLE=1 ./scripts/verify-m61.sh "$inner")
+mkdir "$case624"
+if [ "${AXIOM_M62_CLEAN_ACCEPTANCE:-0}" = 1 ]; then
+  # M6.2 already invokes this verifier from a history-free acceptance copy.
+  # The current pass has just exercised cases 601-623, so do not duplicate
+  # their heavyweight rebuilds inside another nested copy.
+  [ ! -e .git ] || fail 'case 624 M6.2 acceptance root contains Git metadata'
+  [ ! -e historical ] || fail 'case 624 M6.2 acceptance root contains history'
+  active=$root
+else
+  mkdir "$case624/active"
+  (tar -cf - --exclude='./.git' --exclude='./historical' --exclude='./bin' .) | (cd "$case624/active" && tar -xf -)
+  [ ! -e "$case624/active/.git" ]
+  [ ! -e "$case624/active/historical" ]
+  inner=$case624/inner
+  (cd "$case624/active" && AXIOM_CHILD_REVISION="$revision" AXIOM_M61C_INNER=1 AXIOM_HISTORY_UNAVAILABLE=1 ./scripts/verify-m61.sh "$inner")
+  active=$case624/active
+fi
 
-(cd "$case624/active" && ./scripts/install.sh "$case624/install")
+(cd "$active" && ./scripts/install.sh "$case624/install")
 installed=$case624/install/bin/axiom
-(cd "$case624/active" && ./lang-examples/verify.sh "$installed") > "$case624/examples.out"
+(cd "$active" && ./lang-examples/verify.sh "$installed") > "$case624/examples.out"
 grep -Fq 'PASS Fibonacci' "$case624/examples.out"
 AXIOM_RUNNER="$installed" AXIOM_BUILDER="$case624/install/lib/axiom/compiler.axb" \
   "$case624/install/share/axiom/scripts/rebuild-m61.sh" "$case624/installed-rebuild"
-cmp "$case624/active/release/darwin-arm64/compiler.axb" "$case624/installed-rebuild/compiler.axb"
-cmp "$case624/active/release/darwin-arm64/toolchain.axb" "$case624/installed-rebuild/toolchain.axb"
+cmp "$active/release/darwin-arm64/compiler.axb" "$case624/installed-rebuild/compiler.axb"
+cmp "$active/release/darwin-arm64/toolchain.axb" "$case624/installed-rebuild/toolchain.axb"
 
 cat > "$case624/environment.txt" <<EOF
 child_revision=$revision

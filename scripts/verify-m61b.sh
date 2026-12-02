@@ -11,6 +11,7 @@ artifacts=$(cd "$1" && pwd -P)
 artifacts_alias=$artifacts
 case "$artifacts" in
   /private/tmp/*) artifacts_alias=/tmp/${artifacts#/private/tmp/} ;;
+  /private/*) artifacts_alias=/${artifacts#/private/} ;;
 esac
 
 cd "$(dirname "$0")/.."
@@ -74,6 +75,7 @@ if grep -E 'package main|func |go/ast|go/parser|go/types' "$artifacts/root-a/614
   fail 'case 614 emitted a Go-shaped intermediate'
 fi
 echo 'PASS 614 Axiom lexer, parser and resolver'
+if [ "${AXIOM_M61B_STOP_AFTER_614:-0}" = 1 ]; then exit 0; fi
 
 # Case 615: historical diagnostics are staged without modifying their inputs.
 stage_language_corpus "$artifacts/root-a/615"

@@ -1,11 +1,11 @@
 # Axiom
 
-Axiom is an Axiom-hosted compiler and portable toolchain. The checked-in
-`darwin/arm64` `axiom` executable is the single native stage-0 trust anchor;
-the active parser, resolver, checker, diagnostics, backend, compiler driver,
-commands, package/API tooling and standard-library policy are Axiom source.
-Installation, use and complete portable-toolchain rebuilds require no Go,
-Python, Apple SDK, native compiler, assembler, linker or network access.
+Axiom is an Axiom-hosted compiler, native runner and portable toolchain. The
+checked-in `darwin/arm64` `axiom` executable is the single native seed; its
+verifier, VM, runtime, host boundary, AArch64 code generator and Mach-O writer
+are maintained in Axiom source. Installation, use and complete native-runner
+and portable-toolchain rebuilds require no Go, Python, Apple SDK, native
+compiler, assembler, linker or network access.
 
 ## Install and use
 
@@ -22,10 +22,22 @@ axiom=$prefix/bin/axiom
 
 Portable programs and compiler/toolchain payloads use Axiom Binary Format
 version 1 and host ABI version 1. The runner verifies format, checksum, bounds
-and entry metadata before execution. The remaining native boundary is ABF
-loading and verification, VM execution, bounded memory, process entry,
-portable-payload dispatch and the primitive operations declared by
-`toolchain/host-abi.json`.
+and entry metadata before execution. The external native boundary is Darwin
+and the explicitly recorded dynamic libraries used by the primitive
+operations in `toolchain/host-abi.json`.
+
+## Rebuild the native runner
+
+```sh
+native=$(mktemp -d)
+rmdir "$native"
+./scripts/rebuild-m62.sh "$native"
+cmp release/darwin-arm64/axiom "$native/axiom"
+```
+
+This builds the native backend and runner ABFs with the checked-in Axiom
+system, emits a successor runner, uses that runner to repeat the build, and
+requires byte-identical executables before rebuilding the portable payloads.
 
 ## Rebuild the complete toolchain
 
@@ -60,16 +72,12 @@ Axiom/data sources, standard-library sources, provenance and checksums.
 
 ```sh
 ./scripts/test.sh
-./scripts/package-m61.sh /tmp/axiom-m61c-darwin-arm64.tar.gz
+./scripts/package-m62.sh /tmp/axiom-m62-darwin-arm64.tar.gz
 ```
 
-The M6.1 verifier poisons external toolchains, rebuilds T0→T1→T2 in renamed
-roots, reruns cases 101–624 with Git and bootstrap history unavailable, checks
-maintained examples, installs into an empty prefix and rebuilds from the stock
-archive.
-
-Superseded Go bootstrap implementation and its old Go-dependent verification
-scripts are retained only in `historical/go-bootstrap/` as inactive
-provenance. The three Go programs under `testdata/m5/` are external
-interoperability peers, not compiler or runner dependencies. M6.2 is the
-separate milestone that replaces the Go-origin stage-0 runner itself.
+The M6.2 verifier poisons external toolchains, checks native R1→R2 and portable
+T1→T2 equality, reruns cases 101–632, checks maintained examples, installs
+into an empty prefix and rebuilds from the stock archive. No Go source or Go
+module remains in the maintained checkout or distribution. The accepted M6.1
+transition seed is preserved by revision and hash in provenance, not as a
+current-tree input.

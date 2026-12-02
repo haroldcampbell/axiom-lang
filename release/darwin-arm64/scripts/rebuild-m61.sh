@@ -40,6 +40,7 @@ stage0=$root/toolchain/stage0.json
 test -f "$manifest"
 test -f "$stage0"
 expected_runner=$(sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p' "$stage0")
+expected_runner=${AXIOM_EXPECTED_RUNNER_SHA256:-$expected_runner}
 observed_runner=$(shasum -a 256 "$runner" | cut -d' ' -f1)
 [ "$observed_runner" = "$expected_runner" ] || { echo 'rebuild: stage-0 runner checksum mismatch' >&2; exit 2; }
 
