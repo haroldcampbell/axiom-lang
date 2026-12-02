@@ -1,4 +1,4 @@
-# Axiom M6.3 seed provenance
+# Axiom M6.4 seed provenance
 
 The checked-in `darwin/arm64` `axiom` executable is the sole Axiom-native
 runner seed. It verifies and executes ABF version 1 and supplies host ABI
@@ -11,6 +11,11 @@ operation set exactly.
 M6.3 retains the ABF and host ABI version 1 encodings. The runner supplies
 the monotonic clock and verified artifact fingerprint primitives used by
 opt-in compiler measurements and analysis reuse.
+
+M6.4 maintains the same seed bytes and separates AArch64 encoding, final
+instruction listings and Mach-O layout into declared Axiom source modules.
+The native backend can write an optional listing from the resolved machine
+words with `AXIOM_NATIVE_LISTING`.
 
 All active compiler, command, package, API, native-runner and standard-library
 policy is maintained in the Axiom sources declared by `ACTIVE-SOURCES.txt`.

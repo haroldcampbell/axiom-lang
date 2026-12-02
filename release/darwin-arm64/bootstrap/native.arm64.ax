@@ -1,0 +1,100 @@
+module native.arm64
+
+// The runner subset uses 32-bit instruction words. Each encoder returns -1
+// for an operand that cannot be represented by the selected form.
+fn register3(opcode int, rd int, rn int, rm int) -> int {
+    if (rd | rn | rm) >> 5 != 0 { return -1 }
+    return opcode | rm << 16 | rn << 5 | rd
+}
+
+fn immediate12(opcode int, rd int, rn int, value int) -> int {
+    if (rd | rn) >> 5 != 0 || value >> 12 != 0 { return -1 }
+    return opcode | value << 10 | rn << 5 | rd
+}
+
+fn wideImmediate(opcode int, rd int, value int) -> int {
+    if rd >> 5 != 0 || value >> 16 != 0 { return -1 }
+    return opcode | value << 5 | rd
+}
+
+fn AddRegister(rd int, rn int, rm int) -> int { return register3(2332033024, rd, rn, rm) } // 8b000000
+fn AddScaled8(rd int, rn int, rm int) -> int { return register3(2332036096, rd, rn, rm) } // 8b000c00
+fn SubRegister(rd int, rn int, rm int) -> int { return register3(3405774848, rd, rn, rm) } // cb000000
+fn AddImmediate(rd int, rn int, value int) -> int { return immediate12(2432696320, rd, rn, value) } // 91000000
+fn SubImmediate(rd int, rn int, value int) -> int { return immediate12(3506438144, rd, rn, value) } // d1000000
+fn SubImmediatePages(rd int, rn int, pages int) -> int { return immediate12(3510632448, rd, rn, pages) } // d1400000
+fn And(rd int, rn int, rm int) -> int { return register3(2315255808, rd, rn, rm) } // 8a000000
+fn Or(rd int, rn int, rm int) -> int { return register3(2852126720, rd, rn, rm) } // aa000000
+fn Xor(rd int, rn int, rm int) -> int { return register3(3388997632, rd, rn, rm) } // ca000000
+fn Mul(rd int, rn int, rm int) -> int { return register3(2600500224, rd, rn, rm) } // 9b007c00
+fn SignedDiv(rd int, rn int, rm int) -> int { return register3(2596277248, rd, rn, rm) } // 9ac00c00
+fn ShiftLeft(rd int, rn int, rm int) -> int { return register3(2596282368, rd, rn, rm) } // 9ac02000
+fn ShiftRightSigned(rd int, rn int, rm int) -> int { return register3(2596284416, rd, rn, rm) } // 9ac02800
+fn ShiftRightOne(rd int, rn int) -> int { return register3(2470509568, rd, rn, 1) } // 9340fc00 plus immr
+fn Move(rd int, rm int) -> int { return register3(2852126720, rd, 31, rm) } // ORR with XZR
+fn MoveLow(rd int, value int) -> int { return wideImmediate(3531603968, rd, value) } // d2800000
+fn MoveHigh(rd int, value int) -> int { return wideImmediate(4070572032, rd, value) } // f2a00000
+fn MoveNot(rd int, value int) -> int { return wideImmediate(2457862144, rd, value) } // 92800000
+fn Compare(rn int, rm int) -> int { return register3(3942645760, 31, rn, rm) } // eb000000
+fn CompareImmediate(rn int, value int) -> int { return immediate12(4043309056, 31, rn, value) } // f1000000
+fn CompareImmediate32(rn int, value int) -> int { return immediate12(1895825408, 31, rn, value) } // 71000000
+
+fn SetCondition(rd int, condition int) -> int {
+    if rd >> 5 != 0 || condition < 0 || condition > 13 { return -1 }
+    return 2594113504 | (condition ^ 1) << 12 | rd // 9a9f07e0
+}
+
+fn LoadByte(rt int, rn int) -> int { return immediate12(960495616, rt, rn, 0) } // 39400000
+fn LoadHalfword(rt int, rn int) -> int { return immediate12(2034237440, rt, rn, 0) } // 79400000
+fn StoreByte(rt int, rn int) -> int { return immediate12(956301312, rt, rn, 0) } // 39000000
+fn StoreHalfword(rt int, rn int) -> int { return immediate12(2030043136, rt, rn, 0) } // 79000000
+fn Store64(rt int, rn int) -> int { return immediate12(4177526784, rt, rn, 0) } // f9000000
+fn LoadIndexed64(rt int, rn int, rm int) -> int { return register3(4167071744, rt, rn, rm) } // f8607800
+
+fn Load64(rt int, rn int, byteOffset int) -> int {
+    if byteOffset & 7 != 0 { return -1 }
+    return immediate12(4181721088, rt, rn, byteOffset >> 3) // f9400000
+}
+
+fn AddressPage(rd int, pages int) -> int {
+    if rd < 0 || rd >= 31 || pages < -1048576 || pages > 1048575 { return -1 }
+    return 2415919104 | (pages & 3) << 29 | (pages >> 2 & 524287) << 5 | rd // 90000000
+}
+
+// Stack pair forms use SP and 16 bytes of writeback to maintain alignment.
+fn PushPair(first int, second int) -> int {
+    if (first | second) >> 5 != 0 { return -1 }
+    return 2847867872 | second << 10 | first // a9bf03e0
+}
+
+fn PopPair(first int, second int) -> int {
+    if (first | second) >> 5 != 0 || first == second { return -1 }
+    return 2831221728 | second << 10 | first // a8c103e0
+}
+
+fn CallRegister(rn int) -> int {
+    if rn < 0 || rn >= 31 { return -1 }
+    return 3594452992 | rn << 5 // d63f0000
+}
+
+fn Return() -> int { return 3596551104 } // d65f03c0, return through X30
+
+fn Branch(byteDelta int, link bool) -> int {
+    if byteDelta & 3 != 0 || byteDelta < -134217728 || byteDelta > 134217724 { return -1 }
+    var opcode int = 335544320 // 14000000
+    if link { opcode = 2483027968 } // 94000000
+    return opcode | (byteDelta / 4 & 67108863)
+}
+
+fn ConditionalBranch(byteDelta int, condition int) -> int {
+    if byteDelta & 3 != 0 || byteDelta < -1048576 || byteDelta > 1048572 { return -1 }
+    if condition < 0 || condition > 13 { return -1 }
+    return 1409286144 | (byteDelta / 4 & 524287) << 5 | condition // 54000000
+}
+
+fn Eq() -> int { return 0 }
+fn Ne() -> int { return 1 }
+fn Ge() -> int { return 10 }
+fn Lt() -> int { return 11 }
+fn Gt() -> int { return 12 }
+fn Le() -> int { return 13 }
