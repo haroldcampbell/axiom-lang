@@ -1,4 +1,4 @@
-# Axiom M12 release provenance
+# Axiom M13 release provenance
 
 The checked-in `darwin/arm64` `axiom` executable is the sole Axiom-native
 runner seed. It verifies and executes ABF version 1 and supplies host ABI
@@ -31,10 +31,14 @@ and independently pinned declaration freezes. The M12 implementation source
 is child revision `a013663c6d0c2411deff5e9e03c5df6a2861b92e`. These features
 retain ABF and host ABI version 1.
 
-The M12 inspection follow-ups add function, module, and symbol inventories,
+The later M9 inspection specs add function, module, and symbol inventories,
 inclusive declaration and module line ranges, and plain and colored pretty
 JSON. The native runner is retained. The portable compiler and toolchain
 rebuild from the updated Axiom source.
+
+M13 adds schema-1 package manifest inspection, validation, previews, and
+atomic edits to the portable toolchain payload. The manifest editor uses the
+existing package parser, API export checks, and host filesystem primitives.
 
 All active compiler, command, package, API, native-runner and standard-library
 policy is maintained in the Axiom sources declared by `ACTIVE-SOURCES.txt`.

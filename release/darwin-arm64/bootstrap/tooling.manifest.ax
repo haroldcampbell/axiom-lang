@@ -1,0 +1,349 @@
+module manifest
+use stdlib.cli
+use tooling.api
+use tooling.common
+use tooling.json
+use tooling.manifestjson
+use tooling.package
+
+type Syntax struct {
+    Words int
+    Flags []text
+}
+
+type Options struct {
+    Words []text
+    Flags map[text]text
+    Exports []text
+}
+
+fn Command(args []text) -> int {
+    if len(args) == 0 || args[0] == "--help" { return usage() }
+    let action text = args[0]
+    var operation text = ""
+    var start int = 1
+    if action == "dependency" || action == "extension" || action == "view" {
+        if len(args) < 2 { return usage() }
+        operation = args[1]
+        start = 2
+    }
+    let syntax Syntax = commandSyntax(action, operation)
+    if syntax.Words < 0 { return usage() }
+    let options, parsed = parseOptions(args[start:], syntax)
+    if !parsed { return usage() }
+    let format text = options.Flags["--format"]
+    if action == "show" {
+        if options.Flags["--dry-run"] != "" || format != "" && format != "pretty" && format != "json" { return usage() }
+    } else if action == "validate" {
+        if options.Flags["--dry-run"] != "" || format != "" { return usage() }
+    } else if format != "" && format != "json" { return usage() }
+    var root text = "."
+    if options.Flags["--workspace"] != "" { root = raw.PathClean(options.Flags["--workspace"]) }
+    let path text = raw.PathJoin(root, "axiom.json")
+    if !raw.IsRegular(path) { return common.Operational("manifest", "expected a regular file at " + path) }
+    let before, read = raw.ReadText(path, 1048576)
+    if !read { return common.Operational("manifest", "cannot read " + path) }
+    if !raw.JSONValid(before) { return reject(path, "invalid manifest JSON") }
+    let fields, valid = manifestjson.Object(before)
+    if !valid { return reject(path, "duplicate JSON field or invalid manifest JSON") }
+    let original, accepted, reason = package.ParseManifest(before)
+    if !accepted { return reject(path, reason) }
+    let canonical text = manifestjson.Render(fields)
+    if action == "show" {
+        if options.Flags["--format"] == "json" {
+            cli.Out(canonical + "\n")
+        } else {
+            cli.Out(json.PrettyCompact(canonical, false) + "\n")
+        }
+        return 0
+    }
+    if action == "validate" {
+        let ok, message = validateViews(root, original, "")
+        if !ok { return reject(path, message) }
+        cli.Out("valid " + path + "\n")
+        return 0
+    }
+    let updated, status = edit(path, fields, action, operation, options)
+    if status != 0 { return status }
+    let after text = manifestjson.Render(updated)
+    if len(after) >= 1048576 { return reject(path, "edited manifest exceeds the 1 MiB limit") }
+    let candidate, ok, message = package.ParseManifest(after)
+    if !ok { return reject(path, message) }
+    var notice text = ""
+    if action == "view" && operation != "remove" {
+        let validView, viewError = validateViews(root, candidate, options.Words[0])
+        if !validView { return reject(path, viewError) }
+    }
+    if after != canonical && action == "view" && operation != "create" {
+        notice = "View " + options.Words[0] + " membership changed. Run the pinned axiom api check before publishing."
+    }
+    if after != canonical && raw.Exists(raw.PathJoin(root, "axiom.lock")) {
+        if notice != "" { notice += " " }
+        notice += "Review the lock separately with axiom pkg resolve."
+    }
+    if options.Flags["--dry-run"] != "" {
+        report(options, path, "preview", canonical, after, notice)
+        return 0
+    }
+    if after == canonical {
+        report(options, path, "unchanged", "", "", "")
+        return 0
+    }
+    let published int = publish(path, before, after + "\n")
+    if published != 0 { return published }
+    report(options, path, "changed", "", "", notice)
+    return 0
+}
+
+fn commandSyntax(action text, operation text) -> Syntax {
+    if action == "show" || action == "validate" { return Syntax{Words: 0} }
+    if action == "set" { return Syntax{Words: 0, Flags: []text{"--package", "--release"}} }
+    if action == "dependency" {
+        if operation == "add" || operation == "set" { return Syntax{Words: 1, Flags: []text{"--package", "--release", "--api"}} }
+        if operation == "rename" { return Syntax{Words: 2} }
+        if operation == "remove" { return Syntax{Words: 1} }
+    }
+    if action == "extension" {
+        if operation == "set" {
+            return Syntax{Words: 1, Flags: []text{"--dependency", "--string", "--number", "--bool", "--null", "--value-file"}}
+        }
+        if operation == "remove" { return Syntax{Words: 1, Flags: []text{"--dependency"}} }
+    }
+    if action == "view" {
+        if operation == "create" || operation == "replace" { return Syntax{Words: 1, Flags: []text{"--export", "--empty"}} }
+        if operation == "add-export" || operation == "remove-export" { return Syntax{Words: 2} }
+        if operation == "remove" { return Syntax{Words: 1} }
+    }
+    return Syntax{Words: -1}
+}
+
+fn parseOptions(args []text, syntax Syntax) -> (Options, bool) {
+    let flags map[text]text = make(map[text]text)
+    var words []text = []text{}
+    var exports []text = []text{}
+    for index := 0; index < len(args); index++ {
+        let arg text = args[index]
+        if arg == "" || arg[0] != '-' {
+            words = append(words, arg)
+            continue
+        }
+        if arg != "--workspace" && arg != "--format" && arg != "--dry-run" && !common.Contains(syntax.Flags, arg) {
+            return Options{}, false
+        }
+        if flags[arg] != "" { return Options{}, false }
+        if arg == "--dry-run" || arg == "--empty" || arg == "--null" {
+            flags[arg] = "true"
+            continue
+        }
+        index++
+        if index == len(args) { return Options{}, false }
+        let value text = args[index]
+        if arg == "--export" {
+            if value == "" || common.HasPrefix(value, "--") { return Options{}, false }
+            exports = append(exports, value)
+        } else if arg == "--string" {
+            flags[arg] = json.Quote(value)
+        } else {
+            if value == "" || common.HasPrefix(value, "--") { return Options{}, false }
+            flags[arg] = value
+        }
+    }
+    if len(words) != syntax.Words { return Options{}, false }
+    return Options{Words: words, Flags: flags, Exports: exports}, true
+}
+
+fn edit(path text, fields []text, action text, operation text, options Options) -> ([]text, int) {
+    if action == "set" {
+        if !hasRequestEdit(options) { return fields, usage() }
+        return setRequest(fields, options), 0
+    }
+    if action == "extension" { return editExtension(path, fields, operation, options) }
+    if action == "dependency" { return editDependency(path, fields, operation, options) }
+    return editView(path, fields, operation, options)
+}
+
+fn hasRequestEdit(options Options) -> bool {
+    return options.Flags["--package"] != "" || options.Flags["--release"] != "" || options.Flags["--api"] != ""
+}
+
+fn setRequest(fields []text, options Options) -> []text {
+    var updated []text = fields
+    let keys []text = []text{"package", "release", "api"}
+    for index := 0; index < len(keys); index++ {
+        let key text = keys[index]
+        let value text = options.Flags["--" + key]
+        if value != "" { updated = manifestjson.Put(updated, key, json.Quote(value)) }
+    }
+    return updated
+}
+
+fn editDependency(path text, fields []text, operation text, options Options) -> ([]text, int) {
+    let encoded, found = json.Field(fields, "dependencies")
+    let dependencies, valid = manifestjson.Object(encoded)
+    let alias text = options.Words[0]
+    let request, exists = json.Field(dependencies, alias)
+    var updated []text = dependencies
+    if operation == "add" {
+        if options.Flags["--package"] == "" || options.Flags["--release"] == "" || options.Flags["--api"] == "" { return fields, usage() }
+        if exists { return fields, reject(path, "dependency " + alias + " already exists") }
+        updated = manifestjson.Put(dependencies, alias, manifestjson.Render(setRequest([]text{}, options)))
+    } else {
+        if !exists { return fields, reject(path, "unknown dependency " + alias) }
+        if operation == "set" {
+            if !hasRequestEdit(options) { return fields, usage() }
+            let requestFields, ok = manifestjson.Object(request)
+            updated = manifestjson.Put(dependencies, alias, manifestjson.Render(setRequest(requestFields, options)))
+        } else {
+            updated = manifestjson.Put(dependencies, alias, "")
+            if operation == "rename" {
+                let next text = options.Words[1]
+                let previous, occupied = json.Field(dependencies, next)
+                if occupied { return fields, reject(path, "dependency " + next + " already exists") }
+                updated = manifestjson.Put(updated, next, request)
+            }
+        }
+    }
+    return manifestjson.Put(fields, "dependencies", manifestjson.Render(updated)), 0
+}
+
+fn editExtension(path text, fields []text, operation text, options Options) -> ([]text, int) {
+    let key text = options.Words[0]
+    if !common.HasPrefix(key, "x-") { return fields, reject(path, "extension key must start with x-: " + key) }
+    var value text = ""
+    if operation == "set" {
+        let encoded, status = extensionValue(path, options)
+        if status != 0 { return fields, status }
+        value = encoded
+    }
+    let alias text = options.Flags["--dependency"]
+    if alias == "" { return manifestjson.Put(fields, key, value), 0 }
+    let encoded, found = json.Field(fields, "dependencies")
+    let dependencies, valid = manifestjson.Object(encoded)
+    let request, exists = json.Field(dependencies, alias)
+    if !exists { return fields, reject(path, "unknown dependency " + alias) }
+    let requestFields, ok = manifestjson.Object(request)
+    let updatedRequest text = manifestjson.Render(manifestjson.Put(requestFields, key, value))
+    let updated []text = manifestjson.Put(dependencies, alias, updatedRequest)
+    return manifestjson.Put(fields, "dependencies", manifestjson.Render(updated)), 0
+}
+
+fn extensionValue(path text, options Options) -> (text, int) {
+    let choices []text = []text{"--string", "--number", "--bool", "--null", "--value-file"}
+    var kind text = ""
+    for index := 0; index < len(choices); index++ {
+        if options.Flags[choices[index]] == "" { continue }
+        if kind != "" { return "", usage() }
+        kind = choices[index]
+    }
+    if kind == "" { return "", usage() }
+    let value text = options.Flags[kind]
+    if kind == "--string" { return value, 0 }
+    if kind == "--null" { return "null", 0 }
+    if kind == "--bool" {
+        if value == "true" || value == "false" { return value, 0 }
+        return "", reject(path, "--bool expects true or false")
+    }
+    if kind == "--number" {
+        let number text = common.Trim(value)
+        if number != "" && (number[0] == '-' || common.IsDigit(number[0])) && raw.JSONValid(number) { return number, 0 }
+        return "", reject(path, "--number expects a JSON number")
+    }
+    let source, read = raw.ReadText(value, 1048576)
+    if !read { return "", common.Operational("manifest", "cannot read " + value) }
+    let canonical, ok = manifestjson.Canonical(source)
+    if !ok { return "", reject(path, value + " must contain one JSON value with unique object keys") }
+    return canonical, 0
+}
+
+fn editView(path text, fields []text, operation text, options Options) -> ([]text, int) {
+    let encoded, found = json.Field(fields, "apiViews")
+    let views, valid = manifestjson.Object(encoded)
+    let name text = options.Words[0]
+    let previous, exists = json.Field(views, name)
+    if operation == "create" {
+        if exists { return fields, reject(path, "API view " + name + " already exists") }
+    } else if !exists {
+        return fields, reject(path, "unknown API view " + name)
+    }
+    var exports []text = options.Exports
+    var value text = ""
+    if operation == "add-export" || operation == "remove-export" {
+        let current, ok = json.StringArray(previous)
+        let symbol text = options.Words[1]
+        let contains bool = common.Contains(current, symbol)
+        if operation == "add-export" {
+            if contains { return fields, reject(path, "API view " + name + " already exports " + symbol) }
+            exports = append(current, symbol)
+        } else {
+            if !contains { return fields, reject(path, "API view " + name + " does not export " + symbol) }
+            for index := 0; index < len(current); index++ {
+                if current[index] != symbol { exports = append(exports, current[index]) }
+            }
+        }
+    } else if operation != "remove" {
+        if (options.Flags["--empty"] != "") == (len(exports) > 0) { return fields, usage() }
+    }
+    if operation != "remove" { value = json.RenderStringArray(raw.SortText(exports)) }
+    return manifestjson.Put(fields, "apiViews", manifestjson.Render(manifestjson.Put(views, name, value))), 0
+}
+
+fn validateViews(root text, manifest package.Manifest, selected text) -> (bool, text) {
+    let data package.PackageData = package.PackageData{Root: root, Manifest: manifest}
+    for index := 0; index < len(manifest.Views); index++ {
+        let view package.View = manifest.Views[index]
+        if selected != "" && view.Name != selected { continue }
+        let ok, message = api.ValidateExports(data, view.Exports)
+        if !ok { return false, "API view " + view.Name + ": " + message }
+    }
+    return true, ""
+}
+
+fn publish(path text, before text, after text) -> int {
+    let lock text = path + ".axiom-edit.lock"
+    if !raw.WriteExclusive(lock, "", 384) {
+        if raw.Exists(lock) { return reject(path, "another manifest edit holds " + lock + "; retry the edit") }
+        return common.Operational("manifest", "cannot create editor lock for " + path)
+    }
+    if raw.Exists(path + ".axiom-native-tmp") {
+        raw.Remove(lock)
+        return common.Operational("manifest", "temporary path already exists for " + path)
+    }
+    let replaced bool = raw.ReplaceIfUnchanged(path, before, after, raw.Mode(path))
+    raw.Remove(lock)
+    if replaced { return 0 }
+    let current, read = raw.ReadText(path, 1048576)
+    if read && current != before { return reject(path, "manifest changed during the edit; retry the edit") }
+    return common.Operational("manifest", "cannot replace " + path)
+}
+
+fn report(options Options, path text, status text, before text, after text, notice text) {
+    if options.Flags["--format"] == "json" {
+        var output text = "{\"schema\":1,\"status\":" + json.Quote(status) + ",\"path\":" + json.Quote(path)
+        if status == "preview" { output += ",\"before\":" + before + ",\"after\":" + after }
+        if notice != "" { output += ",\"notice\":" + json.Quote(notice) }
+        cli.Out(output + "}\n")
+    } else {
+        cli.Out(status + " " + path + "\n")
+        if status == "preview" { cli.Out(json.PrettyCompact(after, false) + "\n") }
+        if notice != "" { cli.Out(notice + "\n") }
+    }
+}
+
+fn reject(path text, message text) -> int {
+    cli.Err(path + ": " + message + "\n")
+    return 1
+}
+
+fn usage() -> int {
+    cli.Err("usage: axiom pkg manifest show|validate|set|dependency|extension|view [OPTIONS]\n")
+    cli.Err("  show [--format pretty|json] | validate | set [--package ID] [--release VERSION]\n")
+    cli.Err("  dependency add ALIAS --package ID --release VERSION --api VIEW\n")
+    cli.Err("  dependency set ALIAS [--package ID] [--release VERSION] [--api VIEW]\n")
+    cli.Err("  dependency rename OLD NEW | dependency remove ALIAS\n")
+    cli.Err("  extension set KEY (--string TEXT|--number NUMBER|--bool true|false|--null|--value-file FILE)\n")
+    cli.Err("  extension remove KEY (both extension commands accept --dependency ALIAS)\n")
+    cli.Err("  view create|replace LABEL (--export QUALIFIED_NAME ...|--empty)\n")
+    cli.Err("  view add-export|remove-export LABEL QUALIFIED_NAME | view remove LABEL\n")
+    cli.Err("  All commands accept --workspace ROOT. Edits accept --dry-run and --format json.\n")
+    return 2
+}
