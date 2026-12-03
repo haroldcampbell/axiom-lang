@@ -140,6 +140,25 @@ command against the same workload checkout for baseline and candidate.
 `sh scripts/compare-m63.sh BASELINE_EVIDENCE CANDIDATE_EVIDENCE` compares
 median wall time and peak resident memory against the milestone budgets.
 
+## Edit a package manifest
+
+Run these commands from a package root or add `--workspace ROOT`.
+
+```sh
+axiom pkg manifest show
+axiom pkg manifest validate
+axiom pkg manifest set --release 2.0.1 --dry-run
+axiom pkg manifest dependency set answer --release 2.0.0
+axiom pkg manifest view create 2 --export answer.Answer --export answer.Double --export answer.Value
+```
+
+`axiom init` creates the initial manifest. Use `pkg manifest` to change
+metadata, dependency requests, extension values, and API views. Add
+`--format json` to read or capture a machine-readable edit result. Use
+`axiom pkg resolve` separately to update the lock after changing a request.
+Before publishing a changed view, compare it with the reviewed interface
+using `axiom api check --baseline FILE --digest SHA256 ROOT`.
+
 ## Inspect and compare package semantics
 
 Add `--show functions`, `--show modules`, or `--show symbols` to see a source

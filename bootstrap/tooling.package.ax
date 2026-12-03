@@ -260,7 +260,7 @@ fn readPackage(root text) -> (PackageData, bool, text) {
     if !ok { return PackageData{}, false, manifestPath + ": unavailable" }
     var manifest Manifest = Manifest{}
     var message text = ""
-    manifest, ok, message = parseManifest(source)
+    manifest, ok, message = ParseManifest(source)
     if !ok { return PackageData{}, false, message }
     let sourceRoot text = raw.PathJoin(root, manifest.Source)
     var files []text = []text{}
@@ -278,7 +278,7 @@ fn readPackage(root text) -> (PackageData, bool, text) {
     return PackageData{Root: root, Manifest: manifest, Digest: common.DigestText(digestInput)}, true, ""
 }
 
-fn parseManifest(source text) -> (Manifest, bool, text) {
+fn ParseManifest(source text) -> (Manifest, bool, text) {
     var fields []text = []text{}
     var ok bool = false
     fields, ok = json.Object(source)
@@ -292,25 +292,25 @@ fn parseManifest(source text) -> (Manifest, bool, text) {
     var schema int = 0
     rawValue, present = json.Field(fields, "schema")
     if present { schema, ok = json.Int(rawValue) }
-    if !present || !ok || schema != 1 { return Manifest{}, false, "invalid schema-1 package manifest" }
+    if !present || !ok || schema != 1 || common.Trim(rawValue) != "1" { return Manifest{}, false, "manifest schema must be 1" }
     var packageName text = ""
     rawValue, present = json.Field(fields, "package")
     if present { packageName, ok = json.String(rawValue) }
-    if !present || !ok || !validPackageID(packageName) { return Manifest{}, false, "invalid schema-1 package manifest" }
+    if !present || !ok || !validPackageID(packageName) { return Manifest{}, false, "invalid manifest package identity" }
     var release text = ""
     rawValue, present = json.Field(fields, "release")
     if present { release, ok = json.String(rawValue) }
-    if !present || !ok || !validRelease(release) { return Manifest{}, false, "invalid schema-1 package manifest" }
+    if !present || !ok || !validRelease(release) { return Manifest{}, false, "invalid manifest release" }
     var sourceRoot text = ""
     rawValue, present = json.Field(fields, "source")
     if present { sourceRoot, ok = json.String(rawValue) }
-    if !present || !ok || sourceRoot != "src" { return Manifest{}, false, "invalid schema-1 package manifest" }
+    if !present || !ok || sourceRoot != "src" { return Manifest{}, false, "manifest source must be src" }
     var dependencies []Dependency = []Dependency{}
     rawValue, present = json.Field(fields, "dependencies")
-    if !present { return Manifest{}, false, "invalid schema-1 package manifest" }
+    if !present { return Manifest{}, false, "missing manifest dependencies object" }
     var dependencyFields []text = []text{}
     dependencyFields, ok = json.Object(rawValue)
-    if !ok { return Manifest{}, false, "invalid schema-1 package manifest" }
+    if !ok { return Manifest{}, false, "invalid manifest dependencies object" }
     var aliases []text = []text{}
     for index := 0; index+1 < len(dependencyFields); index += 2 { aliases = append(aliases, dependencyFields[index]) }
     aliases = raw.SortText(aliases)
@@ -332,21 +332,21 @@ fn parseManifest(source text) -> (Manifest, bool, text) {
         var dependencyAPI text = ""
         requestRaw, present = json.Field(requestFields, "package")
         if present { dependencyPackage, ok = json.String(requestRaw) }
-        if !present || !ok || !validPackageID(dependencyPackage) { return Manifest{}, false, "invalid dependency " + alias }
+        if !present || !ok || !validPackageID(dependencyPackage) { return Manifest{}, false, "invalid package identity for dependency " + alias }
         requestRaw, present = json.Field(requestFields, "release")
         if present { dependencyRelease, ok = json.String(requestRaw) }
-        if !present || !ok || !validRelease(dependencyRelease) { return Manifest{}, false, "invalid dependency " + alias }
+        if !present || !ok || !validRelease(dependencyRelease) { return Manifest{}, false, "invalid release for dependency " + alias }
         requestRaw, present = json.Field(requestFields, "api")
         if present { dependencyAPI, ok = json.String(requestRaw) }
-        if !present || !ok || !validView(dependencyAPI) { return Manifest{}, false, "invalid dependency " + alias }
+        if !present || !ok || !validView(dependencyAPI) { return Manifest{}, false, "invalid API view for dependency " + alias }
         dependencies = append(dependencies, Dependency{Alias: alias, Package: dependencyPackage, Release: dependencyRelease, API: dependencyAPI})
     }
     var views []View = []View{}
     rawValue, present = json.Field(fields, "apiViews")
-    if !present { return Manifest{}, false, "invalid schema-1 package manifest" }
+    if !present { return Manifest{}, false, "missing manifest apiViews object" }
     var viewFields []text = []text{}
     viewFields, ok = json.Object(rawValue)
-    if !ok { return Manifest{}, false, "invalid schema-1 package manifest" }
+    if !ok { return Manifest{}, false, "invalid manifest apiViews object" }
     var viewNames []text = []text{}
     for index := 0; index+1 < len(viewFields); index += 2 { viewNames = append(viewNames, viewFields[index]) }
     viewNames = raw.SortText(viewNames)
@@ -361,7 +361,7 @@ fn parseManifest(source text) -> (Manifest, bool, text) {
         let sorted []text = raw.SortText(exports)
         for exportIndex := 0; exportIndex < len(exports); exportIndex++ {
             if exports[exportIndex] != sorted[exportIndex] || exportIndex > 0 && exports[exportIndex] == exports[exportIndex-1] || !validExport(exports[exportIndex]) {
-                return Manifest{}, false, "invalid API view " + viewName
+                return Manifest{}, false, "invalid, duplicate, or unsorted export " + exports[exportIndex] + " in API view " + viewName
             }
         }
         views = append(views, View{Name: viewName, Exports: exports})

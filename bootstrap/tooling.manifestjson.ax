@@ -1,0 +1,124 @@
+module manifestjson
+use tooling.common
+use tooling.json
+
+// Keep number tokens intact when editing a document with extension values.
+// The host JSON decoder validates the input before these routines walk it.
+fn Canonical(source text) -> (text, bool) {
+    if !raw.JSONValid(source) { return "", false }
+    let value, end = parseValue(source, skipSpace(source, 0))
+    if end < 0 || skipSpace(source, end) != len(source) { return "", false }
+    return value, true
+}
+
+fn Object(source text) -> ([]text, bool) {
+    let start int = skipSpace(source, 0)
+    if start == len(source) || source[start] != '{' { return []text{}, false }
+    let fields, end = parseObject(source, start)
+    return fields, end >= 0 && skipSpace(source, end) == len(source)
+}
+
+// An empty encoded value removes a field. Every JSON value has a token.
+fn Put(fields []text, key text, value text) -> []text {
+    var updated []text = []text{}
+    for index := 0; index+1 < len(fields); index += 2 {
+        if fields[index] != key {
+            updated = append(updated, fields[index], fields[index+1])
+        }
+    }
+    if value != "" { updated = append(updated, key, value) }
+    return updated
+}
+
+fn Render(fields []text) -> text {
+    let values map[text]text = make(map[text]text)
+    var keys []text = []text{}
+    for index := 0; index+1 < len(fields); index += 2 {
+        let key text = fields[index]
+        keys = append(keys, key)
+        values[key] = fields[index+1]
+    }
+    keys = raw.SortText(keys)
+    var members []text = []text{}
+    for index := 0; index < len(keys); index++ {
+        let key text = keys[index]
+        members = append(members, json.Quote(key) + ":" + values[key])
+    }
+    return "{" + common.Join(members, ",") + "}"
+}
+
+fn parseObject(source text, start int) -> ([]text, int) {
+    var fields []text = []text{}
+    let seen map[text]bool = make(map[text]bool)
+    var cursor int = skipSpace(source, start+1)
+    for cursor < len(source) && source[cursor] != '}' {
+        if source[cursor] != '"' { return fields, -1 }
+        let keyEnd int = stringEnd(source, cursor)
+        let key, ok = json.String(source[cursor:keyEnd])
+        if !ok || seen[key] { return fields, -1 }
+        seen[key] = true
+        cursor = skipSpace(source, keyEnd)
+        if cursor >= len(source) || source[cursor] != ':' { return fields, -1 }
+        let value, end = parseValue(source, skipSpace(source, cursor+1))
+        if end < 0 { return fields, -1 }
+        fields = append(fields, key, value)
+        cursor = skipSpace(source, end)
+        if cursor >= len(source) || source[cursor] != ',' { break }
+        cursor = skipSpace(source, cursor+1)
+        if cursor == len(source) || source[cursor] == '}' { return fields, -1 }
+    }
+    if cursor >= len(source) || source[cursor] != '}' { return fields, -1 }
+    return fields, cursor+1
+}
+
+fn parseValue(source text, start int) -> (text, int) {
+    if start >= len(source) { return "", -1 }
+    if source[start] == '{' {
+        let fields, end = parseObject(source, start)
+        if end < 0 { return "", -1 }
+        return Render(fields), end
+    }
+    if source[start] == '[' { return parseArray(source, start) }
+    if source[start] == '"' {
+        let end int = stringEnd(source, start)
+        let value, ok = json.String(source[start:end])
+        if !ok { return "", -1 }
+        return json.Quote(value), end
+    }
+    var end int = start
+    for end < len(source) && !common.IsSpace(source[end]) && source[end] != '}' && source[end] != ']' && source[end] != ',' { end++ }
+    if end == start { return "", -1 }
+    return source[start:end], end
+}
+
+fn parseArray(source text, start int) -> (text, int) {
+    var items []text = []text{}
+    var cursor int = skipSpace(source, start+1)
+    for cursor < len(source) && source[cursor] != ']' {
+        let value, end = parseValue(source, cursor)
+        if end < 0 { return "", -1 }
+        items = append(items, value)
+        cursor = skipSpace(source, end)
+        if cursor >= len(source) || source[cursor] != ',' { break }
+        cursor = skipSpace(source, cursor+1)
+        if cursor == len(source) || source[cursor] == ']' { return "", -1 }
+    }
+    if cursor >= len(source) || source[cursor] != ']' { return "", -1 }
+    return "[" + common.Join(items, ",") + "]", cursor+1
+}
+
+fn skipSpace(source text, start int) -> int {
+    var cursor int = start
+    for cursor < len(source) && common.IsSpace(source[cursor]) { cursor++ }
+    return cursor
+}
+
+fn stringEnd(source text, start int) -> int {
+    var cursor int = start+1
+    for cursor < len(source) {
+        if source[cursor] == '"' { return cursor+1 }
+        if source[cursor] == '\\' { cursor++ }
+        cursor++
+    }
+    return len(source)
+}
