@@ -1,4 +1,5 @@
 module api
+use compiler.frontend
 use tooling.common
 use tooling.json
 use tooling.package
@@ -214,7 +215,19 @@ fn declarationSymbol(packageName text, moduleName text, name text, source text, 
     }
     let typeNeedle text = "type " + name + " struct"
     let typeAt int = common.Index(source, typeNeedle)
-    if typeAt < 0 { return Symbol{}, false, "" }
+    if typeAt < 0 {
+        var declared frontend.EnumInfo
+        var message text = ""
+        declared, message = frontend.PublishedEnum(source, moduleName, name)
+        if message != "" || declared.Name == "" { return Symbol{}, false, message }
+        var variants []text = []text{}
+        for index := 0; index < len(declared.Variants); index++ {
+            let variant frontend.VariantInfo = declared.Variants[index]
+            variants = append(variants, "{\"name\":" + json.Quote(variant.Name) + ",\"value\":" + json.Quote(variant.Value) + "}")
+        }
+        let signature text = "{\"backing\":" + json.Quote(declared.Backing) + ",\"variants\":" + renderRawArray(variants) + "}"
+        return Symbol{Package: packageName, Module: moduleName, Kind: "enum", Name: name, Signature: signature}, true, ""
+    }
     var brace int = typeAt + len(typeNeedle)
     for brace < len(source) && source[brace] != '{' { brace++ }
     if brace >= len(source) { return Symbol{}, false, "invalid record signature" }

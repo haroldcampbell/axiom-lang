@@ -63,7 +63,9 @@ fn compile(path text, output text, requireEntry bool, testing bool, allowReuse b
     }
     var reuse []bool = []bool{}
     var cachePlan cache.Plan
-    if allowReuse {
+    // Enum lowering consumes annotations on the checked bodies. A cached
+    // success marker does not contain those annotations.
+    if allowReuse && (!requireEntry || program.EnumCount == 0) {
         let directory text = raw.Getenv("AXIOM_COMPILER_CACHE")
         if directory != "" {
             cachePlan = cache.Prepare(directory, program, requireEntry)
@@ -234,6 +236,11 @@ fn lowerDeclaration(node frontend.BodyNode) -> text {
     }
     var encoded text = "{\"op\":\"declare\""
     if len(node.Operands) > 0 { encoded += ",\"exprs\":" + nullableArray(lowerExpressions(node.Operands)) }
+    if node.EnumZero {
+        var defaults []text = []text{}
+        for index := 0; index < len(node.Names); index++ { defaults = append(defaults, literal("INT", "0")) }
+        encoded += ",\"exprs\":" + arrayJSON(defaults)
+    }
     return encoded + ",\"names\":" + arrayJSON(names) + ",\"types\":" + nullableArray(types) + "}"
 }
 
@@ -255,13 +262,20 @@ fn lowerExpressions(nodes []frontend.BodyNode) -> []text {
 }
 
 fn lowerExpression(node frontend.BodyNode) -> text {
+    let value text = lowerOperand(node)
+    if len(node.CompareBacking.Name) > 0 { return lowerEnumHelper(node.CompareBacking, "Value", value) }
+    return value
+}
+
+fn lowerOperand(node frontend.BodyNode) -> text {
+    if len(node.Checked.EnumTag) > 0 { return literal("INT", node.Checked.EnumTag) }
     let kind text = node.Kind
     if kind == "missing" { return "{\"op\":\"missing\"}" }
     let token text = node.Token.Value
     if kind == "literal" {
         if node.Token.Class == "number" { return literal("INT", token) }
-        if node.Token.Class == "string" { return literal("STRING_BASE64", base64(unquote(token))) }
-        return literal("CHAR", unquote(token))
+        if node.Token.Class == "string" { return literal("STRING_BASE64", base64(frontend.DecodeLiteral(token))) }
+        return literal("CHAR", frontend.DecodeLiteral(token))
     }
     if kind == "name" { return lowerName(token) }
     if kind == "parentheses" { return lowerExpression(node.Operands[0]) }
@@ -279,6 +293,10 @@ fn lowerExpression(node frontend.BodyNode) -> text {
         return "{\"op\":\"unary\",\"token\":" + quote(token) + ",\"x\":" + x + "}"
     }
     if kind == "call" {
+        if len(node.EnumHelper) > 0 {
+            let argument frontend.BodyNode = node.Operands[len(node.Operands)-1]
+            return lowerEnumHelper(node.HelperEnum, node.EnumHelper, lowerExpression(argument))
+        }
         let callee frontend.BodyNode = node.Operands[0]
         var x text = ""
         if callee.Kind == "name" { x = lowerName(normalizeType(callee.Token.Value)) } else { x = lowerExpression(callee) }
@@ -299,10 +317,47 @@ fn lowerExpression(node frontend.BodyNode) -> text {
     }
     if kind == "type" { return "{\"op\":\"type\",\"type\":" + lowerType(node.Declared) + "}" }
     if kind == "composite" {
+        var elements []text = lowerElements(node.Operands[1].Operands)
+        for index := 0; index < len(node.EnumDefaults); index++ {
+            elements = append(elements, "{\"key\":" + lowerName(node.EnumDefaults[index]) + ",\"value\":" + literal("INT", "0") + "}")
+        }
         return "{\"op\":\"composite\",\"type\":" + lowerType(node.Declared) +
-            ",\"elements\":" + nullableArray(lowerElements(node.Operands[1].Operands)) + "}"
+            ",\"elements\":" + nullableArray(elements) + "}"
     }
     return "{\"op\":\"missing\"}"
+}
+
+// Lower a checked operation to a one-argument function, so the input is
+// evaluated once. The function uses ordinary ABF equality and returns.
+fn lowerEnumHelper(declared frontend.EnumInfo, helper text, argument text) -> text {
+    var body []text = []text{}
+    var fallback text = lowerName("false")
+    if helper == "TryParse" { fallback = literal("INT", "0") + "," + fallback }
+    if helper == "Value" { fallback = lowerBacking(declared.Backing, declared.Variants[0].Value) }
+    for index := 0; index < len(declared.Variants); index++ {
+        let tag text = literal("INT", raw.Decimal(index))
+        let backing text = lowerBacking(declared.Backing, declared.Variants[index].Value)
+        var compare text = backing
+        var returned text = lowerName("true")
+        if helper == "Value" {
+            compare = tag
+            returned = backing
+        } else if helper == "TryParse" {
+            returned = tag + "," + returned
+        }
+        let condition text = "{\"op\":\"binary\",\"token\":\"==\",\"x\":" + lowerName("value") + ",\"y\":" + compare + "}"
+        body = append(body, "{\"op\":\"if\",\"expr\":" + condition + ",\"body\":[" + lowerEnumReturn(returned) + "]}")
+    }
+    body = append(body, lowerEnumReturn(fallback))
+    let function text = encodeFunction("", "", []text{quoteName("value")}, arrayJSON(body))
+    return "{\"op\":\"call\",\"x\":{\"op\":\"function\",\"function\":" + function + "},\"args\":[" + argument + "]}"
+}
+
+fn lowerEnumReturn(values text) -> text { return "{\"op\":\"return\",\"exprs\":[" + values + "]}" }
+
+fn lowerBacking(backing text, value text) -> text {
+    if backing == "text" { return literal("STRING_BASE64", base64(value)) }
+    return literal("INT", value)
 }
 
 fn lowerName(name text) -> text { return "{\"op\":\"name\",\"name\":" + quoteName(name) + "}" }
@@ -324,37 +379,6 @@ fn literal(kind text, value text) -> text {
     var encoded text = ""
     if kind == "CHAR" { encoded = quote(value) } else { encoded = quoteName(value) }
     return "{\"op\":\"literal\",\"token\":" + quoteName(kind) + ",\"text\":" + encoded + "}"
-}
-
-fn unquote(raw text) -> text {
-    if len(raw) < 2 { return "" }
-    var result text = ""
-    let quoteByte byte = raw[0]
-    for index := 1; index < len(raw)-1; index++ {
-        if quoteByte != '`' && raw[index] == '\\' && index+1 < len(raw)-1 {
-            index++
-            let escaped byte = raw[index]
-            if escaped == 'n' { result += "\n" } else if escaped == 'r' { result += "\r" } else if escaped == 't' { result += "\t" } else if escaped == 'x' && index+2 < len(raw)-1 {
-                let high int = hexValue(raw[index+1])
-                let low int = hexValue(raw[index+2])
-                if high >= 0 && low >= 0 {
-                    let bytes []byte = []byte{byte(high*16 + low)}
-                    result += text(bytes)
-                    index += 2
-                }
-            } else { result += raw[index:index+1] }
-        } else {
-            result += raw[index:index+1]
-        }
-    }
-    return result
-}
-
-fn hexValue(value byte) -> int {
-    if value >= '0' && value <= '9' { return int(value-'0') }
-    if value >= 'a' && value <= 'f' { return int(value-'a') + 10 }
-    if value >= 'A' && value <= 'F' { return int(value-'A') + 10 }
-    return -1
 }
 
 fn base64(value text) -> text {

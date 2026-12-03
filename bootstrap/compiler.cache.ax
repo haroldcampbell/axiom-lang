@@ -12,6 +12,7 @@ fn Prepare(directory text, program frontend.FrontProgram, requireEntry bool) -> 
     let root text = raw.PathDir(program.Units[0].Path)
     let modules map[text]bool = make(map[text]bool)
     var interfaces []text = []text{}
+    var enumInterfaces text = ""
     for index := 0; index < len(program.Units); index++ {
         let unit frontend.UnitInfo = program.Units[index]
         // Record lookup can depend on other units in the closure. The pilot
@@ -19,13 +20,18 @@ fn Prepare(directory text, program frontend.FrontProgram, requireEntry bool) -> 
         if len(unit.Records) != 0 || raw.PathDir(unit.Path) != root || modules[unit.Module] ||
             raw.TextContains(unit.Source, "// axiom:driver") { return plan }
         modules[unit.Module] = true
-        interfaces = append(interfaces, interfaceHash(unit))
+        let enums text = enumInterface(unit)
+        interfaces = append(interfaces, interfaceHash(unit, enums))
+        if enums != "" { enumInterfaces += frame(unit.Module) + frame(enums) }
     }
     if !raw.MkdirAll(directory, 448) { return plan }
     let compiler text = raw.ArtifactFingerprint()
     if compiler == "" { return plan }
     plan.Directory = directory
     var context text = "AXIOM-ANALYSIS-1\n" + frame(compiler) + frame("darwin/arm64") + frame(raw.Getenv("AXIOM_STDLIB"))
+    // A caller can receive an enum from a function in an intermediate
+    // module without importing the enum's declaration directly.
+    if enumInterfaces != "" { context += frame(digest(enumInterfaces)) }
     if requireEntry { context += "build\n" } else { context += "check\n" }
     for index := 0; index < len(program.Units); index++ {
         let unit frontend.UnitInfo = program.Units[index]
@@ -54,13 +60,28 @@ fn Save(plan Plan) {
     }
 }
 
-fn interfaceHash(unit frontend.UnitInfo) -> text {
+fn interfaceHash(unit frontend.UnitInfo, enums text) -> text {
     var declarations text = frame(unit.Module)
     for index := 0; index < len(unit.Functions); index++ {
         let function frontend.FunctionInfo = unit.Functions[index]
         declarations += frame(function.Name) + frame(function.Signature)
     }
-    return digest(declarations)
+    return digest(declarations + enums)
+}
+
+fn enumInterface(unit frontend.UnitInfo) -> text {
+    var declarations text = ""
+    for index := 0; index < len(unit.Enums); index++ {
+        let declared frontend.EnumInfo = unit.Enums[index]
+        if declared.Public {
+            declarations += frame("enum") + frame(declared.Name) + frame(declared.Backing) + frame(raw.Decimal(len(declared.Variants)))
+            for variantIndex := 0; variantIndex < len(declared.Variants); variantIndex++ {
+                let variant frontend.VariantInfo = declared.Variants[variantIndex]
+                declarations += frame(variant.Name) + frame(variant.Value)
+            }
+        }
+    }
+    return declarations
 }
 
 fn frame(value text) -> text { return raw.Decimal(len(value)) + ":" + value }
