@@ -1533,7 +1533,7 @@ fn checkLocalDeclaration(context SemanticContext, node BodyNode) -> bool {
         node.Declared.Spelling = "i32"
         node.EnumZero = len(node.Operands) == 0
     }
-    let values []ExpressionInfo = fitUnknown(expandExpressions(checkExpressions(context, node.Operands)), len(names))
+    let values []ExpressionInfo = fitUnknown(expandExpressions(checkAssignmentExpressions(context, node.Operands, len(names))), len(names))
     if len(values) > 0 && len(values) != len(names) {
         if len(values) != 1 || !hasPrefix(values[0].Type, "tuple(") {
             reject(context.Program, context.Function.Path, context.Function.Source, names[0].Start, names[len(names)-1].End, "AX102", "assignment count mismatch", "checker")
@@ -1582,7 +1582,7 @@ fn checkLoop(context SemanticContext, node BodyNode) {
 fn checkSimpleStatement(context SemanticContext, node BodyNode) {
     if node.Kind == "assign" {
         let left []ExpressionInfo = checkExpressions(context, node.Operands[0].Operands)
-        let right []ExpressionInfo = fitUnknown(expandExpressions(checkExpressions(context, node.Operands[1].Operands)), len(left))
+        let right []ExpressionInfo = fitUnknown(expandExpressions(checkAssignmentExpressions(context, node.Operands[1].Operands, len(left))), len(left))
         if len(left) != len(right) && !(len(right) == 1 && hasPrefix(right[0].Type, "tuple(")) {
             reject(context.Program, context.Function.Path, context.Function.Source, left[0].Start, left[0].End, "AX102", "assignment count mismatch", "checker")
         }
@@ -1607,6 +1607,42 @@ fn checkSimpleStatement(context SemanticContext, node BodyNode) {
     } else {
         checkExpressions(context, node.Operands)
     }
+}
+
+fn commaOKIndex(node BodyNode) -> bool {
+    if node.Kind == "parentheses" { return commaOKIndex(node.Operands[0]) }
+    return node.Kind == "index"
+}
+
+fn checkAssignmentExpressions(context SemanticContext, nodes []BodyNode, targets int) -> []ExpressionInfo {
+    if targets == 2 && len(nodes) == 1 && commaOKIndex(nodes[0]) {
+        return []ExpressionInfo{checkCommaOKIndex(context, nodes[0])}
+    }
+    return checkExpressions(context, nodes)
+}
+
+fn checkCommaOKIndex(context SemanticContext, node BodyNode) -> ExpressionInfo {
+    if node.Kind == "parentheses" {
+        let inner ExpressionInfo = checkCommaOKIndex(context, node.Operands[0])
+        let result ExpressionInfo = ExpressionInfo{Type: inner.Type, Start: node.Token.Start, End: node.End}
+        node.Checked = result
+        return result
+    }
+    let base ExpressionInfo = checkExpression(context, node.Operands[0])
+    let key ExpressionInfo = checkExpression(context, node.Operands[1])
+    var element text = "any"
+    if !hasPrefix(base.Type, "map[") {
+        reject(context.Program, context.Function.Path, context.Function.Source, base.Start, base.End, "AX102", "two-result index requires a map", "checker")
+    } else {
+        element = indexedType(base.Type)
+        let wanted text = mapKey(base.Type)
+        if !assignable(wanted, key.Type) {
+            reject(context.Program, context.Function.Path, context.Function.Source, key.Start, key.End, "AX102", "cannot use " + key.Type + " as " + wanted + " map key", "checker")
+        }
+    }
+    let result ExpressionInfo = ExpressionInfo{Type: "tuple(" + element + ",bool)", Start: base.Start, End: node.End}
+    node.Checked = result
+    return result
 }
 
 fn checkExpressions(context SemanticContext, nodes []BodyNode) -> []ExpressionInfo {
