@@ -17,6 +17,7 @@ type ImportInfo struct {
 	Start int
 	End int
 	Path text
+	PackageModule text
 }
 
 type ParameterInfo struct {
@@ -136,6 +137,7 @@ type PackagePolicy struct {
 	API text
 	Exports[] text
 	Edges[] PackageEdge
+	Files[] text
 }
 
 type FrontProgram struct {
@@ -373,16 +375,66 @@ fn Summary(path text, source text) -> (text, int) {
 
 fn Load(program FrontProgram, path text, source text, requireEntry bool, entry bool) -> bool {
 	let clean text = raw.PathClean(path)
+	let policyIndex int = packagePolicyForPath(program, clean)
+	if policyIndex >= 0 {
+		return loadPackageNamespace(program, clean, source, requireEntry, entry, program.PackagePolicies[policyIndex])
+	}
 	if program.States[clean] == 2 { return true}
 	if program.States[clean] == 1 {
 		reject(program, clean, source, 0, tokenEnd(source, 0), "AX104", "import cycle", "resolver")
 		return false
 	}
+	program.States[clean] = 1
+	let unitIndex int = len(program.Units)
+	if ! loadUnit(program, clean, source, requireEntry, entry) || ! loadImports(program, unitIndex) { return false}
+	program.States[clean] = 2
+	return true
+}
+
+fn loadPackageNamespace(program FrontProgram, path text, source text, requireEntry bool, entry bool, policy PackagePolicy) -> bool {
+	let directory text = raw.PathDir(path)
+	let module text = packageModuleHeader(source)
+	var key text = "namespace:" + directory + ":" + module
+	if module == "" { key = path}
+	if program.States[key] == 2 { return true}
+	if program.States[key] == 1 {
+		reject(program, path, source, 0, tokenEnd(source, 0), "AX104", "import cycle", "resolver")
+		return false
+	}
+	program.States[key] = 1
+	let first int = len(program.Units)
+	if entry || module == "" {
+		if ! loadUnit(program, path, source, requireEntry, entry) { return false}
+	}
+	if module != "" {
+		for index := 0; index < len(policy.Files); index ++ {
+			let member text = policy.Files[index]
+			if ! hasSuffix(member, ".ax") { continue}
+			let candidate text = raw.PathJoin(policy.SourceRoot, member)
+			if raw.PathDir(candidate) != directory || (entry && candidate == path) { continue}
+			let body ModuleSource = readModule(program, candidate)
+			if body.Status != 0 {
+				reject(program, candidate, "", 0, 0, "AX104", "unavailable module source", "resolver")
+				return false
+			}
+			if packageModuleHeader(body.Text) == module {
+				if ! loadUnit(program, candidate, body.Text, false, false) { return false}
+			}
+		}
+	}
+	let end int = len(program.Units)
+	for index := first; index < end; index ++ {
+		if ! loadImports(program, index) { return false}
+	}
+	program.States[key] = 2
+	return true
+}
+
+fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, entry bool) -> bool {
 	if len(program.Units) >= 1024 {
 		reject(program, clean, source, 0, tokenEnd(source, 0), "AX105", "module limit exceeds 1024", "resolver")
 		return false
 	}
-	program.States[clean] = 1
 	var tokens[] FrontToken = [] FrontToken{}
 	var lexOK bool = false
 	var lexStart int = 0
@@ -501,11 +553,20 @@ fn Load(program FrontProgram, path text, source text, requireEntry bool, entry b
 	program.Units = append(program.Units, UnitInfo{ Path : clean, Source : source, Module : module, Imports : imports, Functions : functions, Records : records, Enums : enums, Tokens : tokens, MaximumNesting : cursor.MaximumNesting, Entry : entry})
 	program.UnitByPath[clean] = unitIndex + 1
 	if program.Profile{ program.ParseMillis += raw.MonotonicMillis() - start}
+	return true
+}
+
+fn loadImports(program FrontProgram, unitIndex int) -> bool {
+	let unit UnitInfo = program.Units[unitIndex]
+	let clean text = unit.Path
+	let source text = unit.Source
+	let imports[] ImportInfo = unit.Imports
 	for importIndex := 0; importIndex < len(imports); importIndex ++ {
 		let dependency text = imports[importIndex].Name
 		var dependencyPath text = ""
 		var dependencySource text = ""
 		var dependencyStatus int = 0
+		var start int = 0
 		if program.Profile{ start = raw.MonotonicMillis()}
 		if hasPrefix(dependency, "std.") {
 			var standardOK bool = false
@@ -526,11 +587,14 @@ fn Load(program FrontProgram, path text, source text, requireEntry bool, entry b
 		program.Units[unitIndex].Imports[importIndex].Path = raw.PathClean(dependencyPath)
 		if ! Load(program, dependencyPath, dependencySource, false, false) { return false}
 		let resolved text = program.Units[unitIndex].Imports[importIndex].Path
+		if packagePolicyForPath(program, resolved) >= 0 {
+			let target int = program.UnitByPath[resolved] - 1
+			program.Units[unitIndex].Imports[importIndex].PackageModule = program.Units[target].Module
+		}
 		var parents[] int = program.Parents[resolved]
 		if len(parents) == 0 { parents = [] int {}}
 		program.Parents[resolved] = append(parents, unitIndex)
 	}
-	program.States[clean] = 2
 	program.EmitOrder = append(program.EmitOrder, unitIndex)
 	return true
 }
@@ -540,9 +604,63 @@ fn resolve(program FrontProgram, input text, dependency text) -> (text, text, in
 	let external text = dependencyRoot(program, input, dependency)
 	if external != "" {
 		let requested text = dependencyModule(program, input, dependency)
-		return resolveFrom(program, external, requested)
+		let target int = packagePolicyForPath(program, external)
+		return resolvePackageFrom(program, program.PackagePolicies[target], external, requested)
 	}
+	let owner int = packagePolicyForPath(program, input)
+	if owner >= 0 { return resolvePackageFrom(program, program.PackagePolicies[owner], directory, dependency)}
 	return resolveFrom(program, directory, dependency)
+}
+
+fn resolvePackageFrom(program FrontProgram, policy PackagePolicy, directory text, dependency text) -> (text, text, int) {
+	let direct text = raw.PathJoin(directory, dependency + ".ax")
+	let rootFile text = raw.PathJoin(policy.SourceRoot, dependency + ".ax")
+	var fallback text = ""
+	for index := 0; index < len(policy.Files); index ++ {
+		let candidate text = raw.PathJoin(policy.SourceRoot, policy.Files[index])
+		if candidate == direct {
+			let body ModuleSource = readModule(program, direct)
+			return direct, body.Text, body.Status
+		}
+		if candidate == rootFile { fallback = candidate}
+	}
+	if fallback != "" {
+		let body ModuleSource = readModule(program, fallback)
+		return fallback, body.Text, body.Status
+	}
+	let namespace text = packageBase(policy.Package)
+	var canonical text = dependency
+	if dependency != namespace && ! hasPrefix(dependency, namespace + ".") { canonical = namespace + "." + dependency}
+	let expectedDir text = packageNamespaceDirectory(policy.SourceRoot, canonical)
+	var exact text = ""
+	for index := 0; index < len(policy.Files); index ++ {
+		let member text = policy.Files[index]
+		if ! hasSuffix(member, ".ax") { continue}
+		let candidate text = raw.PathJoin(policy.SourceRoot, member)
+		let body ModuleSource = readModule(program, candidate)
+		if body.Status != 0 { return candidate, "", 2}
+		let module text = packageModuleHeader(body.Text)
+		if raw.PathDir(candidate) == expectedDir && (module == canonical || module == dependency) {
+			return candidate, body.Text, 0
+		}
+		if exact == "" && module == dependency { exact = candidate}
+		if fallback == "" && hasSuffix(module, "." + dependency) { fallback = candidate}
+	}
+	if exact != "" { return exact, program.Sources[exact].Text, 0}
+	if fallback != "" { return fallback, program.Sources[fallback].Text, 0}
+	return direct, "", 1
+}
+
+fn packageNamespaceDirectory(root text, module text) -> text {
+	var directory text = root
+	var start int = len(firstName(module)) + 1
+	for index := start; index <= len(module); index ++ {
+		if index == len(module) || module[index] == '.' {
+			directory = raw.PathJoin(directory, module[start : index])
+			start = index + 1
+		}
+	}
+	return directory
 }
 
 fn resolveFrom(program FrontProgram, directory text, dependency text) -> (text, text, int) {
@@ -607,10 +725,16 @@ fn packageBase(name text) -> text {
 	for index := 0; index < len(name); index ++ {
 		if name[index] == '/' { start = index + 1}
 	}
-	return name[start :]
+	var base text = ""
+	if start < len(name) && digit(name[start]) { base = "_"}
+	for index := start; index < len(name); index ++ {
+		if name[index] == '-' { base += "_"} else { base += name[index : index + 1]}
+	}
+	return base
 }
 
 fn packagePolicyForPath(program FrontProgram, path text) -> int {
+	if len(program.PackagePolicies) == 0 { return -1}
 	var found int =-1
 	var length int =-1
 	let clean text = raw.PathClean(path)
@@ -1313,6 +1437,43 @@ fn moduleHeader(source text) -> text {
 	return source[7 : end]
 }
 
+fn packageModuleHeader(source text) -> text {
+	var start int = packageHeaderTrivia(source, 0)
+	if ! hasPrefix(source[start :], "module") { return ""}
+	start += 6
+	if start >= len(source) || identifierByte(source[start]) { return ""}
+	var module text = ""
+	for {
+		start = packageHeaderTrivia(source, start)
+		if start >= len(source) || ! letter(source[start]) { return ""}
+		var end int = start + 1
+		for end < len(source) && identifierByte(source[end]) { end ++}
+		module += source[start : end]
+		let next int = packageHeaderTrivia(source, end)
+		if next >= len(source) || source[next] != '.' { return module}
+		module += "."
+		start = next + 1
+	}
+	return ""
+}
+
+fn packageHeaderTrivia(source text, offset int) -> int {
+	var start int = offset
+	for start < len(source) {
+		if whitespace(source[start]) {
+			start ++
+		} else if hasPrefix(source[start :], "//") {
+			for start < len(source) && source[start] != '\n' { start ++}
+		} else if hasPrefix(source[start :], "/*") {
+			start += 2
+			for start + 1 < len(source) && !(source[start] == '*' && source[start + 1] == '/') { start ++}
+			if start + 1 >= len(source) { return len(source)}
+			start += 2
+		} else { break}
+	}
+	return start
+}
+
 fn publicName(value text) -> bool { return len(value) > 0 && value[0] >= 'A' && value[0] <= 'Z'}
 
 fn whitespace(value byte) -> bool { return value == ' ' || value == '\t' || value == '\n' || value == '\r'}
@@ -1984,26 +2145,21 @@ fn fitUnknown(values[] ExpressionInfo, count int) -> [] ExpressionInfo{
 fn checkExpression(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	let resolved ExpressionInfo = checkOperand(context, node)
 	node.Checked = resolved
-	var aliased bool = false
-	if contains(resolved.Name, ".") {
-		if contains(resolved.Binding, ".") {
-			let sourcePrefix text = prefixName(resolved.Name)
-			aliased = packageAlias(context.Program, context.Unit.Path, sourcePrefix) && sourcePrefix != prefixName(resolved.Binding)
-		}
-	}
-	if (context.Template || aliased) && ! resolved.Assignable && hasPrefix(resolved.Type, "fn(") && len(resolved.Binding) > 0 {
+	let staticPackageName bool = len(context.Program.PackagePolicies) > 0 && packageFunctionBinding(context.Unit, resolved)
+	if (context.Template || staticPackageName) && ! resolved.Assignable && hasPrefix(resolved.Type, "fn(") && len(resolved.Binding) > 0 {
 		node.StaticName = resolved.Binding
 		if hasPrefix(node.StaticName, "main.") { node.StaticName = node.StaticName[5 :]}
 	}
 	return resolved
 }
 
-fn packageAlias(program FrontProgram, callerPath text, alias text) -> bool {
-	let caller int = packagePolicyForPath(program, callerPath)
-	if caller < 0 { return false}
-	let policy PackagePolicy = program.PackagePolicies[caller]
-	for index := 0; index < len(policy.Edges); index ++ {
-		if policy.Edges[index].Alias == alias { return true}
+fn packageFunctionBinding(unit UnitInfo, resolved ExpressionInfo) -> bool {
+	if ! contains(resolved.Binding, ".") || resolved.Name == resolved.Binding { return false}
+	let module text = prefixName(resolved.Binding)
+	if module != unit.Module {
+		for index := 0; index < len(unit.Imports); index ++ {
+			if unit.Imports[index].PackageModule == module { return true}
+		}
 	}
 	return false
 }
@@ -2260,6 +2416,9 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		! contains(callable.Name, ".") && ! callable.Assignable{
 			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End,
 			"AX102", "unresolved call " + callable.Name, "checker")
+		}
+		if len(context.Program.PackagePolicies) > 0 && callable.Type == "any" && ! callable.Assignable {
+			rejectMissingDependencyCall(context, callable)
 		}
 		if hasPrefix(callable.Type, "enum-helper:") { return checkEnumHelper(context, node, callable.Type[12 :], arguments)}
 		return callExpression(context, callable, node.Operands[1 :], arguments, callable.Start, node.End)
@@ -2529,6 +2688,31 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] Body
 	return ExpressionInfo{ Type : "any", Start : start, End : end}
 }
 
+fn rejectMissingDependencyCall(context SemanticContext, callable ExpressionInfo) {
+	let program FrontProgram = context.Program
+	let unit UnitInfo = context.Unit
+	let name text = callable.Name
+	if ! program.Failed && contains(name, ".") && findBinding(context, firstName(name)) < 0 {
+		let target int = lockedImportPolicy(program, unit, prefixName(name))
+		if target >= 0 {
+			let policy PackagePolicy = program.PackagePolicies[target]
+			reject(program, unit.Path, unit.Source, callable.Start, callable.End, "AX102",
+				"unresolved dependency call " + name + " in " + policy.Package + "@" + policy.Release + " view " + policy.API, "checker")
+		}
+	}
+}
+
+fn lockedImportPolicy(program FrontProgram, unit UnitInfo, prefix text) -> int {
+	let caller int = packagePolicyForPath(program, unit.Path)
+	for index := 0; index < len(unit.Imports); index ++ {
+		let imported ImportInfo = unit.Imports[index]
+		if imported.PackageModule == "" || ! matchesImportPrefix(imported, prefix) { continue}
+		let target int = packagePolicyForPath(program, imported.Path)
+		if target >= 0 && target != caller { return target}
+	}
+	return -1
+}
+
 fn selectExpression(context SemanticContext, base ExpressionInfo, field text, start int, end int) -> ExpressionInfo{
 	let fieldType text = recordField(context.Program, context.Unit, base.Type, field)
 	if fieldType != "" { return ExpressionInfo{ Type : fieldType, Name : base.Name + "." + field, Start : base.Start, End : end, Assignable : true, Mutable : true}}
@@ -2579,8 +2763,8 @@ fn functionMatches(program FrontProgram, unit UnitInfo, name text) -> [] Functio
 	let candidates[] FunctionInfo = program.Functions[target]
 	for index := 0; index < len(candidates); index ++ {
 		let function FunctionInfo = candidates[index]
-		let local bool = function.Module == unit.Module
-		let visible bool = functionCandidateVisible(unit, function, qualifiedName, prefix)
+		let local bool = sameFunctionNamespace(program, unit, function)
+		let visible bool = functionCandidateVisible(program, unit, function, local, qualifiedName, prefix)
 		if visible && (local || function.Public || qualifiedName) &&
 		packageDeclarationVisible(program, unit.Path, function.Path, function.Module + "." + function.Name) {
 			matches = append(matches, function)
@@ -2589,12 +2773,22 @@ fn functionMatches(program FrontProgram, unit UnitInfo, name text) -> [] Functio
 	return matches
 }
 
-fn functionCandidateVisible(unit UnitInfo, function FunctionInfo, qualifiedName bool, prefix text) -> bool {
-	if function.Module == unit.Module { return true}
+fn sameFunctionNamespace(program FrontProgram, unit UnitInfo, function FunctionInfo) -> bool {
+	if function.Module != unit.Module { return false}
+	return len(program.PackagePolicies) == 0 || raw.PathDir(function.Path) == raw.PathDir(unit.Path)
+}
+
+fn matchesImportPrefix(imported ImportInfo, prefix text) -> bool {
+	return prefix == imported.Alias || prefix == imported.Name || hasSuffix(prefix, "." + imported.Alias)
+}
+
+fn functionCandidateVisible(program FrontProgram, unit UnitInfo, function FunctionInfo, local bool, qualifiedName bool, prefix text) -> bool {
+	if local && (len(program.PackagePolicies) == 0 || !qualifiedName || prefix == unit.Module) { return true}
 	for importIndex := 0; importIndex < len(unit.Imports); importIndex ++ {
 		let imported ImportInfo = unit.Imports[importIndex]
-		if imported.Path == function.Path &&
-		(!qualifiedName || prefix == imported.Alias || prefix == imported.Name || hasSuffix(prefix, "." + imported.Alias)) { return true}
+		let sibling bool = imported.PackageModule != "" && imported.PackageModule == function.Module &&
+			raw.PathDir(imported.Path) == raw.PathDir(function.Path)
+		if (imported.Path == function.Path || sibling) && (!qualifiedName || matchesImportPrefix(imported, prefix)) { return true}
 	}
 	return false
 }
@@ -2606,8 +2800,8 @@ fn hiddenFunctionPath(program FrontProgram, unit UnitInfo, name text) -> text {
 	let candidates[] FunctionInfo = program.Functions[target]
 	for index := 0; index < len(candidates); index ++ {
 		let function FunctionInfo = candidates[index]
-		let local bool = function.Module == unit.Module
-		if functionCandidateVisible(unit, function, qualifiedName, prefix) && (local || function.Public || qualifiedName) &&
+		let local bool = sameFunctionNamespace(program, unit, function)
+		if functionCandidateVisible(program, unit, function, local, qualifiedName, prefix) && (local || function.Public || qualifiedName) &&
 		! packageDeclarationVisible(program, unit.Path, function.Path, function.Module + "." + function.Name) { return function.Path}
 	}
 	return ""
