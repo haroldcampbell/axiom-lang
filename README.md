@@ -145,14 +145,31 @@ median wall time and peak resident memory against the milestone budgets.
 `axiom inspect --workspace PACKAGE --format json` emits a deterministic,
 read-only snapshot of a dependency-free package. The report includes ordinary
 top-level functions, canonical signatures, direct call bindings, diagnostics,
-and explicit coverage.
+coverage, source digests and versioned token and checked-body fingerprints.
 Source errors return status 1 while preserving any facts the compiler could
 establish; invalid input or unsupported package shapes return status 2.
 
-Use `axiom semantic identity --before BEFORE --after AFTER --sidecar FILE`
-to review continuity between two snapshots. A reviewed sidecar can record
-renames, moves and copies. Snapshot IDs and endpoints must match. A
-checked-body fingerprint can suggest an unconfirmed structural match.
+The semantic commands consume snapshots instead of modifying source:
+
+```sh
+"$axiom" inspect --workspace before --format json > before.json
+"$axiom" inspect --workspace after --format json > after.json
+"$axiom" semantic identity --before before.json --after after.json \
+  --sidecar reviewed-identity.json > identity.json
+"$axiom" semantic diff --before before.json --after after.json \
+  --mapping identity.json --api-report api-check.json > changes.json
+```
+
+Identity continuity is explicit: a reviewed sidecar can record renames, moves
+and copies, and is rejected when its snapshot IDs or endpoints are stale.
+Structural similarity alone never transfers an identity. Semantic diff keeps
+implementation classification, direct-caller impact and API compatibility as
+separate fields. Unsupported checked bodies and incomplete reference coverage
+are reported as unknown rather than inferred.
+
+Run the focused acceptance checks with `scripts/verify-m9.sh` through
+`scripts/verify-m11.sh`. Each takes the candidate `axiom` path and a fresh
+evidence directory.
 
 ## Verify map lookup presence
 
