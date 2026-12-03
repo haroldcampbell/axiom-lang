@@ -1,96 +1,112 @@
 module testing
+use compiler.frontend
 use tooling.common
+use tooling.json
 
-type Case struct {
-    Name text
-    Line int
+type TestOptions struct {
+    Root text
+    Prefix text
+    JSON bool
+}
+
+fn options(args []text) -> (TestOptions, bool) {
+    let settings TestOptions = TestOptions{Root: "", Prefix: "", JSON: false}
+    for index := 0; index < len(args); index++ {
+        let argument text = args[index]
+        if argument == "--run" && settings.Prefix == "" && index+1 < len(args) {
+            index++
+            settings.Prefix = args[index]
+            if settings.Prefix == "" { return settings, false }
+        } else if argument == "--json" && !settings.JSON {
+            settings.JSON = true
+        } else if argument != "" && argument[0] != '-' && settings.Root == "" {
+            settings.Root = argument
+        } else {
+            return settings, false
+        }
+    }
+    if settings.Root == "" || settings.Root == "./..." { settings.Root = "." }
+    return settings, true
 }
 
 fn Command(args []text) -> int {
-    if len(args) != 1 || args[0] == "" || args[0][0] == '-' {
-        return common.Operational("usage", "axiom test ROOT")
+    let settings, valid = options(args)
+    if !valid { return common.Operational("usage", "axiom test [--run PREFIX] [--json] [ROOT|FILE_test.ax]") }
+    var root text = settings.Root
+    var files []text = []text{}
+    if raw.IsDir(root) {
+        files = raw.ListFiles(root, "_test.ax")
+    } else if common.HasSuffix(root, "_test.ax") && raw.IsRegular(root) {
+        files = append(files, root)
+        root = raw.PathDir(root)
+        if root == "" { root = "." }
+    } else {
+        return common.Operational("discovery", "expected a test directory or an existing _test.ax file")
     }
-    let root text = args[0]
-    if !raw.IsDir(root) { return common.Operational("discovery", "ROOT must be a directory") }
-    let files []text = raw.ListFiles(root, "_test.ax")
+    let work, ok = raw.TempDir("axiom-test-")
+    if !ok { return common.Operational("runner", "cannot create temporary directory") }
+    let result int = runTests(settings, root, files, work)
+    raw.RemoveAll(work)
+    return result
+}
+
+fn runTests(settings TestOptions, root text, files []text, work text) -> int {
     var total int = 0
     var failed int = 0
-    var work text = ""
-    var workOK bool = false
-    work, workOK = raw.TempDir("axiom-test-")
-    if !workOK { return common.Operational("runner", "cannot create temporary directory") }
     for fileIndex := 0; fileIndex < len(files); fileIndex++ {
         let file text = files[fileIndex]
-        var source text = ""
-        var read bool = false
-        source, read = raw.ReadText(file, 1048576)
-        if !read { raw.RemoveAll(work); return common.Operational("discovery", "cannot read " + file) }
-        if common.Index(source, "use std.test") < 0 { continue }
-        let module text = moduleName(source)
-        let cases []Case = sortCases(discoverCases(source))
-        if module == "" { continue }
-        if invalidCase(source) {
-            raw.RemoveAll(work)
-            return common.Operational("discovery", "cannot load test file " + file)
-        }
+        let source, read = raw.ReadText(file, 1048576)
+        if !read { return common.Operational("discovery", "cannot read " + file) }
+        let unit, discovered = frontend.TestDeclarations(file, source)
+        if !discovered { return common.Operational("discovery", "cannot load test file " + file) }
+        let cases []frontend.FunctionInfo = selectCases(unit.Functions, settings.Prefix)
         if len(cases) == 0 { continue }
         let artifact text = raw.PathJoin(work, "suite-" + raw.Decimal(fileIndex) + ".axb")
         if buildTest(file, artifact) != 0 {
-            raw.RemoveAll(work)
             return common.Operational("discovery", "cannot compile " + file)
         }
         for caseIndex := 0; caseIndex < len(cases); caseIndex++ {
-            let current Case = cases[caseIndex]
-            var output text = ""
-            var diagnostic text = ""
-            var status int = 0
-            output, diagnostic, status = raw.ArtifactCall(artifact, module + "." + current.Name, current.Name)
+            let current frontend.FunctionInfo = cases[caseIndex]
+            var qualified text = unit.Module + "." + current.Name
+            if unit.Module == "main" { qualified = current.Name }
+            let output, diagnostic, status = raw.ArtifactCall(artifact, qualified, current.Name)
             let relative text = raw.PathRelative(root, file)
-            let identity text = module + "/" + relative + ":" + current.Name
+            let identity text = unit.Module + "/" + relative + ":" + current.Name
             total++
-            if status == 0 {
+            if status != 0 { failed++ }
+            if settings.JSON {
+                var outcome text = "pass"
+                if status != 0 { outcome = "fail" }
+                cli.Out("{\"event\":\"result\",\"test\":" + json.Quote(identity) + ",\"outcome\":" + json.Quote(outcome) +
+                    ",\"output\":" + json.Quote(output) + ",\"diagnostic\":" + json.Quote(diagnostic) + "}\n")
+            } else if status == 0 {
                 cli.Out("PASS " + identity + "\n")
             } else {
-                failed++
                 cli.Out("FAIL " + identity + "\n")
                 cli.Err(relative + ":" + raw.Decimal(failureLine(source, current, diagnostic)) + ": " + diagnostic)
                 if !common.HasSuffix(diagnostic, "\n") { cli.Err("\n") }
             }
         }
     }
-    raw.RemoveAll(work)
-    cli.Out(raw.Decimal(total) + " tests, " + raw.Decimal(failed) + " failures\n")
+    if settings.JSON {
+        cli.Out("{\"event\":\"summary\",\"tests\":" + raw.Decimal(total) + ",\"failures\":" + raw.Decimal(failed) + "}\n")
+    } else {
+        cli.Out(raw.Decimal(total) + " tests, " + raw.Decimal(failed) + " failures\n")
+    }
     if failed != 0 { return 1 }
     return 0
 }
 
-fn moduleName(source text) -> text {
-    if !common.HasPrefix(source, "module ") { return "" }
-    var end int = 7
-    for end < len(source) && source[end] != '\n' && !common.IsSpace(source[end]) { end++ }
-    return source[7:end]
-}
-
-fn discoverCases(source text) -> []Case {
-    var result []Case = make([]Case, 0)
-    var line int = 1
-    for at := 0; at < len(source); at++ {
-        if source[at] == '\n' { line++ }
-        if at+7 <= len(source) && source[at:at+7] == "fn Test" {
-            var end int = at+3
-            for end < len(source) && (common.IsLetter(source[end]) || common.IsDigit(source[end])) { end++ }
-            result = append(result, Case{Name: source[at+3:end], Line: line})
-            at = end
-        }
+fn selectCases(functions []frontend.FunctionInfo, prefix text) -> []frontend.FunctionInfo {
+    var values []frontend.FunctionInfo = []frontend.FunctionInfo{}
+    for index := 0; index < len(functions); index++ {
+        let function frontend.FunctionInfo = functions[index]
+        if common.HasPrefix(function.Name, prefix) { values = append(values, function) }
     }
-    return result
-}
-
-fn sortCases(values []Case) -> []Case {
     for index := 1; index < len(values); index++ {
         var at int = index
         for at > 0 && values[at].Name < values[at-1].Name {
-            let saved Case = values[at-1]
+            let saved frontend.FunctionInfo = values[at-1]
             values[at-1] = values[at]
             values[at] = saved
             at--
@@ -99,38 +115,16 @@ fn sortCases(values []Case) -> []Case {
     return values
 }
 
-fn failureLine(source text, current Case, diagnostic text) -> int {
-    let marker text = "fn " + current.Name + "("
-    var at int = common.Index(source, marker)
-    if at < 0 { return current.Line }
-    var line int = current.Line
-    var depth int = 0
-    var body bool = false
-    for at < len(source) {
+fn failureLine(source text, current frontend.FunctionInfo, diagnostic text) -> int {
+    var line int = 1
+    for at := 0; at < current.Start; at++ {
         if source[at] == '\n' { line++ }
-        if source[at] == '{' { depth++; body = true }
-        if source[at] == '}' {
-            depth--
-            if body && depth == 0 { return current.Line }
-        }
+    }
+    let startLine int = line
+    for at := current.Start; at < current.BodyEnd; at++ {
+        if source[at] == '\n' { line++ }
         if common.HasPrefix(source[at:], "test.EqualI32(") && common.Index(diagnostic, "expected") >= 0 { return line }
         if common.HasPrefix(source[at:], "test.Assert(") && common.Index(diagnostic, "expected true") >= 0 { return line }
-        at++
     }
-    return current.Line
-}
-
-fn invalidCase(source text) -> bool {
-    let cases []Case = discoverCases(source)
-    for index := 0; index < len(cases); index++ {
-        let marker text = "fn " + cases[index].Name + "("
-        let at int = common.Index(source, marker)
-        if at >= 0 {
-            let start int = at + len(marker)
-            var end int = start
-            for end < len(source) && source[end] != ')' { end++ }
-            if common.Trim(source[start:end]) != "" { return true }
-        }
-    }
-    return false
+    return startLine
 }
