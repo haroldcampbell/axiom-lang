@@ -133,3 +133,15 @@ EMPTY_EVIDENCE_DIR REVISION WORKLOAD_CHECKOUT` records five samples per
 command against the same workload checkout for baseline and candidate.
 `sh scripts/compare-m63.sh BASELINE_EVIDENCE CANDIDATE_EVIDENCE` compares
 median wall time and peak resident memory against the milestone budgets.
+
+## Verify map lookup presence
+
+A two-target map lookup produces the stored value followed by a boolean
+presence flag. The compiler emits the existing portable `comma-ok` index
+operation, so the artifact runs on the M6.4 native seed. Run the focused
+syntax, diagnostic, evaluation-order and compatibility checks with an empty
+evidence directory:
+
+```sh
+sh scripts/verify-m67.sh /path/to/candidate/axiom /path/to/m64/axiom /path/to/empty-evidence
+```

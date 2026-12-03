@@ -215,7 +215,7 @@ fn lowerStatement(node frontend.BodyNode) -> text {
         return "{\"op\":\"block\",\"body\":" + lowerBlock(node) + "}"
     }
     if node.Kind == "assign" {
-        let values text = arrayJSON(lowerExpressions(node.Operands[1].Operands))
+        let values text = arrayJSON(lowerAssignmentExpressions(node.Operands[1].Operands, len(node.Operands[0].Operands)))
         let left text = arrayJSON(lowerExpressions(node.Operands[0].Operands))
         return "{\"op\":\"assign\",\"token\":" + quoteName(node.Token.Value) + ",\"exprs\":" + values + ",\"left\":" + left + "}"
     }
@@ -235,7 +235,7 @@ fn lowerDeclaration(node frontend.BodyNode) -> text {
         if declared != "" { types = append(types, declared) }
     }
     var encoded text = "{\"op\":\"declare\""
-    if len(node.Operands) > 0 { encoded += ",\"exprs\":" + nullableArray(lowerExpressions(node.Operands)) }
+    if len(node.Operands) > 0 { encoded += ",\"exprs\":" + nullableArray(lowerAssignmentExpressions(node.Operands, len(node.Names))) }
     if node.EnumZero {
         var defaults []text = []text{}
         for index := 0; index < len(node.Names); index++ { defaults = append(defaults, literal("INT", "0")) }
@@ -259,6 +259,24 @@ fn lowerExpressions(nodes []frontend.BodyNode) -> []text {
     var values []text = []text{}
     for index := 0; index < len(nodes); index++ { values = append(values, lowerExpression(nodes[index])) }
     return values
+}
+
+fn commaOKIndex(node frontend.BodyNode) -> bool {
+    if node.Kind == "parentheses" { return commaOKIndex(node.Operands[0]) }
+    return node.Kind == "index"
+}
+
+fn lowerAssignmentExpressions(nodes []frontend.BodyNode, targets int) -> []text {
+    if targets == 2 && len(nodes) == 1 && commaOKIndex(nodes[0]) {
+        return []text{lowerCommaOKIndex(nodes[0])}
+    }
+    return lowerExpressions(nodes)
+}
+
+fn lowerCommaOKIndex(node frontend.BodyNode) -> text {
+    if node.Kind == "parentheses" { return lowerCommaOKIndex(node.Operands[0]) }
+    return "{\"op\":\"index\",\"token\":\"comma-ok\",\"x\":" + lowerExpression(node.Operands[0]) +
+        ",\"y\":" + lowerExpression(node.Operands[1]) + "}"
 }
 
 fn lowerExpression(node frontend.BodyNode) -> text {
