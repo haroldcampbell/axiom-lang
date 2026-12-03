@@ -149,6 +149,11 @@ and explicit coverage.
 Source errors return status 1 while preserving any facts the compiler could
 establish; invalid input or unsupported package shapes return status 2.
 
+Use `axiom semantic identity --before BEFORE --after AFTER --sidecar FILE`
+to review continuity between two snapshots. A reviewed sidecar can record
+renames, moves and copies. Snapshot IDs and endpoints must match. A
+checked-body fingerprint can suggest an unconfirmed structural match.
+
 ## Verify map lookup presence
 
 A two-target map lookup produces the stored value followed by a boolean
