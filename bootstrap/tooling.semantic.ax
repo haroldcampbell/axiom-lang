@@ -77,11 +77,206 @@ type ContinuityReport struct {
 	Conflicted[] Continuity
 }
 
+type FreezeBaseline struct {
+	Package text
+	Key SemanticKey
+	Algorithm text
+	Version int
+	Signature text
+	BodyDigest text
+}
+
 fn Command(args[] text) -> int {
 	if len(args) > 0 && args[0] == "identity" { return IdentityCommand(args[1 :])}
 	if len(args) > 0 && args[0] == "diff" { return DiffCommand(args[1 :])}
-	cli.Err("usage: axiom semantic identity|diff [ARGS...]\n")
+	if len(args) > 0 && args[0] == "freeze" { return FreezeCommand(args[1 :])}
+	cli.Err("usage: axiom semantic identity|diff|freeze [ARGS...]\n")
 	return 2
+}
+
+fn FreezeCommand(args[] text) -> int {
+	if len(args) == 0 || args[0] != "emit" && args[0] != "check" { return freezeUsage()}
+	if args[0] == "emit" { return freezeEmit(args[1 :])}
+	return freezeCheck(args[1 :])
+}
+
+fn freezeUsage() -> int {
+	cli.Err("usage: axiom semantic freeze emit --snapshot REPORT --key KEY-JSON\n" +
+	"       axiom semantic freeze check --candidate REPORT --baseline FILE --digest SHA256 [--api-report REPORT]\n")
+	return 2
+}
+
+fn freezeEmit(args[] text) -> int {
+	var snapshotPath text = ""
+	var keyRaw text = ""
+	var index int = 0
+	for index < len(args) {
+		if args[index] == "--snapshot" && index + 1 < len(args) && snapshotPath == "" {
+			snapshotPath = args[index + 1]
+			index += 2
+		} else if args[index] == "--key" && index + 1 < len(args) && keyRaw == "" {
+			keyRaw = args[index + 1]
+			index += 2
+		} else {
+			return freezeUsage()
+		}
+	}
+	if snapshotPath == "" || keyRaw == "" { return freezeUsage()}
+	var snapshot SnapshotReport = SnapshotReport{}
+	var ok bool = false
+	var message text = ""
+	snapshot, ok, message = readSnapshotReport(snapshotPath)
+	if ! ok { return common.Operational("semantic freeze", message)}
+	var key SemanticKey = SemanticKey{}
+	key, ok = parseSemanticKey(keyRaw)
+	if ! ok { return common.Operational("semantic freeze", "invalid declaration key")}
+	let declaration int = evidenceIndex(snapshot.Evidence, key.Raw)
+	if declaration < 0 { return common.Operational("semantic freeze", "declaration is absent")}
+	let item DeclarationEvidence = snapshot.Evidence[declaration]
+	if item.CheckedCoverage != "complete" { return common.Operational("semantic freeze", "selected fingerprint is unavailable")}
+	var baseline text = "{\"algorithm\":\"axiom-checked-body-v1\",\"bodyDigest\":" + json.Quote(item.CheckedDigest) +
+	",\"key\":" + key.Raw + ",\"package\":" + json.Quote(snapshot.Package) + ",\"schema\":1,\"signature\":" + item.Signature + ",\"version\":1}"
+	baseline, ok = json.Canonical(baseline)
+	if ! ok { return common.Operational("semantic freeze", "could not render baseline")}
+	cli.Out(baseline)
+	return 0
+}
+
+fn freezeCheck(args[] text) -> int {
+	var candidatePath text = ""
+	var baselinePath text = ""
+	var digest text = ""
+	var apiPath text = ""
+	var index int = 0
+	for index < len(args) {
+		if args[index] == "--candidate" && index + 1 < len(args) && candidatePath == "" {
+			candidatePath = args[index + 1]
+			index += 2
+		} else if args[index] == "--baseline" && index + 1 < len(args) && baselinePath == "" {
+			baselinePath = args[index + 1]
+			index += 2
+		} else if args[index] == "--digest" && index + 1 < len(args) && digest == "" {
+			digest = args[index + 1]
+			index += 2
+		} else if args[index] == "--api-report" && index + 1 < len(args) && apiPath == "" {
+			apiPath = args[index + 1]
+			index += 2
+		} else {
+			return freezeUsage()
+		}
+	}
+	if candidatePath == "" || baselinePath == "" || len(digest) != 64 { return freezeUsage()}
+	var baselineSource text = ""
+	var ok bool = false
+	baselineSource, ok = raw.ReadText(baselinePath, 1048576)
+	if ! ok { return freezeTrustReport("baseline-missing", digest, "", "null")}
+	let observed text = raw.Hex(raw.SHA256([] byte(baselineSource)))
+	if observed != digest { return freezeTrustReport("baseline-untrusted", digest, observed, "null")}
+	var baseline FreezeBaseline = FreezeBaseline{}
+	var message text = ""
+	baseline, ok, message = parseFreezeBaseline(baselineSource)
+	if ! ok { return freezeTrustReport("baseline-stale", digest, observed, "null")}
+	if baseline.Algorithm != "axiom-checked-body-v1" || baseline.Version != 1 {
+		return freezeTrustReport("baseline-stale", digest, observed, "null")
+	}
+	var candidate SnapshotReport = SnapshotReport{}
+	candidate, ok, message = readSnapshotReport(candidatePath)
+	if ! ok { return common.Operational("semantic freeze", message)}
+	if candidate.Package != baseline.Package{ return common.Operational("semantic freeze", "baseline package does not match candidate")}
+	var apiReport text = "null"
+	if apiPath != "" {
+		var apiSource text = ""
+		apiSource, ok = raw.ReadText(apiPath, 1048576)
+		if ! ok { return common.Operational("semantic freeze", "API report unavailable")}
+		apiReport, ok = json.Canonical(apiSource)
+		if ! ok { return common.Operational("semantic freeze", "invalid API report")}
+	}
+	let declaration int = evidenceIndex(candidate.Evidence, baseline.Key.Raw)
+	var verdict text = "violated"
+	var reason text = "declaration-removed"
+	var observedBody text = ""
+	var observedSignature text = "null"
+	if declaration < 0 && candidate.DeclarationCoverage != "complete" {
+		verdict = "unknown"
+		reason = "declaration-coverage-incomplete"
+	} else if declaration >= 0 {
+		let item DeclarationEvidence = candidate.Evidence[declaration]
+		observedBody = item.CheckedDigest
+		observedSignature = item.Signature
+		if item.CheckedCoverage != "complete" {
+			verdict = "unknown"
+			reason = "fingerprint-unavailable"
+		} else if item.Signature == baseline.Signature && item.CheckedDigest == baseline.BodyDigest{
+			verdict = "satisfied"
+			reason = "match"
+		} else if item.Signature != baseline.Signature{
+			reason = "signature-changed"
+		} else {
+			reason = "body-changed"
+		}
+	}
+	var report text = "{\"algorithm\":\"axiom-checked-body-v1\",\"api\":" + apiReport +
+	",\"baselineDigest\":" + json.Quote(digest) + ",\"candidateSnapshotId\":" + json.Quote(candidate.ID) +
+	",\"checked\":[\"normalized-signature\",\"selected-function-body\"],\"expected\":{\"body\":" + json.Quote(baseline.BodyDigest) +
+	",\"signature\":" + baseline.Signature + "},\"freeze\":" + json.Quote(verdict) +
+	",\"key\":" + baseline.Key.Raw + ",\"observed\":{\"body\":" + json.Quote(observedBody) +
+	",\"signature\":" + observedSignature + "},\"reason\":" + json.Quote(reason) +
+	",\"schema\":1,\"unchecked\":[\"callees\",\"behavior\",\"effects\",\"ABI\",\"layout\",\"performance\",\"dependencies\"],\"version\":1}"
+	report, ok = json.Canonical(report)
+	if ! ok { return common.Operational("semantic freeze", "could not render report")}
+	cli.Out(report)
+	if verdict == "satisfied" { return 0}
+	return 1
+}
+
+fn freezeTrustReport(status text, expected text, observed text, apiReport text) -> int {
+	var report text = "{\"algorithm\":\"axiom-checked-body-v1\",\"api\":" + apiReport +
+	",\"baselineDigest\":" + json.Quote(expected) + ",\"freeze\":" + json.Quote(status) +
+	",\"observedDigest\":" + json.Quote(observed) + ",\"schema\":1,\"version\":1}"
+	var ok bool = false
+	report, ok = json.Canonical(report)
+	if ! ok { return common.Operational("semantic freeze", "could not render trust report")}
+	cli.Out(report)
+	return 2
+}
+
+fn parseFreezeBaseline(source text) -> (FreezeBaseline, bool, text) {
+	var fields[] text = [] text {}
+	var ok bool = false
+	fields, ok = json.Object(source)
+	if ! ok { return FreezeBaseline{}, false, "invalid baseline"}
+	var rawValue text = ""
+	var present bool = false
+	var schema int = 0
+	rawValue, present = json.Field(fields, "schema")
+	if present { schema, ok = json.Int(rawValue)}
+	if ! present || ! ok || schema != 1 { return FreezeBaseline{}, false, "invalid baseline schema"}
+	var algorithm text = ""
+	rawValue, present = json.Field(fields, "algorithm")
+	if present { algorithm, ok = json.String(rawValue)}
+	if ! present || ! ok { return FreezeBaseline{}, false, "invalid algorithm"}
+	var version int = 0
+	rawValue, present = json.Field(fields, "version")
+	if present { version, ok = json.Int(rawValue)}
+	if ! present || ! ok { return FreezeBaseline{}, false, "invalid version"}
+	var packageName text = ""
+	rawValue, present = json.Field(fields, "package")
+	if present { packageName, ok = json.String(rawValue)}
+	if ! present || ! ok { return FreezeBaseline{}, false, "invalid package"}
+	var key SemanticKey = SemanticKey{}
+	rawValue, present = json.Field(fields, "key")
+	if present { key, ok = parseSemanticKey(rawValue)}
+	if ! present || ! ok { return FreezeBaseline{}, false, "invalid key"}
+	var signature text = ""
+	rawValue, present = json.Field(fields, "signature")
+	if present { signature, ok = json.Canonical(rawValue)}
+	if ! present || ! ok { return FreezeBaseline{}, false, "invalid signature"}
+	var body text = ""
+	rawValue, present = json.Field(fields, "bodyDigest")
+	if present { body, ok = json.String(rawValue)}
+	if ! present || ! ok || len(body) != 64 { return FreezeBaseline{}, false, "invalid body digest"}
+	return FreezeBaseline{ Package : packageName, Key : key, Algorithm : algorithm, Version : version,
+		Signature : signature, BodyDigest : body}, true, ""
 }
 
 fn DiffCommand(args[] text) -> int {

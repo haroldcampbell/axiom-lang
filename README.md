@@ -167,8 +167,24 @@ implementation classification, direct-caller impact and API compatibility as
 separate fields. Unsupported checked bodies and incomplete reference coverage
 are reported as unknown rather than inferred.
 
+To pin one declaration, emit a freeze baseline from a trusted snapshot and
+store its SHA-256 digest independently:
+
+```sh
+key='["example.axiom/quote","quote","function","Quote"]'
+"$axiom" semantic freeze emit --snapshot before.json --key "$key" > freeze.json
+digest=$(shasum -a 256 freeze.json | cut -d' ' -f1)
+"$axiom" semantic freeze check --candidate after.json \
+  --baseline freeze.json --digest "$digest" --api-report api-check.json
+```
+
+A freeze covers only the selected declaration's normalized signature and
+checked body. It does not cover callees, runtime behavior, effects, ABI,
+layout, performance or the dependency closure. Missing, stale or digest-
+mismatched baselines are trust failures and do not perform a comparison.
+
 Run the focused acceptance checks with `scripts/verify-m9.sh` through
-`scripts/verify-m11.sh`. Each takes the candidate `axiom` path and a fresh
+`scripts/verify-m12.sh`; each takes the candidate `axiom` path and a fresh
 evidence directory.
 
 ## Verify map lookup presence
