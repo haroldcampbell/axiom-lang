@@ -41,6 +41,7 @@ type FunctionInfo struct {
     BodyToken int
     Signature text
     Public bool
+    Macro bool
     Body BodyNode
     CompatibilityAt int
     CompatibilityMessage text
@@ -116,6 +117,10 @@ type FrontProgram struct {
     Enums map[text]EnumInfo
     EnumNames map[text]bool
     EnumCount int
+    MacroCount int
+    MacroWork int
+    ActiveMacros map[text]bool
+    Expansions []MacroExpansion
     Fields map[text]text
     Parents map[text][]int
     Sources map[text]ModuleSource
@@ -198,6 +203,15 @@ type BodyNode struct {
     CompareBacking EnumInfo
     EnumDefaults []text
     EnumZero bool
+    ExpandedName text
+    StaticName text
+}
+
+type MacroExpansion struct {
+    Name text
+    Module text
+    Parameters []ParameterInfo
+    Expression BodyNode
 }
 
 type SemanticContext struct {
@@ -208,6 +222,10 @@ type SemanticContext struct {
     Scope int
     Lambda int
     SyntaxLimit int
+    Template bool
+    MacroDepth int
+    QuoteDepth int
+    TemplateParameters []ParameterInfo
 }
 
 type BodyParser struct {
@@ -224,6 +242,7 @@ fn newProgram() -> FrontProgram {
         EmitOrder: []int{}, Functions: make(map[text][]FunctionInfo),
         Records: make(map[text]bool), RecordDecls: make(map[text]RecordInfo),
         Enums: make(map[text]EnumInfo), EnumNames: make(map[text]bool), EnumCount: 0,
+        Expansions: []MacroExpansion{}, ActiveMacros: make(map[text]bool),
         Fields: make(map[text]text), Parents: make(map[text][]int),
         Sources: make(map[text]ModuleSource), SourceKnown: make(map[text]bool),
         Directories: make(map[text]DirectoryIndex), DirectoryKnown: make(map[text]bool),
@@ -369,7 +388,7 @@ fn Load(program FrontProgram, path text, source text, requireEntry bool, entry b
             }
             declarations[record.Name] = true
             records = append(records, record)
-        } else if value(cursor) == "fn" {
+        } else if value(cursor) == "fn" || value(cursor) == "macro" {
             var function FunctionInfo = FunctionInfo{}
             function = declarationFunction(cursor, clean, source, module)
             if cursor.Failed {
@@ -381,6 +400,7 @@ fn Load(program FrontProgram, path text, source text, requireEntry bool, entry b
                 return false
             }
             declarations[function.Name] = true
+            if function.Macro { program.MacroCount++ }
             functions = append(functions, function)
         } else {
             fail(cursor, current(cursor).Start, current(cursor).End, "expected type or fn declaration")
@@ -629,7 +649,8 @@ fn hexValue(value byte) -> int {
 
 fn declarationFunction(cursor Cursor, path text, source text, module text) -> FunctionInfo {
     let start int = current(cursor).Start
-    expect(cursor, "fn")
+    let macroDeclaration bool = value(cursor) == "macro"
+    advance(cursor)
     let nameStart int = current(cursor).Start
     let name text = identifier(cursor)
     let nameEnd int = previousEnd(cursor)
@@ -668,7 +689,7 @@ fn declarationFunction(cursor Cursor, path text, source text, module text) -> Fu
     let bodyStart int = current(cursor).Start
     let bodyToken int = cursor.Pos
     let bodyEnd int = skipBlock(cursor)
-    let function FunctionInfo = FunctionInfo{Name: name, Module: module, Path: path, Source: source, Params: params, Results: results, Start: start, NameStart: nameStart, NameEnd: nameEnd, BodyStart: bodyStart, BodyEnd: bodyEnd, BodyToken: bodyToken, Public: publicName(name)}
+    let function FunctionInfo = FunctionInfo{Name: name, Module: module, Path: path, Source: source, Params: params, Results: results, Start: start, NameStart: nameStart, NameEnd: nameEnd, BodyStart: bodyStart, BodyEnd: bodyEnd, BodyToken: bodyToken, Public: publicName(name), Macro: macroDeclaration}
     function.Signature = signatureType(function)
     return function
 }
@@ -860,6 +881,10 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
         for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex++ {
             let function FunctionInfo = unit.Functions[functionIndex]
             let key text = function.Module + "." + function.Name
+            if function.Macro && (len(function.Results) != 1 || function.Name == "main") {
+                reject(program, function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", "a macro requires one result and a name other than main", "checker")
+                return report(program)
+            }
             if declarations[key] {
                 reject(program, function.Path, unit.Source, function.NameStart, function.NameEnd, "AX102", "duplicate declaration " + function.Name, "resolver")
                 return report(program)
@@ -890,6 +915,7 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
         var found bool = false
         for functionIndex := 0; functionIndex < len(program.Units[0].Functions); functionIndex++ {
             let function FunctionInfo = program.Units[0].Functions[functionIndex]
+            if function.Macro { continue }
             if function.Name == "main" && !driverEntry {
                 found = true
                 if len(function.Params) != 0 || len(function.Results) != 1 || function.Results[0] != "i32" {
@@ -1260,6 +1286,13 @@ fn readUnary(parser BodyParser) -> BodyNode {
 fn readPrimary(parser BodyParser) -> BodyNode {
     let cursor Cursor = parser.Cursor
     let token FrontToken = current(cursor)
+    if token.Value == "quote" && cursor.Pos+1 < len(cursor.Tokens) && cursor.Tokens[cursor.Pos+1].Value == "{" {
+        advance(cursor)
+        expect(cursor, "{")
+        let inner BodyNode = readExpression(parser, 1)
+        expect(cursor, "}")
+        return BodyNode{Kind: "quote", Token: token, End: previousEnd(cursor), Operands: []BodyNode{inner}}
+    }
     if token.Class == "number" || token.Class == "string" || token.Class == "char" {
         advance(cursor)
         return BodyNode{Kind: "literal", Token: token, End: token.End}
@@ -1290,7 +1323,10 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode {
     var node BodyNode = initial
     for !cursor.Failed {
         let token FrontToken = current(cursor)
-        if token.Value == "(" {
+        let macroCall bool = token.Value == "!" && token.Start == node.End &&
+            cursor.Pos+1 < len(cursor.Tokens) && cursor.Tokens[cursor.Pos+1].Value == "("
+        if token.Value == "(" || macroCall {
+            if macroCall { advance(cursor) }
             advance(cursor)
             var args []BodyNode = []BodyNode{node}
             if value(cursor) != ")" {
@@ -1298,7 +1334,9 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode {
                 for index := 0; index < len(expressions); index++ { args = append(args, expressions[index]) }
             }
             expect(cursor, ")")
-            node = BodyNode{Kind: "call", Token: token, End: previousEnd(cursor), Operands: args}
+            var kind text = "call"
+            if macroCall { kind = "macro-call" }
+            node = BodyNode{Kind: kind, Token: token, End: previousEnd(cursor), Operands: args}
         } else if token.Value == "." {
             advance(cursor)
             let field FrontToken = current(cursor)
@@ -1415,6 +1453,11 @@ fn CheckSemantics(program FrontProgram, reuse []bool, retainBodies bool) -> int 
         if program.Profile && !reused { unit.Checked = true }
         for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex++ {
             let function FunctionInfo = unit.Functions[functionIndex]
+            if function.Macro {
+                checkTemplate(program, unit, function, 1)
+                if program.Failed { return report(program) }
+                continue
+            }
             let cursor Cursor = Cursor{Tokens: unit.Tokens, Pos: function.BodyToken}
             let parser BodyParser = BodyParser{Cursor: cursor, Program: program, Unit: unit, CompatibilityAt: 0, CompatibilityMessage: ""}
             var started int = 0
@@ -1424,7 +1467,7 @@ fn CheckSemantics(program FrontProgram, reuse []bool, retainBodies bool) -> int 
             if !reused {
                 var syntaxLimit int = len(function.Source)+1
                 if cursor.Failed { syntaxLimit = cursor.Failure }
-                let context SemanticContext = SemanticContext{Program: program, Unit: unit, Function: function, Bindings: []BindingInfo{}, Scope: 0, Lambda: 0, SyntaxLimit: syntaxLimit}
+                let context SemanticContext = SemanticContext{Program: program, Unit: unit, Function: function, Bindings: []BindingInfo{}, Scope: 0, Lambda: 0, SyntaxLimit: syntaxLimit, QuoteDepth: 0}
                 addParameters(context, function.Params, 0)
                 let returned bool = checkBlock(context, body)
                 if !program.Failed && !cursor.Failed && len(function.Results) > 0 && !returned {
@@ -1454,7 +1497,7 @@ fn CheckSemantics(program FrontProgram, reuse []bool, retainBodies bool) -> int 
         let unit UnitInfo = program.Units[program.EmitOrder[unitIndex]]
         for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex++ {
             let function FunctionInfo = unit.Functions[functionIndex]
-            if function.CompatibilityMessage != "" {
+            if !function.Macro && function.CompatibilityMessage != "" {
                 let at int = function.CompatibilityAt
                 return diagnostics.Report(unit.Path, unit.Source, at, compatibilityTokenEnd(unit.Source, at), "AX101", function.CompatibilityMessage, "parser")
             }
@@ -1673,7 +1716,114 @@ fn fitUnknown(values []ExpressionInfo, count int) -> []ExpressionInfo {
 fn checkExpression(context SemanticContext, node BodyNode) -> ExpressionInfo {
     let resolved ExpressionInfo = checkOperand(context, node)
     node.Checked = resolved
+    if context.Template && !resolved.Assignable && hasPrefix(resolved.Type, "fn(") && len(resolved.Binding) > 0 {
+        node.StaticName = resolved.Binding
+        if hasPrefix(node.StaticName, "main.") { node.StaticName = node.StaticName[5:] }
+    }
     return resolved
+}
+
+fn checkTemplate(program FrontProgram, unit UnitInfo, declared FunctionInfo, depth int) -> BodyNode {
+    let cursor Cursor = Cursor{Tokens: unit.Tokens, Pos: declared.BodyToken}
+    let parser BodyParser = BodyParser{Cursor: cursor, Program: program, Unit: unit}
+    expect(cursor, "{")
+    expect(cursor, "return")
+    let quoted BodyNode = readExpression(parser, 1)
+    if value(cursor) == ";" { advance(cursor) }
+    expect(cursor, "}")
+    if cursor.Failed {
+        rejectCursor(program, declared.Path, declared.Source, cursor, "macro")
+        return quoted
+    }
+    if quoted.Kind != "quote" {
+        reject(program, declared.Path, declared.Source, quoted.Token.Start, quoted.End, "AX102", "macro body must return a quoted expression", "macro")
+        return quoted
+    }
+    let context SemanticContext = SemanticContext{Program: program, Unit: unit, Function: declared, Bindings: []BindingInfo{},
+        Scope: 0, Lambda: 0, SyntaxLimit: len(declared.Source)+1, Template: true, MacroDepth: depth, QuoteDepth: 0,
+        TemplateParameters: declared.Params}
+    let node BodyNode = quoted.Operands[0]
+    let identity text = declared.Module + "." + declared.Name
+    program.ActiveMacros[identity] = true
+    let checked ExpressionInfo = checkExpression(context, node)
+    program.ActiveMacros[identity] = false
+    if !assignable(declared.Results[0], checked.Type) {
+        reject(program, declared.Path, declared.Source, checked.Start, checked.End, "AX102", "macro result requires " + declared.Results[0] + ", got " + checked.Type, "macro")
+    }
+    return node
+}
+
+fn checkMacroUse(context SemanticContext, node BodyNode) -> ExpressionInfo {
+    let callee BodyNode = node.Operands[0]
+    let name text = qualifiedBodyName(callee)
+    let start int = firstNameToken(callee).Start
+    let result ExpressionInfo = ExpressionInfo{Type: "any", Start: start, End: node.End}
+    if name == "" || findBinding(context, firstNameToken(callee).Value) >= 0 {
+        reject(context.Program, context.Function.Path, context.Function.Source, start, node.End, "AX102", "expected a visible macro name", "macro")
+        return result
+    }
+    let candidates []FunctionInfo = functionMatches(context.Program, context.Unit, name)
+    if len(candidates) != 1 || !candidates[0].Macro || (!candidates[0].Public && candidates[0].Module != context.Unit.Module) {
+        reject(context.Program, context.Function.Path, context.Function.Source, start, node.End, "AX102", "expected a visible macro " + name, "macro")
+        return result
+    }
+    let declared FunctionInfo = candidates[0]
+    if len(node.Operands)-1 != len(declared.Params) {
+        reject(context.Program, context.Function.Path, context.Function.Source, start, node.End, "AX102", "wrong macro argument count", "macro")
+        return result
+    }
+    for index := 0; index < len(declared.Params); index++ {
+        let actual ExpressionInfo = checkExpression(context, node.Operands[index+1])
+        if !assignable(declared.Params[index].Type, actual.Type) {
+            reject(context.Program, context.Function.Path, context.Function.Source, actual.Start, actual.End, "AX102",
+                "macro argument requires " + declared.Params[index].Type + ", got " + actual.Type, "macro")
+        }
+    }
+    if context.Program.Failed { return result }
+    let program FrontProgram = context.Program
+    program.MacroWork += declared.BodyEnd-declared.BodyStart
+    let identity text = declared.Module + "." + declared.Name
+    if program.ActiveMacros[identity] || context.MacroDepth >= 8 || program.MacroWork > 1048576 {
+        reject(program, context.Function.Path, context.Function.Source, start, node.End, "AX105", "macro expansion limit exceeded", "macro")
+        return result
+    }
+    let unit UnitInfo = program.Units[program.UnitByPath[declared.Path]-1]
+    let expression BodyNode = checkTemplate(program, unit, declared, context.MacroDepth+1)
+    if !program.Failed && context.QuoteDepth == 0 {
+        // A fresh named scope prevents caller bindings from capturing
+        // template names. The call also evaluates all inputs exactly once.
+        let generated text = "$macro" + raw.Decimal(len(program.Expansions))
+        program.Expansions = append(program.Expansions, MacroExpansion{Name: generated, Module: declared.Module,
+            Parameters: declared.Params, Expression: expression})
+        node.ExpandedName = generated
+        if declared.Module != "main" { node.ExpandedName = declared.Module + "." + generated }
+    }
+    result.Type = declared.Results[0]
+    return result
+}
+
+fn checkSplice(context SemanticContext, node BodyNode) -> ExpressionInfo {
+    let result ExpressionInfo = ExpressionInfo{Type: "any", Start: node.Operands[0].Token.Start, End: node.End}
+    if context.Template && len(node.Operands) == 2 && node.Operands[1].Kind == "name" {
+        for index := 0; index < len(context.TemplateParameters); index++ {
+            let parameter ParameterInfo = context.TemplateParameters[index]
+            if parameter.Name == node.Operands[1].Token.Value {
+                node.StaticName = "$splice" + raw.Decimal(index)
+                result.Type = parameter.Type
+                return result
+            }
+        }
+    }
+    reject(context.Program, context.Function.Path, context.Function.Source, result.Start, result.End, "AX102",
+        "splice expects a macro template parameter", "macro")
+    return result
+}
+
+fn importsSyntax(unit UnitInfo) -> bool {
+    for index := 0; index < len(unit.Imports); index++ {
+        if unit.Imports[index].Name == "std.syntax" { return true }
+    }
+    return false
 }
 
 fn backingLiteral(node BodyNode, backing text) -> (text, bool) {
@@ -1748,6 +1898,16 @@ fn checkEnumHelper(context SemanticContext, node BodyNode, helper text, args []E
 
 fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo {
     let token FrontToken = node.Token
+    if node.Kind == "quote" {
+        if !importsSyntax(context.Unit) {
+            reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102", "quotation requires use std.syntax", "checker")
+        }
+        context.QuoteDepth++
+        checkExpression(context, node.Operands[0])
+        context.QuoteDepth--
+        return ExpressionInfo{Type: "syntax.Node", Start: token.Start, End: node.End}
+    }
+    if node.Kind == "macro-call" { return checkMacroUse(context, node) }
     if node.Kind == "literal" {
         var literalType text = "number"
         if token.Class == "string" { literalType = "text" }
@@ -1792,6 +1952,11 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo {
         return ExpressionInfo{Type: inner.Type, Name: inner.Name, Binding: inner.Binding, Start: token.Start, End: node.End, Assignable: inner.Assignable, Mutable: inner.Mutable}
     }
     if node.Kind == "call" {
+        let named BodyNode = node.Operands[0]
+        if named.Kind == "name" && named.Token.Value == "splice" && (context.Template || findBinding(context, "splice") < 0) {
+            let matches []FunctionInfo = functionMatches(context.Program, context.Unit, "splice")
+            if context.Template || len(matches) == 0 { return checkSplice(context, node) }
+        }
         let callable ExpressionInfo = checkExpression(context, node.Operands[0])
         let arguments []ExpressionInfo = checkExpressions(context, node.Operands[1:])
         if hasPrefix(callable.Type, "enum-helper:") { return checkEnumHelper(context, node, callable.Type[12:], arguments) }
@@ -1974,10 +2139,16 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
     }
     if len(matches) == 1 {
         let match FunctionInfo = matches[0]
+        if match.Macro {
+            reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "invoke a macro with !", "macro")
+        }
         if match.Module != context.Unit.Module && !match.Public {
             reject(context.Program, context.Function.Path, context.Function.Source, start+len(name)-len(finalName(name)), end, "AX102", "unresolved or private name " + name, "checker")
         }
         return ExpressionInfo{Type: match.Signature, Name: name, Start: start, End: end, Binding: match.Module + "." + match.Name}
+    }
+    if context.Template {
+        reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "unresolved name in macro template " + name, "macro")
     }
     return ExpressionInfo{Type: "any", Name: name, Start: start, End: end}
 }
