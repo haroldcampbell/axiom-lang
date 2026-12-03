@@ -35,6 +35,90 @@ fn Canonical(source text) -> (text, bool) {
     return raw.JSONCanonical(source)
 }
 
+// PrettyCompact formats JSON already emitted by an Axiom encoder.
+fn PrettyCompact(source text, colored bool) -> text {
+    var output []byte = []byte{}
+    var depth int = 0
+    for index := 0; index < len(source); index++ {
+        let value byte = source[index]
+        if value == '"' {
+            let end int = quotedEnd(source, index)
+            if colored {
+                var color byte = '2'
+                if end < len(source) && source[end] == ':' { color = '6' }
+                output = colorStart(output, color)
+            }
+            for index < end {
+                output = append(output, source[index])
+                index++
+            }
+            if colored { output = colorEnd(output) }
+            index--
+            continue
+        }
+        if colored && scalarStart(value) {
+            output = colorStart(output, '5')
+            for index < len(source) && scalarByte(source[index]) {
+                output = append(output, source[index])
+                index++
+            }
+            output = colorEnd(output)
+            index--
+            continue
+        }
+        if value == '}' || value == ']' {
+            depth--
+            let previous byte = source[index-1]
+            if previous != '{' && previous != '[' { output = indent(output, depth) }
+        }
+        output = append(output, value)
+        if value == ':' {
+            output = append(output, ' ')
+        } else if value == ',' {
+            output = indent(output, depth)
+        } else if value == '{' || value == '[' {
+            depth++
+            let next byte = source[index+1]
+            if next != '}' && next != ']' { output = indent(output, depth) }
+        }
+    }
+    return text(output)
+}
+
+fn quotedEnd(source text, start int) -> int {
+    var index int = start + 1
+    for index < len(source) {
+        if source[index] == '"' { return index + 1 }
+        if source[index] == '\\' { index++ }
+        index++
+    }
+    return len(source)
+}
+
+fn scalarStart(value byte) -> bool {
+    return value == 't' || value == 'f' || value == 'n' || value == '-' || value >= '0' && value <= '9'
+}
+
+fn scalarByte(value byte) -> bool {
+    return value != ',' && value != ']' && value != '}' && value != '\n'
+}
+
+fn colorStart(output []byte, digit byte) -> []byte {
+    return append(output, 27, '[', '3', digit, 'm')
+}
+
+fn colorEnd(output []byte) -> []byte {
+    return append(output, 27, '[', '0', 'm')
+}
+
+fn indent(output []byte, depth int) -> []byte {
+    var result []byte = append(output, '\n')
+    for index := 0; index < depth; index++ {
+        result = append(result, ' ', ' ')
+    }
+    return result
+}
+
 fn StringArray(source text) -> ([]text, bool) {
     var encoded []text = []text{}
     var ok bool = false

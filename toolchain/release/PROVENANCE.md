@@ -31,6 +31,11 @@ and independently pinned declaration freezes. The M12 implementation source
 is child revision `a013663c6d0c2411deff5e9e03c5df6a2861b92e`. These features
 retain ABF and host ABI version 1.
 
+The M12 inspection follow-ups add function, module, and symbol inventories,
+inclusive declaration and module line ranges, and plain and colored pretty
+JSON. The native runner is retained. The portable compiler and toolchain
+rebuild from the updated Axiom source.
+
 All active compiler, command, package, API, native-runner and standard-library
 policy is maintained in the Axiom sources declared by `ACTIVE-SOURCES.txt`.
 Running `scripts/rebuild-m62.sh` creates byte-identical native R1/R2 runners
