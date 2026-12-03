@@ -24,6 +24,7 @@ type ParameterInfo struct {
     Type text
     Start int
     End int
+    TypeEnd int
 }
 
 type FunctionInfo struct {
@@ -33,6 +34,8 @@ type FunctionInfo struct {
     Source text
     Params []ParameterInfo
     Results []text
+    ResultStart int
+    ResultEnd int
     Start int
     NameStart int
     NameEnd int
@@ -141,6 +144,7 @@ type FrontProgram struct {
     FailureCode text
     FailureMessage text
     FailureStage text
+    FailureDetail diagnostics.Detail
     TokenCount int
     BodyParses int
     BodyParseMillis int
@@ -691,13 +695,16 @@ fn declarationFunction(cursor Cursor, path text, source text, module text) -> Fu
         let parameterType text = parseType(cursor)
         if names[parameter] { fail(cursor, parameterStart, parameterEnd, "duplicate parameter " + parameter) }
         names[parameter] = true
-        params = append(params, ParameterInfo{Name: parameter, Type: parameterType, Start: parameterStart, End: parameterEnd})
+        params = append(params, ParameterInfo{Name: parameter, Type: parameterType, Start: parameterStart, End: parameterEnd, TypeEnd: previousEnd(cursor)})
         if value(cursor) == "," { advance(cursor) } else { break }
     }
     expect(cursor, ")")
     var results []text = []text{}
+    var resultStart int = 0
+    var resultEnd int = 0
     if value(cursor) == "->" {
         advance(cursor)
+        resultStart = current(cursor).Start
         if value(cursor) == "(" {
             advance(cursor)
             for value(cursor) != ")" && value(cursor) != "eof" && !cursor.Failed {
@@ -710,13 +717,16 @@ fn declarationFunction(cursor Cursor, path text, source text, module text) -> Fu
         } else {
             results = append(results, parseType(cursor))
         }
+        resultEnd = previousEnd(cursor)
     } else if value(cursor) != "{" {
         fail(cursor, current(cursor).Start, current(cursor).End, "expected '->' before function result type")
     }
     let bodyStart int = current(cursor).Start
     let bodyToken int = cursor.Pos
     let bodyEnd int = skipBlock(cursor)
-    let function FunctionInfo = FunctionInfo{Name: name, Module: module, Path: path, Source: source, Params: params, Results: results, Start: start, NameStart: nameStart, NameEnd: nameEnd, BodyStart: bodyStart, BodyEnd: bodyEnd, BodyToken: bodyToken, Public: publicName(name), Macro: macroDeclaration}
+    let function FunctionInfo = FunctionInfo{Name: name, Module: module, Path: path, Source: source, Params: params, Results: results,
+        ResultStart: resultStart, ResultEnd: resultEnd, Start: start, NameStart: nameStart, NameEnd: nameEnd, BodyStart: bodyStart,
+        BodyEnd: bodyEnd, BodyToken: bodyToken, Public: publicName(name), Macro: macroDeclaration}
     function.Signature = signatureType(function)
     return function
 }
@@ -1049,7 +1059,16 @@ fn reject(program FrontProgram, path text, source text, start int, end int, code
 }
 
 fn report(program FrontProgram) -> int {
+    if program.FailureDetail != nil {
+        return diagnostics.ReportDetail(program.FailurePath, program.FailureSource, program.FailureStart, program.FailureEnd,
+            program.FailureCode, program.FailureMessage, program.FailureStage, program.FailureDetail)
+    }
     return diagnostics.Report(program.FailurePath, program.FailureSource, program.FailureStart, program.FailureEnd, program.FailureCode, program.FailureMessage, program.FailureStage)
+}
+
+fn rejectType(context SemanticContext, info ExpressionInfo, message text, detail diagnostics.Detail) {
+    if !context.Program.Failed { context.Program.FailureDetail = detail }
+    reject(context.Program, context.Function.Path, context.Function.Source, info.Start, info.End, "AX102", message, "checker")
 }
 
 fn current(cursor Cursor) -> FrontToken {
@@ -1635,7 +1654,14 @@ fn checkReturn(context SemanticContext, node BodyNode) -> bool {
             return true
         }
         if !checkAssignment(context, function.Results[index], node.Operands, index, expression) {
-            reject(context.Program, function.Path, function.Source, expression.Start, expression.End, "AX102", "cannot use " + expression.Type + " as " + function.Results[index] + " in return", "checker")
+            let detail diagnostics.Detail = diagnostics.Detail{Kind: "type.return", Expected: function.Results[index], Actual: expression.Type}
+            if function.ResultEnd > function.ResultStart {
+                detail.RelatedPath = function.Path
+                detail.RelatedStart = function.ResultStart
+                detail.RelatedEnd = function.ResultEnd
+                detail.RelatedMessage = "result type declared here"
+            }
+            rejectType(context, expression, "cannot use " + expression.Type + " as " + function.Results[index] + " in return", detail)
             return true
         }
     }
@@ -1673,7 +1699,8 @@ fn checkCondition(context SemanticContext, node BodyNode) -> bool {
     if node.End > context.SyntaxLimit { return false }
     let condition ExpressionInfo = checkExpression(context, node)
     if assignable("bool", condition.Type) { return true }
-    reject(context.Program, context.Function.Path, context.Function.Source, condition.Start, condition.End, "AX102", "non-boolean condition", "checker")
+    rejectType(context, condition, "non-boolean condition", diagnostics.Detail{Kind: "type.condition",
+        Expected: "bool", Actual: condition.Type, Hint: "Use an explicit comparison to produce a bool."})
     return false
 }
 
@@ -2254,7 +2281,19 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes []Body
         } else {
             for index := 0; index < len(arguments); index++ {
                 if !checkAssignment(context, expected[index], nodes, index, arguments[index]) {
-                    reject(context.Program, context.Function.Path, context.Function.Source, arguments[index].Start, arguments[index].End, "AX102", "cannot use " + arguments[index].Type + " as " + expected[index] + " argument", "checker")
+                    let actual ExpressionInfo = arguments[index]
+                    let detail diagnostics.Detail = diagnostics.Detail{Kind: "type.argument", Expected: expected[index], Actual: actual.Type, Argument: index+1}
+                    if !callable.Assignable && len(callable.Name) > 0 {
+                        let functions []FunctionInfo = functionMatches(context.Program, context.Unit, callable.Name)
+                        if len(functions) == 1 && index < len(functions[0].Params) {
+                            let parameter ParameterInfo = functions[0].Params[index]
+                            detail.RelatedPath = functions[0].Path
+                            detail.RelatedStart = parameter.Start
+                            detail.RelatedEnd = parameter.TypeEnd
+                            detail.RelatedMessage = "parameter " + parameter.Name + " declared here"
+                        }
+                    }
+                    rejectType(context, actual, "cannot use " + actual.Type + " as " + expected[index] + " argument", detail)
                 }
             }
         }
