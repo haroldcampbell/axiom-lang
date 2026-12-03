@@ -8,7 +8,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 130' INT TERM HUP
 
 "$axiom" test "$root/testdata/regression" >"$scratch/all"
-grep -Fx '3 tests, 0 failures' "$scratch/all"
+grep -Fx '4 tests, 0 failures' "$scratch/all"
 "$axiom" test "$root/testdata/regression/language_test.ax" --run TestQuot --json >"$scratch/json"
 grep -F '"test":"regression/language_test.ax:TestQuotation","outcome":"pass"' "$scratch/json"
 grep -Fx '{"event":"summary","tests":1,"failures":0}' "$scratch/json"

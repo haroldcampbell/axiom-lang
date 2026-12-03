@@ -853,7 +853,7 @@ fn lex(source text) -> ([]FrontToken, bool, int, int, text) {
             var symbol text = source[start:pos]
             if pos < length {
                 let pair text = source[start:pos+1]
-                if pair == "->" || pair == ":=" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == "&&" || pair == "||" || pair == "++" || pair == "--" || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" || pair == "%=" || pair == "<<" || pair == ">>" || pair == "&^" {
+                if pair == "->" || pair == ":=" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == "&&" || pair == "||" || pair == "++" || pair == "--" || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" || pair == "%=" || pair == "<<" || pair == ">>" || pair == "&^" || pair == "|>" {
                     pos++
                     symbol = pair
                 }
@@ -1303,6 +1303,30 @@ fn readExpressions(parser BodyParser) -> []BodyNode {
 }
 
 fn readExpression(parser BodyParser, minimum int) -> BodyNode {
+    var input BodyNode = readBinaryExpression(parser, minimum)
+    if minimum != 1 { return input }
+    let cursor Cursor = parser.Cursor
+    for value(cursor) == "|>" && !cursor.Failed {
+        let pipe FrontToken = current(cursor)
+        advance(cursor)
+        let stage BodyNode = readBinaryExpression(parser, 1)
+        if stage.Kind == "call" {
+            let callee BodyNode = stage.Operands[0]
+            var arguments []BodyNode = []BodyNode{callee, input}
+            for index := 1; index < len(stage.Operands); index++ {
+                arguments = append(arguments, stage.Operands[index])
+            }
+            input = BodyNode{Kind: "call", Token: stage.Token, End: stage.End, Operands: arguments}
+        } else if stage.Kind == "name" || stage.Kind == "select" {
+            input = BodyNode{Kind: "call", Token: pipe, End: stage.End, Operands: []BodyNode{stage, input}}
+        } else {
+            fail(cursor, pipe.Start, stage.End, "expected a call or function name after |>")
+        }
+    }
+    return input
+}
+
+fn readBinaryExpression(parser BodyParser, minimum int) -> BodyNode {
     let cursor Cursor = parser.Cursor
     let left BodyNode = readUnary(parser)
     if cursor.Failed || current(cursor).Precedence < minimum { return left }
