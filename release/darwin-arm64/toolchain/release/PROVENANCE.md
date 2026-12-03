@@ -1,4 +1,4 @@
-# Axiom M14 release provenance
+# Axiom M15 release provenance
 
 The checked-in `darwin/arm64` `axiom` executable is the sole Axiom-native
 runner seed. It verifies and executes ABF version 1 and supplies host ABI
@@ -44,6 +44,10 @@ M14 carries verified package identities, dependency edges, selected API views,
 and complete view surfaces into compiler lookup. Locked builds filter functions,
 records, and enums before ambiguity and type checking while retaining the full
 producer implementation for same-package calls.
+
+M15 loads every contributing file in a package namespace, including sibling
+files in locked dependency namespaces. The compiler rejects unresolved calls
+through imported locked dependency aliases before publishing a portable artifact.
 
 All active compiler, command, package, API, native-runner and standard-library
 policy is maintained in the Axiom sources declared by `ACTIVE-SOURCES.txt`.

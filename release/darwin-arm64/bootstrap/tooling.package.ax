@@ -28,6 +28,7 @@ type PackageData struct {
     Root text
     Manifest Manifest
     Digest text
+    Files []text
 }
 
 type SnapshotRecord struct {
@@ -234,8 +235,7 @@ fn buildLockedPackage(root text, output text, requestedCache text, mandatory boo
         return common.Operational("package", "could not create temporary source root")
     }
     for packageIndex := 0; packageIndex < len(packages); packageIndex++ {
-        var prefix text = sourceRoot
-        if packageIndex > 0 { prefix = raw.PathJoin(sourceRoot, "package-" + common.Decimal(packageIndex)) }
+        let prefix text = stagedSourceRoot(sourceRoot, packageIndex)
         if !copySources(packages[packageIndex], prefix) {
             raw.RemoveAll(work)
             return reject("could not materialize package sources")
@@ -253,12 +253,16 @@ fn buildLockedPackage(root text, output text, requestedCache text, mandatory boo
     return status
 }
 
+fn stagedSourceRoot(sourceRoot text, index int) -> text {
+    if index == 0 { return sourceRoot }
+    return raw.PathJoin(raw.PathDir(sourceRoot), "package-" + common.Decimal(index))
+}
+
 fn packagePolicies(sourceRoot text, packages[] PackageData, records[] LockedRecord) -> [] frontend.PackagePolicy {
 	var policies[] frontend.PackagePolicy = [] frontend.PackagePolicy{}
 	for packageIndex := 0; packageIndex < len(packages); packageIndex++ {
 		let item PackageData = packages[packageIndex]
-		var root text = sourceRoot
-		if packageIndex > 0 { root = raw.PathJoin(sourceRoot, "package-" + common.Decimal(packageIndex))}
+		let root text = stagedSourceRoot(sourceRoot, packageIndex)
 		var api text = ""
 		var exports[] text = [] text{}
 		let recordIndex int = lockedRecordIndex(records, item.Manifest.Package)
@@ -273,12 +277,11 @@ fn packagePolicies(sourceRoot text, packages[] PackageData, records[] LockedReco
 			let dependency Dependency = item.Manifest.Dependencies[dependencyIndex]
 			let target int = packageDataIndex(packages, dependency.Package)
 			if target < 0 { continue}
-			var targetRoot text = sourceRoot
-			if target > 0 { targetRoot = raw.PathJoin(sourceRoot, "package-" + common.Decimal(target))}
+			let targetRoot text = stagedSourceRoot(sourceRoot, target)
 			edges = append(edges, frontend.PackageEdge{Alias: dependency.Alias, TargetRoot: targetRoot, TargetPackage: dependency.Package})
 		}
 		policies = append(policies, frontend.PackagePolicy{SourceRoot: root, Package: item.Manifest.Package,
-			Release: item.Manifest.Release, API: api, Exports: exports, Edges: edges})
+			Release: item.Manifest.Release, API: api, Exports: exports, Edges: edges, Files: item.Files})
 	}
 	return policies
 }
@@ -314,7 +317,7 @@ fn readPackage(root text) -> (PackageData, bool, text) {
         if !ok { return PackageData{}, false, path + ": unavailable" }
         digestInput += path + "\x00" + common.Decimal(len(body)) + "\n" + body
     }
-    return PackageData{Root: root, Manifest: manifest, Digest: common.DigestText(digestInput)}, true, ""
+    return PackageData{Root: root, Manifest: manifest, Digest: common.DigestText(digestInput), Files: files}, true, ""
 }
 
 fn ParseManifest(source text) -> (Manifest, bool, text) {
@@ -558,10 +561,8 @@ fn seedPackage(cache text, packageData PackageData) -> bool {
 
 fn copySources(packageData PackageData, destination text) -> bool {
     let sourceRoot text = raw.PathJoin(packageData.Root, packageData.Manifest.Source)
-    var files []text = []text{}
+    let files []text = packageData.Files
     var ok bool = false
-    files, ok = raw.ListTree(sourceRoot)
-    if !ok { return false }
     for index := 0; index < len(files); index++ {
         if !common.HasSuffix(files[index], ".ax") { continue }
         let destinationPath text = raw.PathJoin(destination, files[index])
