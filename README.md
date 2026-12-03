@@ -140,6 +140,15 @@ command against the same workload checkout for baseline and candidate.
 `sh scripts/compare-m63.sh BASELINE_EVIDENCE CANDIDATE_EVIDENCE` compares
 median wall time and peak resident memory against the milestone budgets.
 
+## Inspect and compare package semantics
+
+`axiom inspect --workspace PACKAGE --format json` emits a deterministic,
+read-only snapshot of a dependency-free package. The report includes ordinary
+top-level functions, canonical signatures, direct call bindings, diagnostics,
+and explicit coverage.
+Source errors return status 1 while preserving any facts the compiler could
+establish; invalid input or unsupported package shapes return status 2.
+
 ## Verify map lookup presence
 
 A two-target map lookup produces the stored value followed by a boolean

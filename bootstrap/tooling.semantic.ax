@@ -1,0 +1,249 @@
+module semantic
+use compiler.frontend
+use stdlib.cli
+use tooling.common
+use tooling.json
+use tooling.package
+
+type SnapshotInput struct {
+	Root text
+	Data package.PackageData
+	Files[] text
+	SnapshotID text
+}
+
+fn InspectCommand(args[] text) -> int {
+	var root text = ""
+	var format text = ""
+	var index int = 0
+	for index < len(args) {
+		if args[index] == "--workspace" && index + 1 < len(args) && root == "" {
+			root = args[index + 1]
+			index += 2
+		} else if args[index] == "--format" && index + 1 < len(args) && format == "" {
+			format = args[index + 1]
+			index += 2
+		} else {
+			return inspectUsage()
+		}
+	}
+	if root == "" || format != "json" { return inspectUsage()}
+	var input SnapshotInput = SnapshotInput{}
+	var ok bool = false
+	var message text = ""
+	input, ok, message = snapshotInput(root)
+	if ! ok { return common.Operational("inspect", message)}
+	return emitSnapshot(input)
+}
+
+fn inspectUsage() -> int {
+	cli.Err("usage: axiom inspect --workspace ROOT --format json\n")
+	return 2
+}
+
+fn snapshotInput(root text) -> (SnapshotInput, bool, text) {
+	let clean text = raw.PathClean(root)
+	var data package.PackageData = package.PackageData{}
+	var ok bool = false
+	var message text = ""
+	data, ok, message = package.Read(clean)
+	if ! ok { return SnapshotInput{}, false, message}
+	if len(data.Manifest.Dependencies) != 0 {
+		return SnapshotInput{}, false, "dependency graphs are not supported"
+	}
+	let sourceRoot text = raw.PathJoin(clean, data.Manifest.Source)
+	var files[] text = [] text {}
+	files, ok = raw.ListTree(sourceRoot)
+	if ! ok { return SnapshotInput{}, false, "could not inspect package source"}
+	var sources[] text = [] text {}
+	for index := 0; index < len(files); index ++ {
+		if common.HasSuffix(files[index], ".ax") { sources = append(sources, files[index])}
+	}
+	sources = raw.SortText(sources)
+	let entry text = raw.PathJoin(sourceRoot, "main.ax")
+	if ! raw.IsRegular(entry) { return SnapshotInput{}, false, "expected src/main.ax"}
+	var pairs[] text = [] text {}
+	var bytes[] byte = [] byte {}
+	bytes, ok = raw.ReadBytes(raw.PathJoin(clean, "axiom.json"), 1048576)
+	if ! ok { return SnapshotInput{}, false, "axiom.json: unavailable"}
+	pairs = append(pairs, "[\"axiom.json\"," + json.Quote(raw.Hex(raw.SHA256(bytes))) + "]")
+	for index := 0; index < len(sources); index ++ {
+		let relative text = data.Manifest.Source + "/" + sources[index]
+		bytes, ok = raw.ReadBytes(raw.PathJoin(sourceRoot, sources[index]), 1048576)
+		if ! ok { return SnapshotInput{}, false, relative + ": unavailable"}
+		pairs = append(pairs, "[" + json.Quote(relative) + "," + json.Quote(raw.Hex(raw.SHA256(bytes))) + "]")
+	}
+	var canonical text = ""
+	canonical, ok = json.Canonical(renderRawArray(pairs))
+	if ! ok { return SnapshotInput{}, false, "could not identify package snapshot"}
+	return SnapshotInput{ Root : clean, Data : data, Files : sources,
+		SnapshotID : raw.Hex(raw.SHA256([] byte(canonical)))}, true, ""
+}
+
+fn emitSnapshot(input SnapshotInput) -> int {
+	let entry text = raw.PathJoin(raw.PathJoin(input.Root, input.Data.Manifest.Source), "main.ax")
+	var source text = ""
+	var ok bool = false
+	source, ok = raw.ReadText(entry, 1048576)
+	if ! ok { return common.Operational("inspect", "src/main.ax: unavailable")}
+	var program frontend.FrontProgram
+	var status int = 0
+	program, status = frontend.PrepareSnapshot(entry, source)
+	var declarations[] text = declarationRecords(input, program)
+	var references[] text = referenceRecords(input, program)
+	if status != 0 && common.HasPrefix(program.FailureMessage, "unresolved call ") {
+		references = append(references, unresolvedReference(input, program))
+		references = sortPayloads(references)
+	}
+	var reportStatus text = "complete"
+	var declarationCoverage text = "complete"
+	var referenceCoverage text = "complete"
+	if status != 0 {
+		reportStatus = "partial"
+		referenceCoverage = "partial"
+		if len(declarations) == 0 {
+			reportStatus = "failed"
+			declarationCoverage = "unavailable"
+			referenceCoverage = "unavailable"
+		}
+	}
+	var diagnostics text = "[]"
+	if status != 0 { diagnostics = "[" + diagnosticRecord(input, program) + "]"}
+	let encoded text = "{\"coverage\":{\"declarations\":" + json.Quote(declarationCoverage) +
+	",\"directReferences\":" + json.Quote(referenceCoverage) + ",\"expressionTypes\":\"unavailable\"}," +
+	"\"declarations\":" + renderPayloads(declarations) + ",\"diagnostics\":" + diagnostics +
+	",\"package\":" + json.Quote(input.Data.Manifest.Package) + ",\"references\":" + renderPayloads(references) +
+	",\"schema\":1,\"snapshotId\":" + json.Quote(input.SnapshotID) + ",\"status\":" + json.Quote(reportStatus) + "}"
+	var canonical text = ""
+	canonical, ok = json.Canonical(encoded)
+	if ! ok { return common.Operational("inspect", "could not render snapshot")}
+	cli.Out(canonical)
+	return status
+}
+
+fn declarationRecords(input SnapshotInput, program frontend.FrontProgram) -> [] text {
+	var values[] text = [] text {}
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let unit frontend.UnitInfo = program.Units[unitIndex]
+		let path text = packagePath(input, unit.Path)
+		if ! common.HasPrefix(path, input.Data.Manifest.Source + "/") { continue}
+		for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex ++ {
+			let declared frontend.FunctionInfo = unit.Functions[functionIndex]
+			if declared.Macro{ continue}
+			var parameters[] text = [] text {}
+			for index := 0; index < len(declared.Params); index ++ {
+				parameters = append(parameters, json.Quote(declared.Params[index].Type))
+			}
+			var results[] text = [] text {}
+			for index := 0; index < len(declared.Results); index ++ { results = append(results, json.Quote(declared.Results[index]))}
+			var visibility text = "private"
+			if declared.Public{ visibility = "public"}
+			let key text = declarationKey(input.Data.Manifest.Package, declared.Module, declared.Name)
+			let signature text = "{\"parameters\":" + renderRawArray(parameters) + ",\"results\":" + renderRawArray(results) + "}"
+			let record text = "{\"entry\":" + boolJSON(unit.Entry && declared.Name == "main") +
+			",\"key\":" + key + ",\"parameters\":" + renderRawArray(parameters) +
+			",\"results\":" + renderRawArray(results) + ",\"signature\":" + signature +
+			",\"span\":" + span(path, declared.NameStart, declared.NameEnd) +
+			",\"visibility\":" + json.Quote(visibility) + "}"
+			values = append(values, key + "\x00" + pad(declared.NameStart) + "@semantic-payload@" + record)
+		}
+	}
+	return sortPayloads(values)
+}
+
+fn referenceRecords(input SnapshotInput, program frontend.FrontProgram) -> [] text {
+	var values[] text = [] text {}
+	for index := 0; index < len(program.References); index ++ {
+		let reference frontend.DirectReference = program.References[index]
+		let path text = packagePath(input, reference.Path)
+		if ! common.HasPrefix(path, input.Data.Manifest.Source + "/") { continue}
+		let caller text = declarationKey(input.Data.Manifest.Package, reference.CallerModule, reference.CallerName)
+		let target text = declarationKey(input.Data.Manifest.Package, reference.TargetModule, reference.TargetName)
+		let record text = "{\"caller\":" + caller + ",\"span\":" + span(path, reference.Start, reference.End) +
+		",\"target\":" + target + "}"
+		values = append(values, path + "\x00" + pad(reference.Start) + "\x00" + pad(reference.End) + "\x00" + caller + "@semantic-payload@" + record)
+	}
+	return sortPayloads(values)
+}
+
+fn unresolvedReference(input SnapshotInput, program frontend.FrontProgram) -> text {
+	let path text = packagePath(input, program.FailurePath)
+	let caller text = callerAt(input, program, program.FailurePath, program.FailureStart)
+	let name text = program.FailureMessage[len("unresolved call ") :]
+	let record text = "{\"caller\":" + caller + ",\"outcome\":{\"kind\":\"unresolved\",\"name\":" + json.Quote(name) +
+	"},\"span\":" + span(path, program.FailureStart, program.FailureEnd) + "}"
+	return path + "\x00" + pad(program.FailureStart) + "\x00" + pad(program.FailureEnd) + "\x00" + caller + "@semantic-payload@" + record
+}
+
+fn callerAt(input SnapshotInput, program frontend.FrontProgram, path text, at int) -> text {
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let unit frontend.UnitInfo = program.Units[unitIndex]
+		if unit.Path != path { continue}
+		for index := 0; index < len(unit.Functions); index ++ {
+			let declared frontend.FunctionInfo = unit.Functions[index]
+			if at >= declared.BodyStart && at <= declared.BodyEnd{
+				return declarationKey(input.Data.Manifest.Package, declared.Module, declared.Name)
+			}
+		}
+	}
+	return "null"
+}
+
+fn diagnosticRecord(input SnapshotInput, program frontend.FrontProgram) -> text {
+	var kind text = "source.error"
+	if program.FailureKind != "" { kind = program.FailureKind}
+	let path text = packagePath(input, program.FailurePath)
+	return "{\"code\":" + json.Quote(program.FailureCode) + ",\"kind\":" + json.Quote(kind) +
+	",\"message\":" + json.Quote(program.FailureMessage) + ",\"span\":" +
+	span(path, program.FailureStart, program.FailureEnd) +
+	",\"stage\":" + json.Quote(program.FailureStage) + "}"
+}
+
+fn packagePath(input SnapshotInput, path text) -> text {
+	return raw.PathRelative(input.Root, path)
+}
+
+fn declarationKey(packageName text, moduleName text, name text) -> text {
+	return "[" + json.Quote(packageName) + "," + json.Quote(moduleName) + ",\"function\"," + json.Quote(name) + "]"
+}
+
+fn span(path text, start int, end int) -> text {
+	return "{\"end\":" + raw.Decimal(end) + ",\"path\":" + json.Quote(path) + ",\"start\":" + raw.Decimal(start) + "}"
+}
+
+fn boolJSON(value bool) -> text {
+	if value { return "true"}
+	return "false"
+}
+
+fn pad(value int) -> text {
+	var result text = raw.Decimal(value)
+	for len(result) < 12 { result = "0" + result}
+	return result
+}
+
+fn sortPayloads(values[] text) -> [] text {
+	return raw.SortText(values)
+}
+
+fn payload(value text) -> text {
+	let marker text = "@semantic-payload@"
+	let found int = common.Index(value, marker)
+	if found >= 0 { return value[found + len(marker) :]}
+	return value
+}
+
+fn renderPayloads(values[] text) -> text {
+	var rendered[] text = [] text {}
+	for index := 0; index < len(values); index ++ { rendered = append(rendered, payload(values[index]))}
+	return renderRawArray(rendered)
+}
+
+fn renderRawArray(values[] text) -> text {
+	var result text = "["
+	for index := 0; index < len(values); index ++ {
+		if index > 0 { result += ","}
+		result += values[index]
+	}
+	return result + "]"
+}

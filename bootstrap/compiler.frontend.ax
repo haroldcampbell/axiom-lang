@@ -109,6 +109,16 @@ type DirectoryIndex struct {
 	Unreadable text
 }
 
+type DirectReference struct {
+	CallerModule text
+	CallerName text
+	Path text
+	Start int
+	End int
+	TargetModule text
+	TargetName text
+}
+
 type FrontProgram struct {
 	Units[] UnitInfo
 	States map[text] int
@@ -124,6 +134,7 @@ type FrontProgram struct {
 	MacroWork int
 	ActiveMacros map[text] bool
 	Expansions[] MacroExpansion
+	References[] DirectReference
 	Fields map[text] text
 	Parents map[text][] int
 	Sources map[text] ModuleSource
@@ -144,6 +155,7 @@ type FrontProgram struct {
 	FailureCode text
 	FailureMessage text
 	FailureStage text
+	FailureKind text
 	FailureDetail diagnostics.Detail
 	TokenCount int
 	BodyParses int
@@ -246,10 +258,11 @@ fn newProgram() -> FrontProgram{
 		EmitOrder : [] int {}, Functions : make(map[text][] FunctionInfo),
 		Records : make(map[text] bool), RecordDecls : make(map[text] RecordInfo),
 		Enums : make(map[text] EnumInfo), EnumNames : make(map[text] bool), EnumCount : 0,
-        MacroCount: 0, MacroWork: 0, Expansions: []MacroExpansion{}, ActiveMacros: make(map[text]bool),
+		MacroCount : 0, MacroWork : 0, Expansions : [] MacroExpansion{}, References : [] DirectReference{}, ActiveMacros : make(map[text] bool),
 		Fields : make(map[text] text), Parents : make(map[text][] int),
 		Sources : make(map[text] ModuleSource), SourceKnown : make(map[text] bool),
 		Directories : make(map[text] DirectoryIndex), DirectoryKnown : make(map[text] bool),
+		FailureKind : "",
 		LexMillis : 0, ParseMillis : 0, ResolveMillis : 0, SourceReads : 0, SourceHits : 0, BodyParses : 0, BodyParseMillis : 0,
 	}
 }
@@ -291,6 +304,18 @@ fn Prepare(path text, source text, requireEntry bool, testing bool, profile bool
 	let declarationStatus int = checkDeclarations(program, requireEntry, testing)
 	if profile { program.ResolveMillis += raw.MonotonicMillis() - start}
 	return program, declarationStatus
+}
+
+// PrepareSnapshot retains the checked bodies and first diagnostic without
+// writing the ordinary compiler diagnostic. Semantic tooling renders that
+// diagnostic inside its versioned report instead.
+fn PrepareSnapshot(path text, source text) -> (FrontProgram, int) {
+	let program FrontProgram = newProgram()
+	Load(program, raw.PathClean(path), source, false, true)
+	if program.Failed{ return program, 1}
+	let declarationStatus int = checkDeclarationsWith(program, false, false, true)
+	if declarationStatus != 0 { return program, declarationStatus}
+	return program, CheckSemanticsQuiet(program, [] bool {}, true)
 }
 
 fn Summary(path text, source text) -> (text, int) {
@@ -486,7 +511,7 @@ fn resolve(program FrontProgram, input text, dependency text) -> (text, text, in
 	if preferred.Status != 1 { return direct, preferred.Text, preferred.Status}
 	if ! program.DirectoryKnown[directory]{
 		program.Directories[directory] = DirectoryIndex{
-            Files: raw.ListFiles(directory, ".ax"), Names: make(map[text]text), Next: 0, Unreadable: "",
+			Files : recursiveModuleFiles(directory), Names : make(map[text] text), Next : 0, Unreadable : "",
 		}
 		program.DirectoryKnown[directory] = true
 	}
@@ -502,6 +527,18 @@ fn resolve(program FrontProgram, input text, dependency text) -> (text, text, in
 	if resolved != "" { return resolved, program.Sources[resolved].Text, 0}
 	if index.Unreadable != "" { return index.Unreadable, "", 2}
 	return direct, "", 1
+}
+
+fn recursiveModuleFiles(directory text) -> [] text {
+	var relative[] text = [] text {}
+	var ok bool = false
+	relative, ok = raw.ListTree(directory)
+	if ! ok { return raw.ListFiles(directory, ".ax")}
+	var files[] text = [] text {}
+	for index := 0; index < len(relative); index ++ {
+		if hasSuffix(relative[index], ".ax") { files = append(files, raw.PathJoin(directory, relative[index]))}
+	}
+	return files
 }
 
 fn readModule(program FrontProgram, path text) -> ModuleSource{
@@ -896,6 +933,15 @@ fn FormatCompatible(before text, after text) -> bool {
 }
 
 fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> int {
+	return checkDeclarationsWith(program, requireEntry, testing, false)
+}
+
+fn declarationFailure(program FrontProgram, quiet bool) -> int {
+	if quiet { return 1}
+	return report(program)
+}
+
+fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, quiet bool) -> int {
 	var declarations map[text] bool = make(map[text] bool)
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit UnitInfo = program.Units[unitIndex]
@@ -904,7 +950,7 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
 			let key text = enumIdentity(declared.Module, declared.Name)
 			if program.EnumNames[key]{
 				reject(program, unit.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
-                return report(program)
+				return declarationFailure(program, quiet)
 			}
 			program.Enums[key] = declared
 			program.EnumNames[key] = true
@@ -919,7 +965,7 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
 			let key text = record.Module + "." + record.Name
 			if declarations[key]{
 				reject(program, record.Path, unit.Source, record.NameStart, record.NameEnd, "AX102", "duplicate declaration " + record.Name, "resolver")
-                return report(program)
+				return declarationFailure(program, quiet)
 			}
 			declarations[key] = true
 			program.Records[key] = true
@@ -939,11 +985,11 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
 			let key text = function.Module + "." + function.Name
 			if function.Macro && (len(function.Results) != 1 || function.Name == "main") {
 				reject(program, function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", "a macro requires one result and a name other than main", "checker")
-                return report(program)
+				return declarationFailure(program, quiet)
 			}
 			if declarations[key]{
 				reject(program, function.Path, unit.Source, function.NameStart, function.NameEnd, "AX102", "duplicate declaration " + function.Name, "resolver")
-                return report(program)
+				return declarationFailure(program, quiet)
 			}
 			declarations[key] = true
 			if program.EnumCount > 0 {
@@ -961,11 +1007,11 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
 			program.Functions[function.Name] = append(functions, function)
 			if ! unit.Entry && function.Name == "main" && requireEntry {
 				reject(program, function.Path, unit.Source, function.NameStart, function.NameEnd, "AX102", "fn main is reserved for module main", "checker")
-                return report(program)
+				return declarationFailure(program, quiet)
 			}
 		}
 	}
-    if program.Failed { return report(program) }
+	if program.Failed{ return declarationFailure(program, quiet)}
 	if requireEntry && ! testing {
 		let driverEntry bool = contains(program.Units[0].Source, "// axiom:driver")
 		var found bool = false
@@ -976,26 +1022,26 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
 				found = true
 				if len(function.Params) != 0 || len(function.Results) != 1 || function.Results[0] != "i32" {
 					reject(program, function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", "expected fn main() -> i32", "checker")
-                    return report(program)
+					return declarationFailure(program, quiet)
 				}
 			} else if function.Name == "build" && driverEntry {
 				found = true
 				if len(function.Params) != 2 || function.Params[0].Type != "text" || function.Params[1].Type != "text" || len(function.Results) != 1 || function.Results[0] != "int" {
 					reject(program, function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", "expected driver build(text, text) -> int", "checker")
-                    return report(program)
+					return declarationFailure(program, quiet)
 				}
 			} else if function.Name == "command" && driverEntry {
 				found = true
 				if len(function.Params) != 1 || function.Params[0].Type != "[]text" || len(function.Results) != 1 || function.Results[0] != "int" {
 					reject(program, function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", "expected driver command([]text) -> int", "checker")
-                    return report(program)
+					return declarationFailure(program, quiet)
 				}
 			}
 		}
 		if ! found {
 			let unit UnitInfo = program.Units[0]
 			reject(program, unit.Path, unit.Source, 0, tokenEnd(unit.Source, 0), "AX102", "expected fn main() -> i32", "checker")
-            return report(program)
+			return declarationFailure(program, quiet)
 		}
 	}
 	return 0
@@ -1067,7 +1113,10 @@ fn report(program FrontProgram) -> int {
 }
 
 fn rejectType(context SemanticContext, info ExpressionInfo, message text, detail diagnostics.Detail) {
-    if !context.Program.Failed { context.Program.FailureDetail = detail }
+	if ! context.Program.Failed{
+		context.Program.FailureDetail = detail
+		context.Program.FailureKind = detail.Kind
+	}
 	reject(context.Program, context.Function.Path, context.Function.Source, info.Start, info.End, "AX102", message, "checker")
 }
 
@@ -1539,6 +1588,19 @@ fn compatibilityTokenEnd(source text, start int) -> int {
 }
 
 fn CheckSemantics(program FrontProgram, reuse[] bool, retainBodies bool) -> int {
+	return checkSemanticsWith(program, reuse, retainBodies, false)
+}
+
+fn CheckSemanticsQuiet(program FrontProgram, reuse[] bool, retainBodies bool) -> int {
+	return checkSemanticsWith(program, reuse, retainBodies, true)
+}
+
+fn semanticFailure(program FrontProgram, quiet bool) -> int {
+	if quiet { return 1}
+	return report(program)
+}
+
+fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, quiet bool) -> int {
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit UnitInfo = program.Units[unitIndex]
 		let reused bool = unitIndex < len(reuse) && reuse[unitIndex]
@@ -1547,7 +1609,7 @@ fn CheckSemantics(program FrontProgram, reuse[] bool, retainBodies bool) -> int 
 			let function FunctionInfo = unit.Functions[functionIndex]
 			if function.Macro{
 				checkTemplate(program, unit, function, 1)
-                if program.Failed { return report(program) }
+				if program.Failed{ return semanticFailure(program, quiet)}
 				continue
 			}
 			let cursor Cursor = Cursor{ Tokens : unit.Tokens, Pos : function.BodyToken}
@@ -1579,7 +1641,7 @@ fn CheckSemantics(program FrontProgram, reuse[] bool, retainBodies bool) -> int 
 					reject(program, function.Path, function.Source, cursor.Failure, cursor.FailureEnd, "AX101", cursor.Message, "semantic-parser")
 				}
 			}
-            if program.Failed { return report(program) }
+			if program.Failed{ return semanticFailure(program, quiet)}
 			if retainBodies { function.Body = body}
 			function.CompatibilityAt = parser.CompatibilityAt
 			function.CompatibilityMessage = parser.CompatibilityMessage
@@ -1591,6 +1653,10 @@ fn CheckSemantics(program FrontProgram, reuse[] bool, retainBodies bool) -> int 
 			let function FunctionInfo = unit.Functions[functionIndex]
 			if ! function.Macro && function.CompatibilityMessage != "" {
 				let at int = function.CompatibilityAt
+				if quiet {
+					reject(program, unit.Path, unit.Source, at, compatibilityTokenEnd(unit.Source, at), "AX101", function.CompatibilityMessage, "parser")
+					return 1
+				}
 				return diagnostics.Report(unit.Path, unit.Source, at, compatibilityTokenEnd(unit.Source, at), "AX101", function.CompatibilityMessage, "parser")
 			}
 		}
@@ -2059,6 +2125,18 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		}
 		let callable ExpressionInfo = checkExpression(context, node.Operands[0])
 		let arguments[] ExpressionInfo = checkExpressions(context, node.Operands[1 :])
+		if contains(callable.Binding, ".") && ! callable.Assignable{
+			context.Program.References = append(context.Program.References, DirectReference{
+				CallerModule : context.Function.Module, CallerName : context.Function.Name,
+				Path : context.Function.Path, Start : callable.Start, End : callable.End,
+				TargetModule : prefixName(callable.Binding), TargetName : finalName(callable.Binding),
+			})
+		}
+		if callable.Type == "any" && callable.Name != "" && callable.Name[0] >= 'A' && callable.Name[0] <= 'Z' &&
+		! contains(callable.Name, ".") && ! callable.Assignable{
+			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End,
+			"AX102", "unresolved call " + callable.Name, "checker")
+		}
 		if hasPrefix(callable.Type, "enum-helper:") { return checkEnumHelper(context, node, callable.Type[12 :], arguments)}
 		return callExpression(context, callable, node.Operands[1 :], arguments, callable.Start, node.End)
 	}
