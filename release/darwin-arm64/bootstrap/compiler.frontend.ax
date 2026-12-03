@@ -77,6 +77,7 @@ type VariantInfo struct {
 type EnumInfo struct {
 	Name text
 	Module text
+	Path text
 	Backing text
 	Variants[] VariantInfo
 	Start int
@@ -122,6 +123,21 @@ type DirectReference struct {
 	TargetName text
 }
 
+type PackageEdge struct {
+	Alias text
+	TargetRoot text
+	TargetPackage text
+}
+
+type PackagePolicy struct {
+	SourceRoot text
+	Package text
+	Release text
+	API text
+	Exports[] text
+	Edges[] PackageEdge
+}
+
 type FrontProgram struct {
 	Units[] UnitInfo
 	States map[text] int
@@ -144,6 +160,7 @@ type FrontProgram struct {
 	SourceKnown map[text] bool
 	Directories map[text] DirectoryIndex
 	DirectoryKnown map[text] bool
+	PackagePolicies[] PackagePolicy
 	Profile bool
 	LexMillis int
 	ParseMillis int
@@ -265,6 +282,7 @@ fn newProgram() -> FrontProgram{
 		Fields : make(map[text] text), Parents : make(map[text][] int),
 		Sources : make(map[text] ModuleSource), SourceKnown : make(map[text] bool),
 		Directories : make(map[text] DirectoryIndex), DirectoryKnown : make(map[text] bool),
+		PackagePolicies : [] PackagePolicy{},
 		FailureKind : "",
 		LexMillis : 0, ParseMillis : 0, ResolveMillis : 0, SourceReads : 0, SourceHits : 0, BodyParses : 0, BodyParseMillis : 0,
 	}
@@ -299,6 +317,16 @@ fn TestDeclarations(path text, source text) -> (UnitInfo, bool) {
 
 fn Prepare(path text, source text, requireEntry bool, testing bool, profile bool) -> (FrontProgram, int) {
 	let program FrontProgram = newProgram()
+	return prepare(program, path, source, requireEntry, testing, profile)
+}
+
+fn PreparePackage(path text, source text, requireEntry bool, testing bool, profile bool, policies[] PackagePolicy) -> (FrontProgram, int) {
+	let program FrontProgram = newProgram()
+	program.PackagePolicies = policies
+	return prepare(program, path, source, requireEntry, testing, profile)
+}
+
+fn prepare(program FrontProgram, path text, source text, requireEntry bool, testing bool, profile bool) -> (FrontProgram, int) {
 	program.Profile = profile
 	Load(program, path, source, requireEntry, true)
 	if program.Failed{ return program, report(program)}
@@ -422,7 +450,7 @@ fn Load(program FrontProgram, path text, source text, requireEntry bool, entry b
 	for value(cursor) != "eof" && ! cursor.Failed{
 		if value(cursor) == "type" {
 			if cursor.Pos + 2 < len(tokens) && tokens[cursor.Pos + 2].Value == "enum" {
-				let declared EnumInfo = declarationEnum(cursor, module)
+				let declared EnumInfo = declarationEnum(cursor, module, clean)
 				if cursor.Failed{
 					rejectCursor(program, clean, source, cursor, "parser")
 					return false
@@ -509,6 +537,15 @@ fn Load(program FrontProgram, path text, source text, requireEntry bool, entry b
 
 fn resolve(program FrontProgram, input text, dependency text) -> (text, text, int) {
 	let directory text = raw.PathDir(input)
+	let external text = dependencyRoot(program, input, dependency)
+	if external != "" {
+		let requested text = dependencyModule(program, input, dependency)
+		return resolveFrom(program, external, requested)
+	}
+	return resolveFrom(program, directory, dependency)
+}
+
+fn resolveFrom(program FrontProgram, directory text, dependency text) -> (text, text, int) {
 	let direct text = raw.PathJoin(directory, dependency + ".ax")
 	let preferred ModuleSource = readModule(program, direct)
 	if preferred.Status != 1 { return direct, preferred.Text, preferred.Status}
@@ -530,6 +567,62 @@ fn resolve(program FrontProgram, input text, dependency text) -> (text, text, in
 	if resolved != "" { return resolved, program.Sources[resolved].Text, 0}
 	if index.Unreadable != "" { return index.Unreadable, "", 2}
 	return direct, "", 1
+}
+
+fn dependencyRoot(program FrontProgram, input text, dependency text) -> text {
+	let policyIndex int = packagePolicyForPath(program, input)
+	if policyIndex < 0 { return ""}
+	let alias text = firstName(dependency)
+	let policy PackagePolicy = program.PackagePolicies[policyIndex]
+	for index := 0; index < len(policy.Edges); index ++ {
+		if policy.Edges[index].Alias == alias { return policy.Edges[index].TargetRoot}
+	}
+	return ""
+}
+
+fn dependencyModule(program FrontProgram, input text, dependency text) -> text {
+	let policyIndex int = packagePolicyForPath(program, input)
+	if policyIndex < 0 { return dependency}
+	let alias text = firstName(dependency)
+	let policy PackagePolicy = program.PackagePolicies[policyIndex]
+	for index := 0; index < len(policy.Edges); index ++ {
+		let edge PackageEdge = policy.Edges[index]
+		if edge.Alias != alias { continue}
+		var name text = packageBase(edge.TargetPackage)
+		if len(dependency) > len(alias) { name += dependency[len(alias) :]}
+		return name
+	}
+	return dependency
+}
+
+fn firstName(name text) -> text {
+	for index := 0; index < len(name); index ++ {
+		if name[index] == '.' { return name[:index]}
+	}
+	return name
+}
+
+fn packageBase(name text) -> text {
+	var start int = 0
+	for index := 0; index < len(name); index ++ {
+		if name[index] == '/' { start = index + 1}
+	}
+	return name[start :]
+}
+
+fn packagePolicyForPath(program FrontProgram, path text) -> int {
+	var found int =-1
+	var length int =-1
+	let clean text = raw.PathClean(path)
+	for index := 0; index < len(program.PackagePolicies); index ++ {
+		let root text = raw.PathClean(program.PackagePolicies[index].SourceRoot)
+		if len(root) <= length { continue}
+		if clean == root || hasPrefix(clean, root + "/") {
+			found = index
+			length = len(root)
+		}
+	}
+	return found
 }
 
 fn recursiveModuleFiles(directory text) -> [] text {
@@ -597,7 +690,7 @@ fn declarationType(cursor Cursor, path text, source text, module text) -> Record
 		NameStart : nameStart, NameEnd : nameEnd, Public : publicName(name)}
 }
 
-fn declarationEnum(cursor Cursor, module text) -> EnumInfo{
+fn declarationEnum(cursor Cursor, module text, path text) -> EnumInfo{
 	let start int = current(cursor).Start
 	expect(cursor, "type")
 	let nameStart int = current(cursor).Start
@@ -646,7 +739,7 @@ fn declarationEnum(cursor Cursor, module text) -> EnumInfo{
 	}
 	if len(variants) == 0 { fail(cursor, nameStart, nameEnd, "enum must declare at least one variant")}
 	expect(cursor, "}")
-	return EnumInfo{ Name : name, Module : module, Backing : backing, Variants : variants, Start : start, End : previousEnd(cursor),
+	return EnumInfo{ Name : name, Module : module, Path : path, Backing : backing, Variants : variants, Start : start, End : previousEnd(cursor),
 		NameStart : nameStart, NameEnd : nameEnd, Public : public}
 }
 
@@ -682,7 +775,7 @@ fn PublishedEnum(source text, module text, name text) -> (EnumInfo, text) {
 		if token.Value == "}" { depth --}
 		if depth == 0 && token.Value == "type" && tokens[index + 1].Value == name && tokens[index + 2].Value == "enum" {
 			let cursor Cursor = Cursor{ Tokens : tokens, Pos : index, Failed : false}
-			let declared EnumInfo = declarationEnum(cursor, module)
+			let declared EnumInfo = declarationEnum(cursor, module, "")
 			if cursor.Failed{ return EnumInfo{ Name : ""}, cursor.Message}
 			return declared, ""
 		}
@@ -976,6 +1069,7 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			declarations[key] = true
 			program.Records[key] = true
 			program.Records["." + finalName(record.Module) + "." + record.Name] = true
+			program.RecordDecls[key] = record
 			for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex ++ {
 				let field FieldInfo = record.Fields[fieldIndex]
 				let fieldKey text = record.Name + "." + field.Name
@@ -984,7 +1078,6 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 					program.Fields[fieldKey] = field.Type
 				}
 			}
-			if program.EnumCount > 0 { program.RecordDecls[key] = record}
 		}
 		for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex ++ {
 			let function FunctionInfo = unit.Functions[functionIndex]
@@ -1085,6 +1178,9 @@ fn resolveEnumType(program FrontProgram, unit UnitInfo, name text, start int, en
 	if declared.Name == "" { return name}
 	if declared.Module != unit.Module && ! declared.Public{
 		reject(program, unit.Path, unit.Source, start, end, "AX102", "private enum " + name, "checker")
+	}
+	if ! packageDeclarationVisible(program, unit.Path, declared.Path, declared.Module + "." + declared.Name) {
+		rejectPackageView(program, unit, declared.Path, declared.Module + "." + declared.Name, start, end)
 	}
 	return enumIdentity(declared.Module, declared.Name)
 }
@@ -1888,11 +1984,28 @@ fn fitUnknown(values[] ExpressionInfo, count int) -> [] ExpressionInfo{
 fn checkExpression(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	let resolved ExpressionInfo = checkOperand(context, node)
 	node.Checked = resolved
-	if context.Template && ! resolved.Assignable && hasPrefix(resolved.Type, "fn(") && len(resolved.Binding) > 0 {
+	var aliased bool = false
+	if contains(resolved.Name, ".") {
+		if contains(resolved.Binding, ".") {
+			let sourcePrefix text = prefixName(resolved.Name)
+			aliased = packageAlias(context.Program, context.Unit.Path, sourcePrefix) && sourcePrefix != prefixName(resolved.Binding)
+		}
+	}
+	if (context.Template || aliased) && ! resolved.Assignable && hasPrefix(resolved.Type, "fn(") && len(resolved.Binding) > 0 {
 		node.StaticName = resolved.Binding
 		if hasPrefix(node.StaticName, "main.") { node.StaticName = node.StaticName[5 :]}
 	}
 	return resolved
+}
+
+fn packageAlias(program FrontProgram, callerPath text, alias text) -> bool {
+	let caller int = packagePolicyForPath(program, callerPath)
+	if caller < 0 { return false}
+	let policy PackagePolicy = program.PackagePolicies[caller]
+	for index := 0; index < len(policy.Edges); index ++ {
+		if policy.Edges[index].Alias == alias { return true}
+	}
+	return false
 }
 
 fn checkTemplate(program FrontProgram, unit UnitInfo, declared FunctionInfo, depth int) -> BodyNode{
@@ -1936,6 +2049,11 @@ fn checkMacroUse(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	}
 	let candidates[] FunctionInfo = functionMatches(context.Program, context.Unit, name)
 	if len(candidates) != 1 || ! candidates[0].Macro || (!candidates[0].Public && candidates[0].Module != context.Unit.Module) {
+		let hiddenPath text = hiddenFunctionPath(context.Program, context.Unit, name)
+		if hiddenPath != "" {
+			rejectPackageView(context.Program, context.Unit, hiddenPath, hiddenFunctionSymbol(context.Program, context.Unit, name), start, node.End)
+			return result
+		}
 		reject(context.Program, context.Function.Path, context.Function.Source, start, node.End, "AX102", "expected a visible macro " + name, "macro")
 		return result
 	}
@@ -2222,6 +2340,16 @@ fn checkTypeOperand(context SemanticContext, node BodyNode) {
 	if node.Declared.Kind == "map" && ! comparable(node.Declared.Arguments[0].Canonical) {
 		reject(context.Program, context.Function.Path, context.Function.Source, node.Token.Start, node.End, "AX102", "map key must be comparable", "checker")
 	}
+	if node.Declared.Kind == "named" {
+		let key text = typeKey(context.Program, context.Unit, node.Declared.Canonical)
+		if key != "" && context.Program.Records[key] {
+			let declared RecordInfo = context.Program.RecordDecls[key]
+			if ! packageDeclarationVisible(context.Program, context.Unit.Path, declared.Path, declared.Module + "." + declared.Name) {
+				rejectPackageView(context.Program, context.Unit, declared.Path, declared.Module + "." + declared.Name, node.Token.Start, node.End)
+			}
+		}
+		resolveEnumType(context.Program, context.Unit, node.Declared.Canonical, node.Token.Start, node.End)
+	}
 }
 
 fn checkUnary(context SemanticContext, node BodyNode) -> ExpressionInfo{
@@ -2315,7 +2443,15 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 			}
 		}
 	}
-	if primitive(name) || recordExists(context.Program, context.Unit.Module, name) { return ExpressionInfo{ Type : "type:" + normalizeType(name), Name : name, Start : start, End : end}}
+	if primitive(name) { return ExpressionInfo{ Type : "type:" + normalizeType(name), Name : name, Start : start, End : end}}
+	let recordKey text = typeKey(context.Program, context.Unit, name)
+	if recordKey != "" && context.Program.Records[recordKey] {
+		let declared RecordInfo = context.Program.RecordDecls[recordKey]
+		if ! packageDeclarationVisible(context.Program, context.Unit.Path, declared.Path, declared.Module + "." + declared.Name) {
+			rejectPackageView(context.Program, context.Unit, declared.Path, declared.Module + "." + declared.Name, start, end)
+		}
+		return ExpressionInfo{ Type : "type:" + normalizeType(name), Name : name, Start : start, End : end}
+	}
 	var matches[] FunctionInfo = functionMatches(context.Program, context.Unit, name)
 	if len(matches) > 1 {
 		reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "ambiguous name " + finalName(name), "checker")
@@ -2330,6 +2466,11 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 			reject(context.Program, context.Function.Path, context.Function.Source, start + len(name) - len(finalName(name)), end, "AX102", "unresolved or private name " + name, "checker")
 		}
 		return ExpressionInfo{ Type : match.Signature, Name : name, Start : start, End : end, Binding : match.Module + "." + match.Name}
+	}
+	let hiddenPath text = hiddenFunctionPath(context.Program, context.Unit, name)
+	if hiddenPath != "" {
+		rejectPackageView(context.Program, context.Unit, hiddenPath, hiddenFunctionSymbol(context.Program, context.Unit, name), start, end)
+		return ExpressionInfo{ Type : "any", Name : name, Start : start, End : end}
 	}
 	if context.Template{
 		reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "unresolved name in macro template " + name, "macro")
@@ -2439,18 +2580,67 @@ fn functionMatches(program FrontProgram, unit UnitInfo, name text) -> [] Functio
 	for index := 0; index < len(candidates); index ++ {
 		let function FunctionInfo = candidates[index]
 		let local bool = function.Module == unit.Module
-		var visible bool = local
-		if ! visible {
-			for importIndex := 0; importIndex < len(unit.Imports); importIndex ++ {
-				let imported ImportInfo = unit.Imports[importIndex]
-				if imported.Path == function.Path{
-					if ! qualifiedName || prefix == imported.Alias || prefix == imported.Name || hasSuffix(prefix, "." + imported.Alias) { visible = true}
-				}
-			}
+		let visible bool = functionCandidateVisible(unit, function, qualifiedName, prefix)
+		if visible && (local || function.Public || qualifiedName) &&
+		packageDeclarationVisible(program, unit.Path, function.Path, function.Module + "." + function.Name) {
+			matches = append(matches, function)
 		}
-		if visible && (local || function.Public || qualifiedName) { matches = append(matches, function)}
 	}
 	return matches
+}
+
+fn functionCandidateVisible(unit UnitInfo, function FunctionInfo, qualifiedName bool, prefix text) -> bool {
+	if function.Module == unit.Module { return true}
+	for importIndex := 0; importIndex < len(unit.Imports); importIndex ++ {
+		let imported ImportInfo = unit.Imports[importIndex]
+		if imported.Path == function.Path &&
+		(!qualifiedName || prefix == imported.Alias || prefix == imported.Name || hasSuffix(prefix, "." + imported.Alias)) { return true}
+	}
+	return false
+}
+
+fn hiddenFunctionPath(program FrontProgram, unit UnitInfo, name text) -> text {
+	let qualifiedName bool = contains(name, ".")
+	let target text = finalName(name)
+	let prefix text = prefixName(name)
+	let candidates[] FunctionInfo = program.Functions[target]
+	for index := 0; index < len(candidates); index ++ {
+		let function FunctionInfo = candidates[index]
+		let local bool = function.Module == unit.Module
+		if functionCandidateVisible(unit, function, qualifiedName, prefix) && (local || function.Public || qualifiedName) &&
+		! packageDeclarationVisible(program, unit.Path, function.Path, function.Module + "." + function.Name) { return function.Path}
+	}
+	return ""
+}
+
+fn hiddenFunctionSymbol(program FrontProgram, unit UnitInfo, name text) -> text {
+	let path text = hiddenFunctionPath(program, unit, name)
+	let candidates[] FunctionInfo = program.Functions[finalName(name)]
+	for index := 0; index < len(candidates); index ++ {
+		if candidates[index].Path == path { return candidates[index].Module + "." + candidates[index].Name}
+	}
+	return name
+}
+
+fn packageDeclarationVisible(program FrontProgram, callerPath text, declarationPath text, symbol text) -> bool {
+	let caller int = packagePolicyForPath(program, callerPath)
+	let target int = packagePolicyForPath(program, declarationPath)
+	if caller < 0 || target < 0 || caller == target { return true}
+	let policy PackagePolicy = program.PackagePolicies[target]
+	if policy.API == "" { return true}
+	for index := 0; index < len(policy.Exports); index ++ {
+		if policy.Exports[index] == symbol { return true}
+	}
+	return false
+}
+
+fn rejectPackageView(program FrontProgram, unit UnitInfo, declarationPath text, symbol text, start int, end int) {
+	let target int = packagePolicyForPath(program, declarationPath)
+	if target >= 0 {
+		let policy PackagePolicy = program.PackagePolicies[target]
+		reject(program, unit.Path, unit.Source, start, end, "AX102", policy.Package + "@" + policy.Release +
+			" view " + policy.API + " does not export " + symbol, "checker")
+	}
 }
 
 fn signatureType(function FunctionInfo) -> text {

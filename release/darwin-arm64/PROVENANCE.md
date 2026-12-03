@@ -1,4 +1,4 @@
-# Axiom M13 release provenance
+# Axiom M14 release provenance
 
 The checked-in `darwin/arm64` `axiom` executable is the sole Axiom-native
 runner seed. It verifies and executes ABF version 1 and supplies host ABI
@@ -39,6 +39,11 @@ rebuild from the updated Axiom source.
 M13 adds schema-1 package manifest inspection, validation, previews, and
 atomic edits to the portable toolchain payload. The manifest editor uses the
 existing package parser, API export checks, and host filesystem primitives.
+
+M14 carries verified package identities, dependency edges, selected API views,
+and complete view surfaces into compiler lookup. Locked builds filter functions,
+records, and enums before ambiguity and type checking while retaining the full
+producer implementation for same-package calls.
 
 All active compiler, command, package, API, native-runner and standard-library
 policy is maintained in the Axiom sources declared by `ACTIVE-SOURCES.txt`.

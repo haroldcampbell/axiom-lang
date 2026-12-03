@@ -1,4 +1,5 @@
 module package
+use compiler.frontend
 use tooling.common
 use tooling.json
 
@@ -240,15 +241,53 @@ fn buildLockedPackage(root text, output text, requestedCache text, mandatory boo
             return reject("could not materialize package sources")
         }
     }
+	let policies[] frontend.PackagePolicy = packagePolicies(sourceRoot, packages, records)
     let entry text = raw.PathJoin(sourceRoot, "main.ax")
     if !raw.IsRegular(entry) {
         raw.RemoveAll(work)
         cli.Err(root + ":1:1: AX104: expected src/main.ax with an executable main declaration\n")
         return 1
     }
-    let status int = buildPackage(entry, output)
+	let status int = buildPackageWithPolicy(entry, output, policies)
     raw.RemoveAll(work)
     return status
+}
+
+fn packagePolicies(sourceRoot text, packages[] PackageData, records[] LockedRecord) -> [] frontend.PackagePolicy {
+	var policies[] frontend.PackagePolicy = [] frontend.PackagePolicy{}
+	for packageIndex := 0; packageIndex < len(packages); packageIndex++ {
+		let item PackageData = packages[packageIndex]
+		var root text = sourceRoot
+		if packageIndex > 0 { root = raw.PathJoin(sourceRoot, "package-" + common.Decimal(packageIndex))}
+		var api text = ""
+		var exports[] text = [] text{}
+		let recordIndex int = lockedRecordIndex(records, item.Manifest.Package)
+		if recordIndex >= 0 {
+			api = records[recordIndex].API
+			var found bool = false
+			exports, found = Exports(item.Manifest, api)
+			if !found { exports = [] text{}}
+		}
+		var edges[] frontend.PackageEdge = [] frontend.PackageEdge{}
+		for dependencyIndex := 0; dependencyIndex < len(item.Manifest.Dependencies); dependencyIndex++ {
+			let dependency Dependency = item.Manifest.Dependencies[dependencyIndex]
+			let target int = packageDataIndex(packages, dependency.Package)
+			if target < 0 { continue}
+			var targetRoot text = sourceRoot
+			if target > 0 { targetRoot = raw.PathJoin(sourceRoot, "package-" + common.Decimal(target))}
+			edges = append(edges, frontend.PackageEdge{Alias: dependency.Alias, TargetRoot: targetRoot, TargetPackage: dependency.Package})
+		}
+		policies = append(policies, frontend.PackagePolicy{SourceRoot: root, Package: item.Manifest.Package,
+			Release: item.Manifest.Release, API: api, Exports: exports, Edges: edges})
+	}
+	return policies
+}
+
+fn packageDataIndex(packages[] PackageData, packageName text) -> int {
+	for index := 0; index < len(packages); index++ {
+		if packages[index].Manifest.Package == packageName { return index}
+	}
+	return-1
 }
 
 fn readPackage(root text) -> (PackageData, bool, text) {
