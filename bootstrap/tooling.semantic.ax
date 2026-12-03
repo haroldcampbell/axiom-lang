@@ -1,4 +1,5 @@
 module semantic
+use compiler.driver
 use compiler.frontend
 use stdlib.cli
 use tooling.common
@@ -915,9 +916,18 @@ fn deterministicIdentity(packageName text, snapshotID text, rawKey text) -> text
 	return "axiom-id-" + raw.Hex(raw.SHA256([] byte("AXIOM-DECLARATION-ID-1\n" + packageName + "\n" + snapshotID + "\n" + rawKey)))
 }
 
+type InspectionOptions struct {
+	Format text
+	Selection text
+	Simple bool
+}
+
 fn InspectCommand(args[] text) -> int {
 	var root text = ""
+	var file text = ""
 	var format text = ""
+	var selection text = ""
+	var detail text = ""
 	var index int = 0
 	for index < len(args) {
 		if args[index] == "--workspace" && index + 1 < len(args) && root == "" {
@@ -926,22 +936,165 @@ fn InspectCommand(args[] text) -> int {
 		} else if args[index] == "--format" && index + 1 < len(args) && format == "" {
 			format = args[index + 1]
 			index += 2
+		} else if args[index] == "--show" && index + 1 < len(args) && selection == "" {
+			selection = args[index + 1]
+			if selection != "functions" && selection != "modules" && selection != "symbols" { return inspectUsage()}
+			index += 2
+		} else if args[index] == "--detail" && index + 1 < len(args) && detail == "" {
+			detail = args[index + 1]
+			if detail != "simple" && detail != "detailed" { return inspectUsage()}
+			index += 2
+		} else if file == "" && args[index] != "" && ! common.HasPrefix(args[index], "-") {
+			file = args[index]
+			index++
 		} else {
 			return inspectUsage()
 		}
 	}
-	if root == "" || format != "json" { return inspectUsage()}
+	if format != "" && format != "json" && format != "pretty" && format != "pretty-colored" { return inspectUsage()}
+	if detail != "" && selection == "" { return inspectUsage()}
+	let options InspectionOptions = InspectionOptions{ Format : format, Selection : selection, Simple : detail == "simple"}
+	if file != "" {
+		if root != "" { return inspectUsage()}
+		return inspectFile(file, options)
+	}
+	if root == "" || format == "" && selection == "" { return inspectUsage()}
 	var input SnapshotInput = SnapshotInput{}
 	var ok bool = false
 	var message text = ""
 	input, ok, message = snapshotInput(root)
 	if ! ok { return common.Operational("inspect", message)}
-	return emitSnapshot(input)
+	return emitSnapshot(input, options)
 }
 
 fn inspectUsage() -> int {
-	cli.Err("usage: axiom inspect --workspace ROOT --format json\n")
+	cli.Err("usage: axiom inspect FILE [--format json|pretty|pretty-colored] [--show functions|modules|symbols [--detail detailed|simple]]\n" +
+		"       axiom inspect --workspace ROOT --format json|pretty|pretty-colored [--show functions|modules|symbols [--detail detailed|simple]]\n")
 	return 2
+}
+
+fn inspectFile(path text, options InspectionOptions) -> int {
+	let input text = raw.PathClean(path)
+	var source text = ""
+	var ok bool = false
+	source, ok = driver.Read(input)
+	if ! ok { return 2}
+	var status int = 0
+	if options.Selection == "" {
+		var summary text = ""
+		summary, status = frontend.Summary(input, source)
+		if status == 0 { writeInspection(summary, options.Format)}
+		return status
+	}
+	var program frontend.FrontProgram
+	program, status = frontend.Prepare(input, source, false, false, false)
+	if status != 0 { return status}
+	writeInspection("{" + json.Quote(options.Selection) + ":" + inventory(program, "", "", options) + "}", options.Format)
+	return 0
+}
+
+fn writeInspection(report text, format text) {
+	var output text = report
+	if format == "pretty" || format == "pretty-colored" {
+		output = json.PrettyCompact(report, format == "pretty-colored")
+	}
+	if ! common.HasSuffix(output, "\n") { output += "\n"}
+	cli.Out(output)
+}
+
+fn inventory(program frontend.FrontProgram, root text, sourcePrefix text, options InspectionOptions) -> text {
+	let selection text = options.Selection
+	var values[] text = [] text {}
+	var modules map[text] bool = make(map[text] bool)
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+		let unit frontend.UnitInfo = program.Units[unitIndex]
+		var path text = unit.Path
+		if sourcePrefix != "" {
+			path = relativeInspectionPath(root, unit.Path)
+			if ! common.HasPrefix(path, sourcePrefix) { continue}
+		}
+		var lines[] int = [] int {}
+		if ! options.Simple { lines = inspectionLineStarts(unit.Source)}
+		if selection == "modules" {
+			if ! options.Simple {
+				var end int = len(unit.Source)
+				let start int = unit.Tokens[0].Start
+				for end > start && common.IsSpace(unit.Source[end - 1]) { end--}
+				let record text = "{\"module\":" + json.Quote(unit.Module) + inventoryLocation(path, lines, start, end) + "}"
+				values = append(values, unit.Module + "\x00" + path + "@semantic-payload@" + record)
+			} else if ! modules[unit.Module] {
+				modules[unit.Module] = true
+				values = append(values, unit.Module)
+			}
+			continue
+		}
+		for index := 0; index < len(unit.Functions); index++ {
+			let declared frontend.FunctionInfo = unit.Functions[index]
+			if selection == "functions" && declared.Macro { continue}
+			if options.Simple && selection == "functions" {
+				values = append(values, unit.Module + "." + declared.Name)
+				continue
+			}
+			var kind text = "function"
+			if declared.Macro { kind = "macro"}
+			let location text = inventoryLocation(path, lines, declared.Start, declared.BodyEnd)
+			values = append(values, inventorySymbol(unit.Module, declared.Name, kind, location))
+		}
+		if selection == "symbols" {
+			for index := 0; index < len(unit.Records); index++ {
+				let declared frontend.RecordInfo = unit.Records[index]
+				let location text = inventoryLocation(path, lines, declared.Start, declared.End)
+				values = append(values, inventorySymbol(unit.Module, declared.Name, "record", location))
+			}
+			for index := 0; index < len(unit.Enums); index++ {
+				let declared frontend.EnumInfo = unit.Enums[index]
+				let location text = inventoryLocation(path, lines, declared.Start, declared.End)
+				values = append(values, inventorySymbol(unit.Module, declared.Name, "enum", location))
+			}
+		}
+	}
+	values = raw.SortText(values)
+	if selection == "symbols" || ! options.Simple { return renderPayloads(values)}
+	return json.RenderStringArray(values)
+}
+
+fn inventorySymbol(moduleName text, name text, kind text, location text) -> text {
+	let record text = "{\"kind\":" + json.Quote(kind) + ",\"module\":" + json.Quote(moduleName) +
+		",\"name\":" + json.Quote(name) + location + "}"
+	return moduleName + "\x00" + name + "\x00" + kind + "@semantic-payload@" + record
+}
+
+fn inspectionLineStarts(source text) -> [] int {
+	var starts[] int = [] int {0}
+	for index := 0; index < len(source); index++ {
+		if source[index] == '\r' || source[index] == '\n' {
+			if source[index] == '\r' && index + 1 < len(source) && source[index + 1] == '\n' { index++}
+			starts = append(starts, index + 1)
+		}
+	}
+	return starts
+}
+
+fn inspectionLine(starts[] int, offset int) -> int {
+	var first int = 0
+	var last int = len(starts)
+	for first < last {
+		let middle int = first + (last - first) / 2
+		if starts[middle] <= offset {
+			first = middle + 1
+		} else {
+			last = middle
+		}
+	}
+	return first
+}
+
+fn inventoryLocation(path text, lines[] int, start int, end int) -> text {
+	if len(lines) == 0 { return ""}
+	var inclusiveEnd int = start
+	if end > start { inclusiveEnd = end - 1}
+	return ",\"path\":" + json.Quote(path) + ",\"startLine\":" + raw.Decimal(inspectionLine(lines, start)) +
+		",\"endLine\":" + raw.Decimal(inspectionLine(lines, inclusiveEnd))
 }
 
 fn snapshotInput(root text) -> (SnapshotInput, bool, text) {
@@ -983,7 +1136,8 @@ fn snapshotInput(root text) -> (SnapshotInput, bool, text) {
 		SnapshotID : raw.Hex(raw.SHA256([] byte(canonical)))}, true, ""
 }
 
-fn emitSnapshot(input SnapshotInput) -> int {
+fn emitSnapshot(input SnapshotInput, options InspectionOptions) -> int {
+	let selection text = options.Selection
 	let entry text = raw.PathJoin(raw.PathJoin(input.Root, input.Data.Manifest.Source), "main.ax")
 	var source text = ""
 	var ok bool = false
@@ -1012,6 +1166,13 @@ fn emitSnapshot(input SnapshotInput) -> int {
 	}
 	var diagnostics text = "[]"
 	if status != 0 { diagnostics = "[" + diagnosticRecord(input, program) + "]"}
+	if selection != "" {
+		let prefix text = input.Data.Manifest.Source + "/"
+		let report text = "{\"diagnostics\":" + diagnostics + "," + json.Quote(selection) + ":" +
+			inventory(program, input.Root, prefix, options) + ",\"status\":" + json.Quote(reportStatus) + "}"
+		writeInspection(report, options.Format)
+		return status
+	}
 	let encoded text = "{\"coverage\":{\"declarations\":" + json.Quote(declarationCoverage) +
 	",\"directReferences\":" + json.Quote(referenceCoverage) + ",\"expressionTypes\":\"unavailable\"}," +
 	"\"declarations\":" + renderPayloads(declarations) + ",\"diagnostics\":" + diagnostics +
@@ -1020,7 +1181,7 @@ fn emitSnapshot(input SnapshotInput) -> int {
 	var canonical text = ""
 	canonical, ok = json.Canonical(encoded)
 	if ! ok { return common.Operational("inspect", "could not render snapshot")}
-	cli.Out(canonical)
+	writeInspection(canonical, options.Format)
 	return status
 }
 
@@ -1155,7 +1316,13 @@ fn diagnosticRecord(input SnapshotInput, program frontend.FrontProgram) -> text 
 }
 
 fn packagePath(input SnapshotInput, path text) -> text {
-	return raw.PathRelative(input.Root, path)
+	return relativeInspectionPath(input.Root, path)
+}
+
+fn relativeInspectionPath(root text, path text) -> text {
+	if root == "." { return raw.PathClean(path)}
+	let relative text = raw.PathRelative(root, path)
+	return relative
 }
 
 fn declarationKey(packageName text, moduleName text, name text) -> text {

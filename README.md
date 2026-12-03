@@ -142,6 +142,17 @@ median wall time and peak resident memory against the milestone budgets.
 
 ## Inspect and compare package semantics
 
+Add `--show functions`, `--show modules`, or `--show symbols` to see a source
+inventory with file paths and inclusive line ranges. Use `--detail simple`
+for a terse inventory. Both file and workspace inspection support `--format
+pretty` for indented JSON and `--format pretty-colored` for ANSI colors.
+
+```sh
+"$axiom" inspect lang-examples/capitalize-file/main.ax --format pretty
+"$axiom" inspect lang-examples/capitalize-file/main.ax --show functions --format pretty
+"$axiom" inspect --workspace testdata/m9/base --show symbols --detail simple --format pretty-colored
+```
+
 `axiom inspect --workspace PACKAGE --format json` emits a deterministic,
 read-only snapshot of a dependency-free package. The report includes ordinary
 top-level functions, canonical signatures, direct call bindings, diagnostics,
