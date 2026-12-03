@@ -1,4 +1,5 @@
 module format
+use compiler.frontend
 use tooling.common
 
 type Token struct {
@@ -17,23 +18,24 @@ type Pending struct {
 
 fn Command(input []text) -> int {
     var checkOnly bool = false
+    var preview bool = false
     var args []text = input
     if len(args) > 0 && args[0] == "--check" {
         checkOnly = true
         args = args[1:]
     }
-    if len(args) == 0 {
-        return common.Operational("usage", "axiom fmt [--check] FILE.ax ...")
+    if len(args) > 0 && args[0] == "--stdout" {
+        preview = true
+        args = args[1:]
     }
+    if len(args) == 0 || (preview && (checkOnly || len(args) != 1)) {
+        return common.Operational("usage", "axiom fmt [--check] PATH ... | axiom fmt --stdout FILE.ax")
+    }
+    let files, collected = formatPaths(args, preview)
+    if !collected { return 2 }
     var pending []Pending = make([]Pending, 0)
-    var seen map[text]bool = make(map[text]bool)
-    for index := 0; index < len(args); index++ {
-        let file text = raw.PathClean(args[index])
-        if common.HasPrefix(file, "-") || !common.HasSuffix(file, ".ax") {
-            return common.Operational("usage", "expected an .ax path, got " + file)
-        }
-        if seen[file] { continue }
-        seen[file] = true
+    for index := 0; index < len(files); index++ {
+        let file text = files[index]
         if !raw.IsRegular(file) { return common.Operational("format", file + " must be a regular file") }
         var source text = ""
         var ok bool = false
@@ -41,6 +43,10 @@ fn Command(input []text) -> int {
         if !ok { return common.Operational("format", "cannot read " + file) }
         if check(file) != 0 { return 2 }
         let formatted text = canonical(source)
+        if !frontend.FormatCompatible(source, formatted) {
+            return common.Operational("format", "token boundaries would change in " + file)
+        }
+        if preview { cli.Out(formatted); return 0 }
         if formatted != source {
             pending = append(pending, Pending{Path: file, Before: source, After: formatted, Mode: raw.Mode(file)})
         }
@@ -59,6 +65,33 @@ fn Command(input []text) -> int {
     return 0
 }
 
+fn formatPaths(args []text, preview bool) -> ([]text, bool) {
+    let seen map[text]bool = make(map[text]bool)
+    var result []text = []text{}
+    for index := 0; index < len(args); index++ {
+        let path text = raw.PathClean(args[index])
+        if path == "" || common.HasPrefix(path, "-") {
+            common.Operational("usage", "expected a source file or directory")
+            return result, false
+        }
+        var files []text = []text{path}
+        if !preview && raw.IsDir(path) {
+            files = raw.ListFiles(path, ".ax")
+        } else if !common.HasSuffix(path, ".ax") {
+            common.Operational("usage", "expected an .ax file, got " + path)
+            return result, false
+        }
+        for fileIndex := 0; fileIndex < len(files); fileIndex++ {
+            let file text = raw.PathClean(files[fileIndex])
+            if !seen[file] {
+                seen[file] = true
+                result = append(result, file)
+            }
+        }
+    }
+    return result, true
+}
+
 fn canonical(source text) -> text {
     let tokens []Token = scan(source)
     var output text = ""
@@ -71,7 +104,9 @@ fn canonical(source text) -> text {
         var newlines int = 0
         if index > 0 {
             for at := previous.End; at < current.Start; at++ {
-                if source[at] == '\n' { newlines++ }
+                if source[at] == '\n' || (source[at] == '\r' && (at+1 == current.Start || source[at+1] != '\n')) {
+                    newlines++
+                }
             }
         }
         if index == 0 || newlines > 0 {
@@ -99,7 +134,7 @@ fn scan(source text) -> []Token {
         let start int = at
         if source[at] == '/' && at+1 < len(source) && source[at+1] == '/' {
             at += 2
-            for at < len(source) && source[at] != '\n' { at++ }
+            for at < len(source) && source[at] != '\n' && source[at] != '\r' { at++ }
             result = append(result, Token{Value: source[start:at], Kind: "comment", Start: start, End: at})
             continue
         }
@@ -138,7 +173,7 @@ fn scan(source text) -> []Token {
         var value text = source[start:at]
         if at < len(source) {
             let pair text = source[start:at+1]
-            if pair == "->" || pair == ":=" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == "&&" || pair == "||" || pair == "++" || pair == "--" || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" || pair == "%=" || pair == "<<" || pair == ">>" || pair == "&^" {
+            if pair == "->" || pair == ":=" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == "&&" || pair == "||" || pair == "++" || pair == "--" || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" || pair == "%=" || pair == "<<" || pair == ">>" || pair == "&^" || pair == "|>" {
                 at++
                 value = pair
             }
@@ -152,6 +187,9 @@ fn needsSpace(previous Token, current Token, previousUnary bool) -> bool {
     if previous.Value == "" { return false }
     if current.Kind == "comment" { return true }
     if previous.Kind == "comment" { return false }
+    if previous.Value == "." || current.Value == "!" || (previous.Value == "!" && current.Value == "(") {
+        return previous.End != current.Start
+    }
     if current.Value == "," || current.Value == ")" || current.Value == "]" || current.Value == "}" || current.Value == ";" || current.Value == "." { return false }
     if previous.Value == "(" || previous.Value == "[" || previous.Value == "." { return false }
     if current.Value == "(" && (previous.Kind == "word" || previous.Value == ")" || previous.Value == "]") { return false }
