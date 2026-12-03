@@ -1,0 +1,1204 @@
+module semantic
+use compiler.frontend
+use stdlib.cli
+use tooling.common
+use tooling.json
+use tooling.package
+
+type SnapshotInput struct {
+	Root text
+	Data package.PackageData
+	Files[] text
+	SnapshotID text
+}
+
+type SemanticKey struct {
+	Raw text
+	Package text
+	Module text
+	Kind text
+	Name text
+}
+
+type SnapshotReport struct {
+	ID text
+	Package text
+	DeclarationCoverage text
+	ReferenceCoverage text
+	Declarations[] SemanticKey
+	Evidence[] DeclarationEvidence
+	References[] ReferenceEvidence
+}
+
+type DeclarationEvidence struct {
+	Key SemanticKey
+	Signature text
+	TokenCoverage text
+	TokenDigest text
+	CheckedCoverage text
+	CheckedDigest text
+	SourceDigest text
+	CommentsDigest text
+}
+
+type ReferenceEvidence struct {
+	Caller text
+	Target text
+}
+
+type PriorIdentity struct {
+	Key SemanticKey
+	ID text
+}
+
+type IdentityOperation struct {
+	Kind text
+	From SemanticKey
+	To SemanticKey
+	Evidence text
+	Conflict bool
+}
+
+type IdentitySidecar struct {
+	BeforeID text
+	AfterID text
+	Prior[] PriorIdentity
+	Operations[] IdentityOperation
+}
+
+type Continuity struct {
+	From text
+	To text
+	Outcome text
+}
+
+type ContinuityReport struct {
+	Accepted[] Continuity
+	Conflicted[] Continuity
+}
+
+type FreezeBaseline struct {
+	Package text
+	Key SemanticKey
+	Algorithm text
+	Version int
+	Signature text
+	BodyDigest text
+}
+
+fn Command(args[] text) -> int {
+	if len(args) > 0 && args[0] == "identity" { return IdentityCommand(args[1 :])}
+	if len(args) > 0 && args[0] == "diff" { return DiffCommand(args[1 :])}
+	if len(args) > 0 && args[0] == "freeze" { return FreezeCommand(args[1 :])}
+	cli.Err("usage: axiom semantic identity|diff|freeze [ARGS...]\n")
+	return 2
+}
+
+fn FreezeCommand(args[] text) -> int {
+	if len(args) == 0 || args[0] != "emit" && args[0] != "check" { return freezeUsage()}
+	if args[0] == "emit" { return freezeEmit(args[1 :])}
+	return freezeCheck(args[1 :])
+}
+
+fn freezeUsage() -> int {
+	cli.Err("usage: axiom semantic freeze emit --snapshot REPORT --key KEY-JSON\n" +
+	"       axiom semantic freeze check --candidate REPORT --baseline FILE --digest SHA256 [--api-report REPORT]\n")
+	return 2
+}
+
+fn freezeEmit(args[] text) -> int {
+	var snapshotPath text = ""
+	var keyRaw text = ""
+	var index int = 0
+	for index < len(args) {
+		if args[index] == "--snapshot" && index + 1 < len(args) && snapshotPath == "" {
+			snapshotPath = args[index + 1]
+			index += 2
+		} else if args[index] == "--key" && index + 1 < len(args) && keyRaw == "" {
+			keyRaw = args[index + 1]
+			index += 2
+		} else {
+			return freezeUsage()
+		}
+	}
+	if snapshotPath == "" || keyRaw == "" { return freezeUsage()}
+	var snapshot SnapshotReport = SnapshotReport{}
+	var ok bool = false
+	var message text = ""
+	snapshot, ok, message = readSnapshotReport(snapshotPath)
+	if ! ok { return common.Operational("semantic freeze", message)}
+	var key SemanticKey = SemanticKey{}
+	key, ok = parseSemanticKey(keyRaw)
+	if ! ok { return common.Operational("semantic freeze", "invalid declaration key")}
+	let declaration int = evidenceIndex(snapshot.Evidence, key.Raw)
+	if declaration < 0 { return common.Operational("semantic freeze", "declaration is absent")}
+	let item DeclarationEvidence = snapshot.Evidence[declaration]
+	if item.CheckedCoverage != "complete" { return common.Operational("semantic freeze", "selected fingerprint is unavailable")}
+	var baseline text = "{\"algorithm\":\"axiom-checked-body-v1\",\"bodyDigest\":" + json.Quote(item.CheckedDigest) +
+	",\"key\":" + key.Raw + ",\"package\":" + json.Quote(snapshot.Package) + ",\"schema\":1,\"signature\":" + item.Signature + ",\"version\":1}"
+	baseline, ok = json.Canonical(baseline)
+	if ! ok { return common.Operational("semantic freeze", "could not render baseline")}
+	cli.Out(baseline)
+	return 0
+}
+
+fn freezeCheck(args[] text) -> int {
+	var candidatePath text = ""
+	var baselinePath text = ""
+	var digest text = ""
+	var apiPath text = ""
+	var index int = 0
+	for index < len(args) {
+		if args[index] == "--candidate" && index + 1 < len(args) && candidatePath == "" {
+			candidatePath = args[index + 1]
+			index += 2
+		} else if args[index] == "--baseline" && index + 1 < len(args) && baselinePath == "" {
+			baselinePath = args[index + 1]
+			index += 2
+		} else if args[index] == "--digest" && index + 1 < len(args) && digest == "" {
+			digest = args[index + 1]
+			index += 2
+		} else if args[index] == "--api-report" && index + 1 < len(args) && apiPath == "" {
+			apiPath = args[index + 1]
+			index += 2
+		} else {
+			return freezeUsage()
+		}
+	}
+	if candidatePath == "" || baselinePath == "" || len(digest) != 64 { return freezeUsage()}
+	var baselineSource text = ""
+	var ok bool = false
+	baselineSource, ok = raw.ReadText(baselinePath, 1048576)
+	if ! ok { return freezeTrustReport("baseline-missing", digest, "", "null")}
+	let observed text = raw.Hex(raw.SHA256([] byte(baselineSource)))
+	if observed != digest { return freezeTrustReport("baseline-untrusted", digest, observed, "null")}
+	var baseline FreezeBaseline = FreezeBaseline{}
+	var message text = ""
+	baseline, ok, message = parseFreezeBaseline(baselineSource)
+	if ! ok { return freezeTrustReport("baseline-stale", digest, observed, "null")}
+	if baseline.Algorithm != "axiom-checked-body-v1" || baseline.Version != 1 {
+		return freezeTrustReport("baseline-stale", digest, observed, "null")
+	}
+	var candidate SnapshotReport = SnapshotReport{}
+	candidate, ok, message = readSnapshotReport(candidatePath)
+	if ! ok { return common.Operational("semantic freeze", message)}
+	if candidate.Package != baseline.Package{ return common.Operational("semantic freeze", "baseline package does not match candidate")}
+	var apiReport text = "null"
+	if apiPath != "" {
+		var apiSource text = ""
+		apiSource, ok = raw.ReadText(apiPath, 1048576)
+		if ! ok { return common.Operational("semantic freeze", "API report unavailable")}
+		apiReport, ok = json.Canonical(apiSource)
+		if ! ok { return common.Operational("semantic freeze", "invalid API report")}
+	}
+	let declaration int = evidenceIndex(candidate.Evidence, baseline.Key.Raw)
+	var verdict text = "violated"
+	var reason text = "declaration-removed"
+	var observedBody text = ""
+	var observedSignature text = "null"
+	if declaration < 0 && candidate.DeclarationCoverage != "complete" {
+		verdict = "unknown"
+		reason = "declaration-coverage-incomplete"
+	} else if declaration >= 0 {
+		let item DeclarationEvidence = candidate.Evidence[declaration]
+		observedBody = item.CheckedDigest
+		observedSignature = item.Signature
+		if item.CheckedCoverage != "complete" {
+			verdict = "unknown"
+			reason = "fingerprint-unavailable"
+		} else if item.Signature == baseline.Signature && item.CheckedDigest == baseline.BodyDigest{
+			verdict = "satisfied"
+			reason = "match"
+		} else if item.Signature != baseline.Signature{
+			reason = "signature-changed"
+		} else {
+			reason = "body-changed"
+		}
+	}
+	var report text = "{\"algorithm\":\"axiom-checked-body-v1\",\"api\":" + apiReport +
+	",\"baselineDigest\":" + json.Quote(digest) + ",\"candidateSnapshotId\":" + json.Quote(candidate.ID) +
+	",\"checked\":[\"normalized-signature\",\"selected-function-body\"],\"expected\":{\"body\":" + json.Quote(baseline.BodyDigest) +
+	",\"signature\":" + baseline.Signature + "},\"freeze\":" + json.Quote(verdict) +
+	",\"key\":" + baseline.Key.Raw + ",\"observed\":{\"body\":" + json.Quote(observedBody) +
+	",\"signature\":" + observedSignature + "},\"reason\":" + json.Quote(reason) +
+	",\"schema\":1,\"unchecked\":[\"callees\",\"behavior\",\"effects\",\"ABI\",\"layout\",\"performance\",\"dependencies\"],\"version\":1}"
+	report, ok = json.Canonical(report)
+	if ! ok { return common.Operational("semantic freeze", "could not render report")}
+	cli.Out(report)
+	if verdict == "satisfied" { return 0}
+	return 1
+}
+
+fn freezeTrustReport(status text, expected text, observed text, apiReport text) -> int {
+	var report text = "{\"algorithm\":\"axiom-checked-body-v1\",\"api\":" + apiReport +
+	",\"baselineDigest\":" + json.Quote(expected) + ",\"freeze\":" + json.Quote(status) +
+	",\"observedDigest\":" + json.Quote(observed) + ",\"schema\":1,\"version\":1}"
+	var ok bool = false
+	report, ok = json.Canonical(report)
+	if ! ok { return common.Operational("semantic freeze", "could not render trust report")}
+	cli.Out(report)
+	return 2
+}
+
+fn parseFreezeBaseline(source text) -> (FreezeBaseline, bool, text) {
+	var fields[] text = [] text {}
+	var ok bool = false
+	fields, ok = json.Object(source)
+	if ! ok { return FreezeBaseline{}, false, "invalid baseline"}
+	var rawValue text = ""
+	var present bool = false
+	var schema int = 0
+	rawValue, present = json.Field(fields, "schema")
+	if present { schema, ok = json.Int(rawValue)}
+	if ! present || ! ok || schema != 1 { return FreezeBaseline{}, false, "invalid baseline schema"}
+	var algorithm text = ""
+	rawValue, present = json.Field(fields, "algorithm")
+	if present { algorithm, ok = json.String(rawValue)}
+	if ! present || ! ok { return FreezeBaseline{}, false, "invalid algorithm"}
+	var version int = 0
+	rawValue, present = json.Field(fields, "version")
+	if present { version, ok = json.Int(rawValue)}
+	if ! present || ! ok { return FreezeBaseline{}, false, "invalid version"}
+	var packageName text = ""
+	rawValue, present = json.Field(fields, "package")
+	if present { packageName, ok = json.String(rawValue)}
+	if ! present || ! ok { return FreezeBaseline{}, false, "invalid package"}
+	var key SemanticKey = SemanticKey{}
+	rawValue, present = json.Field(fields, "key")
+	if present { key, ok = parseSemanticKey(rawValue)}
+	if ! present || ! ok { return FreezeBaseline{}, false, "invalid key"}
+	var signature text = ""
+	rawValue, present = json.Field(fields, "signature")
+	if present { signature, ok = json.Canonical(rawValue)}
+	if ! present || ! ok { return FreezeBaseline{}, false, "invalid signature"}
+	var body text = ""
+	rawValue, present = json.Field(fields, "bodyDigest")
+	if present { body, ok = json.String(rawValue)}
+	if ! present || ! ok || len(body) != 64 { return FreezeBaseline{}, false, "invalid body digest"}
+	return FreezeBaseline{ Package : packageName, Key : key, Algorithm : algorithm, Version : version,
+		Signature : signature, BodyDigest : body}, true, ""
+}
+
+fn DiffCommand(args[] text) -> int {
+	var beforePath text = ""
+	var afterPath text = ""
+	var mappingPath text = ""
+	var apiPath text = ""
+	var index int = 0
+	for index < len(args) {
+		if args[index] == "--before" && index + 1 < len(args) && beforePath == "" {
+			beforePath = args[index + 1]
+			index += 2
+		} else if args[index] == "--after" && index + 1 < len(args) && afterPath == "" {
+			afterPath = args[index + 1]
+			index += 2
+		} else if args[index] == "--mapping" && index + 1 < len(args) && mappingPath == "" {
+			mappingPath = args[index + 1]
+			index += 2
+		} else if args[index] == "--api-report" && index + 1 < len(args) && apiPath == "" {
+			apiPath = args[index + 1]
+			index += 2
+		} else {
+			return diffUsage()
+		}
+	}
+	if beforePath == "" || afterPath == "" { return diffUsage()}
+	var before SnapshotReport = SnapshotReport{}
+	var after SnapshotReport = SnapshotReport{}
+	var ok bool = false
+	var message text = ""
+	before, ok, message = readSnapshotReport(beforePath)
+	if ! ok { return common.Operational("semantic diff", "before: " + message)}
+	after, ok, message = readSnapshotReport(afterPath)
+	if ! ok { return common.Operational("semantic diff", "after: " + message)}
+	if before.Package != after.Package{ return common.Operational("semantic diff", "snapshots name different packages")}
+	var continuity ContinuityReport = ContinuityReport{ Accepted : [] Continuity{}, Conflicted : [] Continuity{}}
+	if mappingPath != "" {
+		continuity, ok, message = readContinuity(mappingPath, before.ID, after.ID)
+		if ! ok { return common.Operational("semantic diff", message)}
+	}
+	var apiReport text = "null"
+	if apiPath != "" {
+		var apiSource text = ""
+		apiSource, ok = raw.ReadText(apiPath, 1048576)
+		if ! ok { return common.Operational("semantic diff", "API report unavailable")}
+		apiReport, ok = json.Canonical(apiSource)
+		if ! ok { return common.Operational("semantic diff", "invalid API report")}
+	}
+	var output text = diffReport(before, after, continuity, apiReport)
+	output, ok = json.Canonical(output)
+	if ! ok { return common.Operational("semantic diff", "could not render report")}
+	cli.Out(output)
+	return 0
+}
+
+fn diffUsage() -> int {
+	cli.Err("usage: axiom semantic diff --before REPORT --after REPORT [--mapping REPORT] [--api-report REPORT]\n")
+	return 2
+}
+
+fn readContinuity(path text, beforeID text, afterID text) -> (ContinuityReport, bool, text) {
+	var source text = ""
+	var ok bool = false
+	source, ok = raw.ReadText(path, 1048576)
+	if ! ok { return ContinuityReport{}, false, "mapping report unavailable"}
+	var fields[] text = [] text {}
+	fields, ok = json.Object(source)
+	if ! ok { return ContinuityReport{}, false, "invalid mapping report"}
+	var rawValue text = ""
+	var present bool = false
+	var observed text = ""
+	rawValue, present = json.Field(fields, "beforeSnapshotId")
+	if present { observed, ok = json.String(rawValue)}
+	if ! present || ! ok || observed != beforeID { return ContinuityReport{}, false, "mapping before snapshot is stale"}
+	rawValue, present = json.Field(fields, "afterSnapshotId")
+	if present { observed, ok = json.String(rawValue)}
+	if ! present || ! ok || observed != afterID { return ContinuityReport{}, false, "mapping after snapshot is stale"}
+	var accepted[] Continuity = [] Continuity{}
+	rawValue, present = json.Field(fields, "mappings")
+	var encoded[] text = [] text {}
+	if present { encoded, ok = json.Array(rawValue)}
+	if ! present || ! ok { return ContinuityReport{}, false, "invalid mappings"}
+	for index := 0; index < len(encoded); index ++ {
+		var item[] text = [] text {}
+		item, ok = json.Object(encoded[index])
+		if ! ok { return ContinuityReport{}, false, "invalid mapping"}
+		var outcome text = ""
+		rawValue, present = json.Field(item, "outcome")
+		if present { outcome, ok = json.String(rawValue)}
+		if ! present || ! ok || outcome != "renamed" && outcome != "moved" { continue}
+		var fromRaw text = ""
+		var toRaw text = ""
+		fromRaw, present = json.Field(item, "source")
+		if ! present { continue}
+		toRaw, present = json.Field(item, "target")
+		if ! present { continue}
+		var from SemanticKey = SemanticKey{}
+		var to SemanticKey = SemanticKey{}
+		from, ok = parseSemanticKey(fromRaw)
+		if ! ok { return ContinuityReport{}, false, "invalid mapping source"}
+		to, ok = parseSemanticKey(toRaw)
+		if ! ok { return ContinuityReport{}, false, "invalid mapping target"}
+		accepted = append(accepted, Continuity{ From : from.Raw, To : to.Raw, Outcome : outcome})
+	}
+	var conflicted[] Continuity = [] Continuity{}
+	rawValue, present = json.Field(fields, "conflicts")
+	encoded = [] text {}
+	if present { encoded, ok = json.Array(rawValue)}
+	if ! present || ! ok { return ContinuityReport{}, false, "invalid conflicts"}
+	for index := 0; index < len(encoded); index ++ {
+		var item[] text = [] text {}
+		item, ok = json.Object(encoded[index])
+		if ! ok { return ContinuityReport{}, false, "invalid conflict"}
+		var fromRaw text = ""
+		var toRaw text = ""
+		fromRaw, present = json.Field(item, "from")
+		if ! present { continue}
+		toRaw, present = json.Field(item, "to")
+		if ! present { continue}
+		var from SemanticKey = SemanticKey{}
+		var to SemanticKey = SemanticKey{}
+		from, ok = parseSemanticKey(fromRaw)
+		if ! ok { return ContinuityReport{}, false, "invalid conflict source"}
+		to, ok = parseSemanticKey(toRaw)
+		if ! ok { return ContinuityReport{}, false, "invalid conflict target"}
+		conflicted = append(conflicted, Continuity{ From : from.Raw, To : to.Raw, Outcome : "conflict"})
+	}
+	return ContinuityReport{ Accepted : accepted, Conflicted : conflicted}, true, ""
+}
+
+fn diffReport(before SnapshotReport, after SnapshotReport, continuity ContinuityReport, apiReport text) -> text {
+	var changes[] text = [] text {}
+	var matched map[text] bool = make(map[text] bool)
+	for index := 0; index < len(before.Evidence); index ++ {
+		let left DeclarationEvidence = before.Evidence[index]
+		var target text = left.Key.Raw
+		var outcome text = "matched"
+		let continuityIndex int = continuityFrom(continuity.Accepted, left.Key.Raw)
+		if continuityIndex >= 0 {
+			target = continuity.Accepted[continuityIndex].To
+			outcome = continuity.Accepted[continuityIndex].Outcome
+		}
+		let rightIndex int = evidenceIndex(after.Evidence, target)
+		if rightIndex < 0 {
+			var uncertainty text = "none"
+			if continuityFrom(continuity.Conflicted, left.Key.Raw) >= 0 { uncertainty = "identity-conflict"}
+			let record text = "{\"after\":null,\"before\":" + left.Key.Raw + ",\"change\":\"removed\",\"uncertainty\":" + json.Quote(uncertainty) + "}"
+			changes = append(changes, left.Key.Raw + "\x00null@semantic-payload@" + record)
+			continue
+		}
+		let right DeclarationEvidence = after.Evidence[rightIndex]
+		matched[right.Key.Raw] = true
+		changes = append(changes, diffDeclaration(before, after, left, right, outcome))
+	}
+	for index := 0; index < len(after.Evidence); index ++ {
+		let right DeclarationEvidence = after.Evidence[index]
+		if matched[right.Key.Raw]{ continue}
+		var uncertainty text = "none"
+		if continuityTo(continuity.Conflicted, right.Key.Raw) >= 0 { uncertainty = "identity-conflict"}
+		let record text = "{\"after\":" + right.Key.Raw + ",\"before\":null,\"change\":\"added\",\"uncertainty\":" + json.Quote(uncertainty) + "}"
+		changes = append(changes, "null\x00" + right.Key.Raw + "@semantic-payload@" + record)
+	}
+	changes = sortPayloads(changes)
+	return "{\"afterSnapshotId\":" + json.Quote(after.ID) + ",\"api\":" + apiReport +
+	",\"beforeSnapshotId\":" + json.Quote(before.ID) + ",\"changes\":" + renderPayloads(changes) +
+	",\"fingerprintProfiles\":[\"axiom-token-v1\",\"axiom-checked-body-v1\"],\"package\":" +
+	json.Quote(after.Package) + ",\"schema\":1,\"selectedFingerprint\":\"axiom-checked-body-v1\"}"
+}
+
+fn diffDeclaration(before SnapshotReport, after SnapshotReport, left DeclarationEvidence, right DeclarationEvidence, continuity text) -> text {
+	let signatureChanged bool = left.Signature != right.Signature
+	var bodyChange text = "unchanged"
+	var uncertainty text = "none"
+	if left.CheckedCoverage != "complete" || right.CheckedCoverage != "complete" {
+		bodyChange = "unknown"
+		uncertainty = "fingerprint-unavailable"
+	} else if left.CheckedDigest != right.CheckedDigest{
+		bodyChange = "changed"
+	} else if left.SourceDigest != right.SourceDigest{
+		bodyChange = "formatting-only"
+		if left.CommentsDigest != right.CommentsDigest{ bodyChange = "comment-only"}
+	}
+	var callers[] text = [] text {}
+	for index := 0; index < len(after.References); index ++ {
+		if after.References[index].Target == right.Key.Raw{ callers = append(callers, after.References[index].Caller)}
+	}
+	callers = raw.SortText(callers)
+	var impact text = "complete"
+	if after.ReferenceCoverage != "complete" { impact = "unknown"}
+	var change text = "unchanged"
+	if continuity == "renamed" || continuity == "moved" { change = continuity}
+	if signatureChanged && bodyChange == "changed" { change = "signature-and-body"} else if signatureChanged { change = "signature"} else if bodyChange != "unchanged" { change = bodyChange}
+	let record text = "{\"after\":" + right.Key.Raw + ",\"before\":" + left.Key.Raw +
+	",\"body\":{\"after\":" + json.Quote(right.CheckedDigest) + ",\"before\":" + json.Quote(left.CheckedDigest) +
+	",\"change\":" + json.Quote(bodyChange) + ",\"profile\":\"axiom-checked-body-v1\"}," +
+	"\"callers\":" + renderRawArray(callers) + ",\"change\":" + json.Quote(change) +
+	",\"continuity\":" + json.Quote(continuity) + ",\"impact\":" + json.Quote(impact) +
+	",\"signatureChanged\":" + boolJSON(signatureChanged) + ",\"token\":{\"after\":" + json.Quote(right.TokenDigest) +
+	",\"before\":" + json.Quote(left.TokenDigest) + ",\"equal\":" + boolJSON(left.TokenCoverage == "complete" && right.TokenCoverage == "complete" && left.TokenDigest == right.TokenDigest) +
+	"},\"uncertainty\":" + json.Quote(uncertainty) + "}"
+	return left.Key.Raw + "\x00" + right.Key.Raw + "@semantic-payload@" + record
+}
+
+fn evidenceIndex(values[] DeclarationEvidence, rawKey text) -> int {
+	for index := 0; index < len(values); index ++ { if values[index].Key.Raw == rawKey { return index}}
+	return-1
+}
+
+fn continuityFrom(values[] Continuity, rawKey text) -> int {
+	for index := 0; index < len(values); index ++ { if values[index].From == rawKey { return index}}
+	return-1
+}
+
+fn continuityTo(values[] Continuity, rawKey text) -> int {
+	for index := 0; index < len(values); index ++ { if values[index].To == rawKey { return index}}
+	return-1
+}
+
+fn IdentityCommand(args[] text) -> int {
+	var beforePath text = ""
+	var afterPath text = ""
+	var sidecarPath text = ""
+	var index int = 0
+	for index < len(args) {
+		if args[index] == "--before" && index + 1 < len(args) && beforePath == "" {
+			beforePath = args[index + 1]
+			index += 2
+		} else if args[index] == "--after" && index + 1 < len(args) && afterPath == "" {
+			afterPath = args[index + 1]
+			index += 2
+		} else if args[index] == "--sidecar" && index + 1 < len(args) && sidecarPath == "" {
+			sidecarPath = args[index + 1]
+			index += 2
+		} else {
+			return identityUsage()
+		}
+	}
+	if beforePath == "" || afterPath == "" || sidecarPath == "" { return identityUsage()}
+	var before SnapshotReport = SnapshotReport{}
+	var after SnapshotReport = SnapshotReport{}
+	var sidecar IdentitySidecar = IdentitySidecar{}
+	var ok bool = false
+	var message text = ""
+	before, ok, message = readSnapshotReport(beforePath)
+	if ! ok { return common.Operational("semantic identity", "before: " + message)}
+	after, ok, message = readSnapshotReport(afterPath)
+	if ! ok { return common.Operational("semantic identity", "after: " + message)}
+	if before.Package != after.Package{ return common.Operational("semantic identity", "snapshots name different packages")}
+	sidecar, ok, message = readIdentitySidecar(sidecarPath)
+	if ! ok { return common.Operational("semantic identity", message)}
+	if sidecar.BeforeID != before.ID || sidecar.AfterID != after.ID{
+		return common.Operational("semantic identity", "stale snapshot IDs")
+	}
+	if before.DeclarationCoverage != "complete" || after.DeclarationCoverage != "complete" {
+		var incomplete text = "{\"afterSnapshotId\":" + json.Quote(after.ID) + ",\"beforeSnapshotId\":" + json.Quote(before.ID) +
+		",\"conflicts\":[],\"mappings\":[],\"package\":" + json.Quote(after.Package) +
+		",\"reason\":\"declaration-coverage-incomplete\",\"schema\":1,\"status\":\"incomplete\"}"
+		incomplete, ok = json.Canonical(incomplete)
+		if ! ok { return common.Operational("semantic identity", "could not render incomplete report")}
+		cli.Out(incomplete)
+		return 1
+	}
+	sidecar, ok, message = validateIdentitySidecar(before, after, sidecar)
+	if ! ok { return common.Operational("semantic identity", message)}
+	var output text = identityReport(before, after, sidecar)
+	output, ok = json.Canonical(output)
+	if ! ok { return common.Operational("semantic identity", "could not render report")}
+	cli.Out(output)
+	return 0
+}
+
+fn identityUsage() -> int {
+	cli.Err("usage: axiom semantic identity --before REPORT --after REPORT --sidecar FILE\n")
+	return 2
+}
+
+fn readSnapshotReport(path text) -> (SnapshotReport, bool, text) {
+	var source text = ""
+	var ok bool = false
+	source, ok = raw.ReadText(path, 1048576)
+	if ! ok { return SnapshotReport{}, false, "report unavailable"}
+	var fields[] text = [] text {}
+	fields, ok = json.Object(source)
+	if ! ok { return SnapshotReport{}, false, "invalid report"}
+	var rawValue text = ""
+	var present bool = false
+	var schema int = 0
+	rawValue, present = json.Field(fields, "schema")
+	if present { schema, ok = json.Int(rawValue)}
+	if ! present || ! ok || schema != 1 { return SnapshotReport{}, false, "expected schema-1 snapshot"}
+	var snapshotID text = ""
+	rawValue, present = json.Field(fields, "snapshotId")
+	if present { snapshotID, ok = json.String(rawValue)}
+	if ! present || ! ok || snapshotID == "" { return SnapshotReport{}, false, "missing snapshot ID"}
+	var packageName text = ""
+	rawValue, present = json.Field(fields, "package")
+	if present { packageName, ok = json.String(rawValue)}
+	if ! present || ! ok || packageName == "" { return SnapshotReport{}, false, "missing package"}
+	var coverageFields[] text = [] text {}
+	rawValue, present = json.Field(fields, "coverage")
+	if present { coverageFields, ok = json.Object(rawValue)}
+	if ! present || ! ok { return SnapshotReport{}, false, "missing coverage"}
+	var coverage text = ""
+	rawValue, present = json.Field(coverageFields, "declarations")
+	if present { coverage, ok = json.String(rawValue)}
+	if ! present || ! ok { return SnapshotReport{}, false, "missing declaration coverage"}
+	var referenceCoverage text = ""
+	rawValue, present = json.Field(coverageFields, "directReferences")
+	if present { referenceCoverage, ok = json.String(rawValue)}
+	if ! present || ! ok { return SnapshotReport{}, false, "missing reference coverage"}
+	rawValue, present = json.Field(fields, "declarations")
+	var encoded[] text = [] text {}
+	if present { encoded, ok = json.Array(rawValue)}
+	if ! present || ! ok { return SnapshotReport{}, false, "invalid declarations"}
+	var declarations[] SemanticKey = [] SemanticKey{}
+	var evidence[] DeclarationEvidence = [] DeclarationEvidence{}
+	for index := 0; index < len(encoded); index ++ {
+		var declarationFields[] text = [] text {}
+		declarationFields, ok = json.Object(encoded[index])
+		if ! ok { return SnapshotReport{}, false, "invalid declaration"}
+		var keyRaw text = ""
+		keyRaw, present = json.Field(declarationFields, "key")
+		if ! present { return SnapshotReport{}, false, "declaration key missing"}
+		var key SemanticKey = SemanticKey{}
+		key, ok = parseSemanticKey(keyRaw)
+		if ! ok { return SnapshotReport{}, false, "invalid declaration key"}
+		declarations = append(declarations, key)
+		var signature text = ""
+		rawValue, present = json.Field(declarationFields, "signature")
+		if present { signature, ok = json.Canonical(rawValue)}
+		if ! present || ! ok { signature = "null"}
+		var item DeclarationEvidence = DeclarationEvidence{ Key : key, Signature : signature,
+			TokenCoverage : "unavailable", TokenDigest : "", CheckedCoverage : "unavailable", CheckedDigest : "",
+			SourceDigest : "", CommentsDigest : ""}
+		var fingerprintsRaw text = ""
+		fingerprintsRaw, present = json.Field(declarationFields, "fingerprints")
+		if present {
+			var fingerprints[] text = [] text {}
+			fingerprints, ok = json.Object(fingerprintsRaw)
+			if ! ok { return SnapshotReport{}, false, "invalid fingerprints"}
+			var strategyRaw text = ""
+			strategyRaw, present = json.Field(fingerprints, "token")
+			if present {
+				var strategy[] text = [] text {}
+				strategy, ok = json.Object(strategyRaw)
+				if ! ok { return SnapshotReport{}, false, "invalid token fingerprint"}
+				rawValue, present = json.Field(strategy, "coverage")
+				if present { item.TokenCoverage, ok = json.String(rawValue)}
+				if ! present || ! ok { return SnapshotReport{}, false, "invalid token coverage"}
+				rawValue, present = json.Field(strategy, "digest")
+				if present { item.TokenDigest, ok = json.String(rawValue)}
+				if present && ! ok { return SnapshotReport{}, false, "invalid token digest"}
+			}
+			strategyRaw, present = json.Field(fingerprints, "checked")
+			if present {
+				var strategy[] text = [] text {}
+				strategy, ok = json.Object(strategyRaw)
+				if ! ok { return SnapshotReport{}, false, "invalid checked fingerprint"}
+				rawValue, present = json.Field(strategy, "coverage")
+				if present { item.CheckedCoverage, ok = json.String(rawValue)}
+				if ! present || ! ok { return SnapshotReport{}, false, "invalid checked coverage"}
+				rawValue, present = json.Field(strategy, "digest")
+				if present { item.CheckedDigest, ok = json.String(rawValue)}
+				if present && ! ok { return SnapshotReport{}, false, "invalid checked digest"}
+			}
+			rawValue, present = json.Field(fingerprints, "sourceSha256")
+			if present { item.SourceDigest, ok = json.String(rawValue)}
+			if present && ! ok { return SnapshotReport{}, false, "invalid source digest"}
+			rawValue, present = json.Field(fingerprints, "commentsSha256")
+			if present { item.CommentsDigest, ok = json.String(rawValue)}
+			if present && ! ok { return SnapshotReport{}, false, "invalid comments digest"}
+		}
+		evidence = append(evidence, item)
+	}
+	rawValue, present = json.Field(fields, "references")
+	encoded = [] text {}
+	if present { encoded, ok = json.Array(rawValue)}
+	if ! present || ! ok { return SnapshotReport{}, false, "invalid references"}
+	var references[] ReferenceEvidence = [] ReferenceEvidence{}
+	for index := 0; index < len(encoded); index ++ {
+		var referenceFields[] text = [] text {}
+		referenceFields, ok = json.Object(encoded[index])
+		if ! ok { return SnapshotReport{}, false, "invalid reference"}
+		var callerRaw text = ""
+		var targetRaw text = ""
+		callerRaw, present = json.Field(referenceFields, "caller")
+		if ! present { continue}
+		var caller SemanticKey = SemanticKey{}
+		caller, ok = parseSemanticKey(callerRaw)
+		if ! ok { return SnapshotReport{}, false, "invalid reference caller"}
+		targetRaw, present = json.Field(referenceFields, "target")
+		if ! present { continue}
+		var target SemanticKey = SemanticKey{}
+		target, ok = parseSemanticKey(targetRaw)
+		if ! ok { return SnapshotReport{}, false, "invalid reference target"}
+		references = append(references, ReferenceEvidence{ Caller : caller.Raw, Target : target.Raw})
+	}
+	return SnapshotReport{ ID : snapshotID, Package : packageName, DeclarationCoverage : coverage,
+		ReferenceCoverage : referenceCoverage, Declarations : declarations, Evidence : evidence, References : references}, true, ""
+}
+
+fn parseSemanticKey(source text) -> (SemanticKey, bool) {
+	var values[] text = [] text {}
+	var ok bool = false
+	values, ok = json.Array(source)
+	if ! ok || len(values) != 4 { return SemanticKey{}, false}
+	var parts[] text = [] text {}
+	for index := 0; index < len(values); index ++ {
+		var value text = ""
+		value, ok = json.String(values[index])
+		if ! ok || value == "" { return SemanticKey{}, false}
+		parts = append(parts, value)
+	}
+	var canonical text = ""
+	canonical, ok = json.Canonical(source)
+	if ! ok { return SemanticKey{}, false}
+	return SemanticKey{ Raw : canonical, Package : parts[0], Module : parts[1], Kind : parts[2], Name : parts[3]}, true
+}
+
+fn readIdentitySidecar(path text) -> (IdentitySidecar, bool, text) {
+	var source text = ""
+	var ok bool = false
+	source, ok = raw.ReadText(path, 1048576)
+	if ! ok { return IdentitySidecar{}, false, "sidecar unavailable"}
+	var fields[] text = [] text {}
+	fields, ok = json.Object(source)
+	if ! ok { return IdentitySidecar{}, false, "invalid sidecar"}
+	var rawValue text = ""
+	var present bool = false
+	var schema int = 0
+	rawValue, present = json.Field(fields, "schema")
+	if present { schema, ok = json.Int(rawValue)}
+	if ! present || ! ok || schema != 1 { return IdentitySidecar{}, false, "expected schema-1 sidecar"}
+	var beforeID text = ""
+	var afterID text = ""
+	rawValue, present = json.Field(fields, "beforeSnapshotId")
+	if present { beforeID, ok = json.String(rawValue)}
+	if ! present || ! ok { return IdentitySidecar{}, false, "missing before snapshot ID"}
+	rawValue, present = json.Field(fields, "afterSnapshotId")
+	if present { afterID, ok = json.String(rawValue)}
+	if ! present || ! ok { return IdentitySidecar{}, false, "missing after snapshot ID"}
+	rawValue, present = json.Field(fields, "priorIds")
+	var encoded[] text = [] text {}
+	if present { encoded, ok = json.Array(rawValue)}
+	if ! present || ! ok { return IdentitySidecar{}, false, "invalid prior IDs"}
+	var prior[] PriorIdentity = [] PriorIdentity{}
+	for index := 0; index < len(encoded); index ++ {
+		var item[] text = [] text {}
+		item, ok = json.Object(encoded[index])
+		if ! ok { return IdentitySidecar{}, false, "invalid prior ID"}
+		var keyRaw text = ""
+		keyRaw, present = json.Field(item, "key")
+		var key SemanticKey = SemanticKey{}
+		if present { key, ok = parseSemanticKey(keyRaw)}
+		if ! present || ! ok { return IdentitySidecar{}, false, "invalid prior key"}
+		var identity text = ""
+		rawValue, present = json.Field(item, "id")
+		if present { identity, ok = json.String(rawValue)}
+		if ! present || ! ok || identity == "" { return IdentitySidecar{}, false, "invalid prior ID"}
+		prior = append(prior, PriorIdentity{ Key : key, ID : identity})
+	}
+	rawValue, present = json.Field(fields, "operations")
+	encoded = [] text {}
+	if present { encoded, ok = json.Array(rawValue)}
+	if ! present || ! ok { return IdentitySidecar{}, false, "invalid operations"}
+	var operations[] IdentityOperation = [] IdentityOperation{}
+	for index := 0; index < len(encoded); index ++ {
+		var item[] text = [] text {}
+		item, ok = json.Object(encoded[index])
+		if ! ok { return IdentitySidecar{}, false, "invalid operation"}
+		var kind text = ""
+		rawValue, present = json.Field(item, "kind")
+		if present { kind, ok = json.String(rawValue)}
+		if ! present || ! ok || kind != "rename" && kind != "move" && kind != "copy" {
+			return IdentitySidecar{}, false, "invalid operation kind"
+		}
+		var fromRaw text = ""
+		var toRaw text = ""
+		fromRaw, present = json.Field(item, "from")
+		var from SemanticKey = SemanticKey{}
+		if present { from, ok = parseSemanticKey(fromRaw)}
+		if ! present || ! ok { return IdentitySidecar{}, false, "invalid operation source"}
+		toRaw, present = json.Field(item, "to")
+		var to SemanticKey = SemanticKey{}
+		if present { to, ok = parseSemanticKey(toRaw)}
+		if ! present || ! ok { return IdentitySidecar{}, false, "invalid operation target"}
+		var evidence text = ""
+		rawValue, present = json.Field(item, "evidence")
+		if present { evidence, ok = json.String(rawValue)}
+		if ! present || ! ok || evidence == "" { return IdentitySidecar{}, false, "missing operation evidence"}
+		operations = append(operations, IdentityOperation{ Kind : kind, From : from, To : to, Evidence : evidence})
+	}
+	return IdentitySidecar{ BeforeID : beforeID, AfterID : afterID, Prior : prior, Operations : operations}, true, ""
+}
+
+fn validateIdentitySidecar(before SnapshotReport, after SnapshotReport, sidecar IdentitySidecar) -> (IdentitySidecar, bool, text) {
+	for index := 0; index < len(sidecar.Prior); index ++ {
+		let prior PriorIdentity = sidecar.Prior[index]
+		if keyIndex(before.Declarations, prior.Key.Raw) < 0 { return sidecar, false, "prior key is absent from before snapshot"}
+		for other := 0; other < index; other ++ {
+			if sidecar.Prior[other].ID == prior.ID{ return sidecar, false, "duplicate prior ID"}
+			if sidecar.Prior[other].Key.Raw == prior.Key.Raw{ return sidecar, false, "duplicate prior key"}
+		}
+	}
+	for index := 0; index < len(sidecar.Operations); index ++ {
+		let operation IdentityOperation = sidecar.Operations[index]
+		let beforeFrom bool = keyIndex(before.Declarations, operation.From.Raw) >= 0
+		let afterFrom bool = keyIndex(after.Declarations, operation.From.Raw) >= 0
+		let beforeTo bool = keyIndex(before.Declarations, operation.To.Raw) >= 0
+		let afterTo bool = keyIndex(after.Declarations, operation.To.Raw) >= 0
+		if ! beforeFrom || ! afterTo { return sidecar, false, "operation endpoint is missing"}
+		if operation.Kind == "copy" {
+			if ! afterFrom || beforeTo { return sidecar, false, "copy endpoints do not describe a retained source and new target"}
+		} else if afterFrom || beforeTo {
+			return sidecar, false, "rename or move endpoints do not describe a removed source and new target"
+		}
+	}
+	for index := 0; index < len(sidecar.Operations); index ++ {
+		if sidecar.Operations[index].Kind == "copy" { continue}
+		for other := 0; other < len(sidecar.Operations); other ++ {
+			if index == other || sidecar.Operations[other].Kind == "copy" { continue}
+			if sidecar.Operations[index].From.Raw == sidecar.Operations[other].From.Raw ||
+			sidecar.Operations[index].To.Raw == sidecar.Operations[other].To.Raw{
+				sidecar.Operations[index].Conflict = true
+			}
+		}
+	}
+	return sidecar, true, ""
+}
+
+fn identityReport(before SnapshotReport, after SnapshotReport, sidecar IdentitySidecar) -> text {
+	var mappings[] text = [] text {}
+	var conflicts[] text = [] text {}
+	for index := 0; index < len(sidecar.Operations); index ++ {
+		let operation IdentityOperation = sidecar.Operations[index]
+		if operation.Conflict{
+			let record text = "{\"evidence\":" + json.Quote(operation.Evidence) + ",\"from\":" + operation.From.Raw +
+			",\"kind\":" + json.Quote(operation.Kind) + ",\"outcome\":\"conflict\",\"to\":" + operation.To.Raw + "}"
+			conflicts = append(conflicts, operation.From.Raw + "\x00" + operation.To.Raw + "\x00" + operation.Evidence + "@semantic-payload@" + record)
+		}
+	}
+	for index := 0; index < len(after.Declarations); index ++ {
+		let target SemanticKey = after.Declarations[index]
+		let unchanged int = keyIndex(before.Declarations, target.Raw)
+		var source SemanticKey = target
+		var outcome text = "added"
+		var evidence text = "derived"
+		var identity text = deterministicIdentity(after.Package, after.ID, target.Raw)
+		if unchanged >= 0 {
+			outcome = "unchanged"
+			let prior int = priorIndex(sidecar.Prior, target.Raw)
+			if prior >= 0 { identity = sidecar.Prior[prior].ID; evidence = "prior"}
+		} else {
+			let operation int = acceptedOperationTo(sidecar.Operations, target.Raw)
+			if operation >= 0 {
+				let claim IdentityOperation = sidecar.Operations[operation]
+				source = claim.From
+				evidence = claim.Evidence
+				if claim.Kind == "copy" {
+					outcome = "copied"
+				} else {
+					outcome = claim.Kind + "d"
+					let prior int = priorIndex(sidecar.Prior, claim.From.Raw)
+					if prior >= 0 { identity = sidecar.Prior[prior].ID}
+				}
+			} else {
+				let plausible int = structuralSource(before, after, target.Raw)
+				if plausible >= 0 {
+					source = before.Evidence[plausible].Key
+					outcome = "unconfirmed"
+					evidence = "structural-similarity"
+				}
+			}
+		}
+		let record text = "{\"evidence\":" + json.Quote(evidence) + ",\"id\":" + json.Quote(identity) +
+		",\"outcome\":" + json.Quote(outcome) + ",\"source\":" + source.Raw + ",\"target\":" + target.Raw + "}"
+		mappings = append(mappings, source.Raw + "\x00" + target.Raw + "\x00" + evidence + "@semantic-payload@" + record)
+	}
+	for index := 0; index < len(before.Declarations); index ++ {
+		let source SemanticKey = before.Declarations[index]
+		if keyIndex(after.Declarations, source.Raw) >= 0 || acceptedOperationFrom(sidecar.Operations, source.Raw) >= 0 { continue}
+		var identity text = ""
+		let prior int = priorIndex(sidecar.Prior, source.Raw)
+		if prior >= 0 { identity = sidecar.Prior[prior].ID}
+		let record text = "{\"evidence\":\"snapshot\",\"id\":" + json.Quote(identity) +
+		",\"outcome\":\"removed\",\"source\":" + source.Raw + ",\"target\":null}"
+		mappings = append(mappings, source.Raw + "\x00null\x00snapshot@semantic-payload@" + record)
+	}
+	mappings = sortPayloads(mappings)
+	conflicts = sortPayloads(conflicts)
+	return "{\"afterSnapshotId\":" + json.Quote(after.ID) + ",\"beforeSnapshotId\":" + json.Quote(before.ID) +
+	",\"conflicts\":" + renderPayloads(conflicts) + ",\"mappings\":" + renderPayloads(mappings) +
+	",\"package\":" + json.Quote(after.Package) + ",\"publicApiCompatibility\":\"separate\",\"schema\":1}"
+}
+
+fn structuralSource(before SnapshotReport, after SnapshotReport, targetKey text) -> int {
+	let target int = evidenceIndex(after.Evidence, targetKey)
+	if target < 0 { return-1}
+	let right DeclarationEvidence = after.Evidence[target]
+	if right.CheckedCoverage != "complete" { return-1}
+	for index := 0; index < len(before.Evidence); index ++ {
+		let left DeclarationEvidence = before.Evidence[index]
+		if keyIndex(after.Declarations, left.Key.Raw) >= 0 { continue}
+		if left.Signature == right.Signature && left.CheckedCoverage == "complete" && left.CheckedDigest == right.CheckedDigest{
+			return index
+		}
+	}
+	return-1
+}
+
+fn keyIndex(keys[] SemanticKey, rawKey text) -> int {
+	for index := 0; index < len(keys); index ++ { if keys[index].Raw == rawKey { return index}}
+	return-1
+}
+
+fn priorIndex(prior[] PriorIdentity, rawKey text) -> int {
+	for index := 0; index < len(prior); index ++ { if prior[index].Key.Raw == rawKey { return index}}
+	return-1
+}
+
+fn acceptedOperationTo(operations[] IdentityOperation, rawKey text) -> int {
+	for index := 0; index < len(operations); index ++ {
+		if ! operations[index].Conflict && operations[index].To.Raw == rawKey { return index}
+	}
+	return-1
+}
+
+fn acceptedOperationFrom(operations[] IdentityOperation, rawKey text) -> int {
+	for index := 0; index < len(operations); index ++ {
+		if ! operations[index].Conflict && operations[index].Kind != "copy" && operations[index].From.Raw == rawKey { return index}
+	}
+	return-1
+}
+
+fn deterministicIdentity(packageName text, snapshotID text, rawKey text) -> text {
+	return "axiom-id-" + raw.Hex(raw.SHA256([] byte("AXIOM-DECLARATION-ID-1\n" + packageName + "\n" + snapshotID + "\n" + rawKey)))
+}
+
+fn InspectCommand(args[] text) -> int {
+	var root text = ""
+	var format text = ""
+	var index int = 0
+	for index < len(args) {
+		if args[index] == "--workspace" && index + 1 < len(args) && root == "" {
+			root = args[index + 1]
+			index += 2
+		} else if args[index] == "--format" && index + 1 < len(args) && format == "" {
+			format = args[index + 1]
+			index += 2
+		} else {
+			return inspectUsage()
+		}
+	}
+	if root == "" || format != "json" { return inspectUsage()}
+	var input SnapshotInput = SnapshotInput{}
+	var ok bool = false
+	var message text = ""
+	input, ok, message = snapshotInput(root)
+	if ! ok { return common.Operational("inspect", message)}
+	return emitSnapshot(input)
+}
+
+fn inspectUsage() -> int {
+	cli.Err("usage: axiom inspect --workspace ROOT --format json\n")
+	return 2
+}
+
+fn snapshotInput(root text) -> (SnapshotInput, bool, text) {
+	let clean text = raw.PathClean(root)
+	var data package.PackageData = package.PackageData{}
+	var ok bool = false
+	var message text = ""
+	data, ok, message = package.Read(clean)
+	if ! ok { return SnapshotInput{}, false, message}
+	if len(data.Manifest.Dependencies) != 0 {
+		return SnapshotInput{}, false, "dependency graphs are not supported"
+	}
+	let sourceRoot text = raw.PathJoin(clean, data.Manifest.Source)
+	var files[] text = [] text {}
+	files, ok = raw.ListTree(sourceRoot)
+	if ! ok { return SnapshotInput{}, false, "could not inspect package source"}
+	var sources[] text = [] text {}
+	for index := 0; index < len(files); index ++ {
+		if common.HasSuffix(files[index], ".ax") { sources = append(sources, files[index])}
+	}
+	sources = raw.SortText(sources)
+	let entry text = raw.PathJoin(sourceRoot, "main.ax")
+	if ! raw.IsRegular(entry) { return SnapshotInput{}, false, "expected src/main.ax"}
+	var pairs[] text = [] text {}
+	var bytes[] byte = [] byte {}
+	bytes, ok = raw.ReadBytes(raw.PathJoin(clean, "axiom.json"), 1048576)
+	if ! ok { return SnapshotInput{}, false, "axiom.json: unavailable"}
+	pairs = append(pairs, "[\"axiom.json\"," + json.Quote(raw.Hex(raw.SHA256(bytes))) + "]")
+	for index := 0; index < len(sources); index ++ {
+		let relative text = data.Manifest.Source + "/" + sources[index]
+		bytes, ok = raw.ReadBytes(raw.PathJoin(sourceRoot, sources[index]), 1048576)
+		if ! ok { return SnapshotInput{}, false, relative + ": unavailable"}
+		pairs = append(pairs, "[" + json.Quote(relative) + "," + json.Quote(raw.Hex(raw.SHA256(bytes))) + "]")
+	}
+	var canonical text = ""
+	canonical, ok = json.Canonical(renderRawArray(pairs))
+	if ! ok { return SnapshotInput{}, false, "could not identify package snapshot"}
+	return SnapshotInput{ Root : clean, Data : data, Files : sources,
+		SnapshotID : raw.Hex(raw.SHA256([] byte(canonical)))}, true, ""
+}
+
+fn emitSnapshot(input SnapshotInput) -> int {
+	let entry text = raw.PathJoin(raw.PathJoin(input.Root, input.Data.Manifest.Source), "main.ax")
+	var source text = ""
+	var ok bool = false
+	source, ok = raw.ReadText(entry, 1048576)
+	if ! ok { return common.Operational("inspect", "src/main.ax: unavailable")}
+	var program frontend.FrontProgram
+	var status int = 0
+	program, status = frontend.PrepareSnapshot(entry, source)
+	var declarations[] text = declarationRecords(input, program)
+	var references[] text = referenceRecords(input, program)
+	if status != 0 && common.HasPrefix(program.FailureMessage, "unresolved call ") {
+		references = append(references, unresolvedReference(input, program))
+		references = sortPayloads(references)
+	}
+	var reportStatus text = "complete"
+	var declarationCoverage text = "complete"
+	var referenceCoverage text = "complete"
+	if status != 0 {
+		reportStatus = "partial"
+		referenceCoverage = "partial"
+		if len(declarations) == 0 {
+			reportStatus = "failed"
+			declarationCoverage = "unavailable"
+			referenceCoverage = "unavailable"
+		}
+	}
+	var diagnostics text = "[]"
+	if status != 0 { diagnostics = "[" + diagnosticRecord(input, program) + "]"}
+	let encoded text = "{\"coverage\":{\"declarations\":" + json.Quote(declarationCoverage) +
+	",\"directReferences\":" + json.Quote(referenceCoverage) + ",\"expressionTypes\":\"unavailable\"}," +
+	"\"declarations\":" + renderPayloads(declarations) + ",\"diagnostics\":" + diagnostics +
+	",\"package\":" + json.Quote(input.Data.Manifest.Package) + ",\"references\":" + renderPayloads(references) +
+	",\"schema\":1,\"snapshotId\":" + json.Quote(input.SnapshotID) + ",\"status\":" + json.Quote(reportStatus) + "}"
+	var canonical text = ""
+	canonical, ok = json.Canonical(encoded)
+	if ! ok { return common.Operational("inspect", "could not render snapshot")}
+	cli.Out(canonical)
+	return status
+}
+
+fn declarationRecords(input SnapshotInput, program frontend.FrontProgram) -> [] text {
+	var values[] text = [] text {}
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let unit frontend.UnitInfo = program.Units[unitIndex]
+		let path text = packagePath(input, unit.Path)
+		if ! common.HasPrefix(path, input.Data.Manifest.Source + "/") { continue}
+		for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex ++ {
+			let declared frontend.FunctionInfo = unit.Functions[functionIndex]
+			if declared.Macro{ continue}
+			var parameters[] text = [] text {}
+			for index := 0; index < len(declared.Params); index ++ {
+				parameters = append(parameters, json.Quote(declared.Params[index].Type))
+			}
+			var results[] text = [] text {}
+			for index := 0; index < len(declared.Results); index ++ { results = append(results, json.Quote(declared.Results[index]))}
+			var visibility text = "private"
+			if declared.Public{ visibility = "public"}
+			let key text = declarationKey(input.Data.Manifest.Package, declared.Module, declared.Name)
+			let signature text = "{\"parameters\":" + renderRawArray(parameters) + ",\"results\":" + renderRawArray(results) + "}"
+			let fingerprints text = functionFingerprints(program, unit, declared)
+			let record text = "{\"entry\":" + boolJSON(unit.Entry && declared.Name == "main") +
+			",\"fingerprints\":" + fingerprints + ",\"key\":" + key + ",\"parameters\":" + renderRawArray(parameters) +
+			",\"results\":" + renderRawArray(results) + ",\"signature\":" + signature +
+			",\"span\":" + span(path, declared.NameStart, declared.NameEnd) +
+			",\"visibility\":" + json.Quote(visibility) + "}"
+			values = append(values, key + "\x00" + pad(declared.NameStart) + "@semantic-payload@" + record)
+		}
+	}
+	return sortPayloads(values)
+}
+
+fn functionFingerprints(program frontend.FrontProgram, unit frontend.UnitInfo, declared frontend.FunctionInfo) -> text {
+	if declared.Body.Kind == "" || program.Failed && declared.Path == program.FailurePath &&
+	program.FailureStart >= declared.BodyStart && program.FailureStart <= declared.BodyEnd{
+		return "{\"checked\":{\"algorithm\":\"axiom-checked-body-v1\",\"coverage\":\"unavailable\"}," +
+		"\"selected\":\"axiom-checked-body-v1\",\"token\":{\"algorithm\":\"axiom-token-v1\",\"coverage\":\"unavailable\"}}"
+	}
+	var tokenValues[] text = [] text {}
+	for index := 0; index < len(unit.Tokens); index ++ {
+		let token frontend.FrontToken = unit.Tokens[index]
+		if token.Start < declared.BodyStart || token.End > declared.BodyEnd || token.Class == "eof" { continue}
+		tokenValues = append(tokenValues, token.Class + ":" + raw.Decimal(len(token.Value)) + ":" + token.Value)
+	}
+	let tokenDigest text = digestLines("AXIOM-TOKEN-FINGERPRINT-1", tokenValues)
+	var checkedValues[] text = tokenValues
+	for index := 0; index < len(program.References); index ++ {
+		let reference frontend.DirectReference = program.References[index]
+		if reference.CallerModule == declared.Module && reference.CallerName == declared.Name{
+			checkedValues = append(checkedValues, "binding:" + reference.TargetModule + "." + reference.TargetName)
+		}
+	}
+	let checkedDigest text = digestLines("AXIOM-CHECKED-BODY-1", checkedValues)
+	let bodySource text = declared.Source[declared.BodyStart : declared.BodyEnd]
+	let sourceDigest text = raw.Hex(raw.SHA256([] byte(bodySource)))
+	let commentsDigest text = raw.Hex(raw.SHA256([] byte(comments(bodySource))))
+	return "{\"checked\":{\"algorithm\":\"axiom-checked-body-v1\",\"coverage\":\"complete\",\"digest\":" + json.Quote(checkedDigest) +
+	"},\"commentsSha256\":" + json.Quote(commentsDigest) + ",\"selected\":\"axiom-checked-body-v1\",\"sourceSha256\":" + json.Quote(sourceDigest) +
+	",\"token\":{\"algorithm\":\"axiom-token-v1\",\"coverage\":\"complete\",\"digest\":" + json.Quote(tokenDigest) + "}}"
+}
+
+fn digestLines(domain text, values[] text) -> text {
+	var source text = domain + "\n"
+	for index := 0; index < len(values); index ++ { source += values[index] + "\n"}
+	return raw.Hex(raw.SHA256([] byte(source)))
+}
+
+fn comments(source text) -> text {
+	var result text = ""
+	var remaining text = source
+	var marker int = common.Index(remaining, "//")
+	while marker >= 0 {
+		remaining = remaining[marker + 2 :]
+		var end int = 0
+		for end < len(remaining) && remaining[end] != '\n' && remaining[end] != '\r' { end ++}
+		result += remaining[: end] + "\n"
+		if end >= len(remaining) { break}
+		remaining = remaining[end + 1 :]
+		marker = common.Index(remaining, "//")
+	}
+	return result
+}
+
+fn referenceRecords(input SnapshotInput, program frontend.FrontProgram) -> [] text {
+	var values[] text = [] text {}
+	for index := 0; index < len(program.References); index ++ {
+		let reference frontend.DirectReference = program.References[index]
+		let path text = packagePath(input, reference.Path)
+		if ! common.HasPrefix(path, input.Data.Manifest.Source + "/") { continue}
+		let caller text = declarationKey(input.Data.Manifest.Package, reference.CallerModule, reference.CallerName)
+		let target text = declarationKey(input.Data.Manifest.Package, reference.TargetModule, reference.TargetName)
+		let record text = "{\"caller\":" + caller + ",\"span\":" + span(path, reference.Start, reference.End) +
+		",\"target\":" + target + "}"
+		values = append(values, path + "\x00" + pad(reference.Start) + "\x00" + pad(reference.End) + "\x00" + caller + "@semantic-payload@" + record)
+	}
+	return sortPayloads(values)
+}
+
+fn unresolvedReference(input SnapshotInput, program frontend.FrontProgram) -> text {
+	let path text = packagePath(input, program.FailurePath)
+	let caller text = callerAt(input, program, program.FailurePath, program.FailureStart)
+	let name text = program.FailureMessage[len("unresolved call ") :]
+	let record text = "{\"caller\":" + caller + ",\"outcome\":{\"kind\":\"unresolved\",\"name\":" + json.Quote(name) +
+	"},\"span\":" + span(path, program.FailureStart, program.FailureEnd) + "}"
+	return path + "\x00" + pad(program.FailureStart) + "\x00" + pad(program.FailureEnd) + "\x00" + caller + "@semantic-payload@" + record
+}
+
+fn callerAt(input SnapshotInput, program frontend.FrontProgram, path text, at int) -> text {
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let unit frontend.UnitInfo = program.Units[unitIndex]
+		if unit.Path != path { continue}
+		for index := 0; index < len(unit.Functions); index ++ {
+			let declared frontend.FunctionInfo = unit.Functions[index]
+			if at >= declared.BodyStart && at <= declared.BodyEnd{
+				return declarationKey(input.Data.Manifest.Package, declared.Module, declared.Name)
+			}
+		}
+	}
+	return "null"
+}
+
+fn diagnosticRecord(input SnapshotInput, program frontend.FrontProgram) -> text {
+	var kind text = "source.error"
+	if program.FailureKind != "" { kind = program.FailureKind}
+	let path text = packagePath(input, program.FailurePath)
+	return "{\"code\":" + json.Quote(program.FailureCode) + ",\"kind\":" + json.Quote(kind) +
+	",\"message\":" + json.Quote(program.FailureMessage) + ",\"span\":" +
+	span(path, program.FailureStart, program.FailureEnd) +
+	",\"stage\":" + json.Quote(program.FailureStage) + "}"
+}
+
+fn packagePath(input SnapshotInput, path text) -> text {
+	return raw.PathRelative(input.Root, path)
+}
+
+fn declarationKey(packageName text, moduleName text, name text) -> text {
+	return "[" + json.Quote(packageName) + "," + json.Quote(moduleName) + ",\"function\"," + json.Quote(name) + "]"
+}
+
+fn span(path text, start int, end int) -> text {
+	return "{\"end\":" + raw.Decimal(end) + ",\"path\":" + json.Quote(path) + ",\"start\":" + raw.Decimal(start) + "}"
+}
+
+fn boolJSON(value bool) -> text {
+	if value { return "true"}
+	return "false"
+}
+
+fn pad(value int) -> text {
+	var result text = raw.Decimal(value)
+	for len(result) < 12 { result = "0" + result}
+	return result
+}
+
+fn sortPayloads(values[] text) -> [] text {
+	return raw.SortText(values)
+}
+
+fn payload(value text) -> text {
+	let marker text = "@semantic-payload@"
+	let found int = common.Index(value, marker)
+	if found >= 0 { return value[found + len(marker) :]}
+	return value
+}
+
+fn renderPayloads(values[] text) -> text {
+	var rendered[] text = [] text {}
+	for index := 0; index < len(values); index ++ { rendered = append(rendered, payload(values[index]))}
+	return renderRawArray(rendered)
+}
+
+fn renderRawArray(values[] text) -> text {
+	var result text = "["
+	for index := 0; index < len(values); index ++ {
+		if index > 0 { result += ","}
+		result += values[index]
+	}
+	return result + "]"
+}
