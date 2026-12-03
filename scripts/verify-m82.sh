@@ -31,6 +31,9 @@ cmp "$scratch/json-v1.axb" "$scratch/rich.axb"
 status 1 env AXIOM_DIAGNOSTIC_FORMAT=json-v1 "$axiom" build -o "$scratch/rejected.axb" "$fixtures/820-formats/syntax.ax"
 grep -Fq '"kind":"source.error"' "$scratch/err"
 test ! -e "$scratch/rejected.axb"
+printf 'existing output\n' >"$scratch/existing.axb"
+status 1 env AXIOM_DIAGNOSTIC_FORMAT=json-v1 "$axiom" build -o "$scratch/existing.axb" "$fixtures/820-formats/syntax.ax"
+grep -Fxq 'existing output' "$scratch/existing.axb"
 status 2 env AXIOM_DIAGNOSTIC_FORMAT=json-v1 "$axiom" build
 
 argument=$fixtures/821-argument

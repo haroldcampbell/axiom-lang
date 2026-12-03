@@ -112,8 +112,9 @@ echo 'PASS 618 portable package and API policy'
 # adapters run over the primitive ABI. Python is intentionally absent.
 case619=$artifacts/619-library
 mkdir "$case619"
+cat "$fixtures/619-library/modules.txt" "$root/testdata/m8/stdlib-additions.txt" | sort > "$case619/expected-modules.txt"
 for source in "$release"/src/stdlib/*.ax; do basename "$source"; done | sort > "$case619/modules.txt"
-cmp "$fixtures/619-library/modules.txt" "$case619/modules.txt"
+cmp "$case619/expected-modules.txt" "$case619/modules.txt"
 "$axiom" build -o "$case619/library.axb" "$fixtures/619-library/main.ax"
 [ "$(AXIOM_CAPABILITIES=store,host,database,process "$axiom" run "$case619/library.axb" -- "$case619/store.data" "$case619/library.db")" = 0 ]
 "$axiom" build -o "$case619/raw-containment.axb" "$fixtures/619-library/raw-containment.ax"
@@ -218,7 +219,7 @@ for source in "$release"/src/stdlib/*.ax; do
   cmp "$source" "$case620/rebuilt/src/stdlib/$(basename "$source")"
 done
 for source in "$case620/rebuilt"/src/stdlib/*.ax; do basename "$source"; done | sort > "$case620/rebuilt-modules.txt"
-cmp "$fixtures/619-library/modules.txt" "$case620/rebuilt-modules.txt"
+cmp "$case619/expected-modules.txt" "$case620/rebuilt-modules.txt"
 while IFS= read -r record; do
   source=${record%% ->*}
   cmp "$source" "$case620/rebuilt/$source"

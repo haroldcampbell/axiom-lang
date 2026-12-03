@@ -12,7 +12,7 @@ cp "$root/testdata/m84/compact.ax" "$scratch/project/nested/another.ax"
 cp "$scratch/project/main.ax" "$scratch/original"
 "$axiom" fmt --stdout "$scratch/project/main.ax" >"$scratch/preview"
 cmp "$scratch/original" "$scratch/project/main.ax"
-grep -Fq 'return Bump!(41)' "$scratch/preview"
+grep -Fq 'return Bump!(41) |> identity' "$scratch/preview"
 "$axiom" build -o "$scratch/before.axb" "$scratch/project/main.ax"
 result=0
 "$axiom" fmt --check "$scratch/project" "$scratch/project/main.ax" >"$scratch/changes" || result=$?

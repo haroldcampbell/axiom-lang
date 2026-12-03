@@ -39,6 +39,7 @@ reject() {
     fi
 }
 reject invalid 'logical operator requires bool'
+reject misplaced-splice 'splice expects a macro template parameter'
 reject bad-splice 'macro result requires bool'
 reject bad-argument 'macro argument requires i32'
 reject recursive 'macro expansion limit exceeded'
