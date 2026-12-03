@@ -16,9 +16,15 @@ axiom=$prefix/bin/axiom
 "$axiom" init --package example.com/hello /tmp/hello
 "$axiom" build -o /tmp/hello.axb /tmp/hello
 "$axiom" run /tmp/hello.axb
-"$axiom" test testdata/m41/regressions/m3/passing
-"$axiom" fmt --check testdata/m41/regressions/m3/format.expected.ax
+"$axiom" test testdata/regression
+"$axiom" test --run TestQuotation --json testdata/regression
+"$axiom" fmt --stdout testdata/m84/compact.ax
 ```
+
+Tests are ordinary Axiom functions named `TestName` in `_test.ax` files that
+import `std.test`. Run `axiom test ./...` from your project to discover tests
+recursively. `axiom fmt .` writes canonical formatting across a project,
+and `axiom fmt --check .` lists files that need formatting.
 
 Portable programs and compiler/toolchain payloads use Axiom Binary Format
 version 1 and host ABI version 1. The runner verifies format, checksum, bounds

@@ -14,6 +14,8 @@ grep -F '"test":"regression/language_test.ax:TestQuotation","outcome":"pass"' "$
 grep -Fx '{"event":"summary","tests":1,"failures":0}' "$scratch/json"
 (cd "$root/testdata/regression" && "$axiom" test ./...) >"$scratch/default"
 cmp "$scratch/all" "$scratch/default"
+(cd "$root/testdata/regression" && "$axiom" test) >"$scratch/default"
+cmp "$scratch/all" "$scratch/default"
 "$axiom" test "$root/testdata/m41/regressions/m3/passing" >"$scratch/old"
 grep -Fx '3 tests, 0 failures' "$scratch/old"
 result=0
