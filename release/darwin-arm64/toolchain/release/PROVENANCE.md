@@ -1,4 +1,4 @@
-# Axiom M6.5 seed provenance
+# Axiom M8.4 release provenance
 
 The checked-in `darwin/arm64` `axiom` executable is the sole Axiom-native
 runner seed. It verifies and executes ABF version 1 and supplies host ABI
@@ -20,6 +20,12 @@ words with `AXIOM_NATIVE_LISTING`.
 M6.5 adds plain and value-backed enums in the portable compiler. It lowers
 checked enum operations to existing ABF instructions and retains the M6.4
 runner and host ABI.
+
+M6.7 adds map lookup presence to multiple-result assignment. M8 adds typed
+quotation and hygienic expression templates. M8.1 adds typed pipelines and
+collection callbacks, and M8.2 adds structured diagnostic modes and status
+values for integer parsing. M8.3 and M8.4 extend testing and formatting in
+the Axiom-written toolchain. These features retain ABF and host ABI version 1.
 
 All active compiler, command, package, API, native-runner and standard-library
 policy is maintained in the Axiom sources declared by `ACTIVE-SOURCES.txt`.

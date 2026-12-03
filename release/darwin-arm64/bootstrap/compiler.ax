@@ -65,7 +65,7 @@ fn compile(path text, output text, requireEntry bool, testing bool, allowReuse b
     var cachePlan cache.Plan
     // Enum lowering consumes annotations on the checked bodies. A cached
     // success marker does not contain those annotations.
-    if allowReuse && (!requireEntry || program.EnumCount == 0) {
+    if allowReuse && program.MacroCount == 0 && (!requireEntry || program.EnumCount == 0) {
         let directory text = raw.Getenv("AXIOM_COMPILER_CACHE")
         if directory != "" {
             cachePlan = cache.Prepare(directory, program, requireEntry)
@@ -91,6 +91,15 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
     for index := 0; index < len(program.EmitOrder); index++ {
         lowerUnit(state, program.Units[program.EmitOrder[index]], requireEntry)
         if program.Profile { times.Lowered++ }
+    }
+    for index := 0; index < len(program.Expansions); index++ {
+        let expansion frontend.MacroExpansion = program.Expansions[index]
+        var parameters []text = []text{}
+        for slot := 0; slot < len(expansion.Parameters); slot++ {
+            parameters = append(parameters, quoteName("$splice" + raw.Decimal(slot)))
+        }
+        let body text = "[{\"op\":\"return\",\"exprs\":[" + lowerExpression(expansion.Expression) + "]}]"
+        state.Functions = append(state.Functions, encodeFunction(expansion.Name, expansion.Module, parameters, body))
     }
     times.Lower = profile.Elapsed(times)
     var entry text = "axiomEntry"
@@ -119,6 +128,7 @@ fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool) {
     }
     for index := 0; index < len(unit.Functions); index++ {
         let function frontend.FunctionInfo = unit.Functions[index]
+        if function.Macro { continue }
         let body text = lowerBlock(function.Body)
         let params []text = lowerParameters(function.Params)
         var name text = function.Name
@@ -288,6 +298,12 @@ fn lowerExpression(node frontend.BodyNode) -> text {
 fn lowerOperand(node frontend.BodyNode) -> text {
     if len(node.Checked.EnumTag) > 0 { return literal("INT", node.Checked.EnumTag) }
     let kind text = node.Kind
+    if len(node.StaticName) > 0 { return lowerName(node.StaticName) }
+    if kind == "quote" { return lowerQuoted(node.Operands[0]) }
+    if kind == "macro-call" {
+        return "{\"op\":\"call\",\"x\":" + lowerName(node.ExpandedName) +
+            ",\"args\":" + nullableArray(lowerExpressions(node.Operands[1:])) + "}"
+    }
     if kind == "missing" { return "{\"op\":\"missing\"}" }
     let token text = node.Token.Value
     if kind == "literal" {
@@ -317,7 +333,7 @@ fn lowerOperand(node frontend.BodyNode) -> text {
         }
         let callee frontend.BodyNode = node.Operands[0]
         var x text = ""
-        if callee.Kind == "name" { x = lowerName(normalizeType(callee.Token.Value)) } else { x = lowerExpression(callee) }
+        if callee.Kind == "name" && len(callee.StaticName) == 0 { x = lowerName(normalizeType(callee.Token.Value)) } else { x = lowerExpression(callee) }
         return "{\"op\":\"call\",\"x\":" + x + ",\"args\":" + nullableArray(lowerExpressions(node.Operands[1:])) + "}"
     }
     if kind == "select" {
@@ -343,6 +359,40 @@ fn lowerOperand(node frontend.BodyNode) -> text {
             ",\"elements\":" + nullableArray(elements) + "}"
     }
     return "{\"op\":\"missing\"}"
+}
+
+fn quoteField(name text, expression text) -> text {
+    return "{\"key\":" + lowerName(name) + ",\"value\":" + expression + "}"
+}
+
+fn quoteText(value text) -> text { return literal("STRING_BASE64", base64(value)) }
+
+fn quoteSlice(element text, items []text) -> text {
+    return "{\"op\":\"composite\",\"type\":{\"kind\":\"slice\",\"length\":-1,\"elem\":{\"kind\":\"named\",\"name\":" +
+        quoteName(element) + "}},\"elements\":" + nullableArray(items) + "}"
+}
+
+fn lowerQuoted(node frontend.BodyNode) -> text {
+    var children []text = []text{}
+    for index := 0; index < len(node.Operands); index++ {
+        children = append(children, "{\"value\":" + lowerQuoted(node.Operands[index]) + "}")
+    }
+    var operators []text = []text{}
+    for index := 0; index < len(node.Operators); index++ {
+        operators = append(operators, "{\"value\":" + quoteText(node.Operators[index].Value) + "}")
+    }
+    var start int = node.Token.Start
+    if node.Checked.End > 0 { start = node.Checked.Start }
+    let fields []text = []text{
+        quoteField("Kind", quoteText(node.Kind)),
+        quoteField("Spelling", quoteText(node.Token.Value)),
+        quoteField("Type", quoteText(node.Checked.Type)),
+        quoteField("Start", literal("INT", raw.Decimal(start))),
+        quoteField("End", literal("INT", raw.Decimal(node.End))),
+        quoteField("Children", quoteSlice("syntax.Node", children)),
+        quoteField("Operators", quoteSlice("string", operators)),
+    }
+    return "{\"op\":\"composite\",\"type\":{\"kind\":\"named\",\"name\":\"syntax.Node\"},\"elements\":" + arrayJSON(fields) + "}"
 }
 
 // Lower a checked operation to a one-argument function, so the input is
