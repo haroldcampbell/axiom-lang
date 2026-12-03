@@ -64,6 +64,21 @@ type RecordInfo struct {
     Public bool
 }
 
+type VariantInfo struct {
+    Name text
+    Value text
+}
+
+type EnumInfo struct {
+    Name text
+    Module text
+    Backing text
+    Variants []VariantInfo
+    NameStart int
+    NameEnd int
+    Public bool
+}
+
 type UnitInfo struct {
     Path text
     Source text
@@ -71,6 +86,7 @@ type UnitInfo struct {
     Imports []ImportInfo
     Functions []FunctionInfo
     Records []RecordInfo
+    Enums []EnumInfo
     Tokens []FrontToken
     MaximumNesting int
     Entry bool
@@ -96,6 +112,10 @@ type FrontProgram struct {
     EmitOrder []int
     Functions map[text][]FunctionInfo
     Records map[text]bool
+    RecordDecls map[text]RecordInfo
+    Enums map[text]EnumInfo
+    EnumNames map[text]bool
+    EnumCount int
     Fields map[text]text
     Parents map[text][]int
     Sources map[text]ModuleSource
@@ -150,6 +170,7 @@ type ExpressionInfo struct {
     Assignable bool
     Mutable bool
     Binding text
+    EnumTag text
 }
 
 type TypeSyntax struct {
@@ -172,6 +193,11 @@ type BodyNode struct {
     Params []ParameterInfo
     Results []text
     Checked ExpressionInfo
+    EnumHelper text
+    HelperEnum EnumInfo
+    CompareBacking EnumInfo
+    EnumDefaults []text
+    EnumZero bool
 }
 
 type SemanticContext struct {
@@ -196,7 +222,9 @@ fn newProgram() -> FrontProgram {
     return FrontProgram{
         Units: []UnitInfo{}, States: make(map[text]int), UnitByPath: make(map[text]int),
         EmitOrder: []int{}, Functions: make(map[text][]FunctionInfo),
-        Records: make(map[text]bool), Fields: make(map[text]text), Parents: make(map[text][]int),
+        Records: make(map[text]bool), RecordDecls: make(map[text]RecordInfo),
+        Enums: make(map[text]EnumInfo), EnumNames: make(map[text]bool), EnumCount: 0,
+        Fields: make(map[text]text), Parents: make(map[text][]int),
         Sources: make(map[text]ModuleSource), SourceKnown: make(map[text]bool),
         Directories: make(map[text]DirectoryIndex), DirectoryKnown: make(map[text]bool),
         LexMillis: 0, ParseMillis: 0, ResolveMillis: 0, SourceReads: 0, SourceHits: 0, BodyParses: 0, BodyParseMillis: 0,
@@ -226,7 +254,7 @@ fn Summary(path text, source text) -> (text, int) {
     for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
         imports += len(program.Units[unitIndex].Imports)
         functions += len(program.Units[unitIndex].Functions)
-        records += len(program.Units[unitIndex].Records)
+        records += len(program.Units[unitIndex].Records) + len(program.Units[unitIndex].Enums)
         if program.Units[unitIndex].MaximumNesting > maximumNesting { maximumNesting = program.Units[unitIndex].MaximumNesting }
     }
     let entry UnitInfo = program.Units[0]
@@ -311,9 +339,24 @@ fn Load(program FrontProgram, path text, source text, requireEntry bool, entry b
     }
     var functions []FunctionInfo = []FunctionInfo{}
     var records []RecordInfo = []RecordInfo{}
+    var enums []EnumInfo = []EnumInfo{}
     var declarations map[text]bool = make(map[text]bool)
     for value(cursor) != "eof" && !cursor.Failed {
         if value(cursor) == "type" {
+            if cursor.Pos+2 < len(tokens) && tokens[cursor.Pos+2].Value == "enum" {
+                let declared EnumInfo = declarationEnum(cursor, module)
+                if cursor.Failed {
+                    rejectCursor(program, clean, source, cursor, "parser")
+                    return false
+                }
+                if declarations[declared.Name] {
+                    reject(program, clean, source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
+                    return false
+                }
+                declarations[declared.Name] = true
+                enums = append(enums, declared)
+                continue
+            }
             var record RecordInfo = RecordInfo{}
             record = declarationType(cursor, clean, source, module)
             if cursor.Failed {
@@ -348,7 +391,7 @@ fn Load(program FrontProgram, path text, source text, requireEntry bool, entry b
         return false
     }
     let unitIndex int = len(program.Units)
-    program.Units = append(program.Units, UnitInfo{Path: clean, Source: source, Module: module, Imports: imports, Functions: functions, Records: records, Tokens: tokens, MaximumNesting: cursor.MaximumNesting, Entry: entry})
+    program.Units = append(program.Units, UnitInfo{Path: clean, Source: source, Module: module, Imports: imports, Functions: functions, Records: records, Enums: enums, Tokens: tokens, MaximumNesting: cursor.MaximumNesting, Entry: entry})
     program.UnitByPath[clean] = unitIndex+1
     if program.Profile { program.ParseMillis += raw.MonotonicMillis()-start }
     for importIndex := 0; importIndex < len(imports); importIndex++ {
@@ -460,6 +503,128 @@ fn declarationType(cursor Cursor, path text, source text, module text) -> Record
     }
     expect(cursor, "}")
     return RecordInfo{Name: name, Module: module, Path: path, Fields: fields, Start: start, NameStart: nameStart, NameEnd: nameEnd, Public: publicName(name)}
+}
+
+fn declarationEnum(cursor Cursor, module text) -> EnumInfo {
+    expect(cursor, "type")
+    let nameStart int = current(cursor).Start
+    let name text = identifier(cursor)
+    let nameEnd int = previousEnd(cursor)
+    expect(cursor, "enum")
+    var backing text = ""
+    if value(cursor) == "<" {
+        advance(cursor)
+        let token FrontToken = current(cursor)
+        backing = identifier(cursor)
+        if backing != "i32" && backing != "text" {
+            fail(cursor, token.Start, token.End, "enum backing type must be i32 or text")
+        }
+        expect(cursor, ">")
+    }
+    expect(cursor, "{")
+    let public bool = publicName(name)
+    var variants []VariantInfo = []VariantInfo{}
+    let names map[text]bool = make(map[text]bool)
+    let values map[text]bool = make(map[text]bool)
+    for value(cursor) != "}" && value(cursor) != "eof" && !cursor.Failed {
+        let token FrontToken = current(cursor)
+        let variant text = identifier(cursor)
+        if names[variant] { fail(cursor, token.Start, token.End, "duplicate enum variant " + variant) }
+        if public && !publicName(variant) { fail(cursor, token.Start, token.End, "public enum variant must start with uppercase") }
+        names[variant] = true
+        var literal text = ""
+        if backing != "" {
+            expect(cursor, ":")
+            let literalStart int = current(cursor).Start
+            var sign text = ""
+            if backing == "i32" && value(cursor) == "-" {
+                advance(cursor)
+                sign = "-"
+            }
+            let rawToken FrontToken = current(cursor)
+            advance(cursor)
+            var ok bool = false
+            literal, ok = enumLiteral(backing, rawToken, sign)
+            if !ok { fail(cursor, literalStart, rawToken.End, "expected an in-range " + backing + " backing literal") }
+            if values[literal] { fail(cursor, literalStart, rawToken.End, "duplicate enum backing value") }
+            values[literal] = true
+        }
+        variants = append(variants, VariantInfo{Name: variant, Value: literal})
+    }
+    if len(variants) == 0 { fail(cursor, nameStart, nameEnd, "enum must declare at least one variant") }
+    expect(cursor, "}")
+    return EnumInfo{Name: name, Module: module, Backing: backing, Variants: variants, NameStart: nameStart, NameEnd: nameEnd, Public: public}
+}
+
+fn enumLiteral(backing text, token FrontToken, sign text) -> (text, bool) {
+    if backing == "text" && token.Class == "string" { return DecodeLiteral(token.Value), true }
+    if backing != "i32" || token.Class != "number" { return "", false }
+    var limit int = 2147483647
+    if sign == "-" { limit++ }
+    var number int = 0
+    for index := 0; index < len(token.Value); index++ {
+        let character byte = token.Value[index]
+        if !digit(character) { return "", false }
+        number = number*10 + int(character-'0')
+        if number > limit { return "", false }
+    }
+    if sign == "-" { number = -number }
+    return raw.Decimal(number), true
+}
+
+fn PublishedEnum(source text, module text, name text) -> (EnumInfo, text) {
+    if !contains(source, "enum") { return EnumInfo{Name: ""}, "" }
+    var tokens []FrontToken = []FrontToken{}
+    var ok bool = false
+    var start int = 0
+    var end int = 0
+    var message text = ""
+    tokens, ok, start, end, message = lex(source)
+    if !ok { return EnumInfo{Name: ""}, message }
+    var depth int = 0
+    for index := 0; index+2 < len(tokens); index++ {
+        let token FrontToken = tokens[index]
+        if token.Value == "{" { depth++ }
+        if token.Value == "}" { depth-- }
+        if depth == 0 && token.Value == "type" && tokens[index+1].Value == name && tokens[index+2].Value == "enum" {
+            let cursor Cursor = Cursor{Tokens: tokens, Pos: index, Failed: false}
+            let declared EnumInfo = declarationEnum(cursor, module)
+            if cursor.Failed { return EnumInfo{Name: ""}, cursor.Message }
+            return declared, ""
+        }
+    }
+    return EnumInfo{Name: ""}, ""
+}
+
+fn DecodeLiteral(raw text) -> text {
+    if len(raw) < 2 { return "" }
+    var result text = ""
+    let quoteByte byte = raw[0]
+    for index := 1; index < len(raw)-1; index++ {
+        if quoteByte != '`' && raw[index] == '\\' && index+1 < len(raw)-1 {
+            index++
+            let escaped byte = raw[index]
+            if escaped == 'n' { result += "\n" } else if escaped == 'r' { result += "\r" } else if escaped == 't' { result += "\t" } else if escaped == 'x' && index+2 < len(raw)-1 {
+                let high int = hexValue(raw[index+1])
+                let low int = hexValue(raw[index+2])
+                if high >= 0 && low >= 0 {
+                    let bytes []byte = []byte{byte(high*16 + low)}
+                    result += text(bytes)
+                    index += 2
+                }
+            } else { result += raw[index:index+1] }
+        } else {
+            result += raw[index:index+1]
+        }
+    }
+    return result
+}
+
+fn hexValue(value byte) -> int {
+    if value >= '0' && value <= '9' { return int(value-'0') }
+    if value >= 'a' && value <= 'f' { return int(value-'a') + 10 }
+    if value >= 'A' && value <= 'F' { return int(value-'A') + 10 }
+    return -1
 }
 
 fn declarationFunction(cursor Cursor, path text, source text, module text) -> FunctionInfo {
@@ -657,6 +822,21 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
     var declarations map[text]bool = make(map[text]bool)
     for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
         let unit UnitInfo = program.Units[unitIndex]
+        for index := 0; index < len(unit.Enums); index++ {
+            let declared EnumInfo = unit.Enums[index]
+            let key text = enumIdentity(declared.Module, declared.Name)
+            if program.EnumNames[key] {
+                reject(program, unit.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
+                return report(program)
+            }
+            program.Enums[key] = declared
+            program.EnumNames[key] = true
+            declarations[declared.Module + "." + declared.Name] = true
+            program.EnumCount++
+        }
+    }
+    for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+        let unit UnitInfo = program.Units[unitIndex]
         for recordIndex := 0; recordIndex < len(unit.Records); recordIndex++ {
             let record RecordInfo = unit.Records[recordIndex]
             let key text = record.Module + "." + record.Name
@@ -670,8 +850,12 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
             for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex++ {
                 let field FieldInfo = record.Fields[fieldIndex]
                 let fieldKey text = record.Name + "." + field.Name
-                if program.Fields[fieldKey] == "" { program.Fields[fieldKey] = field.Type }
+                if program.EnumCount > 0 { field.Type = resolveEnumType(program, unit, field.Type, field.Start, field.End) }
+                if program.Fields[fieldKey] == "" {
+                    program.Fields[fieldKey] = field.Type
+                }
             }
+            if program.EnumCount > 0 { program.RecordDecls[key] = record }
         }
         for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex++ {
             let function FunctionInfo = unit.Functions[functionIndex]
@@ -681,6 +865,16 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
                 return report(program)
             }
             declarations[key] = true
+            if program.EnumCount > 0 {
+                for index := 0; index < len(function.Params); index++ {
+                    let param ParameterInfo = function.Params[index]
+                    param.Type = resolveEnumType(program, unit, param.Type, param.Start, param.End)
+                }
+                for index := 0; index < len(function.Results); index++ {
+                    function.Results[index] = resolveEnumType(program, unit, function.Results[index], function.NameStart, function.NameEnd)
+                }
+                function.Signature = signatureType(function)
+            }
             var functions []FunctionInfo = program.Functions[function.Name]
             if len(functions) == 0 { functions = []FunctionInfo{} }
             program.Functions[function.Name] = append(functions, function)
@@ -690,6 +884,7 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
             }
         }
     }
+    if program.Failed { return report(program) }
     if requireEntry && !testing {
         let driverEntry bool = contains(program.Units[0].Source, "// axiom:driver")
         var found bool = false
@@ -722,6 +917,42 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
         }
     }
     return 0
+}
+
+fn enumIdentity(module text, name text) -> text { return "enum:" + module + "." + name }
+
+fn enumLookup(program FrontProgram, unit UnitInfo, name text) -> EnumInfo {
+    if program.EnumCount == 0 { return EnumInfo{Name: ""} }
+    return enumByIdentity(program, "enum:" + typeKey(program, unit, name))
+}
+
+fn typeKey(program FrontProgram, unit UnitInfo, name text) -> text {
+    if !contains(name, ".") { return unit.Module + "." + name }
+    let prefix text = prefixName(name)
+    let member text = finalName(name)
+    if prefix == unit.Module { return name }
+    for index := 0; index < len(unit.Imports); index++ {
+        let imported ImportInfo = unit.Imports[index]
+        if prefix == imported.Alias || prefix == imported.Name {
+            let target int = program.UnitByPath[imported.Path]-1
+            if target >= 0 { return program.Units[target].Module + "." + member }
+        }
+    }
+    return ""
+}
+
+fn enumByIdentity(program FrontProgram, key text) -> EnumInfo {
+    if program.EnumNames[key] { return program.Enums[key] }
+    return EnumInfo{Name: ""}
+}
+fn resolveEnumType(program FrontProgram, unit UnitInfo, name text, start int, end int) -> text {
+    if program.EnumCount == 0 || hasPrefix(name, "enum:") { return name }
+    let declared EnumInfo = enumLookup(program, unit, name)
+    if declared.Name == "" { return name }
+    if declared.Module != unit.Module && !declared.Public {
+        reject(program, unit.Path, unit.Source, start, end, "AX102", "private enum " + name, "checker")
+    }
+    return enumIdentity(declared.Module, declared.Name)
 }
 
 fn rejectCursor(program FrontProgram, path text, source text, cursor Cursor, stage text) {
@@ -1287,7 +1518,7 @@ fn checkReturn(context SemanticContext, node BodyNode) -> bool {
             reject(context.Program, function.Path, function.Source, expression.Start, expression.End, "AX102", "integer literal out of i32 range", "checker")
             return true
         }
-        if !assignable(function.Results[index], expression.Type) {
+        if !checkAssignment(context, function.Results[index], node.Operands, index, expression) {
             reject(context.Program, function.Path, function.Source, expression.Start, expression.End, "AX102", "cannot use " + expression.Type + " as " + function.Results[index] + " in return", "checker")
             return true
         }
@@ -1296,8 +1527,12 @@ fn checkReturn(context SemanticContext, node BodyNode) -> bool {
 }
 
 fn checkLocalDeclaration(context SemanticContext, node BodyNode) -> bool {
-    let declared text = node.Declared.Canonical
     let names []FrontToken = node.Names
+    let declared text = resolveEnumType(context.Program, context.Unit, node.Declared.Canonical, names[0].Start, node.End)
+    if hasPrefix(declared, "enum:") {
+        node.Declared.Spelling = "i32"
+        node.EnumZero = len(node.Operands) == 0
+    }
     let values []ExpressionInfo = fitUnknown(expandExpressions(checkExpressions(context, node.Operands)), len(names))
     if len(values) > 0 && len(values) != len(names) {
         if len(values) != 1 || !hasPrefix(values[0].Type, "tuple(") {
@@ -1309,7 +1544,7 @@ fn checkLocalDeclaration(context SemanticContext, node BodyNode) -> bool {
         var bindingType text = declared
         if bindingType == "" && index < len(values) { bindingType = values[index].Type }
         if bindingType == "" { bindingType = "any" }
-        if index < len(values) && declared != "" && !assignable(declared, values[index].Type) {
+        if index < len(values) && declared != "" && !checkAssignment(context, declared, node.Operands, index, values[index]) {
             reject(context.Program, context.Function.Path, context.Function.Source, values[index].Start, values[index].End, "AX102", "cannot use " + values[index].Type + " as " + declared, "checker")
             return false
         }
@@ -1356,7 +1591,8 @@ fn checkSimpleStatement(context SemanticContext, node BodyNode) {
                 bindToken(context, left[index], right[index].Type, true)
             } else {
                 requireMutable(context, left[index])
-                if !assignable(left[index].Type, right[index].Type) {
+                if (hasPrefix(left[index].Type, "enum:") && node.Token.Value != "=") ||
+                    !checkAssignment(context, left[index].Type, node.Operands[1].Operands, index, right[index]) {
                     reject(context.Program, context.Function.Path, context.Function.Source, right[index].Start, right[index].End, "AX102", "assignment type mismatch", "checker")
                 }
             }
@@ -1404,6 +1640,76 @@ fn checkExpression(context SemanticContext, node BodyNode) -> ExpressionInfo {
     return resolved
 }
 
+fn backingLiteral(node BodyNode, backing text) -> (text, bool) {
+    if node.Kind == "parentheses" { return backingLiteral(node.Operands[0], backing) }
+    if node.Kind == "literal" { return enumLiteral(backing, node.Token, "") }
+    if backing == "i32" && node.Kind == "unary" && node.Token.Value == "-" && node.Operands[0].Kind == "literal" {
+        return enumLiteral(backing, node.Operands[0].Token, "-")
+    }
+    return "", false
+}
+
+fn checkAssignment(context SemanticContext, wanted text, nodes []BodyNode, index int, got ExpressionInfo) -> bool {
+    if assignable(wanted, got.Type) { return true }
+    if !hasPrefix(wanted, "enum:") || index >= len(nodes) { return false }
+    let declared EnumInfo = context.Program.Enums[wanted]
+    if declared.Backing == "" { return false }
+    let node BodyNode = nodes[index]
+    var value text = ""
+    var ok bool = false
+    value, ok = backingLiteral(node, declared.Backing)
+    if !ok { return false }
+    for variantIndex := 0; variantIndex < len(declared.Variants); variantIndex++ {
+        if declared.Variants[variantIndex].Value == value {
+            node.Checked.EnumTag = raw.Decimal(variantIndex)
+            return true
+        }
+    }
+    return false
+}
+
+fn acceptsBacking(node BodyNode, expression ExpressionInfo, backing text) -> bool {
+    if backing == "" { return false }
+    if expression.Type == backing { return true }
+    var value text = ""
+    var ok bool = false
+    value, ok = backingLiteral(node, backing)
+    return ok
+}
+
+fn hasEnumsImport(unit UnitInfo) -> bool {
+    for index := 0; index < len(unit.Imports); index++ {
+        if unit.Imports[index].Name == "std.enums" { return true }
+    }
+    return false
+}
+
+fn checkEnumHelper(context SemanticContext, node BodyNode, helper text, args []ExpressionInfo) -> ExpressionInfo {
+    let result ExpressionInfo = ExpressionInfo{Type: "any", Start: node.Token.Start, End: node.End}
+    if helper == "Value" && len(args) == 1 && hasPrefix(args[0].Type, "enum:") {
+        let declared EnumInfo = context.Program.Enums[args[0].Type]
+        if declared.Backing != "" {
+            node.EnumHelper = helper
+            node.HelperEnum = declared
+            result.Type = declared.Backing
+            return result
+        }
+    }
+    if (helper == "TryParse" || helper == "IsDefined") && len(args) == 2 && hasPrefix(args[0].Type, "type:enum:") {
+        let identity text = args[0].Type[5:]
+        let declared EnumInfo = context.Program.Enums[identity]
+        if acceptsBacking(node.Operands[2], args[1], declared.Backing) {
+            node.EnumHelper = helper
+            node.HelperEnum = declared
+            result.Type = "bool"
+            if helper == "TryParse" { result.Type = "tuple(" + identity + ",bool)" }
+            return result
+        }
+    }
+    reject(context.Program, context.Function.Path, context.Function.Source, result.Start, result.End, "AX102", "invalid arguments to enums." + helper, "checker")
+    return result
+}
+
 fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo {
     let token FrontToken = node.Token
     if node.Kind == "literal" {
@@ -1423,7 +1729,23 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo {
         var result ExpressionInfo = checkExpression(context, node.Operands[0])
         for index := 0; index < len(node.Operators) && !context.Program.Failed; index++ {
             let right ExpressionInfo = checkExpression(context, node.Operands[index+1])
-            result = binaryExpression(context, result, node.Operators[index], right)
+            let operator FrontToken = node.Operators[index]
+            if (operator.Value == "==" || operator.Value == "!=") && result.Type != right.Type {
+                if index == 0 && hasPrefix(result.Type, "enum:") {
+                    let declared EnumInfo = context.Program.Enums[result.Type]
+                    if acceptsBacking(node.Operands[index+1], right, declared.Backing) {
+                        node.Operands[0].CompareBacking = declared
+                        result.Type = declared.Backing
+                    }
+                } else if hasPrefix(right.Type, "enum:") {
+                    let declared EnumInfo = context.Program.Enums[right.Type]
+                    if acceptsBacking(node.Operands[0], result, declared.Backing) {
+                        node.Operands[index+1].CompareBacking = declared
+                        right.Type = declared.Backing
+                    }
+                }
+            }
+            result = binaryExpression(context, result, operator, right)
         }
         return result
     }
@@ -1436,7 +1758,8 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo {
     if node.Kind == "call" {
         let callable ExpressionInfo = checkExpression(context, node.Operands[0])
         let arguments []ExpressionInfo = checkExpressions(context, node.Operands[1:])
-        return callExpression(context, callable, arguments, callable.Start, node.End)
+        if hasPrefix(callable.Type, "enum-helper:") { return checkEnumHelper(context, node, callable.Type[12:], arguments) }
+        return callExpression(context, callable, node.Operands[1:], arguments, callable.Start, node.End)
     }
     if node.Kind == "select" { return checkSelect(context, node) }
     if node.Kind == "index" || node.Kind == "slice" {
@@ -1457,6 +1780,10 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo {
     if node.Kind == "composite" {
         checkExpression(context, node.Operands[0])
         let elements []BodyNode = node.Operands[1].Operands
+        if context.Program.EnumCount > 0 && node.Declared.Kind == "named" {
+            checkRecordEnumFields(context, node, elements)
+            return ExpressionInfo{Type: node.Declared.Canonical, Start: token.Start, End: node.End}
+        }
         for index := 0; index < len(elements) && !context.Program.Failed; index++ {
             let element BodyNode = elements[index]
             if element.Kind == "keyed" {
@@ -1469,6 +1796,41 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo {
         return ExpressionInfo{Type: node.Declared.Canonical, Start: token.Start, End: node.End}
     }
     return ExpressionInfo{Type: "any", Start: token.Start, End: node.End}
+}
+
+fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements []BodyNode) {
+    let key text = typeKey(context.Program, context.Unit, node.Declared.Canonical)
+    var fields []FieldInfo = []FieldInfo{}
+    if key != "" && context.Program.Records[key] { fields = context.Program.RecordDecls[key].Fields }
+    let initialized map[text]bool = make(map[text]bool)
+    for index := 0; index < len(elements) && !context.Program.Failed; index++ {
+        let element BodyNode = elements[index]
+        var name text = ""
+        var wanted text = ""
+        var item ExpressionInfo
+        var valueNode BodyNode = element
+        if element.Kind == "keyed" {
+            checkExpression(context, element.Operands[0])
+            name = element.Operands[0].Token.Value
+            wanted = recordField(context.Program, context.Unit, node.Declared.Canonical, name)
+            valueNode = element.Operands[1]
+        } else if index < len(fields) {
+            name = fields[index].Name
+            wanted = fields[index].Type
+        }
+        item = checkExpression(context, valueNode)
+        if name != "" { initialized[name] = true }
+        if (hasPrefix(wanted, "enum:") || hasPrefix(item.Type, "enum:")) &&
+            !checkAssignment(context, wanted, []BodyNode{valueNode}, 0, item) {
+            reject(context.Program, context.Function.Path, context.Function.Source, item.Start, item.End, "AX102", "enum field type mismatch", "checker")
+        }
+    }
+    var defaults []text = []text{}
+    for index := 0; index < len(fields); index++ {
+        let field FieldInfo = fields[index]
+        if hasPrefix(field.Type, "enum:") && !initialized[field.Name] { defaults = append(defaults, field.Name) }
+    }
+    node.EnumDefaults = defaults
 }
 
 fn checkTypeOperand(context SemanticContext, node BodyNode) {
@@ -1540,6 +1902,34 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
     if name == "len" { return ExpressionInfo{Type: "builtin:len", Name: name, Start: start, End: end} }
     if name == "append" { return ExpressionInfo{Type: "builtin:append", Name: name, Start: start, End: end} }
     if name == "make" { return ExpressionInfo{Type: "builtin:make", Name: name, Start: start, End: end} }
+    if hasPrefix(name, "enums.") && hasEnumsImport(context.Unit) {
+        let helper text = finalName(name)
+        if name == "enums." + helper && (helper == "TryParse" || helper == "IsDefined" || helper == "Value") {
+            return ExpressionInfo{Type: "enum-helper:" + helper, Start: start, End: end}
+        }
+        reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "unknown std.enums operation " + name, "checker")
+    }
+    if context.Program.EnumCount > 0 {
+        let declared EnumInfo = enumLookup(context.Program, context.Unit, name)
+        if declared.Name != "" {
+            let identity text = resolveEnumType(context.Program, context.Unit, name, start, end)
+            return ExpressionInfo{Type: "type:" + identity, Name: name, Start: start, End: end}
+        }
+        if contains(name, ".") {
+            let typeName text = prefixName(name)
+            let enumeration EnumInfo = enumLookup(context.Program, context.Unit, typeName)
+            if enumeration.Name != "" {
+                let identity text = resolveEnumType(context.Program, context.Unit, typeName, start, end)
+                let variant text = finalName(name)
+                for index := 0; index < len(enumeration.Variants); index++ {
+                    if enumeration.Variants[index].Name == variant {
+                        return ExpressionInfo{Type: identity, Start: start, End: end, EnumTag: raw.Decimal(index)}
+                    }
+                }
+                reject(context.Program, context.Function.Path, context.Function.Source, end-len(variant), end, "AX102", "unknown enum variant " + variant, "checker")
+            }
+        }
+    }
     if primitive(name) || recordExists(context.Program, context.Unit.Module, name) { return ExpressionInfo{Type: "type:" + normalizeType(name), Name: name, Start: start, End: end} }
     var matches []FunctionInfo = functionMatches(context.Program, context.Unit, name)
     if len(matches) > 1 {
@@ -1556,7 +1946,7 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
     return ExpressionInfo{Type: "any", Name: name, Start: start, End: end}
 }
 
-fn callExpression(context SemanticContext, callable ExpressionInfo, arguments []ExpressionInfo, start int, end int) -> ExpressionInfo {
+fn callExpression(context SemanticContext, callable ExpressionInfo, nodes []BodyNode, arguments []ExpressionInfo, start int, end int) -> ExpressionInfo {
     if callable.Type == "builtin:len" { return ExpressionInfo{Type: "int", Start: start, End: end} }
     if callable.Type == "builtin:append" {
         if len(arguments) == 0 { return ExpressionInfo{Type: "any", Start: start, End: end} }
@@ -1568,6 +1958,9 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, arguments []
         return ExpressionInfo{Type: "any", Start: start, End: end}
     }
     if hasPrefix(callable.Type, "type:") {
+        if hasPrefix(callable.Type, "type:enum:") || (context.Program.EnumCount > 0 && len(arguments) == 1 && hasPrefix(arguments[0].Type, "enum:")) {
+            reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "invalid enum conversion", "checker")
+        }
         if len(arguments) != 1 {
             reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "conversion requires one argument", "checker")
         }
@@ -1580,7 +1973,7 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, arguments []
             reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "wrong argument count", "checker")
         } else {
             for index := 0; index < len(arguments); index++ {
-                if !assignable(expected[index], arguments[index].Type) {
+                if !checkAssignment(context, expected[index], nodes, index, arguments[index]) {
                     reject(context.Program, context.Function.Path, context.Function.Source, arguments[index].Start, arguments[index].End, "AX102", "cannot use " + arguments[index].Type + " as " + expected[index] + " argument", "checker")
                 }
             }
@@ -1601,6 +1994,13 @@ fn selectExpression(context SemanticContext, base ExpressionInfo, field text, st
 fn binaryExpression(context SemanticContext, left ExpressionInfo, operator FrontToken, right ExpressionInfo) -> ExpressionInfo {
     let start int = left.Start
     let end int = right.End
+    if hasPrefix(left.Type, "enum:") || hasPrefix(right.Type, "enum:") {
+        if left.Type == right.Type && (operator.Value == "==" || operator.Value == "!=") {
+            return ExpressionInfo{Type: "bool", Start: start, End: end}
+        }
+        reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "invalid enum comparison or operator", "checker")
+        return ExpressionInfo{Type: "any", Start: start, End: end}
+    }
     if operator.Value == "&&" || operator.Value == "||" {
         if !assignable("bool", left.Type) || !assignable("bool", right.Type) {
             reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "logical operator requires bool", "checker")
@@ -1662,6 +2062,16 @@ fn recordExists(program FrontProgram, module text, name text) -> bool {
 }
 
 fn recordField(program FrontProgram, unit UnitInfo, typeName text, field text) -> text {
+    if program.EnumCount > 0 {
+        let key text = typeKey(program, unit, typeName)
+        if key != "" && program.Records[key] {
+            let record RecordInfo = program.RecordDecls[key]
+            for index := 0; index < len(record.Fields); index++ {
+                if record.Fields[index].Name == field { return record.Fields[index].Type }
+            }
+            return ""
+        }
+    }
     return program.Fields[finalName(typeName) + "." + field]
 }
 
@@ -1702,7 +2112,9 @@ fn requireMutable(context SemanticContext, expression ExpressionInfo) {
 }
 
 fn assignable(wanted text, got text) -> bool {
-    if wanted == got || wanted == "any" || got == "any" { return true }
+    if wanted == got { return true }
+    if hasPrefix(wanted, "enum:") || hasPrefix(got, "enum:") { return false }
+    if wanted == "any" || got == "any" { return true }
     if hasPrefix(wanted, "[]") && hasPrefix(got, "[]") { return assignable(wanted[2:], got[2:]) }
     if hasPrefix(wanted, "*") && hasPrefix(got, "*") { return assignable(wanted[1:], got[1:]) }
     if hasPrefix(wanted, "map[") && hasPrefix(got, "map[") {
