@@ -26,6 +26,20 @@ import `std.test`. Run `axiom test ./...` from your project to discover tests
 recursively. `axiom fmt .` writes canonical formatting across a project,
 and `axiom fmt --check .` lists files that need formatting.
 
+From this checkout, run the fixture-driven toolchain suite with the installed
+M16 release:
+
+```sh
+"$axiom" test --fixtures testdata test/toolchain
+"$axiom" test --fixtures testdata --run TestM15OriginalSplitViews --json test/toolchain
+```
+
+The suite stages inputs in each test's temporary workspace and invokes
+the installed CLI through `test.RunAxiom`. It includes both M15 case 1501
+producer layouts. Use `scripts/verify-m15.sh` for the complete M15 catalog
+and the independent shell parity check. The standalone release verifier
+still covers native and portable rebuilds.
+
 Portable programs and compiler/toolchain payloads use Axiom Binary Format
 version 1 and host ABI version 1. The runner verifies format, checksum, bounds
 and entry metadata before execution. The external native boundary is Darwin

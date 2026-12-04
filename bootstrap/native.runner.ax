@@ -1346,6 +1346,10 @@ fn publishArtifact(payload int, output int) -> int {
 }
 
 fn artifactCall(path int, name int, caseName int) -> int {
+	return artifactTestCall(path, name, caseName, textFromString(stringObject("")))
+}
+
+fn artifactTestCall(path int, name int, caseName int, fixtureRoot int) -> int {
 	let program int = artifactProgram(textToString(path))
 	if program == native.Null() { return hostResult3(textFromString(stringObject("")), textFromString(native.GlobalLoad(10)), boxedInteger(2))}
 	let argumentItems int = newArray()
@@ -1353,6 +1357,8 @@ fn artifactCall(path int, name int, caseName int) -> int {
 	let cliArguments int = collectionValue("slice", argumentItems, namedType("text"))
 	let nested int = runtimeContext(program, cliArguments)
 	dictionarySet(nested, stringObject("captureChannels"), boolean(true))
+	dictionarySet(nested, stringObject("testExecutable"), runningExecutable())
+	dictionarySet(nested, stringObject("testFixtures"), textToString(fixtureRoot))
 	let function int = findRuntimeFunction(nested, textToString(name), stringObject("main"))
 	if function == native.Null() { return hostResult3(textFromString(stringObject("")), textFromString(stringObject("missing test function")), boxedInteger(2))}
 	let workTemplate int = temporaryTemplate(textFromString(stringObject("axiom-case-")))
@@ -1360,14 +1366,14 @@ fn artifactCall(path int, name int, caseName int) -> int {
 	let work int = call1(symbol("mkdtemp"), workTemplate)
 	if work == native.Null() { call1(symbol("free"), workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot create test directory")), boxedInteger(2))}
 	let previous int = call1(symbol("malloc"), native.Untag(4096))
-	if previous == native.Null() { call1(symbol("free"), workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot save working directory")), boxedInteger(2))}
-	if call2(symbol("getcwd"), previous, native.Untag(4096)) == native.Null() { call1(symbol("free"), previous); call1(symbol("free"), workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot save working directory")), boxedInteger(2))}
-	if native.Tag(call1(symbol("chdir"), work)) != 0 { call1(symbol("free"), previous); call1(symbol("free"), workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot enter test directory")), boxedInteger(2))}
+	if previous == native.Null() { removeTestWorkspace(workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot save working directory")), boxedInteger(2))}
+	if call2(symbol("getcwd"), previous, native.Untag(4096)) == native.Null() { call1(symbol("free"), previous); removeTestWorkspace(workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot save working directory")), boxedInteger(2))}
+	if native.Tag(call1(symbol("chdir"), work)) != 0 { call1(symbol("free"), previous); removeTestWorkspace(workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot enter test directory")), boxedInteger(2))}
+	dictionarySet(nested, stringObject("testWorkspace"), stringObject(work))
 	let results int = callFunction(nested, function, nullObject(), newArray())
 	call1(symbol("chdir"), previous)
-	message2(message0(classNamed("NSFileManager"), "defaultManager"), "removeItemAtPath:error:", stringObject(work), native.Null())
 	call1(symbol("free"), previous)
-	call1(symbol("free"), workTemplate)
+	removeTestWorkspace(workTemplate)
 	let output int = textFromData(dictionaryGet(nested, stringObject("capturedOut")))
 	var diagnostic int = textFromData(dictionaryGet(nested, stringObject("capturedErr")))
 	var status int = 0
@@ -1376,6 +1382,492 @@ fn artifactCall(path int, name int, caseName int) -> int {
 		diagnostic = textFromString(runtimeError(nested))
 	}
 	return hostResult3(output, diagnostic, boxedInteger(status))
+}
+
+fn removeTestWorkspace(path int) -> int {
+	message2(message0(classNamed("NSFileManager"), "defaultManager"), "removeItemAtPath:error:", stringObject(path), native.Null())
+	return call1(symbol("free"), path)
+}
+
+fn runningExecutable() -> int {
+	let size int = call2(symbol("calloc"), native.Untag(1), native.Untag(8))
+	if size == native.Null() { return stringObject("")}
+	native.StoreU16(size, 4096)
+	var buffer int = call1(symbol("malloc"), native.Untag(4096))
+	if buffer == native.Null() { call1(symbol("free"), size); return stringObject("")}
+	var status int = native.Tag(call2(symbol("_NSGetExecutablePath"), buffer, size))
+	if status != 0 {
+		call1(symbol("free"), buffer)
+		buffer = call1(symbol("malloc"), native.Untag(readTestWord(size)))
+		if buffer != native.Null() { status = native.Tag(call2(symbol("_NSGetExecutablePath"), buffer, size))}
+	}
+	var path int = stringObject("")
+	if status == 0 {
+		let canonical int = call2(symbol("realpath"), buffer, native.Null())
+		if canonical != native.Null() {
+			path = stringObject(canonical)
+			call1(symbol("free"), canonical)
+		}
+	}
+	call1(symbol("free"), buffer)
+	call1(symbol("free"), size)
+	return path
+}
+
+// Darwin process APIs use four-byte descriptors, pids and wait status words.
+fn readTestWord(pointer int) -> int {
+	return native.LoadU16(pointer) + native.LoadU16(native.PointerAdd(pointer, 2)) * 65536
+}
+
+fn loadTestPointer(slot int) -> int { return native.Untag(native.LoadU64(slot))}
+
+fn testCString(value int) -> int {
+	if ! hasWrapperKind(value, "text") { return native.Null()}
+	let length int = textLength(value)
+	let bytes int = textBytes(value)
+	if length > 0 {
+		if call3(symbol("memchr"), bytes, native.Null(), native.Untag(length)) != native.Null() { return native.Null()}
+	}
+	let buffer int = call2(symbol("calloc"), native.Untag(length + 1), native.Untag(1))
+	if buffer != native.Null() {
+		if length > 0 { call3(symbol("memcpy"), buffer, bytes, native.Untag(length))}
+	}
+	return buffer
+}
+
+fn freeTestArgv(argv int) {
+	var offset int = 0
+	var value int = loadTestPointer(argv)
+	for value != native.Null() {
+		call1(symbol("free"), value)
+		offset += 8
+		value = loadTestPointer(native.PointerAdd(argv, offset))
+	}
+	call1(symbol("free"), argv)
+}
+
+fn testArgv(executable int, items int) -> int {
+	let argv int = call2(symbol("calloc"), native.Untag(arrayCount(items) + 2), native.Untag(8))
+	if argv == native.Null() { return native.Null()}
+	let first int = testCString(textFromString(executable))
+	if first == native.Null() { call1(symbol("free"), argv); return native.Null()}
+	native.StoreU64(argv, native.Tag(first))
+	for index := 0; index < arrayCount(items); index ++ {
+		let value int = testCString(arrayAt(items, index))
+		if value == native.Null() { freeTestArgv(argv); return native.Null()}
+		native.StoreU64(native.PointerAdd(argv, (index + 1) * 8), native.Tag(value))
+	}
+	return argv
+}
+
+fn closeTestFD(descriptor int) -> int { return call1(symbol("close"), native.Untag(descriptor))}
+
+fn configureTestSpawn(actions int, attributes int, pipes int, mask int) -> bool {
+	// Open /dev/null as stdin, redirect both output descriptors, and start a
+	// new process group with the original signal mask.
+	if native.Tag(call5(symbol("posix_spawn_file_actions_addopen"), actions, native.Null(), "/dev/null", native.Null(), native.Null())) != 0 { return false}
+	if native.Tag(call3(symbol("posix_spawn_file_actions_adddup2"), actions, native.Untag(readTestWord(native.PointerAdd(pipes, 4))), native.Untag(1))) != 0 { return false}
+	if native.Tag(call3(symbol("posix_spawn_file_actions_adddup2"), actions, native.Untag(readTestWord(native.PointerAdd(pipes, 12))), native.Untag(2))) != 0 { return false}
+	for offset := 0; offset < 16; offset += 4 {
+		if native.Tag(call2(symbol("posix_spawn_file_actions_addclose"), actions, native.Untag(readTestWord(native.PointerAdd(pipes, offset))))) != 0 { return false}
+	}
+	if native.Tag(call2(symbol("posix_spawnattr_setpgroup"), attributes, native.Null())) != 0 { return false}
+	if native.Tag(call2(symbol("posix_spawnattr_setsigmask"), attributes, mask)) != 0 { return false}
+	// POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK
+	return native.Tag(call2(symbol("posix_spawnattr_setflags"), attributes, native.Untag(10))) == 0
+}
+
+fn spawnTestChild(argv int, pipes int, mask int) -> int {
+	let storage int = call2(symbol("calloc"), native.Untag(3), native.Untag(8))
+	if storage == native.Null() { return 0}
+	let attributes int = native.PointerAdd(storage, 8)
+	let pid int = native.PointerAdd(storage, 16)
+	var launched int = 0
+	if native.Tag(call1(symbol("posix_spawn_file_actions_init"), storage)) == 0 {
+		if native.Tag(call1(symbol("posix_spawnattr_init"), attributes)) == 0 {
+			if configureTestSpawn(storage, attributes, pipes, mask) {
+				let environment int = loadTestPointer(call0(symbol("_NSGetEnviron")))
+				let result int = native.Tag(call6(symbol("posix_spawn"), pid, loadTestPointer(argv), storage, attributes, argv, environment))
+				if result == 0 { launched = readTestWord(pid)}
+			}
+			call1(symbol("posix_spawnattr_destroy"), attributes)
+		}
+		call1(symbol("posix_spawn_file_actions_destroy"), storage)
+	}
+	call1(symbol("free"), storage)
+	return launched
+}
+
+fn testCommandResult(out int, err int, status int, outcome int) -> int {
+	let result int = newArray()
+	arrayAdd(result, textFromData(out))
+	arrayAdd(result, textFromData(err))
+	arrayAdd(result, boxedInteger(status))
+	arrayAdd(result, boxedInteger(outcome))
+	return result
+}
+
+fn testLaunchFailed() -> int {
+	let empty int = message0(classNamed("NSData"), "data")
+	return testCommandResult(empty, empty, 0 - 1, 1)
+}
+
+fn setTestPollDescriptor(slot int, fd int) {
+	native.StoreU16(slot, fd & 65535)
+	native.StoreU16(native.PointerAdd(slot, 2), fd >> 16)
+	native.StoreU16(native.PointerAdd(slot, 4), 1)
+}
+
+fn testPollOpen(slot int) -> bool { return native.LoadU16(native.PointerAdd(slot, 2)) != 65535}
+
+fn closeTestPoll(slot int) {
+	if testPollOpen(slot) {
+		closeTestFD(readTestWord(slot))
+		setTestPollDescriptor(slot, 0 - 1)
+	}
+}
+
+fn testErrno() -> int { return readTestWord(call0(symbol("__error")))}
+
+fn drainTestChannel(slot int, data int, buffer int, limit int) -> int {
+	if ! testPollOpen(slot) { return 0}
+	if native.LoadU16(native.PointerAdd(slot, 6)) == 0 { return 0}
+	let count int = native.Tag(call3(symbol("read"), native.Untag(readTestWord(slot)), buffer, native.Untag(16384)))
+	if count == 0 { closeTestPoll(slot); return 0}
+	if count < 0 {
+		if testErrno() == 4 { return 0}
+		return 1
+	}
+	if count > 16384 { return 1}
+	let left int = limit - native.Tag(message0(data, "length"))
+	var copy int = count
+	if copy > left { copy = left}
+	if copy > 0 { message2(data, "appendBytes:length:", buffer, native.Untag(copy))}
+	if count > left { return 4}
+	return 0
+}
+
+fn testWait(pid int, status int, flags int) -> int {
+	for {
+		let result int = native.Tag(call3(symbol("waitpid"), native.Untag(pid), status, native.Untag(flags)))
+		if result == 0 { return result}
+		if result == pid { return result}
+		if testErrno() != 4 { return result}
+	}
+	return 0 - 1
+}
+
+fn testCommandClock() -> int {
+	// CLOCK_UPTIME_RAW is monotonic and excludes system sleep.
+	return native.Tag(call1(symbol("clock_gettime_nsec_np"), native.Untag(8))) / 1000000
+}
+
+fn testCommandInterrupted(pending int, probe bool) -> bool {
+	if probe { return true}
+	if httpSignalPending(pending) { return true}
+	return native.Tag(call2(symbol("sigismember"), pending, native.Untag(1))) == 1
+}
+
+fn testPipesClosed(poll int, errSlot int) -> bool {
+	if testPollOpen(poll) { return false}
+	return ! testPollOpen(errSlot)
+}
+
+fn testReadyToDrain(ready int) -> bool {
+	if ready == 1 { return true}
+	return ready == 2
+}
+
+fn superviseTestChild(pid int, pipes int, pending int, timeout int, limit int, interruptProbe bool) -> int {
+	let output int = message0(classNamed("NSMutableData"), "data")
+	let diagnostic int = message0(classNamed("NSMutableData"), "data")
+	let poll int = call2(symbol("calloc"), native.Untag(3), native.Untag(8))
+	let buffer int = call1(symbol("malloc"), native.Untag(16384))
+	let deadline int = testCommandClock() + timeout
+	var outcome int = 1
+	var exitStatus int = 0 - 1
+	var reaped bool = false
+	var allocated bool = poll != native.Null()
+	if buffer == native.Null() { allocated = false}
+	if allocated {
+		let errSlot int = native.PointerAdd(poll, 8)
+		let waitStatus int = native.PointerAdd(poll, 16)
+		setTestPollDescriptor(poll, readTestWord(pipes))
+		setTestPollDescriptor(errSlot, readTestWord(native.PointerAdd(pipes, 8)))
+		outcome = 0
+		var running bool = true
+		for running {
+			if testCommandInterrupted(pending, interruptProbe) {
+				outcome = 2
+			} else if testCommandClock() >= deadline {
+				outcome = 3
+			} else {
+				let ready int = native.Tag(call3(symbol("poll"), poll, native.Untag(2), native.Untag(20)))
+				if testReadyToDrain(ready) {
+					let outState int = drainTestChannel(poll, output, buffer, limit)
+					let errState int = drainTestChannel(errSlot, diagnostic, buffer, limit)
+					if outState != 0 { outcome = outState} else { outcome = errState}
+				} else if ready != 0 {
+					if testErrno() != 4 { outcome = 1}
+				}
+				if outcome == 0 {
+					if testPipesClosed(poll, errSlot) {
+						let waited int = testWait(pid, waitStatus, 1)
+						if waited == pid {
+							reaped = true
+							let status int = readTestWord(waitStatus)
+							if (status & 127) != 0 { outcome = 2} else { exitStatus = (status >> 8) & 255}
+						} else if waited != 0 { outcome = 1}
+					}
+				}
+			}
+			if outcome != 0 { running = false}
+			if reaped { running = false}
+		}
+		closeTestPoll(poll)
+		closeTestPoll(errSlot)
+	} else {
+		closeTestFD(readTestWord(pipes))
+		closeTestFD(readTestWord(native.PointerAdd(pipes, 8)))
+	}
+	if ! reaped {
+		call2(symbol("kill"), native.Untag(0 - pid), native.Untag(9))
+		// Reuse pipe storage for the wait status after closing the descriptors.
+		if testWait(pid, pipes, 0) != pid { outcome = 1}
+	}
+	call1(symbol("free"), buffer)
+	call1(symbol("free"), poll)
+	return testCommandResult(output, diagnostic, exitStatus, outcome)
+}
+
+fn captureTestCommand(executable int, items int, timeout int, limit int, interruptProbe bool) -> int {
+	if executable == native.Null() { return testLaunchFailed()}
+	if stringEqual(executable, stringObject("")) { return testLaunchFailed()}
+	let argv int = testArgv(executable, items)
+	if argv == native.Null() { return testLaunchFailed()}
+	// Two pipe pairs followed by three Darwin sigset_t slots.
+	let pipes int = call2(symbol("calloc"), native.Untag(4), native.Untag(8))
+	if pipes == native.Null() { freeTestArgv(argv); return testLaunchFailed()}
+	var result int = native.Null()
+	let errPipe int = native.PointerAdd(pipes, 8)
+	if native.Tag(call1(symbol("pipe"), pipes)) == 0 {
+		if native.Tag(call1(symbol("pipe"), errPipe)) == 0 {
+			result = captureTestPipes(argv, pipes, timeout, limit, interruptProbe)
+		} else {
+			closeTestFD(readTestWord(pipes))
+			closeTestFD(readTestWord(native.PointerAdd(pipes, 4)))
+		}
+	}
+	call1(symbol("free"), pipes)
+	freeTestArgv(argv)
+	if result == native.Null() { return testLaunchFailed()}
+	return result
+}
+
+fn captureTestPipes(argv int, pipes int, timeout int, limit int, interruptProbe bool) -> int {
+	let blocked int = native.PointerAdd(pipes, 16)
+	let original int = native.PointerAdd(pipes, 20)
+	let pending int = native.PointerAdd(pipes, 24)
+	call1(symbol("sigemptyset"), blocked)
+	call2(symbol("sigaddset"), blocked, native.Untag(1))
+	call2(symbol("sigaddset"), blocked, native.Untag(2))
+	call2(symbol("sigaddset"), blocked, native.Untag(15))
+	let masked bool = native.Tag(call3(symbol("pthread_sigmask"), native.Untag(1), blocked, original)) == 0
+	var pid int = 0
+	if masked {
+		// Redirecting and closing pipe descriptors requires distinct standard fds.
+		if readTestWord(pipes) >= 3 {
+			if readTestWord(native.PointerAdd(pipes, 8)) >= 3 { pid = spawnTestChild(argv, pipes, original)}
+		}
+	}
+	closeTestFD(readTestWord(native.PointerAdd(pipes, 4)))
+	closeTestFD(readTestWord(native.PointerAdd(pipes, 12)))
+	var result int = native.Null()
+	if pid > 0 {
+		result = superviseTestChild(pid, pipes, pending, timeout, limit, interruptProbe)
+	} else {
+		closeTestFD(readTestWord(pipes))
+		closeTestFD(readTestWord(native.PointerAdd(pipes, 8)))
+	}
+	// Deliver any pending interruption only after the child has been reaped.
+	if masked { call3(symbol("pthread_sigmask"), native.Untag(3), original, native.Null())}
+	return result
+}
+
+fn testFixtureRoot(value int) -> int {
+	let path int = testCString(value)
+	if path == native.Null() { return textFromString(stringObject(""))}
+	let canonical int = call2(symbol("realpath"), path, native.Null())
+	call1(symbol("free"), path)
+	if canonical == native.Null() { return textFromString(stringObject(""))}
+	let root int = textFromCString(canonical)
+	call1(symbol("free"), canonical)
+	if ! fileExists(root, true) { return textFromString(stringObject(""))}
+	return root
+}
+
+fn testPathParts(value int) -> int {
+	let rawPath int = testCString(value)
+	if rawPath == native.Null() { return native.Null()}
+	call1(symbol("free"), rawPath)
+	let path int = textToString(value)
+	if path == native.Null() { return native.Null()}
+	let parts int = message1(path, "componentsSeparatedByString:", stringObject("/"))
+	for index := 0; index < arrayCount(parts); index ++ {
+		let part int = arrayAt(parts, index)
+		if stringEqual(part, stringObject("")) { return native.Null()}
+		if stringEqual(part, stringObject(".")) { return native.Null()}
+		if stringEqual(part, stringObject("..")) { return native.Null()}
+	}
+	return parts
+}
+
+fn testPathKind(manager int, path int) -> int {
+	let info int = message2(manager, "attributesOfItemAtPath:error:", path, native.Null())
+	if info == native.Null() { return 0}
+	let kind int = dictionaryGet(info, stringObject("NSFileType"))
+	if stringEqual(kind, stringObject("NSFileTypeRegular")) { return 1}
+	if stringEqual(kind, stringObject("NSFileTypeDirectory")) { return 2}
+	return 3
+}
+
+fn testPathFrom(manager int, root int, parts int, create bool) -> int {
+	var path int = root
+	for index := 0; index < arrayCount(parts); index ++ {
+		path = message1(path, "stringByAppendingPathComponent:", arrayAt(parts, index))
+		if index + 1 < arrayCount(parts) {
+			let kind int = testPathKind(manager, path)
+			if kind == 0 {
+				if ! create { return native.Null()}
+				if ! createTestDirectory(manager, path) { return native.Null()}
+			} else if kind != 2 { return native.Null()}
+		}
+	}
+	return path
+}
+
+fn createTestDirectory(manager int, path int) -> bool {
+	return native.Tag(message4(manager, "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", path, native.Null(), native.Null(), native.Null())) == 1
+}
+
+fn copyTestFixture(manager int, source int, destination int) -> bool {
+	let kind int = testPathKind(manager, source)
+	if kind == 1 {
+		return native.Tag(message3(manager, "copyItemAtPath:toPath:error:", source, destination, native.Null())) == 1
+	}
+	if kind != 2 { return false}
+	let names int = message2(manager, "contentsOfDirectoryAtPath:error:", source, native.Null())
+	if names == native.Null() { return false}
+	if ! createTestDirectory(manager, destination) { return false}
+	let items int = newArray()
+	for index := 0; index < arrayCount(names); index ++ { arrayAdd(items, textFromString(arrayAt(names, index)))}
+	let ordered int = dictionaryGet(sortTextValues(collectionValue("slice", items, namedType("text"))), stringObject("items"))
+	for index := 0; index < arrayCount(ordered); index ++ {
+		let name int = textToString(arrayAt(ordered, index))
+		let input int = message1(source, "stringByAppendingPathComponent:", name)
+		let output int = message1(destination, "stringByAppendingPathComponent:", name)
+		if ! copyTestFixture(manager, input, output) { return false}
+	}
+	return true
+}
+
+fn stageTestFixture(context int, source int, destination int) -> bool {
+	let root int = dictionaryGet(context, stringObject("testFixtures"))
+	let workspace int = dictionaryGet(context, stringObject("testWorkspace"))
+	if root == native.Null() { return false}
+	if workspace == native.Null() { return false}
+	if stringEqual(root, stringObject("")) { return false}
+	let sourceParts int = testPathParts(source)
+	let outputParts int = testPathParts(destination)
+	if sourceParts == native.Null() { return false}
+	if outputParts == native.Null() { return false}
+	let manager int = message0(classNamed("NSFileManager"), "defaultManager")
+	let input int = testPathFrom(manager, root, sourceParts, false)
+	if input == native.Null() { return false}
+	let template int = call1(symbol("strdup"), stringBytes(message1(workspace, "stringByAppendingPathComponent:", stringObject(".fixture-XXXXXX"))))
+	if template == native.Null() { return false}
+	if call1(symbol("mkdtemp"), template) == native.Null() { call1(symbol("free"), template); return false}
+	let staged int = message1(stringObject(template), "stringByAppendingPathComponent:", stringObject("fixture"))
+	var published bool = false
+	if copyTestFixture(manager, input, staged) {
+		let output int = testPathFrom(manager, workspace, outputParts, true)
+		if output != native.Null() {
+			// RENAME_EXCL refuses to replace any existing destination.
+			published = native.Tag(call3(symbol("renamex_np"), stringBytes(staged), stringBytes(output), native.Untag(4))) == 0
+		}
+	}
+	removeTestWorkspace(template)
+	return published
+}
+
+fn testWorkspaceExists(context int, path int) -> bool {
+	let workspace int = dictionaryGet(context, stringObject("testWorkspace"))
+	let parts int = testPathParts(path)
+	if workspace == native.Null() { return false}
+	if parts == native.Null() { return false}
+	let manager int = message0(classNamed("NSFileManager"), "defaultManager")
+	let full int = testPathFrom(manager, workspace, parts, false)
+	if full == native.Null() { return false}
+	let kind int = testPathKind(manager, full)
+	if kind == 1 { return true}
+	return kind == 2
+}
+
+// Internal supervisor probes run the same executable without requiring
+// sidecars or relying on external utilities.
+fn testCommandWorker(mode int) -> int {
+	if cstringEqual(mode, "wait") { call1(symbol("sleep"), native.Untag(10)); return 0}
+	if cstringEqual(mode, "signal") { call1(symbol("raise"), native.Untag(15)); return 9}
+	if ! cstringEqual(mode, "stream") { return 8}
+	let data int = call2(symbol("calloc"), native.Untag(1), native.Untag(4096))
+	if data == native.Null() { return 8}
+	for index := 0; index < 32; index ++ {
+		call3(symbol("write"), native.Untag(1), data, native.Untag(4096))
+		call3(symbol("write"), native.Untag(2), data, native.Untag(4096))
+	}
+	call1(symbol("free"), data)
+	return 7
+}
+
+fn testCommandProbe(mode text) -> int {
+	let items int = newArray()
+	arrayAdd(items, textFromString(stringObject("--native-test-worker")))
+	arrayAdd(items, textFromString(stringObject(mode)))
+	return items
+}
+
+fn testProbeResult(result int, outcome int, status int) -> bool {
+	if valueInteger(arrayAt(result, 3)) != outcome { return false}
+	return valueInteger(arrayAt(result, 2)) == status
+}
+
+fn testSupervisor() -> int {
+	let executable int = runningExecutable()
+	let stream int = testCommandProbe("stream")
+	let normal int = captureTestCommand(executable, stream, 5000, 131072, false)
+	if ! testProbeResult(normal, 0, 7) { return 1}
+	if textLength(arrayAt(normal, 0)) != 131072 { return 2}
+	if textLength(arrayAt(normal, 1)) != 131072 { return 2}
+	let bounded int = captureTestCommand(executable, stream, 5000, 16384, false)
+	if ! testProbeResult(bounded, 4, 0 - 1) { return 3}
+	if textLength(arrayAt(bounded, 0)) != 16384 {
+		if textLength(arrayAt(bounded, 1)) != 16384 { return 4}
+	}
+	let waiting int = testCommandProbe("wait")
+	let timeout int = captureTestCommand(executable, waiting, 40, 64, false)
+	if ! testProbeResult(timeout, 3, 0 - 1) { return 5}
+	let interrupted int = captureTestCommand(executable, waiting, 5000, 64, true)
+	if ! testProbeResult(interrupted, 2, 0 - 1) { return 6}
+	let signaled int = captureTestCommand(executable, testCommandProbe("signal"), 5000, 64, false)
+	if ! testProbeResult(signaled, 2, 0 - 1) { return 7}
+	// Check the worker children before an unsuccessful Darwin spawn can
+	// briefly expose a kernel-owned child without returning its PID.
+	native.StoreU16(call0(symbol("__error")), 0)
+	testWait(0 - 1, native.Null(), 1)
+	if testErrno() != 10 { return 9}
+	let missing int = captureTestCommand(appendString(executable, stringObject("/missing")), stream, 40, 64, false)
+	if ! testProbeResult(missing, 1, 0 - 1) { return 8}
+	return 0
 }
 
 fn artifactRun(path int, arguments int) -> int {
@@ -1779,9 +2271,18 @@ fn hostCore(context int, name int, arguments int) -> int {
 		return hostResult2(textFromData(data), boolean(true))
 	}
 	if stringEqual(name, stringObject("raw.ArtifactCall")) { return artifactCall(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2))}
+	if stringEqual(name, stringObject("raw.ArtifactTestCall")) { return artifactTestCall(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2), arrayAt(arguments, 3))}
 	if stringEqual(name, stringObject("raw.ArtifactRun")) { return hostResult1(boxedInteger(artifactRun(arrayAt(arguments, 0), arrayAt(arguments, 1))))}
 	if stringEqual(name, stringObject("raw.ArtifactInvoke")) { return hostResult1(boxedInteger(artifactInvoke(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2))))}
 	if stringEqual(name, stringObject("raw.RunExecutable")) { return runExecutable(arrayAt(arguments, 0))}
+	if stringEqual(name, stringObject("raw.TestRunAxiom")) {
+		let executable int = dictionaryGet(context, stringObject("testExecutable"))
+		let items int = dictionaryGet(arrayAt(arguments, 0), stringObject("items"))
+		return captureTestCommand(executable, items, 30000, 1048576, false)
+	}
+	if stringEqual(name, stringObject("raw.TestFixtureRoot")) { return hostResult1(testFixtureRoot(arrayAt(arguments, 0)))}
+	if stringEqual(name, stringObject("raw.TestStageFixture")) { return hostResult1(boolean(stageTestFixture(context, arrayAt(arguments, 0), arrayAt(arguments, 1))))}
+	if stringEqual(name, stringObject("raw.TestWorkspaceExists")) { return hostResult1(boolean(testWorkspaceExists(context, arrayAt(arguments, 0))))}
 	if stringEqual(name, stringObject("raw.TestFail")) { return runtimeFail(context, textToString(arrayAt(arguments, 0)))}
 	if stringEqual(name, stringObject("raw.TestEqualFailure")) {
 		let message int = appendString(appendString(stringObject("assertion failed: expected "), valueDescription(arrayAt(arguments, 1))), appendString(stringObject(", got "), valueDescription(arrayAt(arguments, 0))))
@@ -2893,6 +3394,18 @@ fn main() -> i32 {
 		if cstringEqual(native.Arg(1), "--native-self-test") {
 			drainAutoreleasePool(processPool)
 			return 42
+		}
+		if cstringEqual(native.Arg(1), "--native-test-supervisor") {
+			let status int = testSupervisor()
+			drainAutoreleasePool(processPool)
+			return i32(status)
+		}
+	}
+	if native.ArgCount() == 3 {
+		if cstringEqual(native.Arg(1), "--native-test-worker") {
+			let status int = testCommandWorker(native.Arg(2))
+			drainAutoreleasePool(processPool)
+			return i32(status)
 		}
 	}
 	if native.ArgCount() >= 3 {

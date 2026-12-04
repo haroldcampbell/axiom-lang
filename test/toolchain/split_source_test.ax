@@ -1,0 +1,49 @@
+module splitSource
+use std.test
+use fixture_support
+
+fn pairedViews(producer text, label text, digest text) {
+    let expected text = "m16/expected/" + label
+    fixture_support.Stage(producer, "repo/payloads/sha256/" + digest)
+    fixture_support.Stage(expected + "/snapshot.json", "repo/snapshot.json")
+    fixture_support.Stage("m14/consumer/view-1", "view-1")
+    fixture_support.Stage("m14/consumer/view-2", "view-2")
+    fixture_support.Require(fixture_support.ReadFixtureText("view-1/src/main.ax") == fixture_support.ReadFixtureText("view-2/src/main.ax"),
+        "the consumer sources differ")
+
+    fixture_support.Run([]text{"pkg", "resolve", "--repo", "repo", "--cache", "cache", "view-1"}, 0)
+    checkLock(expected, "view-1", "1", digest)
+    fixture_support.Run([]text{"pkg", "resolve", "--repo", "repo", "--cache", "cache", "view-2"}, 0)
+    checkLock(expected, "view-2", "2", digest)
+
+    let rejected test.CommandResult = fixture_support.Run(
+        []text{"build", "--locked", "--offline", "--cache", "cache", "-o", "hidden.axb", "view-1"}, 1)
+    fixture_support.Require(raw.TextContains(rejected.Stderr, "AX102") &&
+        raw.TextContains(rejected.Stderr, "example.axiom/answer@2.0.0 view 1 does not export answer.Double"),
+        "unexpected view 1 diagnostic: " + rejected.Stderr)
+    fixture_support.Require(!test.WorkspaceExists("hidden.axb"), "view 1 published an artifact")
+
+    fixture_support.Run([]text{"build", "--locked", "--offline", "--cache", "cache", "-o", "visible.axb", "view-2"}, 0)
+    let result test.CommandResult = fixture_support.Run([]text{"run", "visible.axb"}, 0)
+    fixture_support.Require(result.Stdout == "42\n", "view 2 output: expected 42, got " + result.Stdout)
+}
+
+fn checkLock(expected text, workspace text, view text, digest text) {
+    let actual text = fixture_support.ReadFixtureText(workspace + "/axiom.lock")
+    fixture_support.Require(raw.TextContains(actual, "\"digest\":\"" + digest + "\"") &&
+        raw.TextContains(actual, "\"release\":\"2.0.0\"") &&
+        raw.TextContains(actual, "\"api\":\"" + view + "\""), "wrong dependency pin: " + actual)
+    let expectedPath text = expected + "/" + workspace + ".lock"
+    fixture_support.Stage(expectedPath, workspace + "/expected.lock")
+    fixture_support.Require(actual == fixture_support.ReadFixtureText(workspace + "/expected.lock"), "unexpected lock bytes: " + actual)
+}
+
+fn TestM15OriginalSplitViews() {
+    pairedViews("m41/regressions/m4/producer/2.0.0", "original",
+        "8f9a70d7dbee2e3f7a3b17ad63c241406dbb85501f7bde6abcdf869424328ef8")
+}
+
+fn TestM15PrivateSplitViews() {
+    pairedViews("m16/producer", "adapted",
+        "c0dc9a0267407c64fa0725f1969c6a9194e85246992e1337e4c24de64f02f073")
+}
