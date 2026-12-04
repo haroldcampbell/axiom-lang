@@ -1,0 +1,62 @@
+module m64Compatibility
+use std.test
+
+fn split(value text, delimiter byte) -> []text {
+    var parts []text = []text{}
+    var start int = 0
+    for i := 0; i < len(value); i++ {
+        if value[i] == delimiter {
+            parts = append(parts, value[start:i])
+            start = i + 1
+        }
+    }
+    return append(parts, value[start:])
+}
+
+fn run(args []text) -> text {
+    let result test.CommandResult = test.RunAxiom(args)
+    if result.Outcome != test.CommandOutcome.Exited || result.ExitStatus != 0 {
+        raw.TestFail(args[0] + " failed: " + result.Stderr)
+    }
+    return result.Stdout
+}
+
+fn TestM64PortableCompatibility() {
+    test.Assert(test.StageFixture("testdata/m17/m64/compatibility.tsv", "compatibility.tsv"))
+    let table, read = raw.ReadText("compatibility.tsv", 4096)
+    test.Assert(read)
+    let rows []text = split(table, '\n')
+    for i := 0; i < len(rows); i++ {
+        let row text = rows[i]
+        if row != "" && row[0] != '#' {
+            let fields []text = split(row, '|')
+            test.Assert(len(fields) == 4)
+            let destination text = "case-" + raw.Decimal(i)
+            var source text = destination + "/main.ax"
+            let fixture text = fields[0]
+            if len(fixture) > 3 && fixture[len(fixture) - 3:] == ".ax" {
+                source = destination + ".ax"
+                test.Assert(test.StageFixture(fixture, source))
+            } else {
+                test.Assert(test.StageFixture(fixture, destination))
+            }
+            let artifact text = destination + ".axb"
+            run([]text{"build", "-o", artifact, source})
+            let data, loaded = raw.ReadBytes(artifact, 1048576)
+            test.Assert(loaded)
+            let actual text = raw.Hex(raw.SHA256(data))
+            if actual != fields[1] {
+                raw.TestFail(fixture + " differs from the M6.4-compatible artifact: " + actual)
+            }
+            var args []text = []text{"run", artifact}
+            if fields[3] != "" {
+                args = append(args, "--")
+                args = append(args, fields[3])
+            }
+            let stdout text = run(args)
+            if stdout != fields[2] + "\n" {
+                raw.TestFail(fixture + " differs from M6.4 stdout: " + stdout)
+            }
+        }
+    }
+}

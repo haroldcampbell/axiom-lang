@@ -1,0 +1,113 @@
+module semantic_fixture
+use std.test
+use fixture_support
+
+fn StageBase(path text) {
+    fixture_support.Stage("m9/base", path)
+}
+
+fn Snapshot(project text, expected i32) -> text {
+    let result test.CommandResult = fixture_support.Run([]text{"inspect", "--workspace", project, "--format", "json"}, expected)
+    fixture_support.WriteText(project + ".json", result.Stdout)
+    return result.Stdout
+}
+
+fn BaseAPI() -> text {
+    let result test.CommandResult = fixture_support.Run([]text{"api", "emit", "--view", "1", "base"}, 0)
+    fixture_support.WriteText("baseline-api.json", result.Stdout)
+    return Digest(result.Stdout)
+}
+
+fn CheckAPI(project text, digest text, expected i32) -> text {
+    let result test.CommandResult = fixture_support.Run(
+        []text{"api", "check", "--baseline", "baseline-api.json", "--digest", digest, project}, expected)
+    fixture_support.WriteText(project + "-api.json", result.Stdout)
+    return result.Stdout
+}
+
+fn StageChanges(comment text) {
+    StageBase("format")
+    Mutate("format/src/quote.ax", "amount + seed()", "amount+seed()")
+    StageBase("comment")
+    Mutate("comment/src/quote.ax", "return amount", "// " + comment + "\n    return amount")
+    StageBase("body")
+    Mutate("body/src/quote.ax", "amount + seed()", "amount + seed() + 1")
+    StageBase("signature")
+    Mutate("signature/src/quote.ax", "Quote(amount i32)", "Quote(amount i32, fee i32)")
+    Mutate("signature/src/quote.ax", "amount + seed()", "amount + seed() + fee")
+    Mutate("signature/src/main.ax", "Quote(40)", "Quote(40, 0)")
+}
+
+fn StageUnchecked() {
+    StageBase("unchecked")
+    Mutate("unchecked/src/quote.ax", "return amount + seed()", "return Missing(seed())")
+}
+
+fn Digest(value text) -> text {
+    return raw.Hex(raw.SHA256([]byte(value)))
+}
+
+fn Replace(source text, from text, to text) -> text {
+    fixture_support.Require(from != "", "mutation needs a nonempty match")
+    var bytes []byte = []byte{}
+    var matches int = 0
+    for i := 0; i < len(source); i++ {
+        if i + len(from) <= len(source) && source[i:i + len(from)] == from {
+            for j := 0; j < len(to); j++ {
+                bytes = append(bytes, to[j])
+            }
+            i += len(from) - 1
+            matches++
+        } else {
+            bytes = append(bytes, source[i])
+        }
+    }
+    fixture_support.Require(matches > 0, "mutation did not find " + from)
+    return text(bytes)
+}
+
+fn Mutate(path text, from text, to text) {
+    fixture_support.WriteText(path, Replace(fixture_support.ReadFixtureText(path), from, to))
+}
+
+fn Append(path text, suffix text) {
+    fixture_support.WriteText(path, fixture_support.ReadFixtureText(path) + suffix)
+}
+
+fn Rename(project text) {
+    StageBase(project)
+    Mutate(project + "/src/main.ax", "Quote", "Estimate")
+    Mutate(project + "/src/quote.ax", "Quote", "Estimate")
+    Mutate(project + "/axiom.json", "Quote", "Estimate")
+}
+
+fn Copy(project text) {
+    StageBase(project)
+    Append(project + "/src/quote.ax", "\nfn QuoteCopy(amount i32) -> i32 {\n    return amount + seed()\n}\n")
+}
+
+fn Key(moduleName text, name text) -> text {
+    return "[\"example.axiom/quote\"," + raw.JSONQuote(moduleName) + ",\"function\"," + raw.JSONQuote(name) + "]"
+}
+
+fn Operation(kind text, moduleName text, name text, evidence text) -> text {
+    return "{\"kind\":" + raw.JSONQuote(kind) + ",\"from\":" + Key("quote", "Quote") +
+        ",\"to\":" + Key(moduleName, name) + ",\"evidence\":" + raw.JSONQuote(evidence) + "}"
+}
+
+fn PriorID(moduleName text, name text) -> text {
+    return "{\"key\":" + Key(moduleName, name) + ",\"id\":\"decl-quote-1\"}"
+}
+
+fn Sidecar(before text, after text, prior text, operations text) -> text {
+    return "{\"schema\":1,\"beforeSnapshotId\":" + raw.JSONQuote(fixture_support.JSONTextField(before, "snapshotId")) +
+        ",\"afterSnapshotId\":" + raw.JSONQuote(fixture_support.JSONTextField(after, "snapshotId")) +
+        ",\"priorIds\":[" + prior + "],\"operations\":[" + operations + "]}\n"
+}
+
+fn Identity(beforePath text, afterPath text, sidecar text, expected i32) -> text {
+    fixture_support.WriteText("sidecar.json", sidecar)
+    let result test.CommandResult = fixture_support.Run(
+        []text{"semantic", "identity", "--before", beforePath, "--after", afterPath, "--sidecar", "sidecar.json"}, expected)
+    return result.Stdout
+}

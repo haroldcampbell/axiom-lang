@@ -1,0 +1,121 @@
+module lockedViews
+use std.test
+use fixture_support
+use package_fixture
+use semantic_fixture
+
+fn stageAnswer() -> text {
+    let digests []text = package_fixture.StageRepository("answer-repo", []text{"m14/producer/2.0.0"})
+    requireBaselineDigest("answer-repo/snapshot.json", "0878cf779caa77ff781a22d9c4b6dda6ae62f5bc47f0a22c4c956c99709febc6")
+    return digests[0]
+}
+
+fn requireBaselineDigest(path text, digest text) {
+    fixture_support.Require(raw.Hex(raw.SHA256(fixture_support.ReadBytes(path))) == digest, "baseline bytes changed for " + path)
+}
+
+fn TestM14LockedViewPair() {
+    let digest text = stageAnswer()
+    fixture_support.Stage("m14/consumer/view-1", "view-1")
+    fixture_support.Stage("m14/consumer/view-2", "view-2")
+    fixture_support.EqualFiles("view-1/src/main.ax", "view-2/src/main.ax")
+    package_fixture.Resolve("answer-repo", "cache", "view-1", 0)
+    package_fixture.RejectLocked("cache", "view-1", "hidden.axb", "example.axiom/answer@2.0.0 view 1 does not export answer.Double")
+    package_fixture.Resolve("answer-repo", "cache", "view-2", 0)
+    fixture_support.RequireText(fixture_support.ReadFixtureText("view-1/axiom.lock"), "\"digest\":\"" + digest + "\"")
+    fixture_support.RequireText(fixture_support.ReadFixtureText("view-2/axiom.lock"), "\"digest\":\"" + digest + "\"")
+    requireBaselineDigest("view-1/axiom.lock", "625d4b7c0bd7104cc283f4b16649007e61b645da156743a990fffaab985fdbf1")
+    requireBaselineDigest("view-2/axiom.lock", "1c18bd8a7029347f289871053e459f8b40157a30192329f8f3e1f2cee0227fe9")
+    package_fixture.BuildLocked("cache", "view-2", "visible.axb", 0)
+    package_fixture.Require42("visible.axb")
+}
+
+fn TestM14ProducerInternalDeclarations() {
+    stageAnswer()
+    fixture_support.Stage("m14/consumer/view-1", "internal")
+    let path text = "internal/src/main.ax"
+    semantic_fixture.Mutate(path, "answer.Double(21)", "answer.Answer()")
+    package_fixture.Resolve("answer-repo", "cache", "internal", 0)
+    package_fixture.BuildLocked("cache", "internal", "internal.axb", 0)
+    package_fixture.Require42("internal.axb")
+    semantic_fixture.Mutate(path, "answer.Answer()", "answer.Internal(21)")
+    package_fixture.RejectLocked("cache", "internal", "unlisted.axb", "view 1 does not export answer.Internal")
+    semantic_fixture.Mutate(path, "answer.Internal(21)", "answer.hidden(21)")
+    package_fixture.RejectLocked("cache", "internal", "private.axb", "view 1 does not export answer.hidden")
+}
+
+fn TestM14HiddenTypeDeclarations() {
+    stageAnswer()
+    fixture_support.Stage("m14/consumer/view-1", "types")
+    fixture_support.Stage("m17/m14/hidden-record.ax", "hidden-record.ax")
+    fixture_support.Stage("m17/m14/hidden-enum.ax", "hidden-enum.ax")
+    fixture_support.WriteText("types/src/main.ax", fixture_support.ReadFixtureText("hidden-record.ax"))
+    package_fixture.Resolve("answer-repo", "cache", "types", 0)
+    package_fixture.RejectLocked("cache", "types", "record.axb", "view 1 does not export answer.Detail")
+    fixture_support.WriteText("types/src/main.ax", fixture_support.ReadFixtureText("hidden-enum.ax"))
+    package_fixture.RejectLocked("cache", "types", "enum.axb", "view 1 does not export answer.Kind")
+    fixture_support.Stage("m14/producer/2.0.0", "hidden-signature")
+    semantic_fixture.Append("hidden-signature/src/answer.ax", "\nfn Reveal(value Detail) -> i32 { return value.Number }\n")
+    let result test.CommandResult = fixture_support.Run(
+        []text{"pkg", "manifest", "view", "add-export", "1", "answer.Reveal", "--workspace", "hidden-signature"}, 1)
+    fixture_support.RequireText(result.Stderr, "type answer.Detail hidden from the view")
+}
+
+fn TestM14LockedAliasesAndTransitiveViews() {
+    stageAnswer()
+    fixture_support.Stage("m14/consumer/alias", "alias")
+    package_fixture.Resolve("answer-repo", "cache", "alias", 0)
+    package_fixture.BuildLocked("cache", "alias", "alias.axb", 0)
+    package_fixture.Require42("alias.axb")
+    package_fixture.StageRepository("transitive-repo", []text{"m14/transitive/leaf", "m14/transitive/middle"})
+    requireBaselineDigest("transitive-repo/snapshot.json", "02d4e9c9b2da45dc6f71ce270bb53d7ddcb150294b1c18abeb9fbfe61c95e942")
+    fixture_support.Stage("m14/transitive/client", "transitive")
+    package_fixture.Resolve("transitive-repo", "transitive-cache", "transitive", 0)
+    package_fixture.RejectLocked("transitive-cache", "transitive", "transitive.axb",
+        "example.axiom/leaf@1.0.0 view 1 does not export leaf.Double")
+    fixture_support.Stage("m14/transitive/conflict", "conflict")
+    let conflict test.CommandResult = package_fixture.Resolve("transitive-repo", "transitive-cache", "conflict", 1)
+    fixture_support.RequireText(conflict.Stderr, "conflicting dependency")
+    package_fixture.RequireAbsent("conflict/axiom.lock")
+}
+
+fn workspaceInventory(root text) -> text {
+    let paths, listed = raw.ListTree(root)
+    fixture_support.Require(listed, "could not list " + root)
+    var inventory text = ""
+    for i := 0; i < len(paths); i++ {
+        inventory += raw.Hex(raw.SHA256(fixture_support.ReadBytes(root + "/" + paths[i]))) + "  " + paths[i] + "\n"
+    }
+    return inventory
+}
+
+fn TestM14LockedBuildFailureControls() {
+    let digest text = stageAnswer()
+    fixture_support.Stage("m14/consumer/view-1", "unavailable")
+    semantic_fixture.Mutate("unavailable/axiom.json", "\"api\": \"1\"", "\"api\": \"3\"")
+    let unavailable test.CommandResult = package_fixture.Resolve("answer-repo", "unavailable-cache", "unavailable", 1)
+    fixture_support.RequireText(unavailable.Stderr, "unavailable API view 3")
+    package_fixture.RequireAbsent("unavailable/axiom.lock")
+    package_fixture.RequireAbsent("unavailable-cache")
+
+    fixture_support.Stage("m14/consumer/view-1", "stale")
+    package_fixture.Resolve("answer-repo", "stale-cache", "stale", 0)
+    let original text = fixture_support.ReadFixtureText("stale/axiom.lock")
+    semantic_fixture.Mutate("stale/axiom.json", "\"api\": \"1\"", "\"api\": \"2\"")
+    package_fixture.RejectLocked("stale-cache", "stale", "stale.axb", "stale or invalid lockfile")
+    fixture_support.Require(fixture_support.ReadFixtureText("stale/axiom.lock") == original, "stale lock changed")
+
+    fixture_support.Stage("m14/consumer/view-2", "corrupt")
+    package_fixture.Resolve("answer-repo", "corrupt-cache", "corrupt", 0)
+    semantic_fixture.Append("corrupt-cache/sha256/" + digest + "/src/answer.ax", "// corrupt\n")
+    let corrupt text = workspaceInventory("corrupt-cache")
+    package_fixture.RejectLocked("corrupt-cache", "corrupt", "corrupt.axb", "corrupt payload")
+    fixture_support.Require(workspaceInventory("corrupt-cache") == corrupt, "corrupt cache changed")
+
+    fixture_support.Stage("m14/controls/direct.ax", "direct.ax")
+    fixture_support.Stage("m14/controls/no-dependency", "no-dependency")
+    fixture_support.Run([]text{"build", "-o", "direct.axb", "direct.ax"}, 0)
+    fixture_support.Run([]text{"build", "-o", "no-dependency.axb", "no-dependency"}, 0)
+    package_fixture.Require42("direct.axb")
+    package_fixture.Require42("no-dependency.axb")
+}

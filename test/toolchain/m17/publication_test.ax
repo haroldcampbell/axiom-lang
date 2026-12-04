@@ -1,0 +1,156 @@
+module publication
+use std.test
+
+fn run(args []text, expected i32) -> test.CommandResult {
+    let result test.CommandResult = test.RunAxiom(args)
+    if result.Outcome != test.CommandOutcome.Exited || result.ExitStatus != expected {
+        raw.TestFail(args[0] + ": expected exit " + raw.Decimal(expected) + ", got " +
+            raw.Decimal(result.ExitStatus) + "\n" + result.Stderr)
+    }
+    return result
+}
+
+fn assertSame(left text, right text) {
+    let a, readA = raw.ReadBytes(left, 1048576)
+    let b, readB = raw.ReadBytes(right, 1048576)
+    test.Assert(readA && readB && len(a) == len(b))
+    for i := 0; i < len(a); i++ {
+        if a[i] != b[i] {
+            raw.TestFail(left + " differs from " + right + " at byte " + raw.Decimal(i))
+        }
+    }
+}
+
+fn assertNoEditorResidue(root text) {
+    test.Assert(!test.WorkspaceExists(root + "/axiom.json.axiom-edit.lock"))
+    test.Assert(!test.WorkspaceExists(root + "/axiom.json.axiom-native-tmp"))
+}
+
+fn projectInventory(root text, ignoreManifest bool) -> text {
+    let files, listed = raw.ListTree(root)
+    test.Assert(listed)
+    var inventory text = ""
+    for i := 0; i < len(files); i++ {
+        if !ignoreManifest || files[i] != "axiom.json" {
+            let data, read = raw.ReadBytes(root + "/" + files[i], 1048576)
+            test.Assert(read)
+            inventory += raw.Hex(raw.SHA256(data)) + "  " + files[i] + "\n"
+        }
+    }
+    return inventory
+}
+
+fn manifestEditWithTrace(args []text, expected i32) {
+    let result test.CommandResult = test.RunAxiomWith(
+        test.Command{Args: args, Environment: []text{"AXIOM_REPOSITORY_TRACE=repository.trace"}})
+    if result.Outcome != test.CommandOutcome.Exited || result.ExitStatus != expected {
+        raw.TestFail("manifest command returned " + raw.Decimal(result.ExitStatus) + "\n" + result.Stderr)
+    }
+    test.Assert(!test.WorkspaceExists("repository.trace"))
+}
+
+fn TestManifestPreviewAndEditsHaveNoSideEffects() {
+    test.Assert(test.StageFixture("m41/regressions/m4/producer/2.0.0", "edit"))
+    test.Assert(test.StageFixture("m16/workspace/nested/input.txt", "edit/cache/sentinel"))
+    test.Assert(raw.AtomicWrite("edit/axiom.lock", []byte("lock sentinel\n")))
+    test.Assert(test.SetWorkspaceMode("edit/axiom.json", 416))
+    let before text = projectInventory("edit", false)
+    let beforeOthers text = projectInventory("edit", true)
+    manifestEditWithTrace([]text{"pkg", "manifest", "set", "--release", "2.0.2", "--dry-run", "--workspace", "edit"}, 0)
+    test.Assert(projectInventory("edit", false) == before)
+    manifestEditWithTrace([]text{"pkg", "manifest", "set", "--release", "2.0.2", "--workspace", "edit"}, 0)
+    test.Assert(projectInventory("edit", true) == beforeOthers)
+    test.Assert(raw.Mode("edit/axiom.json") == 416)
+    let applied text = projectInventory("edit", false)
+    manifestEditWithTrace([]text{"pkg", "manifest", "set", "--release", "invalid", "--workspace", "edit"}, 1)
+    test.Assert(projectInventory("edit", false) == applied)
+    assertNoEditorResidue("edit")
+}
+
+fn TestManifestWriteFailurePreservesFiles() {
+    let producer text = "m41/regressions/m4/producer/2.0.0"
+    test.Assert(test.StageFixture(producer, "readonly"))
+    test.Assert(test.StageFixture(producer, "original"))
+    test.Assert(!test.SetWorkspaceMode("../readonly", 365))
+    test.Assert(!test.SetWorkspaceMode("readonly/axiom.json", 512))
+    test.Assert(test.SetWorkspaceMode("readonly/axiom.json", 416))
+    test.Assert(test.SetWorkspaceMode("readonly", 365))
+    let result test.CommandResult = test.RunAxiom(
+        []text{"pkg", "manifest", "set", "--release", "2.0.1", "--workspace", "readonly"})
+    test.Assert(test.SetWorkspaceMode("readonly", 493))
+    test.Assert(result.Outcome == test.CommandOutcome.Exited)
+    test.EqualI32(result.ExitStatus, 2)
+    test.Assert(raw.Mode("readonly/axiom.json") == 416)
+    assertSame("readonly/axiom.json", "original/axiom.json")
+    let originalPaths, originalOK = raw.ListTree("original/src")
+    let readonlyPaths, readonlyOK = raw.ListTree("readonly/src")
+    test.Assert(originalOK && readonlyOK && len(originalPaths) == len(readonlyPaths))
+    for i := 0; i < len(originalPaths); i++ {
+        test.Assert(originalPaths[i] == readonlyPaths[i])
+        assertSame("readonly/src/" + readonlyPaths[i], "original/src/" + originalPaths[i])
+    }
+    assertNoEditorResidue("readonly")
+}
+
+fn TestManifestPublicationRace() {
+    let producer text = "m41/regressions/m4/producer/2.0.0"
+    test.Assert(test.StageFixture(producer, "race"))
+    test.Assert(test.StageFixture(producer + "/axiom.json", "original.json"))
+
+    let setRelease []text = []text{"pkg", "manifest", "set", "--release", "2.0.2", "--workspace", "race"}
+    let lock text = "race/axiom.json.axiom-edit.lock"
+    test.Assert(raw.AtomicWrite(lock, []byte("editor sentinel\n")))
+    let held test.CommandResult = run(setRelease, 1)
+    test.Assert(raw.TextContains(held.Stderr, "another manifest edit holds"))
+    let lockBytes, readLock = raw.ReadText(lock, 1024)
+    test.Assert(readLock && lockBytes == "editor sentinel\n")
+    test.Assert(raw.Remove(lock))
+
+    let temporary text = "race/axiom.json.axiom-native-tmp"
+    test.Assert(raw.AtomicWrite(temporary, []byte("temporary sentinel\n")))
+    run(setRelease, 2)
+    let temporaryBytes, readTemporary = raw.ReadText(temporary, 1024)
+    test.Assert(readTemporary && temporaryBytes == "temporary sentinel\n")
+    test.Assert(raw.Remove(temporary))
+    assertSame("race/axiom.json", "original.json")
+    assertNoEditorResidue("race")
+
+    let setPackage []text = []text{"pkg", "manifest", "set", "--package", "example.axiom/race", "--workspace", "race"}
+    let packageResult, releaseResult = test.RunAxiomPair(test.Command{Args: setPackage}, test.Command{Args: setRelease})
+    test.Assert(packageResult.Outcome == test.CommandOutcome.Exited && releaseResult.Outcome == test.CommandOutcome.Exited)
+    test.Assert(packageResult.ExitStatus == 0 || releaseResult.ExitStatus == 0)
+    if packageResult.ExitStatus != 0 {
+        test.EqualI32(packageResult.ExitStatus, 1)
+        test.Assert(raw.TextContains(packageResult.Stderr, "retry"))
+        run(setPackage, 0)
+    }
+    if releaseResult.ExitStatus != 0 {
+        test.EqualI32(releaseResult.ExitStatus, 1)
+        test.Assert(raw.TextContains(releaseResult.Stderr, "retry"))
+        run(setRelease, 0)
+    }
+    let shown test.CommandResult = run([]text{"pkg", "manifest", "show", "--format", "json", "--workspace", "race"}, 0)
+    test.Assert(raw.TextContains(shown.Stdout, "\"package\":\"example.axiom/race\",\"release\":\"2.0.2\""))
+    assertNoEditorResidue("race")
+}
+
+fn TestCompetingArtifactPublishers() {
+    test.Assert(test.StageFixture("m17/command/winner-42.ax", "first.ax"))
+    test.Assert(test.StageFixture("m17/command/winner-43.ax", "second.ax"))
+    run([]text{"build", "-o", "first.axb", "first.ax"}, 0)
+    run([]text{"build", "-o", "second.axb", "second.ax"}, 0)
+    let first, second = test.RunAxiomPair(
+        test.Command{Args: []text{"build", "-o", "shared.axb", "first.ax"}},
+        test.Command{Args: []text{"build", "-o", "shared.axb", "second.ax"}})
+    test.Assert(first.Outcome == test.CommandOutcome.Exited && second.Outcome == test.CommandOutcome.Exited)
+    if first.ExitStatus == 0 {
+        test.EqualI32(second.ExitStatus, 2)
+        assertSame("shared.axb", "first.axb")
+    } else {
+        test.EqualI32(first.ExitStatus, 2)
+        test.EqualI32(second.ExitStatus, 0)
+        assertSame("shared.axb", "second.axb")
+    }
+    let paths, listed = raw.ListTree(".")
+    test.Assert(listed && len(paths) == 5)
+}

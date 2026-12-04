@@ -1,0 +1,82 @@
+module maintainedExamples
+use std.test
+
+fn expect(args []text, input []byte, status i32) -> test.CommandResult {
+    let result test.CommandResult = test.RunAxiomWith(test.Command{Args: args, Stdin: input})
+    if result.Outcome != test.CommandOutcome.Exited || result.ExitStatus != status {
+        raw.TestFail(args[0] + ": expected " + raw.Decimal(status) + ", got " + raw.Decimal(result.ExitStatus) + "\n" + result.Stderr)
+    }
+    return result
+}
+
+fn build(example text) -> text {
+    test.Assert(test.StageFixture("lang-examples/" + example, example))
+    let artifact text = example + ".axb"
+    expect([]text{"build", "-o", artifact, example + "/main.ax"}, []byte{}, 0)
+    return artifact
+}
+
+fn out(args []text, input []byte, expected text) {
+    let result test.CommandResult = expect(args, input, 0)
+    if result.Stdout != expected {
+        raw.TestFail("unexpected output: " + result.Stdout)
+    }
+}
+
+fn rejects(args []text, input []byte, status i32) {
+    let result test.CommandResult = expect(args, input, status)
+    test.Assert(result.Stdout == "" && result.Stderr != "")
+}
+
+fn TestExampleWireInterchange() {
+    out([]text{"run", build("wire-interchange")}, []byte{}, "0\n")
+}
+
+fn TestExampleGameOfLife() {
+    let expected text = "Generation 0\n.....\n.....\n.###.\n.....\n.....\n\n" +
+        "Generation 1\n.....\n..#..\n..#..\n..#..\n.....\n\n" +
+        "Generation 2\n.....\n.....\n.###.\n.....\n.....\n"
+    out([]text{"run", build("game-of-life")}, []byte{}, expected)
+}
+
+fn TestExampleCapitalizeFile() {
+    let artifact text = build("capitalize-file")
+    let nul text = text([]byte{0})
+    test.Assert(raw.AtomicWrite("input", []byte("Hello, Axiom!\r\ncafé" + nul + "mixed")))
+    out([]text{"run", artifact, "--", "input"}, []byte{}, "HELLO, AXIOM!\r\nCAFé" + nul + "MIXED")
+    rejects([]text{"run", artifact}, []byte{}, 2)
+    rejects([]text{"run", artifact, "--", "missing"}, []byte{}, 1)
+}
+
+fn TestExampleFibonacci() {
+    let artifact text = build("fibonacci")
+    out([]text{"run", artifact, "--", "10"}, []byte{}, "55\n")
+    out([]text{"run", artifact}, []byte(" 10\r\n"), "55\n")
+    out([]text{"run", artifact, "--", "0"}, []byte{}, "0\n")
+    out([]text{"run", artifact, "--", "46"}, []byte{}, "1836311903\n")
+    rejects([]text{"run", artifact, "--", "47"}, []byte{}, 2)
+    rejects([]text{"run", artifact, "--", "1x"}, []byte{}, 2)
+    rejects([]text{"run", artifact}, []byte{}, 2)
+    let oversized []byte = make([]byte, 65)
+    for i := 0; i < len(oversized); i++ {
+        oversized[i] = '0'
+    }
+    rejects([]text{"run", artifact}, oversized, 1)
+}
+
+fn TestM6StoreAndNetworkBoundaries() {
+    test.Assert(test.StageFixture("testdata/m6/609-store/main.ax", "store.ax"))
+    expect([]text{"build", "-o", "store.axb", "store.ax"}, []byte{}, 0)
+    let store test.CommandResult = test.RunAxiomWith(test.Command{Args: []text{"run", "store.axb", "--", "store.data"},
+        Environment: []text{"AXIOM_CAPABILITIES=store"}})
+    test.Assert(store.Outcome == test.CommandOutcome.Exited && store.ExitStatus == 0 && store.Stdout == "0\n")
+    let denied test.CommandResult = test.RunAxiomWith(test.Command{Args: []text{"run", "store.axb", "--", "denied.data"},
+        Environment: []text{"AXIOM_CAPABILITIES="}})
+    test.Assert(denied.Outcome == test.CommandOutcome.Exited && denied.ExitStatus == 0 && denied.Stdout == "3\n")
+    test.Assert(test.StageFixture("lang-examples/http-json-service", "http-json-service"))
+    let service text = "http-json-service.axb"
+    expect([]text{"build", "-o", service, "http-json-service"}, []byte{}, 0)
+    let network test.CommandResult = test.RunAxiomWith(test.Command{Args: []text{"run", service, "--", "127.0.0.1:1"},
+        Environment: []text{"AXIOM_CAPABILITIES="}})
+    test.Assert(network.Outcome == test.CommandOutcome.Exited && network.ExitStatus == 0 && network.Stdout == "3\n")
+}

@@ -1,0 +1,95 @@
+module portableArtifact
+use std.fs
+use std.io
+use std.test
+use fixture_support
+use package_fixture
+
+fn expectRejectedArtifact(path text) -> text {
+    let result test.CommandResult = fixture_support.Run([]text{"run", path}, 2)
+    fixture_support.Require(result.Stdout == "" && result.Stderr != "", "invalid artifact used the wrong output channels")
+    return result.Stderr
+}
+
+fn TestM6PortableArtifactsAndCorruption() {
+    fixture_support.Stage("m6/602-language/main.ax", "a/main.ax")
+    fixture_support.Stage("m6/602-language/main.ax", "b/main.ax")
+    fixture_support.Run([]text{"build", "-o", "a/main.axb", "a/main.ax"}, 0)
+    fixture_support.Run([]text{"build", "-o", "b/main.axb", "b/main.ax"}, 0)
+    fixture_support.EqualFiles("a/main.axb", "b/main.axb")
+    let original []byte = fixture_support.ReadBytes("a/main.axb")
+    test.Assert(raw.AtomicWrite("copied-and-renamed.axb", original))
+    package_fixture.Require42("copied-and-renamed.axb")
+    let magic []byte = fixture_support.ReadBytes("a/main.axb")
+    magic[0] = 'X'
+    test.Assert(raw.AtomicWrite("corrupt.axb", magic))
+    fixture_support.RequireText(expectRejectedArtifact("corrupt.axb"), "invalid Axiom binary magic")
+    let version []byte = fixture_support.ReadBytes("a/main.axb")
+    version[8] = 2
+    test.Assert(raw.AtomicWrite("version.axb", version))
+    expectRejectedArtifact("version.axb")
+    let checksum []byte = fixture_support.ReadBytes("a/main.axb")
+    checksum[len(checksum) - 1] = 'X'
+    test.Assert(raw.AtomicWrite("checksum.axb", checksum))
+    expectRejectedArtifact("checksum.axb")
+    test.Assert(raw.AtomicWrite("truncated.axb", original[:len(original) - 1]))
+    expectRejectedArtifact("truncated.axb")
+    test.Assert(raw.AtomicWrite("trailing.axb", append(original, 'X')))
+    expectRejectedArtifact("trailing.axb")
+}
+
+fn TestM6PortableLimits() {
+    let handle, open = fs.Open("oversized.axb", true)
+    test.Assert(open)
+    let block []byte = make([]byte, 1048576)
+    for i := 0; i < 17; i++ {
+        test.Assert(io.Write(handle, block))
+    }
+    test.Assert(fs.Close(handle))
+    fixture_support.RequireText(expectRejectedArtifact("oversized.axb"), "exceeds 16777216 bytes")
+
+    fixture_support.Stage("m6/603-runtime-bounds/main.ax", "bounds.ax")
+    fixture_support.Run([]text{"build", "-o", "bounds.axb", "bounds.ax"}, 0)
+    fixture_support.RequireText(expectRejectedArtifact("bounds.axb"), "index out of range")
+}
+
+fn TestM6PortableInitAndPublication() {
+    fixture_support.Run([]text{"init", "--package", "example.com/hello", "hello"}, 0)
+    fixture_support.Stage("m6/604-init/expected", "expected")
+    fixture_support.EqualFiles("expected/axiom.json", "hello/axiom.json")
+    fixture_support.EqualFiles("expected/src/main.ax", "hello/src/main.ax")
+    fixture_support.Run([]text{"build", "-o", "hello.axb", "hello"}, 0)
+    test.Assert(fixture_support.Run([]text{"run", "hello.axb"}, 0).Stdout == "0\n")
+    fixture_support.Run([]text{"init", "--package", "example.com/hello", "hello"}, 2)
+    fixture_support.EqualFiles("expected/axiom.json", "hello/axiom.json")
+
+    fixture_support.Stage("m6/602-language/main.ax", "valid.ax")
+    fixture_support.WriteText("existing.axb", "preserve\n")
+    fixture_support.Run([]text{"build", "-o", "existing.axb", "valid.ax"}, 2)
+    test.Assert(fixture_support.ReadFixtureText("existing.axb") == "preserve\n")
+    fixture_support.WriteText("rejected.ax", "module main\nfn main(\n")
+    fixture_support.Run([]text{"build", "-o", "rejected.axb", "rejected.ax"}, 1)
+    package_fixture.RequireAbsent("rejected.axb")
+
+    fixture_support.Stage("m6/607-package", "package")
+    fixture_support.Run([]text{"build", "-o", "package.axb", "package"}, 0)
+    package_fixture.Require42("package.axb")
+}
+
+fn TestM6PortableTestAndFormatter() {
+    fixture_support.Stage("m41/regressions/m3/passing", "passing")
+    fixture_support.Stage("m41/regressions/m3/failing", "failing")
+    fixture_support.Stage("m41/regressions/m3/discovery", "discovery")
+    fixture_support.RequireText(fixture_support.Run([]text{"test", "passing"}, 0).Stdout, "3 tests, 0 failures")
+    fixture_support.RequireText(fixture_support.Run([]text{"test", "failing"}, 1).Stdout, "FAIL mixed/mixed_test.ax:TestFirst")
+    fixture_support.Run([]text{"test", "discovery"}, 2)
+    test.Assert(raw.Mkdir("empty-tests"))
+    test.Assert(fixture_support.Run([]text{"test", "empty-tests"}, 0).Stdout == "0 tests, 0 failures\n")
+    fixture_support.Stage("m41/regressions/m3/format.ax", "format.ax")
+    fixture_support.Run([]text{"fmt", "--check", "format.ax"}, 1)
+    fixture_support.Run([]text{"fmt", "format.ax"}, 0)
+    fixture_support.Run([]text{"fmt", "--check", "format.ax"}, 0)
+    let formatted text = fixture_support.ReadFixtureText("format.ax")
+    fixture_support.Run([]text{"fmt", "format.ax"}, 0)
+    test.Assert(fixture_support.ReadFixtureText("format.ax") == formatted)
+}

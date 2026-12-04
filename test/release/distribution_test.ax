@@ -1,0 +1,195 @@
+module releaseDistribution
+use std.test
+
+fn checksum(path text) -> (text, bool) {
+    let contents, read = raw.ReadBytes(path, 16777216)
+    if !read {
+        return "", false
+    }
+    return raw.Hex(raw.SHA256(contents)), true
+}
+
+fn checksumPath(path text) -> bool {
+    if path == "" || path == "." || path == ".." || path == "SHA256SUMS" || raw.IsAbs(path) || raw.PathClean(path) != path {
+        return false
+    }
+    return len(path) < 3 || path[:3] != "../"
+}
+
+fn verifyChecksums(root text) -> text {
+    let manifest, read = raw.ReadText(root + "/SHA256SUMS", 1048576)
+    let paths, listed = raw.ListTree(root)
+    if !read || !listed {
+        return "could not read the release checksum manifest or file inventory"
+    }
+    let actual map[text]bool = make(map[text]bool)
+    for i := 0; i < len(paths); i++ {
+        if paths[i] != "SHA256SUMS" {
+            actual[paths[i]] = true
+        }
+    }
+    var start int = 0
+    var verified int = 0
+    for end := 0; end < len(manifest); end++ {
+        if manifest[end] == '\n' {
+            if end - start <= 66 || manifest[start + 64:start + 66] != "  " {
+                return "invalid checksum manifest record"
+            }
+            let path text = manifest[start + 66:end]
+            if !checksumPath(path) || !actual[path] {
+                return "unknown or repeated checksum path: " + path
+            }
+            let digest, hashed = checksum(root + "/" + path)
+            if !hashed || digest != manifest[start:start + 64] {
+                return "checksum mismatch: " + path
+            }
+            actual[path] = false
+            verified++
+            start = end + 1
+        }
+    }
+    if start != len(manifest) || verified + 1 != len(paths) || verified == 0 {
+        return "checksum manifest does not cover the release inventory"
+    }
+    return ""
+}
+
+fn require(condition bool, message text) {
+    if !condition {
+        raw.TestFail(message)
+    }
+}
+
+fn hasSuffix(value text, suffix text) -> bool {
+    return len(value) >= len(suffix) && value[len(value) - len(suffix):] == suffix
+}
+
+fn field(document text, name text) -> text {
+    let fields, parsed = raw.JSONObject(document)
+    require(parsed, "invalid release metadata")
+    for i := 0; i + 1 < len(fields); i += 2 {
+        if fields[i] == name {
+            return fields[i + 1]
+        }
+    }
+    require(false, "missing release metadata field " + name)
+    return ""
+}
+
+fn requireDispatchInventory(abi text) {
+    let operations, parsed = raw.JSONArray(field(abi, "operations"))
+    require(parsed, "could not parse host operations")
+    let limits text = field(abi, "limits")
+    require(field(limits, "artifactBytes") == "16777216" && field(limits, "sourceBytes") == "1048576",
+        "source or artifact bounds differ from the retained ABI")
+    var declared []text = []text{}
+    for i := 0; i < len(operations); i++ {
+        let name, valid = raw.JSONString(field(operations[i], "name"))
+        require(valid && name != "", "host operation lacks a name")
+        let signature, hasSignature = raw.JSONString(field(operations[i], "signature"))
+        require(hasSignature && signature != "", name + " lacks an ABI signature")
+        let classification text = field(operations[i], "class")
+        require(classification == raw.JSONQuote("vm") || classification == raw.JSONQuote("bounded-os") ||
+            classification == raw.JSONQuote("opaque-foreign"), name + " has an invalid ABI classification")
+        declared = append(declared, name)
+    }
+    declared = raw.SortText(declared)
+    var expected text = ""
+    for i := 0; i < len(declared); i++ {
+        if i > 0 {
+            require(declared[i] != declared[i - 1], "duplicate host operation " + declared[i])
+        }
+        expected += declared[i] + "\n"
+    }
+    let dispatch, read = raw.ReadText("stock/toolchain/runner-dispatch.txt", 1048576)
+    require(read && dispatch == expected, "runner dispatch differs from the declared host operations")
+}
+
+fn requireShippedStandardLibrary(manifest text) {
+    let prefix text = "bootstrap/stdlib."
+    let modules, listed = raw.ListTree("stock/src/stdlib")
+    require(listed, "could not enumerate the shipped standard library")
+    var expected int = 0
+    var start int = 0
+    for i := 0; i < len(manifest); i++ {
+        if manifest[i] == '\n' {
+            let row text = manifest[start:i]
+            if len(row) > len(prefix) && row[:len(prefix)] == prefix {
+                var end int = len(prefix)
+                for end < len(row) && row[end] != ' ' {
+                    end++
+                }
+                let modulePath text = row[len(prefix):end]
+                let sourceHash, original = checksum("stock/" + row[:end])
+                let moduleHash, copied = checksum("stock/src/stdlib/" + modulePath)
+                require(original && copied && sourceHash == moduleHash, "shipped module differs at " + modulePath)
+                expected++
+            }
+            start = i + 1
+        }
+    }
+    require(expected > 0 && expected == len(modules), "shipped standard-library inventory differs from active sources")
+}
+
+fn TestStockReleaseChecksums() {
+    test.Assert(test.StageFixture("darwin-arm64", "stock"))
+    let failure text = verifyChecksums("stock")
+    require(failure == "", failure)
+    let manifest, manifestRead = raw.ReadText("stock/ACTIVE-SOURCES.txt", 1048576)
+    let sources, sourcesRead = raw.ReadText("stock/toolchain/active-sources.txt", 1048576)
+    require(manifestRead && sourcesRead && manifest == sources, "source inventory differs from the shipped manifest")
+    requireShippedStandardLibrary(manifest)
+    let abi, abiRead = raw.ReadText("stock/HOST-ABI.json", 1048576)
+    let sourceABI, sourceABIRead = raw.ReadText("stock/toolchain/host-abi.json", 1048576)
+    require(abiRead && sourceABIRead && abi == sourceABI, "host ABI differs from the shipped source")
+    let metadata, metadataRead = raw.ReadText("stock/PROVENANCE.json", 1048576)
+    let nativeDigest, nativeRead = checksum("stock/axiom")
+    let manifestDigest, manifestHashed = checksum("stock/ACTIVE-SOURCES.txt")
+    require(metadataRead && nativeRead && manifestHashed, "could not read release provenance inputs")
+    require(field(field(metadata, "runner"), "sha256") == raw.JSONQuote(nativeDigest), "native seed differs from provenance")
+    require(field(metadata, "sourceManifestSHA256") == raw.JSONQuote(manifestDigest), "active-source digest differs from provenance")
+    let payloads text = field(metadata, "payloads")
+    let names []text = []text{"compiler.axb", "toolchain.axb"}
+    for i := 0; i < len(names); i++ {
+        let name text = names[i]
+        let payload text = field(payloads, name)
+        let observed, hashed = checksum("stock/" + name)
+        require(hashed && field(payload, "sha256") == raw.JSONQuote(observed),
+            name + " differs from its provenance")
+        let builder, hasBuilder = raw.JSONString(field(payload, "builderSHA256"))
+        require(hasBuilder && len(builder) == 64, name + " lacks a builder digest")
+    }
+    requireDispatchInventory(abi)
+    let stage0, stageRead = raw.ReadText("stock/toolchain/stage0.json", 1048576)
+    let dispatcher, dispatcherRead = checksum("stock/toolchain/runner-dispatch.txt")
+    require(stageRead && dispatcherRead, "could not read stage-0 provenance")
+    require(field(stage0, "target") == raw.JSONQuote("darwin/arm64") &&
+        field(stage0, "artifactFormats") == "[1]" && field(stage0, "hostABIs") == "[1]",
+        "stage-0 target or supported ABI differs")
+    require(field(stage0, "sha256") == raw.JSONQuote(nativeDigest), "stage-0 native seed hash differs")
+    require(field(stage0, "dispatchSHA256") == raw.JSONQuote(dispatcher), "stage-0 dispatch hash differs")
+    require(field(stage0, "transitionR0AcceptedBaselineRevision") ==
+        raw.JSONQuote("5a266cb7728b717a16a5e42f4ad362401ff13be5") &&
+        field(stage0, "transitionR0SHA256") ==
+        raw.JSONQuote("75636c090dbea812c19b05395498c849fa9aa82b7d8a7e4f263a92c60b059a2e"),
+        "stage-0 transition evidence differs from the accepted M6.2 seed")
+    let paths, listed = raw.ListTree("stock")
+    require(listed, "could not inspect stock source inventory")
+    for i := 0; i < len(paths); i++ {
+        let path text = paths[i]
+        let forbidden bool = hasSuffix(path, ".go") || hasSuffix(path, ".go.txt") ||
+            hasSuffix("/" + path, "/go.mod") || hasSuffix("/" + path, "/go.sum") ||
+            raw.TextContains("/" + path + "/", "/vendor/")
+        require(!forbidden,
+            "forbidden implementation source in release: " + path)
+    }
+}
+
+fn TestStockReleaseRejectsChangedAndUnlistedFiles() {
+    test.Assert(test.StageFixture("darwin-arm64", "stock"))
+    test.Assert(raw.AtomicWrite("stock/unlisted.txt", []byte("unlisted\n")))
+    test.Assert(verifyChecksums("stock") == "checksum manifest does not cover the release inventory")
+    test.Assert(raw.Remove("stock/unlisted.txt"))
+    test.Assert(raw.AtomicWrite("stock/PROVENANCE.json", []byte("{}\n")))
+    test.Assert(verifyChecksums("stock") == "checksum mismatch: PROVENANCE.json")
+}

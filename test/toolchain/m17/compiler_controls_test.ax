@@ -1,0 +1,517 @@
+module compilerControls
+use std.test
+
+fn require(condition bool, message text) {
+    if !condition {
+        raw.TestFail(message)
+    }
+}
+
+fn contains(value text, needle text) {
+    require(raw.TextContains(value, needle), "missing " + needle + "\nactual: " + value)
+}
+
+fn run(args []text, environment []text, expected i32) -> test.CommandResult {
+    let result test.CommandResult = test.RunAxiomWith(test.Command{Args: args, Environment: environment})
+    require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+        args[0] + ": expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) +
+        "\nstdout: " + result.Stdout + "\nstderr: " + result.Stderr)
+    return result
+}
+
+fn runDiagnostic(args []text, format text, expected i32) -> test.CommandResult {
+    return run(args, []text{"AXIOM_DIAGNOSTIC_FORMAT=" + format}, expected)
+}
+
+fn compileM8(args []text, environment []text, expected i32) -> test.CommandResult {
+    let compiler text = raw.Getenv("AXIOM_TEST_COMPILER")
+    if compiler == "" {
+        return run(args, environment, expected)
+    }
+    var invocation []text = []text{"run", compiler, "--"}
+    for i := 0; i < len(args); i++ {
+        invocation = append(invocation, args[i])
+    }
+    return run(invocation, environment, expected)
+}
+
+fn fingerprint(path text) -> text {
+    let data, read = raw.ReadBytes(path, 1048576)
+    require(read, "could not read " + path)
+    return raw.Hex(raw.SHA256(data))
+}
+
+fn TestM8Metaprogramming() {
+    test.Assert(test.StageFixture("m8", "m8"))
+    let examples []text = []text{"quote", "expansion/main"}
+    for i := 0; i < len(examples); i++ {
+        let suffix text = raw.Decimal(i)
+        let source text = "m8/" + examples[i] + ".ax"
+        let first text = "first-" + suffix + ".axb"
+        let repeat text = "repeat-" + suffix + ".axb"
+        compileM8([]text{"build", "-o", first, source}, []text{}, 0)
+        compileM8([]text{"build", "-o", repeat, source}, []text{}, 0)
+        test.Assert(fingerprint(first) == fingerprint(repeat))
+        test.Assert(run([]text{"run", first}, []text{}, 0).Stdout == "42\n")
+    }
+    let failures []text = []text{"invalid", "misplaced-splice", "bad-splice", "bad-argument", "recursive"}
+    let diagnostics []text = []text{"logical operator requires bool", "splice expects a macro template parameter",
+        "macro result requires bool", "macro argument requires i32", "macro expansion limit exceeded"}
+    for i := 0; i < len(failures); i++ {
+        let result test.CommandResult = compileM8([]text{"check", "m8/" + failures[i] + ".ax"},
+            []text{"AXIOM_COMPILER_CACHE=cache"}, 1)
+        contains(result.Stderr, diagnostics[i])
+    }
+}
+
+fn TestM82DiagnosticFormatAndOutputPreservation() {
+    test.Assert(test.StageFixture("m82/820-formats", "formats"))
+    let formats []text = []text{"json-v1", "json", "rich"}
+    for i := 0; i < len(formats); i++ {
+        let mode text = formats[i]
+        test.Assert(runDiagnostic([]text{"check", "formats/syntax.ax"}, mode, 1).Stdout == "")
+        test.Assert(runDiagnostic([]text{"build", "-o", mode + ".axb", "formats/valid.ax"}, mode, 0).Stderr == "")
+    }
+    let first text = fingerprint("json-v1.axb")
+    test.Assert(fingerprint("json.axb") == first && fingerprint("rich.axb") == first)
+    let rejected test.CommandResult = runDiagnostic(
+        []text{"build", "-o", "rejected.axb", "formats/syntax.ax"}, "json-v1", 1)
+    contains(rejected.Stderr, "\"kind\":\"source.error\"")
+    test.Assert(!test.WorkspaceExists("rejected.axb"))
+    test.Assert(raw.AtomicWrite("existing.axb", []byte("existing output\n")))
+    runDiagnostic([]text{"build", "-o", "existing.axb", "formats/syntax.ax"}, "json-v1", 1)
+    let existing, opened = raw.ReadText("existing.axb", 1024)
+    test.Assert(opened && existing == "existing output\n")
+    runDiagnostic([]text{"build"}, "json-v1", 2)
+}
+
+fn useCRLF(source text) -> []byte {
+    var converted []byte = []byte{}
+    for i := 0; i < len(source); i++ {
+        if source[i] == '\n' {
+            converted = append(converted, '\r')
+        }
+        converted = append(converted, source[i])
+    }
+    return converted
+}
+
+fn TestM82DiagnosticStructureAndSpans() {
+    test.Assert(test.StageFixture("m82/821-argument", "argument"))
+    let args []text = []text{"check", "argument/main.ax"}
+    let first text = runDiagnostic(args, "json-v1", 1).Stderr
+    contains(first, "\"kind\":\"type.argument\"")
+    contains(first, "\"expectedType\":\"text\",\"actualType\":\"i32\",\"argumentIndex\":1")
+    contains(first, "labels.ax\",\"start\":")
+    let repeat text = runDiagnostic(args, "json-v1", 1).Stderr
+    require(first == repeat, "repeated JSON diagnostic changed")
+    let rich text = runDiagnostic(args, "rich", 1).Stderr
+    contains(rich, "parameter value declared here")
+    contains(rich, "^^^^^")
+
+    let source, read = raw.ReadText("argument/main.ax", 1048576)
+    test.Assert(read)
+    test.Assert(test.StageFixture("m82/821-argument/labels.ax", "crlf/labels.ax"))
+    test.Assert(raw.AtomicWrite("crlf/main.ax", useCRLF(source)))
+    contains(runDiagnostic([]text{"check", "crlf/main.ax"}, "json-v1", 1).Stderr, "\"start\":130,\"end\":135")
+    run([]text{"build", "-o", "fixed.axb", "argument/fixed.ax"}, []text{}, 0)
+    test.Assert(run([]text{"run", "fixed.axb"}, []text{}, 0).Stdout == "42\n")
+    test.Assert(test.StageFixture("m82/822-guidance", "guidance"))
+    contains(runDiagnostic([]text{"check", "guidance/wrong-return.ax"}, "json-v1", 1).Stderr, "\"kind\":\"type.return\"")
+    let condition text = runDiagnostic([]text{"check", "guidance/wrong-condition.ax"}, "json-v1", 1).Stderr
+    contains(condition, "\"kind\":\"type.condition\"")
+    contains(condition, "\"hints\":[\"Use an explicit comparison to produce a bool.\"]")
+}
+
+fn TestM82ExplicitRuntimeFailures() {
+    test.Assert(test.StageFixture("m82/823-parse", "parse"))
+    run([]text{"test", "parse"}, []text{}, 0)
+    test.Assert(test.StageFixture("m82/824-cli/read-count.ax", "read-count.ax"))
+    run([]text{"build", "-o", "read-count.axb", "read-count.ax"}, []text{}, 0)
+    test.Assert(run([]text{"run", "read-count.axb", "--", "0"}, []text{}, 0).Stdout == "count = 0\n")
+    let invalid test.CommandResult = run([]text{"run", "read-count.axb", "--", "abc"}, []text{}, 1)
+    test.Assert(invalid.Stdout == "" && invalid.Stderr == "expected a decimal integer\n")
+    let overflow test.CommandResult = run([]text{"run", "read-count.axb", "--", "2147483648"}, []text{}, 1)
+    test.Assert(overflow.Stdout == "" && overflow.Stderr == "integer out of i32 range\n")
+    run([]text{"run", "read-count.axb"}, []text{}, 2)
+}
+
+fn TestM9FailedInspectionMatchesCheckerSpan() {
+    test.Assert(test.StageFixture("m9/base", "parse"))
+    test.Assert(test.StageFixture("m17/m9/invalid-entry.ax", "invalid-entry.ax"))
+    let source, read = raw.ReadBytes("invalid-entry.ax", 1048576)
+    test.Assert(read && raw.AtomicWrite("parse/src/main.ax", source))
+    let inspection test.CommandResult = run([]text{"inspect", "--workspace", "parse", "--format", "json"}, []text{}, 1)
+    let checker test.CommandResult = runDiagnostic([]text{"check", "parse/src/main.ax"}, "json", 1)
+    test.Assert(inspection.Stderr == "" && checker.Stdout == "")
+    contains(inspection.Stdout, "\"status\":\"failed\"")
+    contains(inspection.Stdout, "\"directReferences\":\"unavailable\"")
+    contains(inspection.Stdout, "\"code\":\"AX101\"")
+    contains(checker.Stderr, "\"code\":\"AX101\"")
+    contains(inspection.Stdout, "\"start\":33")
+    contains(checker.Stderr, "\"start\":33")
+}
+
+fn stageLegacyFixture(source text, destination text) {
+    require(test.StageFixture(source, destination), "could not stage " + source)
+}
+
+fn legacyText(path text) -> text {
+    let value, read = raw.ReadText(path, 1048576)
+    require(read, "could not read " + path)
+    return value
+}
+
+fn writeLegacyText(path text, value text) {
+    require(raw.AtomicWrite(path, []byte(value)), "could not write " + path)
+}
+
+fn nextByte(value text, start int, delimiter byte) -> int {
+    var end int = start
+    for end < len(value) && value[end] != delimiter {
+        end++
+    }
+    return end
+}
+
+fn stageCorpus(root text) {
+    stageLegacyFixture("m41/regressions/conformance", root + "/conformance")
+    stageLegacyFixture("m41/regressions/m2", root + "/m2")
+    stageLegacyFixture("m61/615-diagnostics/generic-restriction.ax",
+        root + "/m61/615-diagnostics/generic-restriction.ax")
+    let noModule []text = raw.ListFiles(root + "/conformance", ".ax")
+    for i := 0; i < len(noModule); i++ {
+        let source text = legacyText(noModule[i])
+        writeLegacyText(noModule[i], "module main\n" + source)
+    }
+    let historical []text = raw.ListFiles(root + "/m2", ".ax")
+    let prefix int = len(root) + len("/m2/")
+    for i := 0; i < len(historical); i++ {
+        let path text = historical[i]
+        if len(path) > prefix && path[prefix] >= '0' && path[prefix] <= '9' {
+            let source text = legacyText(path)
+            let firstLine int = nextByte(source, 0, '\n')
+            require(firstLine < len(source), "missing module line in " + path)
+            writeLegacyText(path, "module main" + source[firstLine:])
+        }
+    }
+}
+
+fn legacyBuild(input text, output text, setting text, expected i32) -> test.CommandResult {
+    let result test.CommandResult = test.RunAxiomWith(test.Command{
+        Args: []text{"build", "-o", output, input},
+        Environment: []text{"AXIOM_DIAGNOSTIC_STAGE", "AXIOM_DIAGNOSTIC_FORMAT", setting}})
+    require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+        input + ": expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) +
+        "\nstdout: " + result.Stdout + "\nstderr: " + result.Stderr)
+    if expected != 0 {
+        require(!test.WorkspaceExists(output), "unexpected publication: " + output)
+    }
+    return result
+}
+
+fn normalizeRoot(diagnostic text, root text) -> text {
+    if raw.TextContains(diagnostic, root + "/") {
+        let prefix text = root + "/"
+        var normalized text = ""
+        var start int = 0
+        for i := 0; i + len(prefix) <= len(diagnostic); i++ {
+            if diagnostic[i:i + len(prefix)] == prefix {
+                normalized += diagnostic[start:i] + "<ROOT>/"
+                i += len(prefix) - 1
+                start = i + 1
+            }
+        }
+        return normalized + diagnostic[start:]
+    }
+    return diagnostic
+}
+
+fn checkHistoricalRejection(name text, relative text, code text, stage text) -> (text, text) {
+    let output text = name + ".axb"
+    let textFlag text = "AXIOM_DIAGNOSTIC_STAGE=1"
+    let jsonFlag text = "AXIOM_DIAGNOSTIC_FORMAT=json"
+    let inputA text = "root-a/615/" + relative
+    let inputB text = "root-b/615/" + relative
+    let a test.CommandResult = legacyBuild(inputA, output, textFlag, 1)
+    let b test.CommandResult = legacyBuild(inputB, output, textFlag, 1)
+    contains(a.Stderr, code + ": " + stage + ":")
+    require(a.Stdout == "" && b.Stdout == "", "unexpected text diagnostic stdout for " + name)
+    let normalizedText text = normalizeRoot(a.Stderr, "root-a")
+    require(normalizedText == normalizeRoot(b.Stderr, "root-b"),
+        "text diagnostic depends on source root for " + name + "\n" + a.Stderr + b.Stderr)
+    let jsonA test.CommandResult = legacyBuild(inputA, output, jsonFlag, 1)
+    let jsonB test.CommandResult = legacyBuild(inputB, output, jsonFlag, 1)
+    contains(jsonA.Stderr, "\"code\":\"" + code + "\"")
+    require(jsonA.Stdout == "" && jsonB.Stdout == "", "unexpected JSON diagnostic stdout for " + name)
+    let normalizedJSON text = normalizeRoot(jsonA.Stderr, "root-a")
+    require(normalizedJSON == normalizeRoot(jsonB.Stderr, "root-b"),
+        "JSON diagnostic depends on source root for " + name + "\n" + jsonA.Stderr + jsonB.Stderr)
+    return normalizedText, normalizedJSON
+}
+
+fn reportCell(value text) -> text {
+    var contents []byte = []byte(value)
+    for i := 0; i < len(contents); i++ {
+        if contents[i] == '\n' || contents[i] == '\t' {
+            contents[i] = ' '
+        }
+    }
+    return text(contents)
+}
+
+fn acceptedArtifactRows() -> text {
+    stageLegacyFixture("m61/622-equivalence/accepted-positive.tsv", "accepted.tsv")
+    let accepted text = legacyText("accepted.tsv")
+    var rows text = ""
+    var start int = 0
+    for start < len(accepted) {
+        let end int = nextByte(accepted, start, '\n')
+        let fields []text = splitRow(accepted[start:end])
+        require(len(fields) == 2, "invalid historical accepted artifact row")
+        let name text = fields[0]
+        var source text = "m2/" + name + ".ax"
+        if name == "returns-42" {
+            source = "conformance/returns-42.ax"
+        }
+        let artifact text = name + ".axb"
+        run([]text{"build", "-o", artifact, "root-a/615/" + source}, []text{}, 0)
+        let out text = run([]text{"run", artifact}, []text{}, 0).Stdout
+        require(out == "42\n", "historical runtime result changed for " + name)
+        let hash text = fingerprint(artifact)
+        require(hash == fields[1], "historical artifact changed for " + name)
+        rows += name + "\taccept/accept\tnone\tsuccess\tnone\tnone\t42\tnone\t0/0\taccepted-reference-hash,candidate.axb\t" +
+            hash + "\tbyte exact\n"
+        start = end + 1
+    }
+    return rows
+}
+
+type RetainedRange struct {
+    First int
+    Last int
+    Gate text
+}
+
+fn retainedCorpusRows() -> text {
+    let ranges []RetainedRange = []RetainedRange{
+        RetainedRange{First: 101, Last: 108, Gate: "M1 corpus staged by case 615"},
+        RetainedRange{First: 201, Last: 215, Gate: "M2 corpus staged by case 615"},
+        RetainedRange{First: 301, Last: 317, Gate: "M3 tooling retained by cases 618-619"},
+        RetainedRange{First: 401, Last: 422, Gate: "M4 package/API retained by cases 617-618"},
+        RetainedRange{First: 431, Last: 460, Gate: "M4.1 regression corpus staged by cases 615 and 618"},
+        RetainedRange{First: 461, Last: 471, Gate: "M4.2 package/entry retained by case 617"},
+        RetainedRange{First: 501, Last: 518, Gate: "M5 interop/library retained by cases 601-612 and 619"},
+        RetainedRange{First: 601, Last: 612, Gate: "accepted M6 report and candidate verifier"},
+        RetainedRange{First: 614, Last: 620, Gate: "M6.1 focused verifier"}}
+    var rows text = ""
+    for i := 0; i < len(ranges); i++ {
+        let range RetainedRange = ranges[i]
+        for number := range.First; number <= range.Last; number++ {
+            rows += raw.Decimal(number) + "\taccept/accept\tnone\tregression-gate\tnot-applicable\tnot-applicable\tnot-applicable\tnone" +
+                "\tpass/pass\thistorical fixture retained\tnot-applicable\t" + range.Gate + "\n"
+        }
+    }
+    return rows
+}
+
+fn TestM61BHistoricalDiagnostics() {
+    stageCorpus("root-a/615")
+    stageCorpus("root-b/615")
+    stageLegacyFixture("m61/615-diagnostics/matrix.txt", "matrix.txt")
+    stageLegacyFixture("m61/622-equivalence/approved-differences.txt", "approved.txt")
+    stageLegacyFixture("m61/622-equivalence/reference.txt", "reference.txt")
+    let matrix text = legacyText("matrix.txt")
+    let approved text = "\n" + legacyText("approved.txt") + "\n"
+    var report text = "case\taccept_or_reject\trejecting_stage\tstatus_class\tnormalized_text_diagnostic\tnormalized_json_diagnostic" +
+        "\tstdout\tstderr\truntime_result\tartifact_inventory\tartifact_sha256_when_format_unchanged\texplanation\n"
+    report += acceptedArtifactRows()
+    var row int = 0
+    for row < len(matrix) {
+        let end int = nextByte(matrix, row, '\n')
+        if end > row && matrix[row] != '#' {
+            let fields []text = splitRow(matrix[row:end])
+            require(len(fields) == 5 && fields[2] == "1", "invalid historical diagnostic row")
+            let name text = fields[0]
+            let textDiagnostic, jsonDiagnostic = checkHistoricalRejection(name, fields[1], fields[3], fields[4])
+            let textCell text = reportCell(textDiagnostic)
+            var decision text = "reject/reject"
+            var explanation text = "exact rejection"
+            if raw.TextContains(approved, "\n" + name + "\n") {
+                decision = "accept/reject"
+                explanation = "approved semantic closure"
+            }
+            report += name + "\t" + decision + "\t" + fields[4] + "\tsource-rejection\t" + textCell + "\t" +
+                reportCell(jsonDiagnostic) + "\tnone\t" + textCell + "\tnot-run\tno candidate artifact\t-\t" + explanation + "\n"
+        }
+        row = end + 1
+    }
+    report += retainedCorpusRows()
+    writeLegacyText("report.tsv", report)
+    let hash text = fingerprint("report.tsv")
+    contains(legacyText("reference.txt"), "\nnormalized_report_sha256=" + hash + "\n")
+    let evidence text = raw.Getenv("AXIOM_M17_EQUIVALENCE_REPORT")
+    if evidence != "" {
+        require(raw.IsAbs(evidence) && raw.WriteExclusive(evidence, []byte(report), 384),
+            "could not retain the normalized equivalence report")
+    }
+}
+
+fn splitRow(row text) -> []text {
+    var fields []text = []text{}
+    var start int = 0
+    for i := 0; i < len(row); i++ {
+        if row[i] == '|' {
+            fields = append(fields, row[start:i])
+            start = i + 1
+        }
+    }
+    return append(fields, row[start:])
+}
+
+fn repeatedByte(value byte, count int) -> text {
+    var bytes []byte = make([]byte, count)
+    for i := 0; i < count; i++ {
+        bytes[i] = value
+    }
+    return text(bytes)
+}
+
+fn TestM61BFrontendLimits() {
+    let setting text = "AXIOM_DIAGNOSTIC_STAGE=1"
+    test.Assert(raw.AtomicWrite("source-limit.ax", make([]byte, 1048577)))
+    legacyBuild("source-limit.ax", "source-limit.axb", setting, 2)
+
+    let entry text = "module main\nfn main() -> i32 { "
+    writeLegacyText("nesting-limit.ax", entry + repeatedByte('{', 257) + "return 0" + repeatedByte('}', 257) + "}\n")
+    contains(legacyBuild("nesting-limit.ax", "nesting-limit.axb", setting, 1).Stderr,
+        "AX105: parser: nesting limit exceeds 256")
+
+    test.Assert(raw.Mkdir("modules"))
+    var imports text = "module main\n"
+    for i := 1; i <= 1025; i++ {
+        let name text = "m" + raw.Decimal(i)
+        imports += "use " + name + "\n"
+        writeLegacyText("modules/" + name + ".ax", "module " + name + "\nfn Value() -> i32 { return 0 }\n")
+    }
+    writeLegacyText("modules/main.ax", imports + "fn main() -> i32 { return 0 }\n")
+    contains(legacyBuild("modules/main.ax", "module-limit.axb", setting, 1).Stderr,
+        "AX105: resolver: module limit exceeds 1024")
+
+    var invalid text = "module main\n"
+    for i := 1; i <= 101; i++ {
+        invalid += "fn Bad" + raw.Decimal(i) + "() -> i32 { return true }\n"
+    }
+    writeLegacyText("diagnostic-bound.ax", invalid + "fn main() -> i32 { return 0 }\n")
+    let diagnostic text = legacyBuild("diagnostic-bound.ax", "diagnostic-bound.axb", setting, 1).Stderr
+    contains(diagnostic, "AX102: checker: cannot use bool as i32 in return")
+    test.Assert(nextByte(diagnostic, 0, '\n') == len(diagnostic) - 1)
+}
+
+fn TestM61PortablePackageOfflinePolicy() {
+    let root text = "m61/618-tooling/"
+    let digest text = "85289542c65c59560b97db77659f94f662725e259048d1e03ee76e8df45e511b"
+    let trace []text = []text{"AXIOM_REPOSITORY_TRACE=repository.trace"}
+    stageLegacyFixture(root + "repository/snapshot.json", "repository/snapshot.json")
+    stageLegacyFixture(root + "producer", "repository/payloads/sha256/" + digest)
+    stageLegacyFixture(root + "client", "client")
+    let source text = legacyText("client/src/main.ax")
+    let moduleLine int = nextByte(source, 0, '\n')
+    require(source[:moduleLine] == "module client", "historical client module changed")
+    writeLegacyText("client/src/main.ax", "module main" + source[moduleLine:])
+    run([]text{"pkg", "resolve", "--repo", "repository", "--cache", "cache", "client"}, trace, 0)
+    stageLegacyFixture(root + "expected/axiom.lock", "expected.lock")
+    require(legacyText("client/axiom.lock") == legacyText("expected.lock"), "historical lock changed")
+    let resolved text = legacyText("repository.trace")
+    contains(resolved, "snapshot\n")
+    contains(resolved, "payload " + digest + "\n")
+
+    stageLegacyFixture("m41/regressions/m4/409-missing-release", "missing-release")
+    let failed test.CommandResult = run([]text{"pkg", "resolve", "--repo", "repository", "--cache", "cache", "missing-release"}, trace, 1)
+    contains(failed.Stderr, "example.axiom/answer@9.0.0 view 1 via example.axiom/client -> answer")
+    test.Assert(!test.WorkspaceExists("missing-release/axiom.lock"))
+    let invalid []text = []text{"duplicate", "unknown"}
+    let messages []text = []text{"duplicate JSON field", "unknown manifest field"}
+    for i := 0; i < len(invalid); i++ {
+        let project text = "invalid-" + invalid[i]
+        stageLegacyFixture(root + "producer", project)
+        stageLegacyFixture(root + "invalid/" + invalid[i] + ".json", project + ".json")
+        writeLegacyText(project + "/axiom.json", legacyText(project + ".json"))
+        let output text = project + ".axb"
+        contains(run([]text{"build", "-o", output, project}, trace, 1).Stderr, messages[i])
+        test.Assert(!test.WorkspaceExists(output))
+    }
+
+    test.Assert(raw.RemoveAll("repository"))
+    writeLegacyText("repository.trace", "")
+    run([]text{"build", "--locked", "--offline", "--cache", "cache", "-o", "client.axb", "client"}, trace, 0)
+    test.Assert(run([]text{"run", "client.axb"}, []text{}, 0).Stdout == "42\n")
+    test.Assert(legacyText("repository.trace") == "")
+
+    let payload text = "cache/sha256/" + digest
+    test.Assert(raw.RemoveAll(payload))
+    let absent []text = []text{"build", "--locked", "--offline", "--cache", "cache", "-o", "missing.axb", "client"}
+    contains(run(absent, trace, 1).Stderr, "payload " + digest + " at ")
+    test.Assert(!test.WorkspaceExists("missing.axb"))
+
+    stageLegacyFixture(root + "producer", payload)
+    let answer text = payload + "/src/answer.ax"
+    let originalAnswer text = legacyText(answer)
+    writeLegacyText(answer, originalAnswer + "\n")
+    let corrupt []text = []text{"build", "--locked", "--offline", "--cache", "cache", "-o", "corrupt.axb", "client"}
+    contains(run(corrupt, trace, 1).Stderr, "expected " + digest + ", observed")
+    test.Assert(!test.WorkspaceExists("corrupt.axb"))
+    test.Assert(legacyText("repository.trace") == "")
+
+    writeLegacyText(answer, originalAnswer)
+    let manifest text = legacyText("client/axiom.json")
+    let packageName text = "example.axiom/client"
+    var offset int = 0
+    for offset + len(packageName) <= len(manifest) && manifest[offset:offset + len(packageName)] != packageName {
+        offset++
+    }
+    test.Assert(offset + len(packageName) <= len(manifest))
+    writeLegacyText("client/axiom.json", manifest[:offset] + "example.axiom/changed" + manifest[offset + len(packageName):])
+    let stale []text = []text{"build", "--locked", "--offline", "--cache", "cache", "-o", "stale.axb", "client"}
+    contains(run(stale, trace, 1).Stderr, "stale or invalid lockfile")
+    test.Assert(!test.WorkspaceExists("stale.axb") && legacyText("repository.trace") == "")
+}
+
+fn TestM61PortableAPIPolicy() {
+    let root text = "m61/618-tooling/"
+    stageLegacyFixture(root + "producer", "producer")
+    stageLegacyFixture(root + "expected/interface.json", "interface.json")
+    let emitted text = run([]text{"api", "emit", "--view", "1", "producer"}, []text{}, 0).Stdout
+    test.Assert(emitted == legacyText("interface.json"))
+
+    let historical text = "m41/regressions/m4/"
+    stageLegacyFixture(historical + "baseline/1.0.0-view-1.json", "baseline.json")
+    stageLegacyFixture(historical + "baseline/1.0.0-view-1.sha256", "baseline.sha256")
+    let digestLine text = legacyText("baseline.sha256")
+    let digest text = digestLine[:nextByte(digestLine, 0, '\n')]
+    stageLegacyFixture(historical + "420-changed-signature", "changed")
+    stageLegacyFixture(historical + "421-removed-export", "removed")
+    let changed test.CommandResult = run([]text{"api", "check", "--baseline", "baseline.json", "--digest", digest, "changed"}, []text{}, 1)
+    contains(changed.Stdout, "\"change\":\"signature-changed\"")
+    let removed test.CommandResult = run([]text{"api", "check", "--baseline", "baseline.json", "--digest", digest, "removed"}, []text{}, 1)
+    contains(removed.Stdout, "\"change\":\"removed\"")
+    run([]text{"pkg", "resolve", "--unknown"}, []text{}, 2)
+    run([]text{"api", "emit"}, []text{}, 2)
+}
+
+fn TestM61LibraryCapabilitiesAndStorePolicy() {
+    stageLegacyFixture("m61/619-library", "library")
+    run([]text{"build", "-o", "library.axb", "library/main.ax"}, []text{}, 0)
+    let authority []text = []text{"AXIOM_CAPABILITIES=store,host,database,process"}
+    test.Assert(run([]text{"run", "library.axb", "--", "store.data", "library.db"}, authority, 0).Stdout == "0\n")
+    run([]text{"build", "-o", "raw-containment.axb", "library/raw-containment.ax"}, []text{}, 0)
+    let denied []text = []text{"AXIOM_CAPABILITIES=host,database,process,network"}
+    test.Assert(run([]text{"run", "raw-containment.axb"}, denied, 0).Stdout == "0\n")
+    run([]text{"build", "-o", "store-policy.axb", "library/store-policy.ax"}, []text{}, 0)
+    let store []text = []text{"AXIOM_CAPABILITIES=store"}
+    test.Assert(run([]text{"run", "store-policy.axb", "--", "write", "policy.store"}, store, 0).Stdout == "0\n")
+    let failing []text = []text{"AXIOM_CAPABILITIES=store", "AXIOM_STORE_FAIL_BEFORE_RENAME=1"}
+    test.Assert(run([]text{"run", "store-policy.axb", "--", "failed-write", "policy.store"}, failing, 0).Stdout == "0\n")
+    writeLegacyText("policy.store", legacyText("policy.store") + "X")
+    test.Assert(run([]text{"run", "store-policy.axb", "--", "read-corrupt", "policy.store"}, store, 0).Stdout == "0\n")
+}

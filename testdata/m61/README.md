@@ -11,6 +11,7 @@ reported explicitly while unchanged portable ABF outputs remain byte exact.
 
 Cases 613, 621, 623 and 624 are owned by M6.1C. Their fixtures define the
 trust-anchor, complete rebuild, historical-classification and clean-copy
-evidence schemas. Run all M6.1 cases with
-`scripts/verify-m61.sh EMPTY_DIRECTORY`; the closing gate reruns the active
-suite with Git and `historical/` absent.
+evidence schemas. Use `axiom test --fixtures testdata --run TestM61 test/toolchain` for the
+fixture regressions. The `axiom verify release --evidence DIR` command checks
+the remaining release evidence with Git and `historical/` absent. The original
+shell verifier is available at revision `1a4d9829aea4ba93e728e93eb958ed252b017b77`.

@@ -1,0 +1,164 @@
+module incremental
+use std.test
+
+fn require(condition bool, message text) {
+    if !condition {
+        raw.TestFail(message)
+    }
+}
+
+fn read(path text) -> text {
+    let value, ok = raw.ReadText(path, 1048576)
+    require(ok, "could not read " + path)
+    return value
+}
+
+fn digest(path text) -> text {
+    let value, ok = raw.ReadBytes(path, 1048576)
+    require(ok, "could not read " + path)
+    return raw.Hex(raw.SHA256(value))
+}
+
+fn overwrite(path text, fixture text) {
+    require(raw.AtomicWrite(path, []byte(read(fixture))), "could not replace " + path)
+}
+
+fn command(args []text, env []text, expected i32) -> test.CommandResult {
+    let result test.CommandResult = test.RunAxiomWith(test.Command{Args: args, Environment: env})
+    require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+        args[0] + ": expected exit " + raw.Decimal(expected) + ", observed " + raw.Decimal(result.ExitStatus) + "\n" + result.Stderr)
+    return result
+}
+
+fn trace(label text, needle text) {
+    let observed text = read(label + ".jsonl")
+    require(raw.TextContains(observed, needle), label + ": missing " + needle + "\n" + observed)
+}
+
+fn count(source text, value text) -> int {
+    var hits int = 0
+    for i := 0; i + len(value) <= len(source); i++ {
+        if source[i:i + len(value)] == value {
+            hits++
+        }
+    }
+    return hits
+}
+
+fn requireEdge(label text, from text, to text) {
+    let observed text = read(label + ".jsonl")
+    var start int = 0
+    var found bool = false
+    for i := 0; i < len(observed) && !found; i++ {
+        if observed[i] == '\n' {
+            let row text = observed[start:i]
+            found = raw.TextContains(row, "/" + from + ".ax\",\"to\":\"") &&
+                raw.TextContains(row, "/" + to + ".ax\"}")
+            start = i + 1
+        }
+    }
+    require(found, label + ": missing graph edge " + from + " -> " + to)
+}
+
+fn cacheEnvironment(label text) -> []text {
+    return []text{"AXIOM_STDLIB", "AXIOM_COMPILER_CACHE=cache", "AXIOM_COMPILER_TRACE=" + label + ".jsonl"}
+}
+
+fn compiled(label text, expectedOutput text) {
+    command([]text{"build", "-o", label + "-clean.axb", "source/main.ax"},
+        []text{"AXIOM_STDLIB", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE"}, 0)
+    command([]text{"build", "-o", label + "-cached.axb", "source/main.ax"}, cacheEnvironment(label), 0)
+    require(digest(label + "-clean.axb") == digest(label + "-cached.axb"), label + " cached bytes differ")
+    require(command([]text{"run", label + "-cached.axb"}, []text{}, 0).Stdout == expectedOutput, label + " runtime result changed")
+}
+
+fn rejectedSignature(label text) {
+    let plain test.CommandResult = command([]text{"build", "-o", label + "-clean.axb", "source/main.ax"},
+        []text{"AXIOM_DIAGNOSTIC_FORMAT=json", "AXIOM_STDLIB", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE"}, 1)
+    let cached test.CommandResult = command([]text{"build", "-o", label + "-cached.axb", "source/main.ax"},
+        append(cacheEnvironment(label), "AXIOM_DIAGNOSTIC_FORMAT=json"), 1)
+    require(plain.Stderr == cached.Stderr, label + " cache changed diagnostic bytes")
+    test.Assert(!test.WorkspaceExists(label + "-clean.axb") && !test.WorkspaceExists(label + "-cached.axb"))
+}
+
+fn TestM63IncrementalCache() {
+    test.Assert(test.StageFixture("m63/636-incremental/base", "source"))
+    test.Assert(test.StageFixture("m63/636-incremental", "variants"))
+    compiled("first", "42\n")
+    trace("first", "\"loaded\":5,\"parsed\":5,\"checked\":5,\"reused\":0,\"lowered\":5")
+    trace("first", "\"import_source_reads\":4,\"import_source_hits\":1")
+    trace("first", "\"reverse_edges\":5")
+    test.Assert(count(read("first.jsonl"), "/leaf.ax\",\"analysis\":") == 1)
+    requireEdge("first", "left", "leaf")
+    requireEdge("first", "right", "leaf")
+    compiled("noop", "42\n")
+    trace("noop", "\"checked\":0,\"reused\":5")
+    trace("first", "\"body_parses\":6,")
+    trace("noop", "\"body_parses\":6,")
+
+    overwrite("source/leaf.ax", "variants/private-body.ax")
+    compiled("private-edit", "44\n")
+    trace("private-edit", "\"checked\":1,\"reused\":4")
+    trace("private-edit", "/leaf.ax\",\"analysis\":\"checked\"")
+    trace("private-edit", "/left.ax\",\"analysis\":\"reused\"")
+    trace("private-edit", "/right.ax\",\"analysis\":\"reused\"")
+    trace("private-edit", "/sibling.ax\",\"analysis\":\"reused\"")
+
+    overwrite("source/leaf.ax", "variants/exported-signature.ax")
+    rejectedSignature("signature")
+    trace("signature", "/left.ax\",\"analysis\":\"checked\"")
+    trace("signature", "/right.ax\",\"analysis\":\"unvisited\"")
+    trace("signature", "/sibling.ax\",\"analysis\":\"reused\"")
+    test.Assert(test.StageFixture("m17/m63/left-with-arg.ax", "left-with-arg.ax"))
+    overwrite("source/left.ax", "left-with-arg.ax")
+    rejectedSignature("signature-right")
+    trace("signature-right", "/right.ax\",\"analysis\":\"checked\"")
+    trace("signature-right", "/sibling.ax\",\"analysis\":\"reused\"")
+
+    overwrite("source/leaf.ax", "variants/base/leaf.ax")
+    overwrite("source/left.ax", "variants/import-edge.ax")
+    compiled("import-edge", "54\n")
+    trace("import-edge", "\"checked\":1,\"reused\":4")
+    requireEdge("import-edge", "left", "sibling")
+    let markers, inventoried = raw.ListTree("cache")
+    test.Assert(inventoried && len(markers) > 0)
+    for i := 0; i < len(markers); i++ {
+        test.Assert(raw.AtomicWrite("cache/" + markers[i], []byte("invalid\n")))
+    }
+    compiled("corrupt-cache", "54\n")
+    trace("corrupt-cache", "\"checked\":5,\"reused\":0")
+    command([]text{"build", "-o", "options.axb", "source/main.ax"},
+        []text{"AXIOM_STDLIB=options-changed", "AXIOM_COMPILER_CACHE=cache", "AXIOM_COMPILER_TRACE=options.jsonl"}, 0)
+    trace("options", "\"checked\":5,\"reused\":0")
+    test.Assert(digest("options.axb") == digest("import-edge-clean.axb"))
+    command([]text{"check", "source/main.ax"}, []text{"AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE=full-check.jsonl"}, 0)
+    trace("full-check", "\"checked\":5,\"reused\":0")
+}
+
+fn TestM63SharedBodiesAndDeterministicABF() {
+    test.Assert(test.StageFixture("m63/634-shared-bodies", "bodies"))
+    command([]text{"build", "-o", "braces.axb", "bodies/main.ax"}, []text{"AXIOM_COMPILER_CACHE"}, 0)
+    test.Assert(digest("braces.axb") == "b7937e8942d89b4ac132790f038f6014a53f20f06962294121c010ac60e479b1")
+    test.Assert(command([]text{"run", "braces.axb"}, []text{}, 0).Stdout == "42\n")
+    command([]text{"build", "-o", "closure.axb", "bodies/closure.ax"}, []text{"AXIOM_COMPILER_TRACE=closure.jsonl"}, 0)
+    trace("closure", "\"body_parses\":2,")
+    test.Assert(command([]text{"run", "closure.axb"}, []text{}, 0).Stdout == "42\n")
+    command([]text{"check", "bodies/resolved-braces/main.ax"}, []text{}, 0)
+    command([]text{"build", "-o", "resolved.axb", "bodies/resolved-braces/main.ax"}, []text{"AXIOM_COMPILER_TRACE=resolved.jsonl"}, 0)
+    command([]text{"build", "-o", "resolved-repeat.axb", "bodies/resolved-braces/main.ax"}, []text{}, 0)
+    trace("resolved", "\"body_parses\":1,")
+    test.Assert(digest("resolved.axb") == digest("resolved-repeat.axb"))
+    test.Assert(command([]text{"run", "resolved.axb"}, []text{}, 0).Stdout == "42\n")
+    let names []text = []text{"type-before-syntax", "nested-type-before-syntax", "bare-return"}
+    let diagnostics []text = []text{"4:21: AX102: checker: cannot use bool as i32",
+        "5:25: AX102: checker: cannot use bool as i32", "5:1: AX101: parser: expected expression"}
+    for i := 0; i < len(names); i++ {
+        let source text = "bodies/" + names[i] + ".ax"
+        let checked test.CommandResult = command([]text{"check", source}, []text{"AXIOM_DIAGNOSTIC_STAGE=1"}, 1)
+        let artifact text = names[i] + ".axb"
+        let built test.CommandResult = command([]text{"build", "-o", artifact, source}, []text{"AXIOM_DIAGNOSTIC_STAGE=1"}, 1)
+        test.Assert(!test.WorkspaceExists(artifact))
+        require(checked.Stderr == built.Stderr && raw.TextContains(checked.Stderr, source + ":" + diagnostics[i]),
+            "unexpected diagnostic: " + checked.Stderr)
+    }
+}

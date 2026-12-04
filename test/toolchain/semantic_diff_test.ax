@@ -1,0 +1,76 @@
+module semanticDiff
+use std.test
+use fixture_support
+use semantic_fixture
+
+fn diff(before text, after text, extra []text) -> text {
+    var args []text = []text{"semantic", "diff", "--before", before + ".json", "--after", after + ".json"}
+    for i := 0; i < len(extra); i++ {
+        args = append(args, extra[i])
+    }
+    return fixture_support.Run(args, 0).Stdout
+}
+
+fn TestM11FingerprintsAndAPIChanges() {
+    semantic_fixture.StageBase("base")
+    semantic_fixture.Snapshot("base", 0)
+    semantic_fixture.StageChanges("reviewed comment")
+    let digest text = semantic_fixture.BaseAPI()
+    let projects []text = []text{"format", "comment", "body", "signature"}
+    let changes []text = []text{"formatting-only", "comment-only", "changed", "signature-and-body"}
+    for i := 0; i < len(projects); i++ {
+        let name text = projects[i]
+        let snapshot text = semantic_fixture.Snapshot(name, 0)
+        var expected i32 = 0
+        if name == "signature" {
+            expected = 1
+        }
+        semantic_fixture.CheckAPI(name, digest, expected)
+        let report text = diff("base", name, []text{"--api-report", name + "-api.json"})
+        fixture_support.RequireText(report, "\"change\":\"" + changes[i] + "\"")
+        if name == "body" {
+            fixture_support.RequireText(report, "[\"example.axiom/quote\",\"main\",\"function\",\"main\"]")
+            fixture_support.RequireText(report, "\"impact\":\"complete\"")
+            fixture_support.RequireText(report, "\"status\":\"compatible\"")
+            fixture_support.WriteText("body-unknown.json",
+                semantic_fixture.Replace(snapshot, "\"directReferences\":\"complete\"", "\"directReferences\":\"unavailable\""))
+            fixture_support.RequireText(diff("base", "body-unknown", []text{}), "\"impact\":\"unknown\"")
+        } else if name == "signature" {
+            fixture_support.RequireText(report, "\"status\":\"incompatible\"")
+            fixture_support.RequireText(report, "\"fingerprintProfiles\":[\"axiom-token-v1\",\"axiom-checked-body-v1\"]")
+        }
+    }
+}
+
+fn TestM11ContinuityInSemanticDiff() {
+    semantic_fixture.StageBase("base")
+    let baseline text = semantic_fixture.Snapshot("base", 0)
+    semantic_fixture.Rename("rename")
+    semantic_fixture.Copy("copy")
+    let prior text = semantic_fixture.PriorID("quote", "Quote")
+    let rename text = semantic_fixture.Sidecar(baseline, semantic_fixture.Snapshot("rename", 0), prior,
+        semantic_fixture.Operation("rename", "quote", "Estimate", "reviewed-rename"))
+    let copy text = semantic_fixture.Sidecar(baseline, semantic_fixture.Snapshot("copy", 0), prior,
+        semantic_fixture.Operation("copy", "quote", "QuoteCopy", "reviewed-copy"))
+    fixture_support.WriteText("rename-mapping.json", semantic_fixture.Identity("base.json", "rename.json", rename, 0))
+    fixture_support.WriteText("copy-mapping.json", semantic_fixture.Identity("base.json", "copy.json", copy, 0))
+    fixture_support.RequireText(diff("base", "rename", []text{"--mapping", "rename-mapping.json"}), "\"continuity\":\"renamed\"")
+    fixture_support.RequireText(diff("base", "copy", []text{"--mapping", "copy-mapping.json"}), "\"change\":\"added\"")
+}
+
+fn TestM11UnknownCoverageAndDeterminism() {
+    semantic_fixture.StageBase("base")
+    let base text = semantic_fixture.Snapshot("base", 0)
+    semantic_fixture.StageUnchecked()
+    semantic_fixture.Snapshot("unchecked", 1)
+    let unchecked text = diff("base", "unchecked", []text{})
+    fixture_support.RequireText(unchecked, "\"change\":\"unknown\"")
+    fixture_support.RequireText(unchecked, "\"uncertainty\":\"fingerprint-unavailable\"")
+    semantic_fixture.StageBase("root-copy")
+    fixture_support.Require(base == semantic_fixture.Snapshot("root-copy", 0), "snapshot changed in a different root")
+    semantic_fixture.StageBase("body")
+    semantic_fixture.Mutate("body/src/quote.ax", "amount + seed()", "amount + seed() + 1")
+    semantic_fixture.Snapshot("body", 0)
+    fixture_support.Require(diff("base", "body", []text{}) == diff("root-copy", "body", []text{}),
+        "semantic diff changed with the root")
+}

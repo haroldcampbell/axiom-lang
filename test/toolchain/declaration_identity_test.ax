@@ -1,0 +1,105 @@
+module declarationIdentity
+use std.test
+use fixture_support
+use semantic_fixture
+
+fn TestM10ReviewedDeclarationRename() {
+    semantic_fixture.StageBase("base")
+    let before text = semantic_fixture.Snapshot("base", 0)
+    let digest text = semantic_fixture.BaseAPI()
+    semantic_fixture.Rename("rename")
+    let after text = semantic_fixture.Snapshot("rename", 0)
+    let operation text = semantic_fixture.Operation("rename", "quote", "Estimate", "reviewed-rename")
+    let sidecar text = semantic_fixture.Sidecar(before, after, semantic_fixture.PriorID("quote", "Quote"), operation)
+    let report text = semantic_fixture.Identity("base.json", "rename.json", sidecar, 0)
+    fixture_support.RequireText(report, "\"id\":\"decl-quote-1\"")
+    fixture_support.RequireText(report, "\"outcome\":\"renamed\"")
+    let api test.CommandResult = fixture_support.Run(
+        []text{"api", "check", "--baseline", "baseline-api.json", "--digest", digest, "rename"}, 1)
+    fixture_support.RequireText(api.Stdout, "\"status\":\"incompatible\"")
+}
+
+fn TestM10ReviewedDeclarationMove() {
+    semantic_fixture.StageBase("base")
+    let before text = semantic_fixture.Snapshot("base", 0)
+    fixture_support.Stage("m9/base/src/quote.ax", "move/src/pricing/quote.ax")
+    fixture_support.Stage("m9/base/src/main.ax", "move/src/main.ax")
+    fixture_support.Stage("m9/base/axiom.json", "move/axiom.json")
+    semantic_fixture.Mutate("move/src/pricing/quote.ax", "module quote", "module quote.pricing")
+    semantic_fixture.Mutate("move/src/main.ax", "use quote", "use quote.pricing")
+    semantic_fixture.Mutate("move/src/main.ax", "quote.Quote", "quote.pricing.Quote")
+    semantic_fixture.Mutate("move/axiom.json", "quote.Quote", "quote.pricing.Quote")
+    let after text = semantic_fixture.Snapshot("move", 0)
+    let operation text = semantic_fixture.Operation("move", "quote.pricing", "Quote", "reviewed-move")
+    let sidecar text = semantic_fixture.Sidecar(before, after, semantic_fixture.PriorID("quote", "Quote"), operation)
+    let report text = semantic_fixture.Identity("base.json", "move.json", sidecar, 0)
+    fixture_support.RequireText(report, "\"id\":\"decl-quote-1\"")
+    fixture_support.RequireText(report, "\"outcome\":\"moved\"")
+}
+
+fn requireOneOriginalID(report text) {
+    let match text = "decl-quote-1"
+    var count int = 0
+    for i := 0; i + len(match) <= len(report); i++ {
+        if report[i:i + len(match)] == match {
+            count++
+        }
+    }
+    fixture_support.Require(count == 1, "expected a single original ID: " + report)
+}
+
+fn TestM10ReviewedDeclarationCopy() {
+    semantic_fixture.StageBase("base")
+    let before text = semantic_fixture.Snapshot("base", 0)
+    semantic_fixture.Copy("copy")
+    let after text = semantic_fixture.Snapshot("copy", 0)
+    let operation text = semantic_fixture.Operation("copy", "quote", "QuoteCopy", "reviewed-copy")
+    let sidecar text = semantic_fixture.Sidecar(before, after, semantic_fixture.PriorID("quote", "Quote"), operation)
+    let report text = semantic_fixture.Identity("base.json", "copy.json", sidecar, 0)
+    fixture_support.RequireText(report, "\"outcome\":\"copied\"")
+    requireOneOriginalID(report)
+}
+
+fn TestM10UnconfirmedAndConflictingIdentity() {
+    semantic_fixture.StageBase("base")
+    let before text = semantic_fixture.Snapshot("base", 0)
+    semantic_fixture.Rename("ambiguous")
+    semantic_fixture.Append("ambiguous/src/quote.ax", "\nfn Price(amount i32) -> i32 {\n    return amount + seed()\n}\n")
+    let after text = semantic_fixture.Snapshot("ambiguous", 0)
+    let prior text = semantic_fixture.PriorID("quote", "Quote")
+    let noIntent text = semantic_fixture.Sidecar(before, after, prior, "")
+    let unconfirmed text = semantic_fixture.Identity("base.json", "ambiguous.json", noIntent, 0)
+    fixture_support.RequireText(unconfirmed, "\"outcome\":\"unconfirmed\"")
+    requireOneOriginalID(unconfirmed)
+
+    let a text = semantic_fixture.Operation("rename", "quote", "Estimate", "claim-a")
+    let b text = semantic_fixture.Operation("rename", "quote", "Price", "claim-b")
+    let first text = semantic_fixture.Identity("base.json", "ambiguous.json", semantic_fixture.Sidecar(before, after, prior, a + "," + b), 0)
+    let second text = semantic_fixture.Identity("base.json", "ambiguous.json", semantic_fixture.Sidecar(before, after, prior, b + "," + a), 0)
+    fixture_support.Require(first == second, "conflict report depends on claim order")
+    fixture_support.RequireText(first, "\"outcome\":\"conflict\"")
+}
+
+fn TestM10RejectsInvalidIdentityEvidence() {
+    semantic_fixture.StageBase("base")
+    let before text = semantic_fixture.Snapshot("base", 0)
+    semantic_fixture.Rename("rename")
+    let after text = semantic_fixture.Snapshot("rename", 0)
+    let prior text = semantic_fixture.PriorID("quote", "Quote")
+    let operation text = semantic_fixture.Operation("rename", "quote", "Estimate", "reviewed-rename")
+    let sidecar text = semantic_fixture.Sidecar(before, after, prior, operation)
+    let snapshotID text = fixture_support.JSONTextField(before, "snapshotId")
+    let stale text = semantic_fixture.Replace(sidecar, raw.JSONQuote(snapshotID), "\"stale\"")
+    let missing text = semantic_fixture.Sidecar(before, after, prior,
+        semantic_fixture.Operation("rename", "quote", "Absent", "reviewed-rename"))
+    let duplicate text = semantic_fixture.Sidecar(before, after, prior + "," + semantic_fixture.PriorID("main", "main"), operation)
+    let invalid []text = []text{stale, missing, duplicate}
+    for i := 0; i < len(invalid); i++ {
+        let output text = semantic_fixture.Identity("base.json", "rename.json", invalid[i], 2)
+        fixture_support.Require(output == "", "invalid sidecar produced stdout: " + output)
+    }
+    fixture_support.WriteText("incomplete.json", semantic_fixture.Replace(before, "\"declarations\":\"complete\"", "\"declarations\":\"partial\""))
+    let incomplete text = semantic_fixture.Identity("incomplete.json", "rename.json", sidecar, 1)
+    fixture_support.RequireText(incomplete, "\"status\":\"incomplete\"")
+    fixture_support.RequireText(incomplete, "\"mappings\":[]")
+}

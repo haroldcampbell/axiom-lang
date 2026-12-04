@@ -1,0 +1,77 @@
+module splitNamespace
+use std.test
+use fixture_support
+use package_fixture
+
+fn stageLocal(project text, order []text, valueSource text) {
+    fixture_support.Stage("m15/local/axiom.json", project + "/axiom.json")
+    for i := 0; i < len(order); i++ {
+        let path text = order[i]
+        var source text = "m15/local/src/" + path
+        if path == "math/value.ax" {
+            source = valueSource
+        }
+        fixture_support.Stage(source, project + "/src/" + path)
+    }
+    fixture_support.Stage("m17/m15/decoy.ax", project + "/src/decoy/value.ax")
+}
+
+fn stageBothOrders(valueSource text) {
+    stageLocal("local", []text{"helper.ax", "main.ax", "math/increment.ax", "math/value.ax"}, valueSource)
+    stageLocal("reversed", []text{"math/value.ax", "math/increment.ax", "main.ax", "helper.ax"}, valueSource)
+}
+
+fn rejectBuild(args []text, artifact text, diagnostic text) {
+    let result test.CommandResult = fixture_support.Run(args, 1)
+    fixture_support.RequireText(result.Stderr, diagnostic)
+    fixture_support.Require(!test.WorkspaceExists(artifact), "rejected build published " + artifact)
+}
+
+fn TestM15NestedNamespaceOrder() {
+    stageBothOrders("m15/local/src/math/value.ax")
+    let projects []text = []text{"local", "reversed"}
+    for i := 0; i < len(projects); i++ {
+        let project text = projects[i]
+        fixture_support.Run([]text{"build", "-o", project + ".axb", project}, 0)
+        package_fixture.Require42(project + ".axb")
+    }
+    fixture_support.EqualFiles("local.axb", "reversed.axb")
+}
+
+fn TestM15DuplicateNamespaceDeclaration() {
+    stageBothOrders("m17/m15/duplicate-value.ax")
+    let projects []text = []text{"local", "reversed"}
+    for i := 0; i < len(projects); i++ {
+        let project text = projects[i]
+        rejectBuild([]text{"build", "-o", project + ".axb", project}, project + ".axb",
+            "src/math/value.ax:9:4: AX102: duplicate declaration AddTwo")
+    }
+}
+
+fn TestM15NamespaceCycle() {
+    stageLocal("cycle", []text{"helper.ax", "main.ax", "math/increment.ax", "math/value.ax"},
+        "m17/m15/cycle-value.ax")
+    fixture_support.Stage("m17/m15/cycle-extra.ax", "cycle/src/extra/value.ax")
+    rejectBuild([]text{"build", "-o", "cycle.axb", "cycle"}, "cycle.axb", "AX104: import cycle")
+}
+
+fn TestM15LockedDependencyAlias() {
+    package_fixture.StageRepository("repo", []text{"m16/producer"})
+    fixture_support.Stage("m14/consumer/alias", "alias")
+    fixture_support.Run([]text{"pkg", "resolve", "--repo", "repo", "--cache", "cache", "alias"}, 0)
+    fixture_support.Run([]text{"build", "--locked", "--offline", "--cache", "cache", "-o", "visible.axb", "alias"}, 0)
+    package_fixture.Require42("visible.axb")
+
+    fixture_support.Stage("m17/m15/missing-alias.ax", "missing-alias.ax")
+    fixture_support.WriteText("alias/src/main.ax", fixture_support.ReadFixtureText("missing-alias.ax"))
+    rejectBuild([]text{"build", "--locked", "--offline", "--cache", "cache", "-o", "missing.axb", "alias"}, "missing.axb",
+        "AX102: unresolved dependency call math.Missing in example.axiom/answer@2.0.0 view 2")
+}
+
+fn TestM15TransitiveDependencyAlias() {
+    package_fixture.StageRepository("repo", []text{"m14/transitive/leaf", "m17/m15/middle"})
+    fixture_support.Stage("m14/transitive/client", "client")
+    fixture_support.Run([]text{"pkg", "resolve", "--repo", "repo", "--cache", "cache", "client"}, 0)
+    rejectBuild([]text{"build", "--locked", "--offline", "--cache", "cache", "-o", "missing.axb", "client"}, "missing.axb",
+        "AX102: unresolved dependency call numbers.Missing in example.axiom/leaf@1.0.0 view 1")
+}

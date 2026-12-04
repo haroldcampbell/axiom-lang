@@ -1,0 +1,65 @@
+module nativeRuntime
+use std.test
+
+fn require(condition bool, message text) {
+    if !condition {
+        raw.TestFail(message)
+    }
+}
+
+fn compile(fixture text, artifact text) {
+    let compiler text = raw.Getenv("AXIOM_M17_COMPILER_ARTIFACT")
+    require(compiler != "" && raw.IsAbs(compiler), "set AXIOM_M17_COMPILER_ARTIFACT to the installed compiler.axb")
+    let source text = artifact + ".ax"
+    test.Assert(test.StageFixture(fixture, source))
+    let result test.CommandResult = test.RunAxiom(
+        []text{"run", compiler, "--", "build", "-o", artifact, source})
+    require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 0,
+        "failed to compile " + fixture + "\n" + result.Stderr)
+}
+
+fn requireRun(result test.CommandResult, output text) {
+    require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 0,
+        "application failed: " + result.Stderr)
+    require(result.Stdout == output && result.Stderr == "",
+        "unexpected application output: " + result.Stdout + "\n" + result.Stderr)
+}
+
+fn TestM62NativeRuntimeAndCorruptArtifact() {
+    let root text = "m62/626-runtime/"
+    compile(root + "record-mutation.ax", "record.axb")
+    compile(root + "map-zero.ax", "map.axb")
+    compile(root + "json-canonical.ax", "json.axb")
+    requireRun(test.RunAxiom([]text{"run", "record.axb"}), "42\n")
+    requireRun(test.RunAxiom([]text{"run", "map.axb"}), "42\n")
+    test.Assert(raw.AtomicWrite("input.json", []byte("{\"z\":0,\"a\":[2,1]}")))
+    requireRun(test.RunAxiom([]text{"run", "json.axb", "--", "input.json"}), "{\"a\":[2,1],\"z\":0}\n0\n")
+
+    let artifact, read = raw.ReadBytes("record.axb", 1048576)
+    test.Assert(read && len(artifact) > 0)
+    artifact[0] = 'X'
+    test.Assert(raw.AtomicWrite("corrupt.axb", artifact))
+    let rejected test.CommandResult = test.RunAxiom([]text{"run", "corrupt.axb"})
+    test.Assert(rejected.Outcome == test.CommandOutcome.Exited)
+    test.EqualI32(rejected.ExitStatus, 2)
+    require(rejected.Stdout == "" && raw.TextContains(rejected.Stderr, "invalid Axiom binary magic"), rejected.Stderr)
+}
+
+fn TestM62NativeProcessCapabilityAndLimits() {
+    compile("m62/629-host-abi/process.ax", "process.axb")
+    let args []text = []text{"run", "process.axb"}
+    let denied test.CommandResult = test.RunAxiomWith(test.Command{
+        Args: args, Environment: []text{"AXIOM_CAPABILITIES="}})
+    requireRun(denied, "1\n")
+    let allowed test.CommandResult = test.RunAxiomWith(test.Command{
+        Args: args, Environment: []text{"AXIOM_CAPABILITIES=process"}})
+    requireRun(allowed, "0\n")
+}
+
+fn TestM63CompilerEmptyDestination() {
+    let compiler text = raw.Getenv("AXIOM_M17_COMPILER_ARTIFACT")
+    require(compiler != "" && raw.IsAbs(compiler), "set AXIOM_M17_COMPILER_ARTIFACT to the installed compiler.axb")
+    test.Assert(test.StageFixture("m63/636-incremental/base", "source"))
+    let result test.CommandResult = test.RunAxiom([]text{"run", compiler, "--", "build", "-o", "", "source/main.ax"})
+    require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 2, result.Stderr)
+}

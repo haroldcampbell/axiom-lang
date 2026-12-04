@@ -1,0 +1,139 @@
+module legacyCompiler
+use std.test
+use fixture_support
+use package_fixture
+use semantic_fixture
+
+fn nextByte(value text, start int, delimiter byte) -> int {
+    var end int = start
+    for end < len(value) && value[end] != delimiter {
+        end++
+    }
+    return end
+}
+
+fn stageCorpus(root text) {
+    fixture_support.Stage("m41/regressions/conformance", root + "/conformance")
+    fixture_support.Stage("m41/regressions/m2", root + "/m2")
+    fixture_support.Stage("m61/615-diagnostics/generic-restriction.ax",
+        root + "/m61/615-diagnostics/generic-restriction.ax")
+    let noModule []text = raw.ListFiles(root + "/conformance", ".ax")
+    for i := 0; i < len(noModule); i++ {
+        let source text = fixture_support.ReadFixtureText(noModule[i])
+        fixture_support.WriteText(noModule[i], "module main\n" + source)
+    }
+    let historical []text = raw.ListFiles(root + "/m2", ".ax")
+    let prefix int = len(root) + len("/m2/")
+    for i := 0; i < len(historical); i++ {
+        let path text = historical[i]
+        if len(path) > prefix && path[prefix] >= '0' && path[prefix] <= '9' {
+            let source text = fixture_support.ReadFixtureText(path)
+            let firstLine int = nextByte(source, 0, '\n')
+            fixture_support.Require(firstLine < len(source), "missing module line in " + path)
+            fixture_support.WriteText(path, "module main" + source[firstLine:])
+        }
+    }
+}
+
+fn splitRow(row text) -> []text {
+    var fields []text = []text{}
+    var start int = 0
+    for i := 0; i < len(row); i++ {
+        if row[i] == '|' {
+            fields = append(fields, row[start:i])
+            start = i + 1
+        }
+    }
+    return append(fields, row[start:])
+}
+
+fn TestM61BFrontendSummary() {
+    fixture_support.Stage("m61/614-frontend/main.ax", "root-a/main.ax")
+    fixture_support.Stage("m61/614-frontend/main.ax", "root-b/main.ax")
+    let a text = fixture_support.Run([]text{"inspect", "root-a/main.ax"}, 0).Stdout
+    let b text = fixture_support.Run([]text{"inspect", "root-b/main.ax"}, 0).Stdout
+    let normalizedA text = semantic_fixture.Replace(a, "root-a/", "<ROOT>/")
+    let normalizedB text = semantic_fixture.Replace(b, "root-b/", "<ROOT>/")
+    test.Assert(normalizedA == normalizedB)
+    fixture_support.RequireText(a, "\"module\":\"main\"")
+    fixture_support.RequireText(a, "\"maximum_nesting\":")
+    fixture_support.RequireText(a, "\"source_sha256\":\"")
+    fixture_support.Run([]text{"check", "root-a/main.ax"}, 0)
+    fixture_support.Run([]text{"check", "root-b/main.ax"}, 0)
+    fixture_support.Run([]text{"build", "-o", "root-a/main.axb", "root-a/main.ax"}, 0)
+    fixture_support.Run([]text{"build", "-o", "root-b/main.axb", "root-b/main.ax"}, 0)
+    fixture_support.EqualFiles("root-a/main.axb", "root-b/main.axb")
+    package_fixture.Require42("root-a/main.axb")
+    let artifact []byte = fixture_support.ReadBytes("root-a/main.axb")
+    test.Assert(len(artifact) > 52)
+    let ir text = text(artifact[52:])
+    let markers []text = []text{"package main", "func ", "go/ast", "go/parser", "go/types"}
+    for i := 0; i < len(markers); i++ {
+        fixture_support.Require(!raw.TextContains(ir, markers[i]), "unexpected implementation marker in ABF: " + markers[i])
+    }
+}
+
+fn TestM61BPortableArtifactEquivalence() {
+    stageCorpus("root-a")
+    stageCorpus("root-b")
+    fixture_support.Stage("m61/622-equivalence/accepted-positive.tsv", "accepted.tsv")
+    let accepted text = fixture_support.ReadFixtureText("accepted.tsv")
+    var row int = 0
+    for row < len(accepted) {
+        let end int = nextByte(accepted, row, '\n')
+        let fields []text = splitRow(accepted[row:end])
+        fixture_support.Require(len(fields) == 2, "invalid accepted artifact row")
+        var relative text = "m2/" + fields[0] + ".ax"
+        if fields[0] == "returns-42" {
+            relative = "conformance/returns-42.ax"
+        }
+        let artifactA text = "root-a/" + fields[0] + ".axb"
+        let artifactB text = "root-b/" + fields[0] + ".axb"
+        fixture_support.Run([]text{"build", "-o", artifactA, "root-a/" + relative}, 0)
+        fixture_support.Run([]text{"build", "-o", artifactB, "root-b/" + relative}, 0)
+        fixture_support.EqualFiles(artifactA, artifactB)
+        let hash text = raw.Hex(raw.SHA256(fixture_support.ReadBytes(artifactA)))
+        fixture_support.Require(hash == fields[1], "accepted artifact changed for " + fields[0] + ": " + hash)
+        package_fixture.Require42(artifactA)
+        row = end + 1
+    }
+    fixture_support.Stage("m61/616-backend/main.ax", "root-a/main.ax")
+    fixture_support.Stage("m61/616-backend/main.ax", "root-b/main.ax")
+    fixture_support.Stage("m61/616-backend/reference.sha256", "reference.sha256")
+    fixture_support.Run([]text{"build", "-o", "root-a/main.axb", "root-a/main.ax"}, 0)
+    fixture_support.Run([]text{"build", "-o", "root-b/main.axb", "root-b/main.ax"}, 0)
+    fixture_support.EqualFiles("root-a/main.axb", "root-b/main.axb")
+    let hash text = raw.Hex(raw.SHA256(fixture_support.ReadBytes("root-a/main.axb")))
+    let acceptedHash text = fixture_support.ReadFixtureText("reference.sha256")
+    fixture_support.Require(hash == acceptedHash || hash + "\n" == acceptedHash, "case 616 artifact changed: " + hash)
+    package_fixture.Require42("root-a/main.axb")
+}
+
+fn TestM61BPackageDriverAndPublication() {
+    fixture_support.Stage("m42/base", "package")
+    fixture_support.Run([]text{"build", "-o", "package.axb", "package"}, 0)
+    package_fixture.Require42("package.axb")
+
+    fixture_support.Stage("m42/base", "duplicate")
+    semantic_fixture.Append("duplicate/src/main.ax", "\nfn main() -> i32 { return 0 }\n")
+    fixture_support.RequireText(fixture_support.Run([]text{"build", "-o", "duplicate.axb", "duplicate"}, 1).Stderr,
+        "duplicate declaration main")
+    package_fixture.RequireAbsent("duplicate.axb")
+
+    fixture_support.Stage("m42/base", "private")
+    semantic_fixture.Append("private/src/companies/value.ax", "\nfn hidden() -> i32 { return 42 }\n")
+    semantic_fixture.Mutate("private/src/main.ax", "companies.Value() + contacts.Value() + deals.Value()", "companies.hidden()")
+    fixture_support.RequireText(fixture_support.Run([]text{"build", "-o", "private.axb", "private"}, 1).Stderr,
+        "unresolved or private name companies.hidden")
+    package_fixture.RequireAbsent("private.axb")
+
+    fixture_support.Stage("m61/616-backend/main.ax", "main.ax")
+    fixture_support.WriteText("existing.axb", "preserve\n")
+    fixture_support.Run([]text{"build", "-o", "existing.axb", "main.ax"}, 2)
+    test.Assert(fixture_support.ReadFixtureText("existing.axb") == "preserve\n")
+    let files, listed = raw.ListTree(".")
+    test.Assert(listed)
+    for i := 0; i < len(files); i++ {
+        fixture_support.Require(!raw.TextContains(files[i], ".axiom-"), "publication staging file leaked: " + files[i])
+    }
+}

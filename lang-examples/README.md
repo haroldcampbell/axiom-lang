@@ -28,11 +28,13 @@ directory when rebuilding.
 
 ## Verify and maintain the examples
 
+Run the example tests with the installed release from the child checkout.
+
 ```sh
-./lang-examples/verify.sh axiom
+axiom test --fixtures . test/examples
 ```
 
-At each language milestone, run this check with the new installed compiler.
+At each language milestone, verify the examples with the new installed compiler.
 Review the examples and their READMEs for changes to syntax, APIs, or limits.
 Update the examples when new features make them clearer. Add an example and
 a behavior check when a milestone introduces a useful concept the existing

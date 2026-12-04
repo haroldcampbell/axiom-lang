@@ -1,0 +1,149 @@
+module enumsAndMaps
+use std.test
+
+fn verify(condition bool, message text) {
+    if !condition {
+        raw.TestFail(message)
+    }
+}
+
+fn run(args []text, extra []text, expected i32) -> test.CommandResult {
+    var environment []text = []text{"LC_ALL=C", "LANG=C", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE", "AXIOM_STDLIB"}
+    for i := 0; i < len(extra); i++ {
+        environment = append(environment, extra[i])
+    }
+    let result test.CommandResult = test.RunAxiomWith(test.Command{Args: args, Environment: environment})
+    verify(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+        args[0] + " expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) + "\n" + result.Stderr)
+    return result
+}
+
+fn contents(path text) -> []byte {
+    let data, ok = raw.ReadBytes(path, 1048576)
+    verify(ok, "could not read " + path)
+    return data
+}
+
+fn digest(path text) -> text {
+    return raw.Hex(raw.SHA256(contents(path)))
+}
+
+fn diagnostic(path text, message text, syntaxAllowed bool) {
+    let rejected test.CommandResult = run([]text{"check", path}, []text{}, 1)
+    verify(rejected.Stdout == "" && raw.TextContains(rejected.Stderr, message), "missing diagnostic: " + rejected.Stderr)
+    let prefix text = path + ":"
+    var span bool = false
+    for i := 0; i + len(prefix) < len(rejected.Stderr) && !span; i++ {
+        if rejected.Stderr[i:i + len(prefix)] == prefix {
+            let begin int = i + len(prefix)
+            let lineEnd int = digits(rejected.Stderr, begin)
+            let columnStart int = lineEnd + 1
+            let colEnd int = digits(rejected.Stderr, columnStart)
+            if lineEnd > begin && colEnd > columnStart && colEnd + 8 <= len(rejected.Stderr) && rejected.Stderr[lineEnd] == ':' {
+                let code text = rejected.Stderr[colEnd:colEnd + 8]
+                span = code == ": AX102:" || (syntaxAllowed && code == ": AX101:")
+            }
+        }
+    }
+    verify(span, "diagnostic lacks a source span: " + rejected.Stderr)
+}
+
+fn digits(source text, start int) -> int {
+    var end int = start
+    for end < len(source) && source[end] >= '0' && source[end] <= '9' {
+        end++
+    }
+    return end
+}
+
+fn buildTwice(source text, name text) {
+    run([]text{"build", "-o", name + ".axb", source}, []text{}, 0)
+    run([]text{"build", "-o", name + "-repeat.axb", source}, []text{}, 0)
+    test.Assert(digest(name + ".axb") == digest(name + "-repeat.axb"))
+    test.Assert(run([]text{"run", name + ".axb"}, []text{}, 0).Stdout == "42\n")
+}
+
+fn TestM65EnumDeclarationsAndDiagnostics() {
+    test.Assert(test.StageFixture("m65", "m65"))
+    buildTwice("m65/642-enums/main.ax", "enums")
+    buildTwice("m65/646-backed/main.ax", "backed")
+    let plain text = "m65/643-invalid/"
+    diagnostic(plain + "duplicate.ax", "duplicate enum variant", true)
+    diagnostic(plain + "integer.ax", "cannot use number", true)
+    diagnostic(plain + "unknown.ax", "unknown enum variant", true)
+    diagnostic(plain + "wrong-type.ax", "argument", true)
+    let backing text = "m65/647-invalid-backed/"
+    diagnostic(backing + "duplicate-value.ax", "duplicate enum backing value", true)
+    diagnostic(backing + "raw-variable.ax", "cannot use i32", true)
+    diagnostic(backing + "unknown-literal.ax", "assignment type mismatch", true)
+    diagnostic(backing + "range.ax", "expected an in-range", true)
+    diagnostic(backing + "cross-comparison.ax", "invalid enum comparison", true)
+    diagnostic(backing + "public-name.ax", "public enum variant must start with uppercase", true)
+    diagnostic(backing + "private/main.ax", "private enum", true)
+    diagnostic(backing + "plain-parse.ax", "invalid arguments to enums.TryParse", true)
+    diagnostic(backing + "wrong-backing.ax", "invalid arguments to enums.IsDefined", true)
+}
+
+fn TestM65EnumCacheAndBackingValueAPI() {
+    test.Assert(test.StageFixture("m65/644-cache", "graphs"))
+    let names []text = []text{"variant", "backing", "transitive"}
+    for i := 0; i < len(names); i++ {
+        let graph text = "graphs/" + names[i]
+        let cache text = "AXIOM_COMPILER_CACHE=" + graph + "/cache"
+        let args []text = []text{"check", graph + "/main.ax"}
+        run(args, []text{cache}, 0)
+        run(args, []text{cache, "AXIOM_COMPILER_TRACE=warm.jsonl"}, 0)
+        verify(raw.TextContains(text(contents("warm.jsonl")), "/main.ax\",\"analysis\":\"reused\"}"), "warm enum analysis not reused")
+        test.Assert(raw.Remove("warm.jsonl"))
+        test.Assert(raw.AtomicWrite(graph + "/kinds.ax", contents(graph + "/changed.ax")))
+        run(args, []text{cache, "AXIOM_COMPILER_TRACE=changed.jsonl"}, 1)
+        verify(raw.TextContains(text(contents("changed.jsonl")), "/main.ax\",\"analysis\":\"checked\"}"), "enum change did not invalidate callers")
+        test.Assert(raw.Remove("changed.jsonl"))
+    }
+    test.Assert(test.StageFixture("m65/644-api", "project"))
+    let api text = run([]text{"api", "emit", "--view", "1", "project"}, []text{}, 0).Stdout
+    test.Assert(raw.AtomicWrite("baseline.json", []byte(api)))
+    let check []text = []text{"api", "check", "--baseline", "baseline.json", "--digest", digest("baseline.json"), "project"}
+    run(check, []text{}, 0)
+    let source text = text(contents("project/src/sizing.ax"))
+    let match text = "Medium: 10"
+    var offset int = 0
+    for offset + len(match) <= len(source) && source[offset:offset + len(match)] != match {
+        offset++
+    }
+    test.Assert(offset + len(match) <= len(source))
+    let changed text = source[:offset] + "Medium: 11" + source[offset + len(match):]
+    test.Assert(raw.AtomicWrite("project/src/sizing.ax", []byte(changed)))
+    verify(raw.TextContains(run(check, []text{}, 1).Stdout, "\"signature-changed\""), "API allowed a backing-value change")
+}
+
+fn markers(path text, count int) {
+    let artifact text = text(contents(path))
+    let needle text = "\"token\":\"comma-ok\""
+    var found int = 0
+    for i := 0; i + len(needle) <= len(artifact); i++ {
+        if artifact[i:i + len(needle)] == needle {
+            found++
+        }
+    }
+    verify(found == count, path + " has the wrong number of comma-ok markers")
+}
+
+fn TestM67MapPresenceAndDiagnostics() {
+    test.Assert(test.StageFixture("m67", "m67"))
+    buildTwice("m67/650-map-presence/main.ax", "presence")
+    markers("presence.axb", 6)
+    let invalid text = "m67/651-invalid/"
+    diagnostic(invalid + "wrong-key.ax", "cannot use number as text map key", false)
+    diagnostic(invalid + "slice.ax", "two-result index requires a map", false)
+    diagnostic(invalid + "too-many.ax", "assignment count mismatch", false)
+    diagnostic(invalid + "wrong-flag.ax", "assignment type mismatch", false)
+
+    let input text = "m67/652-portable/evaluate-once.ax"
+    buildTwice(input, "once")
+    run([]text{"build", "-o", "once-cached.axb", input}, []text{"AXIOM_COMPILER_CACHE=cache"}, 0)
+    run([]text{"build", "-o", "once-warm.axb", input}, []text{"AXIOM_COMPILER_CACHE=cache"}, 0)
+    let expected text = digest("once.axb")
+    test.Assert(digest("once-cached.axb") == expected && digest("once-warm.axb") == expected)
+    markers("once.axb", 1)
+}

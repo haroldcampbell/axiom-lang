@@ -1,0 +1,49 @@
+module package_fixture
+use std.test
+use fixture_support
+
+fn StageRepository(repository text, producers []text) -> []text {
+    var entries text = ""
+    var digests []text = []text{}
+    for i := 0; i < len(producers); i++ {
+        let local text = repository + "/producer-" + raw.Decimal(i)
+        fixture_support.Stage(producers[i], local)
+        let api test.CommandResult = fixture_support.Run([]text{"api", "emit", "--view", "1", local}, 0)
+        let digest text = fixture_support.JSONTextField(api.Stdout, "payloadDigest")
+        let name text = fixture_support.JSONTextField(api.Stdout, "package")
+        let release text = fixture_support.JSONTextField(api.Stdout, "release")
+        fixture_support.Require(len(digest) == 64 && name != "" && release != "", "invalid identity: " + api.Stdout)
+        fixture_support.Stage(producers[i], repository + "/payloads/sha256/" + digest)
+        if i > 0 {
+            entries += ","
+        }
+        entries += "{\"digest\":" + raw.JSONQuote(digest) + ",\"package\":" + raw.JSONQuote(name) +
+            ",\"release\":" + raw.JSONQuote(release) + "}"
+        digests = append(digests, digest)
+    }
+    fixture_support.WriteText(repository + "/snapshot.json", "{\"packages\":[" + entries + "],\"schema\":1}\n")
+    return digests
+}
+
+fn Resolve(repository text, cache text, project text, expected i32) -> test.CommandResult {
+    return fixture_support.Run([]text{"pkg", "resolve", "--repo", repository, "--cache", cache, project}, expected)
+}
+
+fn BuildLocked(cache text, project text, artifact text, expected i32) -> test.CommandResult {
+    return fixture_support.Run([]text{"build", "--locked", "--offline", "--cache", cache, "-o", artifact, project}, expected)
+}
+
+fn RejectLocked(cache text, project text, artifact text, diagnostic text) {
+    let result test.CommandResult = BuildLocked(cache, project, artifact, 1)
+    fixture_support.RequireText(result.Stderr, diagnostic)
+    RequireAbsent(artifact)
+}
+
+fn RequireAbsent(path text) {
+    fixture_support.Require(!test.WorkspaceExists(path), "unexpected publication: " + path)
+}
+
+fn Require42(artifact text) {
+    let ran test.CommandResult = fixture_support.Run([]text{"run", artifact}, 0)
+    fixture_support.Require(ran.Stdout == "42\n", artifact + ": expected 42, got " + ran.Stdout)
+}

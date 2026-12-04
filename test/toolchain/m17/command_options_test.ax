@@ -1,0 +1,59 @@
+module commandOptions
+use std.test
+
+fn requireOutput(result test.CommandResult, stdout text, stderr text) {
+    if result.Stdout != stdout || result.Stderr != stderr {
+        raw.TestFail("expected stdout [" + stdout + "], stderr [" + stderr + "]; got stdout [" +
+            result.Stdout + "], stderr [" + result.Stderr + "]")
+    }
+}
+
+fn TestCommandEnvironmentAndInput() {
+    test.Assert(test.StageFixture("m17/command/environment.ax", "environment.ax"))
+    let built test.CommandResult = test.RunAxiom([]text{"build", "-o", "environment.axb", "environment.ax"})
+    test.Assert(built.Outcome == test.CommandOutcome.Exited)
+    test.EqualI32(built.ExitStatus, 0)
+
+    let args []text = []text{"run", "environment.axb"}
+    let before test.CommandResult = test.RunAxiom(args)
+    let options test.Command = test.Command{Args: args, Stdin: []byte("  first\nsecond  \n"),
+        Environment: []text{"AXIOM_M17_VALUE=set = with spaces", "AXIOM_M17_INHERITED"}}
+    let overridden test.CommandResult = test.RunAxiomWith(options)
+    test.Assert(overridden.Outcome == test.CommandOutcome.Exited)
+    test.EqualI32(overridden.ExitStatus, 0)
+    requireOutput(overridden, "value=[set = with spaces], inherited=[]\n  first\nsecond  \n", "environment probe\n")
+
+    let empty test.CommandResult = test.RunAxiomWith(
+        test.Command{Args: args, Environment: []text{"AXIOM_M17_VALUE=", "AXIOM_M17_INHERITED"}})
+    test.Assert(empty.Outcome == test.CommandOutcome.Exited)
+    requireOutput(empty, "value=[], inherited=[]\n", "environment probe\n")
+    let after test.CommandResult = test.RunAxiom(args)
+    test.Assert(before.Stdout == after.Stdout && before.Stderr == after.Stderr)
+    test.EqualI32(after.ExitStatus, 0)
+
+    let outside test.CommandResult = test.RunAxiom([]text{"run", "environment.axb", "--", "outside"})
+    test.EqualI32(outside.ExitStatus, 0)
+}
+
+fn TestConcurrentCommandsRendezvous() {
+    test.Assert(test.StageFixture("m17/command/actor.ax", "actor.ax"))
+    let built test.CommandResult = test.RunAxiom([]text{"build", "-o", "actor.axb", "actor.ax"})
+    test.Assert(built.Outcome == test.CommandOutcome.Exited)
+    test.EqualI32(built.ExitStatus, 0)
+    let first, second = test.RunAxiomPair(
+        test.Command{Args: []text{"run", "actor.axb", "--", "first", "second"}, Stdin: []byte("input A\n"),
+            Environment: []text{"AXIOM_M17_ACTOR=actor A\n"}},
+        test.Command{Args: []text{"run", "actor.axb", "--", "second", "first"}, Stdin: []byte("input B\n"),
+            Environment: []text{"AXIOM_M17_ACTOR=actor B\n"}})
+    test.Assert(first.Outcome == test.CommandOutcome.Exited && second.Outcome == test.CommandOutcome.Exited)
+    test.EqualI32(first.ExitStatus, 1)
+    test.EqualI32(second.ExitStatus, 0)
+    requireOutput(first, "first:input A\n", "actor A\n")
+    requireOutput(second, "second:input B\n", "actor B\n")
+    test.Assert(test.WorkspaceExists("first") && test.WorkspaceExists("second"))
+}
+
+fn TestLaterCaseUsesFreshWorkspace() {
+    test.Assert(!test.WorkspaceExists("first") && !test.WorkspaceExists("second"))
+    test.Assert(!test.WorkspaceExists("actor.axb"))
+}

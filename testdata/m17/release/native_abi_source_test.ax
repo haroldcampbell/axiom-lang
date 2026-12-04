@@ -1,0 +1,81 @@
+module nativeABISource
+use std.test
+
+fn require(condition bool, message text) {
+    if !condition {
+        raw.TestFail(message)
+    }
+}
+
+fn read(path text) -> text {
+    let value, opened = raw.ReadText(path, 1048576)
+    require(opened, "could not read " + path)
+    return value
+}
+
+fn lines(input text) -> []text {
+    var result []text = []text{}
+    var start int = 0
+    for i := 0; i < len(input); i++ {
+        if input[i] == '\n' {
+            if i > start {
+                result = append(result, input[start:i])
+            }
+            start = i + 1
+        }
+    }
+    if start < len(input) {
+        result = append(result, input[start:])
+    }
+    return result
+}
+
+fn identifier(value byte) -> bool {
+    return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
+        (value >= '0' && value <= '9') || value == '_'
+}
+
+fn operations(source text, uses map[text]bool, declared map[text]bool, path text) {
+    for i := 0; i + 4 < len(source); i++ {
+        if source[i] == 'r' && source[i:i + 4] == "raw." {
+            var end int = i + 4
+            for end < len(source) && identifier(source[end]) {
+                end++
+            }
+            if end > i + 4 {
+                let operation text = source[i:end]
+                require(declared[operation], path + " uses undeclared ABI operation " + operation)
+                uses[operation] = true
+            }
+            i = end - 1
+        }
+    }
+}
+
+fn TestHostABIActiveUseInventory() {
+    test.Assert(test.StageFixture("bootstrap", "bootstrap"))
+    test.Assert(test.StageFixture("toolchain/runner-dispatch.txt", "dispatch.txt"))
+    test.Assert(test.StageFixture("testdata/m61/620-boundary/forbidden-symbols.txt", "forbidden.txt"))
+    let dispatch []text = lines(read("dispatch.txt"))
+    let forbidden []text = lines(read("forbidden.txt"))
+    let declared map[text]bool = make(map[text]bool)
+    for i := 0; i < len(dispatch); i++ {
+        declared[dispatch[i]] = true
+    }
+    let uses map[text]bool = make(map[text]bool)
+    let sources []text = raw.ListFiles("bootstrap", ".ax")
+    require(len(sources) != 0, "no active bootstrap sources")
+    for i := 0; i < len(sources); i++ {
+        let path text = sources[i]
+        let source text = read(path)
+        for j := 0; j < len(forbidden); j++ {
+            require(!raw.TextContains(source, forbidden[j]), path + " still uses " + forbidden[j])
+        }
+        if raw.TextContains(source, "raw.") {
+            operations(source, uses, declared, path)
+        }
+    }
+    for i := 0; i < len(dispatch); i++ {
+        require(uses[dispatch[i]], "declared ABI operation is absent from active sources: " + dispatch[i])
+    }
+}

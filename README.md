@@ -26,8 +26,8 @@ import `std.test`. Run `axiom test ./...` from your project to discover tests
 recursively. `axiom fmt .` writes canonical formatting across a project,
 and `axiom fmt --check .` lists files that need formatting.
 
-From this checkout, run the fixture-driven toolchain suite with the installed
-M16 release:
+Run the fixture-driven toolchain suite with the installed release from the
+source checkout.
 
 ```sh
 "$axiom" test --fixtures testdata test/toolchain
@@ -36,9 +36,10 @@ M16 release:
 
 The suite stages inputs in each test's temporary workspace and invokes
 the installed CLI through `test.RunAxiom`. It includes both M15 case 1501
-producer layouts. Use `scripts/verify-m15.sh` for the complete M15 catalog
-and the independent shell parity check. The standalone release verifier
-still covers native and portable rebuilds.
+producer layouts and the remaining M15 cases for namespace loading and
+locked dependency aliases. Select all seven M15 tests with
+`--run TestM15`. Select `TestManifestPublicationRace` or
+`TestCompetingArtifactPublishers` to exercise concurrent publication.
 
 Portable programs and compiler/toolchain payloads use Axiom Binary Format
 version 1 and host ABI version 1. The runner verifies format, checksum, bounds
@@ -73,8 +74,8 @@ AXIOM_NATIVE_LISTING="$work/runner.tsv" \
 ```
 
 Listing offsets and branch targets are relative to `__text`. Each row shows
-the final instruction word, mnemonic and operands. Run
-`sh scripts/verify-m64.sh EMPTY_EVIDENCE_DIR` for the focused native probes.
+the final instruction word, mnemonic and operands. Release qualification
+runs the focused native probes and compares listings with Mach-O.
 
 ## Rebuild the complete toolchain
 
@@ -108,13 +109,14 @@ Axiom/data sources, standard-library sources, provenance and checksums.
 ## Verify and package
 
 ```sh
-./scripts/test.sh
+"$axiom" verify release --evidence "$evidence"
 ./scripts/package-m62.sh /tmp/axiom-m62-darwin-arm64.tar.gz
 ```
 
-The M6.2 verifier poisons external toolchains, checks native R1→R2 and portable
-T1→T2 equality, reruns cases 101–632, checks maintained examples, installs
-into an empty prefix and rebuilds from the stock archive. No Go source or Go
+From the child checkout, give the release verifier a new or empty evidence
+directory. It checks native R1/R2 and portable T1/T2 byte equality, runs the
+regression and example suites from a history-free source copy, and rebuilds
+from a fresh stock install. No Go source or Go
 module remains in the maintained checkout or distribution. The accepted M6.1
 transition seed is preserved by revision and hash in provenance, not as a
 current-tree input.
@@ -147,7 +149,7 @@ library, driver, test and record-bearing graphs use full analysis. Keep the
 cache in a local directory you control. Missing, stale and unreadable entries
 fall back to checking from source.
 
-Run the edit matrix with `sh scripts/verify-m63.sh EMPTY_EVIDENCE_DIR`.
+Run the edit matrix with `"$axiom" test --fixtures testdata --run TestM63 test/toolchain`.
 On Apple Silicon macOS, `bash scripts/benchmark-m63.sh TOOLCHAIN_CHECKOUT
 EMPTY_EVIDENCE_DIR REVISION WORKLOAD_CHECKOUT` records five samples per
 command against the same workload checkout for baseline and candidate.
@@ -227,18 +229,18 @@ checked body. It does not cover callees, runtime behavior, effects, ABI,
 layout, performance or the dependency closure. Missing, stale or digest-
 mismatched baselines are trust failures and do not perform a comparison.
 
-Run the focused acceptance checks with `scripts/verify-m9.sh` through
-`scripts/verify-m12.sh`; each takes the candidate `axiom` path and a fresh
-evidence directory.
+The fixture suite covers M9–M12. To focus one of those milestones, use
+`"$axiom" test --fixtures testdata --run TestM12 test/toolchain` with the
+appropriate name prefix.
 
 ## Verify map lookup presence
 
 A two-target map lookup produces the stored value followed by a boolean
 presence flag. The compiler emits the existing portable `comma-ok` index
 operation, so the artifact runs on the M6.4 native seed. Run the focused
-syntax, diagnostic, evaluation-order and compatibility checks with an empty
-evidence directory:
+syntax, diagnostic and evaluation-order checks with the installed runner.
 
 ```sh
-sh scripts/verify-m67.sh /path/to/candidate/axiom /path/to/m64/axiom /path/to/empty-evidence
+"$axiom" test --fixtures testdata --run TestM67 test/toolchain
+"$axiom" test --fixtures . --run TestM64PortableCompatibility test/examples
 ```

@@ -1,0 +1,101 @@
+module semanticFreeze
+use std.test
+use fixture_support
+use semantic_fixture
+
+fn freezeBaseline() -> text {
+    let result test.CommandResult = fixture_support.Run(
+        []text{"semantic", "freeze", "emit", "--snapshot", "base.json", "--key", semantic_fixture.Key("quote", "Quote")}, 0)
+    fixture_support.WriteText("freeze-baseline.json", result.Stdout)
+    return result.Stdout
+}
+
+fn freezeCheck(project text, baseline text, digest text, api text, status i32) -> text {
+    var args []text = []text{"semantic", "freeze", "check", "--candidate", project + ".json", "--baseline", baseline, "--digest", digest}
+    if api != "" {
+        args = append(args, "--api-report")
+        args = append(args, api)
+    }
+    return fixture_support.Run(args, status).Stdout
+}
+
+fn checkProject(project text, apiDigest text, freezeDigest text, apiStatus i32, freezeStatus i32) -> text {
+    semantic_fixture.CheckAPI(project, apiDigest, apiStatus)
+    return freezeCheck(project, "freeze-baseline.json", freezeDigest, project + "-api.json", freezeStatus)
+}
+
+fn TestM12FreezeAndAPIVerdicts() {
+    semantic_fixture.StageBase("base")
+    semantic_fixture.Snapshot("base", 0)
+    semantic_fixture.StageChanges("implementation note")
+    let digest text = semantic_fixture.Digest(freezeBaseline())
+    let apiDigest text = semantic_fixture.BaseAPI()
+    let projects []text = []text{"base", "format", "comment", "body", "signature"}
+    for i := 0; i < len(projects); i++ {
+        let project text = projects[i]
+        if project != "base" {
+            semantic_fixture.Snapshot(project, 0)
+        }
+        if project == "body" {
+            let report text = checkProject(project, apiDigest, digest, 0, 1)
+            fixture_support.RequireText(report, "\"freeze\":\"violated\"")
+            fixture_support.RequireText(report, "\"reason\":\"body-changed\"")
+            fixture_support.RequireText(report, "\"status\":\"compatible\"")
+        } else if project == "signature" {
+            let report text = checkProject(project, apiDigest, digest, 1, 1)
+            fixture_support.RequireText(report, "\"reason\":\"signature-changed\"")
+            fixture_support.RequireText(report, "\"status\":\"incompatible\"")
+        } else {
+            let report text = checkProject(project, apiDigest, digest, 0, 0)
+            fixture_support.RequireText(report, "\"freeze\":\"satisfied\"")
+            fixture_support.RequireText(report, "\"status\":\"compatible\"")
+        }
+    }
+}
+
+fn TestM12FreezeTrustAndUnknownCoverage() {
+    semantic_fixture.StageBase("base")
+    semantic_fixture.Snapshot("base", 0)
+    let baseline text = freezeBaseline()
+    let digest text = semantic_fixture.Digest(baseline)
+    semantic_fixture.StageUnchecked()
+    semantic_fixture.Snapshot("unchecked", 1)
+    let unchecked text = freezeCheck("unchecked", "freeze-baseline.json", digest, "", 1)
+    fixture_support.RequireText(unchecked, "\"freeze\":\"unknown\"")
+    fixture_support.RequireText(unchecked, "\"reason\":\"fingerprint-unavailable\"")
+
+    fixture_support.WriteText("tampered.json", semantic_fixture.Replace(baseline, "bodyDigest", "bodyDigesu"))
+    fixture_support.RequireText(freezeCheck("base", "tampered.json", digest, "", 2), "\"freeze\":\"baseline-untrusted\"")
+    fixture_support.RequireText(freezeCheck("base", "absent.json", digest, "", 2), "\"freeze\":\"baseline-missing\"")
+    let stale text = semantic_fixture.Replace(baseline, "\"version\":1", "\"version\":2")
+    fixture_support.WriteText("stale.json", stale)
+    fixture_support.RequireText(freezeCheck("base", "stale.json", semantic_fixture.Digest(stale), "", 2),
+        "\"freeze\":\"baseline-stale\"")
+}
+
+fn TestM12FreezeScopeAndDeterminism() {
+    semantic_fixture.StageBase("base")
+    let snapshot text = semantic_fixture.Snapshot("base", 0)
+    let digest text = semantic_fixture.Digest(freezeBaseline())
+    let apiDigest text = semantic_fixture.BaseAPI()
+    let base text = checkProject("base", apiDigest, digest, 0, 0)
+    semantic_fixture.StageBase("callee")
+    semantic_fixture.Mutate("callee/src/quote.ax", "return 2", "return 3")
+    semantic_fixture.Snapshot("callee", 0)
+    let callee text = checkProject("callee", apiDigest, digest, 0, 0)
+    fixture_support.RequireText(callee, "\"freeze\":\"satisfied\"")
+    fixture_support.RequireText(callee, "\"status\":\"compatible\"")
+    fixture_support.RequireText(callee, "\"callees\"")
+    fixture_support.RequireText(callee, "\"behavior\"")
+    fixture_support.Run([]text{"build", "-o", "callee.axb", "callee"}, 0)
+    fixture_support.Require(fixture_support.Run([]text{"run", "callee.axb"}, 0).Stdout == "43\n", "callee result changed")
+
+    semantic_fixture.StageBase("other-root")
+    fixture_support.Require(semantic_fixture.Snapshot("other-root", 0) == snapshot, "baseline snapshot depends on root")
+    fixture_support.Require(freezeCheck("other-root", "freeze-baseline.json", digest, "base-api.json", 0) == base,
+        "freeze report depends on root")
+    semantic_fixture.StageBase("original")
+    fixture_support.EqualFiles("original/axiom.json", "base/axiom.json")
+    fixture_support.EqualFiles("original/src/main.ax", "base/src/main.ax")
+    fixture_support.EqualFiles("original/src/quote.ax", "base/src/quote.ax")
+}

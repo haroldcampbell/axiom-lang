@@ -1,0 +1,186 @@
+module packageInspection
+use std.test
+use fixture_support
+use package_fixture
+use semantic_fixture
+
+fn inspect(args []text, status i32) -> test.CommandResult {
+    var command []text = []text{"inspect"}
+    for i := 0; i < len(args); i++ {
+        command = append(command, args[i])
+    }
+    return fixture_support.Run(command, status)
+}
+
+fn requireJSONEquivalent(left text, right text) {
+    let a, validA = raw.JSONCanonical(left)
+    let b, validB = raw.JSONCanonical(right)
+    fixture_support.Require(validA && validB && a == b, "JSON values differ\n" + left + "\n" + right)
+}
+
+fn stripColors(source text) -> text {
+    var clean []byte = []byte{}
+    var index int = 0
+    for index < len(source) {
+        if source[index] == 27 && index + 1 < len(source) && source[index + 1] == '[' {
+            var end int = index + 2
+            for end < len(source) && ((source[end] >= '0' && source[end] <= '9') || source[end] == ';') {
+                end++
+            }
+            if end < len(source) && end > index + 2 && source[end] == 'm' {
+                index = end + 1
+            } else {
+                fixture_support.Require(false, "unexpected escape sequence in pretty-colored output")
+            }
+        } else {
+            clean = append(clean, source[index])
+            index++
+        }
+    }
+    return text(clean)
+}
+
+fn requireColors(pretty text, colored text) {
+    fixture_support.Require(pretty != colored && stripColors(colored) == pretty, "color styling changed the output")
+}
+
+fn inventory(root text) -> text {
+    let paths, listed = raw.ListTree(root)
+    fixture_support.Require(listed, "could not list " + root)
+    var result text = ""
+    for i := 0; i < len(paths); i++ {
+        let path text = root + "/" + paths[i]
+        result += paths[i] + " " + raw.Decimal(raw.Mode(path)) + " " + raw.Hex(raw.SHA256(fixture_support.ReadBytes(path))) + "\n"
+    }
+    return result
+}
+
+fn TestM9InspectionDeterminism() {
+    semantic_fixture.StageBase("a")
+    fixture_support.Stage("m9/base/src/quote.ax", "b/src/quote.ax")
+    fixture_support.Stage("m9/base/axiom.json", "b/axiom.json")
+    fixture_support.Stage("m9/base/src/main.ax", "b/src/main.ax")
+    fixture_support.Stage("m9/base/axiom.json", "axiom.json")
+    fixture_support.Stage("m9/base/src", "src")
+    let before text = inventory("a")
+    let first text = inspect([]text{"--workspace", "a", "--format", "json"}, 0).Stdout
+    let second text = inspect([]text{"--workspace", "b", "--format", "json"}, 0).Stdout
+    let dot text = inspect([]text{"--workspace", ".", "--format", "json"}, 0).Stdout
+    fixture_support.Require(first == second && first == dot, "snapshot changed with project root or creation order")
+    fixture_support.RequireText(first, "\"status\":\"complete\"")
+    fixture_support.RequireText(first, semantic_fixture.Key("main", "main"))
+    fixture_support.RequireText(first, semantic_fixture.Key("quote", "Quote"))
+    fixture_support.RequireText(first, semantic_fixture.Key("quote", "seed"))
+    let entry text = fixture_support.ReadFixtureText("a/src/main.ax")
+    let quote text = fixture_support.ReadFixtureText("a/src/quote.ax")
+    fixture_support.Require(entry[53:64] == "quote.Quote" && quote[64:68] == "seed", "unexpected reference spans")
+    fixture_support.Require(inventory("a") == before, "inspection changed project bytes or modes")
+    fixture_support.Run([]text{"build", "-o", "base.axb", "a"}, 0)
+    package_fixture.Require42("base.axb")
+    fixture_support.RequireText(fixture_support.Run([]text{"api", "emit", "--view", "1", "a"}, 0).Stdout,
+        semantic_fixture.Key("quote", "Quote"))
+
+    semantic_fixture.StageBase("utf8")
+    semantic_fixture.Mutate("utf8/src/main.ax", "module main", "module main\n// café")
+    let utf8 text = inspect([]text{"--workspace", "utf8", "--format", "json"}, 0).Stdout
+    fixture_support.Require(first != utf8, "UTF-8 edit did not change the snapshot")
+    fixture_support.RequireText(utf8, "\"path\":\"src/main.ax\"")
+}
+
+fn TestM9InspectionPrettyFormats() {
+    semantic_fixture.StageBase("a")
+    fixture_support.Stage("m9/base/src/quote.ax", "braces-{x},[y]-\".ax")
+    let compact text = inspect([]text{"a/src/main.ax"}, 0).Stdout
+    fixture_support.RequireText(compact, "\"module\":\"main\"")
+    fixture_support.Require(compact == inspect([]text{"a/src/main.ax", "--format", "json"}, 0).Stdout, "default format changed")
+    let pretty text = inspect([]text{"a/src/main.ax", "--format", "pretty"}, 0).Stdout
+    fixture_support.RequireText(pretty, "  \"module\": \"main\",\n")
+    requireJSONEquivalent(compact, pretty)
+    let color text = inspect([]text{"a/src/main.ax", "--format", "pretty-colored"}, 0).Stdout
+    requireColors(pretty, color)
+    let escape text = text([]byte{27})
+    fixture_support.RequireText(color, escape + "[32m")
+    fixture_support.RequireText(color, escape + "[35m")
+    fixture_support.RequireText(color, escape + "[36m")
+    let quoted text = "braces-{x},[y]-\".ax"
+    let quotedPretty text = inspect([]text{quoted, "--format", "pretty"}, 0).Stdout
+    requireJSONEquivalent(inspect([]text{quoted, "--format", "json"}, 0).Stdout, quotedPretty)
+    requireColors(quotedPretty, inspect([]text{quoted, "--format", "pretty-colored"}, 0).Stdout)
+
+    let workspace text = inspect([]text{"--workspace", "a", "--format", "pretty"}, 0).Stdout
+    fixture_support.RequireText(workspace, "  \"status\": \"complete\"\n")
+    requireJSONEquivalent(inspect([]text{"--workspace", "a", "--format", "json"}, 0).Stdout, workspace)
+    requireColors(workspace, inspect([]text{"--workspace", "a", "--format", "pretty-colored"}, 0).Stdout)
+    let symbols text = inspect([]text{"--workspace", "a", "--show", "symbols", "--format", "pretty"}, 0).Stdout
+    requireColors(symbols, inspect([]text{"--workspace", "a", "--show", "symbols", "--format", "pretty-colored"}, 0).Stdout)
+}
+
+fn TestM9InspectionInventories() {
+    semantic_fixture.StageBase("a")
+    fixture_support.Stage("m17/m9/types.ax", "types.ax")
+    fixture_support.Stage("m17/m9/import-cli.ax", "import-cli.ax")
+    fixture_support.Stage("m8/expansion", "expansion")
+    let functions text = inspect([]text{"a/src/main.ax", "--show", "functions", "--detail", "simple"}, 0).Stdout
+    fixture_support.Require(functions == "{\"functions\":[\"main.main\",\"quote.Quote\",\"quote.seed\"]}\n", "wrong simple function inventory")
+    let modules text = inspect([]text{"--workspace", "a", "--show", "modules", "--detail", "simple", "--format", "pretty"}, 0).Stdout
+    fixture_support.RequireText(modules, "    \"main\",\n")
+    fixture_support.RequireText(modules, "    \"quote\"\n")
+    let symbols text = inspect([]text{"--workspace", "a", "--show", "symbols", "--detail", "simple"}, 0).Stdout
+    fixture_support.RequireText(symbols, "{\"kind\":\"function\",\"module\":\"quote\",\"name\":\"Quote\"}")
+    let types text = inspect([]text{"types.ax", "--show", "symbols", "--detail", "simple"}, 0).Stdout
+    fixture_support.RequireText(types, "{\"kind\":\"record\",\"module\":\"main\",\"name\":\"Pair\"}")
+    fixture_support.RequireText(types, "{\"kind\":\"enum\",\"module\":\"main\",\"name\":\"State\"}")
+    let detailed text = inspect([]text{"--workspace", "a", "--show", "functions"}, 0).Stdout
+    let explicit text = inspect([]text{"--workspace", "a", "--show", "functions", "--detail", "detailed"}, 0).Stdout
+    fixture_support.Require(detailed == explicit, "explicit and default detailed inventories differ")
+    fixture_support.RequireText(detailed, "{\"kind\":\"function\",\"module\":\"main\",\"name\":\"main\",\"path\":\"src/main.ax\",\"startLine\":4,\"endLine\":6}")
+    fixture_support.RequireText(detailed, "{\"kind\":\"function\",\"module\":\"quote\",\"name\":\"Quote\",\"path\":\"src/quote.ax\",\"startLine\":3,\"endLine\":5}")
+    fixture_support.RequireText(detailed, "{\"kind\":\"function\",\"module\":\"quote\",\"name\":\"seed\",\"path\":\"src/quote.ax\",\"startLine\":7,\"endLine\":9}")
+    let typeRanges text = inspect([]text{"types.ax", "--show", "symbols"}, 0).Stdout
+    fixture_support.RequireText(typeRanges, "\"name\":\"Pair\",\"path\":\"types.ax\",\"startLine\":3,\"endLine\":6")
+    fixture_support.RequireText(typeRanges, "\"name\":\"State\",\"path\":\"types.ax\",\"startLine\":8,\"endLine\":11")
+    let macros text = inspect([]text{"expansion/main.ax", "--show", "symbols"}, 0).Stdout
+    fixture_support.RequireText(macros, "\"kind\":\"macro\",\"module\":\"rule\",\"name\":\"Twice\",\"path\":\"expansion/rule.ax\",\"startLine\":7,\"endLine\":9")
+    let moduleRanges text = inspect([]text{"--workspace", "a", "--show", "modules"}, 0).Stdout
+    fixture_support.RequireText(moduleRanges, "{\"module\":\"main\",\"path\":\"src/main.ax\",\"startLine\":1,\"endLine\":6}")
+    fixture_support.RequireText(moduleRanges, "{\"module\":\"quote\",\"path\":\"src/quote.ax\",\"startLine\":1,\"endLine\":9}")
+    fixture_support.RequireText(inspect([]text{"import-cli.ax", "--show", "modules"}, 0).Stdout,
+        "{\"module\":\"cli\",\"path\":\"std.cli\",\"startLine\":1,")
+    fixture_support.WriteText("mixed-lines.ax", "// café\r\nmodule main\r\n\rfn main() -> i32 {\r\n    return 0\r}\r\n")
+    fixture_support.RequireText(inspect([]text{"mixed-lines.ax", "--show", "functions"}, 0).Stdout, "\"startLine\":4,\"endLine\":6")
+    fixture_support.RequireText(inspect([]text{"mixed-lines.ax", "--show", "modules"}, 0).Stdout, "\"startLine\":2,\"endLine\":6")
+}
+
+fn TestM9PartialInspectionReports() {
+    semantic_fixture.StageUnchecked()
+    let partial test.CommandResult = inspect([]text{"--workspace", "unchecked", "--format", "json"}, 1)
+    let checked test.CommandResult = fixture_support.Run([]text{"check", "unchecked/src/main.ax"}, 1)
+    fixture_support.Require(partial.Stderr == "" && checked.Stdout == "", "wrong diagnostic channel")
+    fixture_support.RequireText(partial.Stdout, "\"status\":\"partial\"")
+    fixture_support.RequireText(partial.Stdout, "\"directReferences\":\"partial\"")
+    fixture_support.RequireText(partial.Stdout, "\"kind\":\"unresolved\"")
+    fixture_support.RequireText(checked.Stderr, "unresolved call Missing")
+    let functions text = inspect([]text{"--workspace", "unchecked", "--show", "functions", "--detail", "simple", "--format", "pretty"}, 1).Stdout
+    fixture_support.RequireText(functions, "\"status\": \"partial\"")
+    fixture_support.RequireText(functions, "\"quote.Quote\"")
+    let pretty text = inspect([]text{"--workspace", "unchecked", "--format", "pretty"}, 1).Stdout
+    requireJSONEquivalent(partial.Stdout, pretty)
+    requireColors(pretty, inspect([]text{"--workspace", "unchecked", "--format", "pretty-colored"}, 1).Stdout)
+}
+
+fn TestM9InspectionUsageErrors() {
+    semantic_fixture.StageBase("a")
+    semantic_fixture.StageBase("dependency")
+    semantic_fixture.Mutate("dependency/axiom.json", "\"dependencies\": {}",
+        "\"dependencies\": {\"dep\":{\"package\":\"example.axiom/dep\",\"release\":\"1.0.0\",\"api\":\"1\"}}")
+    let invalid [][]text = [][]text{
+        []text{"--format", "json"}, []text{"--workspace", "missing", "--format", "json"},
+        []text{"--workspace", "dependency", "--format", "json"}, []text{"a/src/main.ax", "--show", "locals"},
+        []text{"a/src/main.ax", "--detail", "simple"}, []text{"a/src/main.ax", "--show", "functions", "--detail", "unknown"},
+        []text{"a/src/main.ax", "--show", "functions", "--detail", "simple", "--detail", "detailed"},
+    }
+    for i := 0; i < len(invalid); i++ {
+        let result test.CommandResult = inspect(invalid[i], 2)
+        fixture_support.Require(result.Stdout == "" && result.Stderr != "", "wrong channel for an inspect usage error")
+    }
+}

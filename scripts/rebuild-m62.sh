@@ -29,6 +29,9 @@ test -f "$root/bootstrap/native.runner.ax"
 scratch_parent=${TMPDIR:-/tmp}
 scratch=$(mktemp -d "$scratch_parent/axiom-m62-rebuild.XXXXXX")
 child_pid=
+trace=${AXIOM_NATIVE_REBUILD_TRACE:-/dev/null}
+: > "$trace"
+file_hash() { shasum -a 256 "$1" | cut -d' ' -f1; }
 cleanup() {
   if [ -n "$child_pid" ]; then
     kill -TERM "$child_pid" 2>/dev/null || true
@@ -39,6 +42,7 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
+printf 'input-runner %s\ninput-compiler %s\n' "$(file_hash "$runner")" "$(file_hash "$compiler")" >> "$trace"
 "$runner" run "$compiler" -- build -o "$scratch/backend-r0.axb" "$root/bootstrap/native.backend.ax"
 "$runner" run "$compiler" -- build -o "$scratch/runner-r0.axb" "$root/bootstrap/native.runner.ax"
 "$runner" run "$scratch/backend-r0.axb" -- build -o "$scratch/r1" "$scratch/runner-r0.axb"
@@ -54,13 +58,14 @@ cmp "$scratch/runner-r0.axb" "$scratch/runner-r1.axb"
 "$scratch/r1" run "$scratch/backend-r1.axb" -- build -o "$scratch/r2" "$scratch/runner-r1.axb"
 cmp "$scratch/r1" "$scratch/r2"
 
-r1_hash=$(shasum -a 256 "$scratch/r1" | cut -d' ' -f1)
+r1_hash=$(file_hash "$scratch/r1")
+printf 'backend-payload %s\nrunner-payload %s\nr1 %s\nr2 %s\n' \
+  "$(file_hash "$scratch/backend-r1.axb")" "$(file_hash "$scratch/runner-r1.axb")" "$r1_hash" "$(file_hash "$scratch/r2")" >> "$trace"
 AXIOM_RUNNER="$scratch/r1" AXIOM_BUILDER="$compiler" AXIOM_EXPECTED_RUNNER_SHA256="$r1_hash" \
   "$root/scripts/rebuild-m61.sh" "$scratch/portable"
 cp -R "$scratch/portable/." "$output/"
 cp "$scratch/r1" "$output/axiom"
-chmod 755 "$output/axiom" "$output/scripts/rebuild-m61.sh" "$output/scripts/rebuild-m62.sh" \
-  "$output/scripts/verify-m62-native.sh" "$output/scripts/verify-m62-selfhost.sh"
+chmod 755 "$output/axiom" "$output/scripts/rebuild-m61.sh" "$output/scripts/rebuild-m62.sh"
 (cd "$output" && find . -type f ! -name SHA256SUMS -print | sed 's#^./##' | LC_ALL=C sort | while IFS= read -r path; do shasum -a 256 "$path"; done > SHA256SUMS)
 
 echo 'rebuilt M6.2 native runner and portable toolchain'

@@ -1,0 +1,871 @@
+module verify
+use stdlib.cli
+use tooling.common
+
+type Evidence struct {
+    Root text
+    MemoryFloor int
+}
+
+type NativeProbe struct {
+    Runner text
+    Compiler text
+    Backend text
+    Source text
+    Work text
+    Report Evidence
+    SubjectEnv []text
+    HostEnv []text
+}
+
+fn Command(args []text) -> int {
+    if len(args) != 3 || args[0] != "release" || args[1] != "--evidence" || args[2] == "" {
+        return common.Operational("usage", "axiom verify release --evidence DIR")
+    }
+    if !raw.IsRegular("bootstrap/toolchain.ax") || !raw.IsRegular("scripts/package-m62.sh") {
+        return common.Operational("verify", "run release verification from the child checkout root")
+    }
+    let cwd, error, status, outcome = raw.VerifyRun("/bin/pwd", []text{"-P"}, []text{}, 5000, 0)
+    let root text = common.Trim(cwd)
+    if outcome != 0 || status != 0 || !raw.IsAbs(root) {
+        return common.Operational("verify", "could not resolve checkout root: " + error)
+    }
+    var output text = raw.PathClean(args[2])
+    if !raw.IsAbs(output) {
+        output = raw.PathClean(raw.PathJoin(root, output))
+    }
+    if raw.Exists(output) && !raw.IsDir(output) {
+        return common.Operational("verify", "evidence path must be a directory")
+    }
+    if !raw.IsDir(output) && !raw.MkdirAll(output, 448) {
+        return common.Operational("verify", "could not create evidence directory")
+    }
+    let contents, listed = raw.ListTree(output)
+    if !listed || len(contents) != 0 {
+        return common.Operational("verify", "evidence directory must be empty")
+    }
+    let floor, valid = memoryFloor(raw.Getenv("AXIOM_VERIFY_MEMORY_FLOOR"))
+    if !valid {
+        return common.Operational("verify", "AXIOM_VERIFY_MEMORY_FLOOR must be a percentage from 1 through 100")
+    }
+    let scratch, created = raw.TempDir("axiom-release-")
+    if !created {
+        return common.Operational("verify", "could not create private scratch directory")
+    }
+    let evidence Evidence = Evidence{Root: output, MemoryFloor: floor}
+    let reserved bool = raw.WriteExclusive(output + "/scratch-path.txt", []byte(scratch + "\n"), 384)
+    if !reserved {
+        cli.Err("verify: could not reserve the evidence directory\n")
+    }
+    let passed bool = reserved && qualify(root, scratch, evidence)
+    if !raw.RemoveAll(scratch) {
+        return common.Operational("verify", "could not remove scratch directory " + scratch)
+    }
+    if !passed {
+        return 1
+    }
+    cli.Out("PASS release qualification\n")
+    return 0
+}
+
+fn memoryFloor(value text) -> (int, bool) {
+    if value == "" {
+        return 25, true
+    }
+    if len(value) > 3 {
+        return 0, false
+    }
+    var result int = 0
+    for i := 0; i < len(value); i++ {
+        if !common.IsDigit(value[i]) {
+            return 0, false
+        }
+        result = result * 10 + int(value[i] - '0')
+    }
+    return result, result >= 1 && result <= 100
+}
+
+fn failure(message text) -> bool {
+    cli.Err("verify: " + message + "\n")
+    return false
+}
+
+fn qualify(root text, scratch text, evidence Evidence) -> bool {
+    let clean text = scratch + "/child"
+    let stock text = scratch + "/stock"
+    let prefix text = scratch + "/install"
+    let sources text = scratch + "/source.tar"
+    let archive text = scratch + "/release.tar.gz"
+    if !raw.Mkdir(clean) || !raw.Mkdir(stock) {
+        return failure("could not create clean-source and stock directories")
+    }
+    let env []text = []text{"LC_ALL=C", "LANG=C", "COPYFILE_DISABLE=1", "AXIOM_CAPABILITIES=",
+        "AXIOM_STDLIB", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE", "AXIOM_INSTALL_RUNNER",
+        "AXIOM_NATIVE_LISTING", "AXIOM_DIAGNOSTIC_STAGE", "AXIOM_DIAGNOSTIC_FORMAT", "AXIOM_REPOSITORY_TRACE",
+        "AXIOM_RUNNER", "AXIOM_BUILDER", "AXIOM_EXPECTED_RUNNER_SHA256", "AXIOM_REBUILD_TRACE", "AXIOM_NATIVE_REBUILD_TRACE"}
+    let relativeEvidence, relativeOK = raw.PathRelative(root, evidence.Root)
+    var copy []text = []text{"-cf", sources, "--exclude=./.git", "--exclude=./historical", "--exclude=./bin"}
+    if relativeOK && relativeEvidence != "." && !raw.IsAbs(relativeEvidence) && !common.HasPrefix(relativeEvidence, "..") {
+        copy = append(copy, "--exclude=./" + relativeEvidence)
+    }
+    copy = append(copy, ".")
+    if !job(evidence, "source-archive", "/usr/bin/tar", copy, env, 120000, 0) ||
+        !job(evidence, "clean-source", "/usr/bin/tar", []text{"-xf", sources, "-C", clean}, env, 120000, 0) {
+        return false
+    }
+    if !verifyCleanSource(clean, evidence, "clean-source.inventory") {
+        return false
+    }
+    let release text = stock + "/darwin-arm64"
+    if !job(evidence, "package", clean + "/scripts/package-m62.sh", []text{archive}, env, 120000, 0) ||
+        !job(evidence, "stock-archive", "/usr/bin/tar", []text{"-xzf", archive, "-C", stock}, env, 120000, 0) ||
+        !job(evidence, "install", clean + "/scripts/install.sh", []text{prefix}, env, 120000, 0) {
+        return false
+    }
+    let axiom text = prefix + "/bin/axiom"
+    if !job(evidence, "distribution", axiom, []text{"test", "--fixtures", stock, clean + "/test/release"}, env, 120000, 0) ||
+        !job(evidence, "stock-file-type", "/usr/bin/file", []text{axiom}, env, 30000, 0) ||
+        !evidenceContains(evidence, "stock-file-type.stdout", "Mach-O 64-bit executable arm64") ||
+        !job(evidence, "signature", "/usr/bin/codesign", []text{"--verify", "--strict", release + "/axiom"}, env, 30000, 0) ||
+        !job(evidence, "native-imports", "/usr/bin/otool", []text{"-L", release + "/axiom"}, env, 30000, 0) ||
+        !job(evidence, "test-supervisor", axiom, []text{"--native-test-supervisor"}, env, 30000, 0) {
+        return false
+    }
+    let imports, importsRead = raw.ReadText(evidence.Root + "/native-imports.stdout", 1048576)
+    if !importsRead || !raw.TextContains(imports, "/usr/lib/libSystem.B.dylib") {
+        return failure("native inspection did not identify libSystem")
+    }
+    let shipped, shippedOK = digest(release + "/axiom")
+    let installed, installedOK = digest(axiom)
+    if !shippedOK || !installedOK || shipped != installed {
+        return failure("installed runner differs from the stock archive")
+    }
+    if !verifySourceClosure(clean, release, prefix, evidence) {
+        return false
+    }
+    let restricted, guarded = forbiddenToolEnvironment(axiom, clean, scratch, evidence, env)
+    if !guarded {
+        return false
+    }
+    let probe NativeProbe = NativeProbe{Runner: axiom, Compiler: prefix + "/lib/axiom/compiler.axb",
+        Backend: scratch + "/sentinel-backend.axb", Source: clean, Work: scratch,
+        Report: evidence, SubjectEnv: restricted, HostEnv: env}
+    let checksPassed bool = verifyNative(probe) && verifyCompilerTokenLimit(probe) &&
+        runCandidateChecks(axiom, clean, prefix, evidence, restricted) &&
+        verifyLoopback(probe) &&
+        recordLegacyEquivalenceInputs(probe) &&
+        reproduce(probe, release, shipped)
+    let calls, logRead = raw.ReadText(scratch + "/forbidden-tool.log", 1048576)
+    if !logRead || !record(evidence, "forbidden-tools.log", calls) {
+        return failure("could not retain forbidden-tool evidence")
+    }
+    if calls != "" {
+        return failure("a forbidden tool was invoked through PATH. See forbidden-tools.log")
+    }
+    if !checksPassed {
+        return false
+    }
+    if !verifyCleanSource(clean, evidence, "verified-source.inventory") {
+        return false
+    }
+    let remaining []text = raw.ListFiles(clean + "/scripts", ".sh")
+    var legacy []text = []text{}
+    for i := 0; i < len(remaining); i++ {
+        let path text = remaining[i]
+        let leaf text = path[common.LastIndexByte(path, '/') + 1:]
+        if common.HasPrefix(leaf, "verify-") || leaf == "test.sh" {
+            legacy = append(legacy, "child/scripts/" + leaf)
+        }
+    }
+    if raw.Exists(clean + "/lang-examples/verify.sh") {
+        legacy = append(legacy, "child/lang-examples/verify.sh")
+    }
+    let shippedVerifiers []text = []text{"scripts/verify-m62-native.sh", "scripts/verify-m62-selfhost.sh"}
+    for i := 0; i < len(shippedVerifiers); i++ {
+        let path text = shippedVerifiers[i]
+        if raw.Exists(release + "/" + path) {
+            legacy = append(legacy, "archive/" + path)
+        }
+        if raw.Exists(prefix + "/share/axiom/" + path) {
+            legacy = append(legacy, "install/share/axiom/" + path)
+        }
+    }
+    if len(legacy) > 0 {
+        record(evidence, "migration-pending.txt", common.Join(legacy, "\n") + "\n")
+        return failure("legacy verifier coverage still requires migration")
+    }
+    return true
+}
+
+fn verifyCleanSource(clean text, evidence Evidence, name text) -> bool {
+    if raw.Exists(clean + "/.git") || raw.Exists(clean + "/historical") {
+        return failure("clean source contains Git metadata or bootstrap history")
+    }
+    let paths, listed = raw.ListTree(clean)
+    if !listed {
+        return failure("could not enumerate the clean source")
+    }
+    for i := 0; i < len(paths); i++ {
+        let path text = paths[i]
+        let leaf text = path[common.LastIndexByte(path, '/') + 1:]
+        if common.HasSuffix(leaf, ".go") || common.HasSuffix(leaf, ".go.txt") || leaf == "go.mod" || leaf == "go.sum" {
+            return failure("unexpected implementation source in the clean tree at " + path)
+        }
+    }
+    return record(evidence, name, common.Join(paths, "\n") + "\n")
+}
+
+fn verifySourceClosure(clean text, release text, prefix text, evidence Evidence) -> bool {
+    let manifest, manifestRead = raw.ReadText(release + "/ACTIVE-SOURCES.txt", 1048576)
+    if !manifestRead || !sameFile(clean + "/toolchain/active-sources.txt", release + "/ACTIVE-SOURCES.txt") {
+        return failure("stock archive does not match the checkout's source manifest")
+    }
+    let rows []text = splitFields(manifest, '\n')
+    var hashes text = ""
+    for i := 0; i < len(rows); i++ {
+        let row text = rows[i]
+        if row != "" && row[0] != '#' {
+            let delimiter int = common.Index(row, " -> ")
+            if delimiter <= 0 {
+                return failure("invalid active-source record: " + row)
+            }
+            let path text = row[:delimiter]
+            if raw.IsAbs(path) || raw.PathClean(path) != path || common.HasPrefix(path, "../") ||
+                common.HasPrefix(path, "historical/") {
+                return failure("invalid active-source path: " + path)
+            }
+            let before text = clean + "/" + path
+            let stock text = release + "/" + path
+            let installed text = prefix + "/share/axiom/" + path
+            let hash, read = digest(stock)
+            if !read || !sameFile(before, stock) || !sameFile(installed, stock) {
+                return failure("archived or installed active-source bytes differ at " + path)
+            }
+            let stdlib text = "bootstrap/stdlib."
+            if common.HasPrefix(path, stdlib) {
+                let modulePath text = "/src/stdlib/" + path[len(stdlib):]
+                if !sameFile(stock, release + modulePath) || !sameFile(stock, prefix + "/lib/axiom" + modulePath) {
+                    return failure("packaged or installed standard library differs at " + path)
+                }
+            }
+            hashes += hash + "  " + path + "\n"
+        }
+    }
+    return record(evidence, "active-source.inventory", hashes)
+}
+
+fn runCandidateChecks(axiom text, clean text, prefix text, evidence Evidence, env []text) -> bool {
+    var runnerEnv []text = append(copyEnvironment(env), "AXIOM_M17_COMPILER_ARTIFACT=" + prefix + "/lib/axiom/compiler.axb")
+    runnerEnv = append(runnerEnv, "AXIOM_M17_EQUIVALENCE_REPORT=" + evidence.Root + "/legacy-equivalence.tsv")
+    return job(evidence, "regression-suite", axiom,
+        []text{"test", "--fixtures", clean + "/testdata", clean + "/test/toolchain"}, runnerEnv, 1800000, evidence.MemoryFloor) &&
+        job(evidence, "runner-regressions", axiom,
+        []text{"test", "--fixtures", clean + "/testdata", clean + "/testdata/m17/runner"}, runnerEnv, 1800000, evidence.MemoryFloor) &&
+        job(evidence, "native-abi-source", axiom,
+            []text{"test", "--fixtures", clean, clean + "/testdata/m17/release"}, env, 180000, evidence.MemoryFloor) &&
+        job(evidence, "maintained-examples", axiom,
+        []text{"test", "--fixtures", clean, clean + "/test/examples"}, env, 1800000, evidence.MemoryFloor)
+}
+
+fn recordLegacyEquivalenceInputs(probe NativeProbe) -> bool {
+    let fixture text = probe.Source + "/testdata/m61/622-equivalence/"
+    let reference, hasReference = raw.ReadText(fixture + "reference.txt", 1048576)
+    let expected, hasExpected = raw.ReadText(fixture + "accepted-positive.tsv", 1048576)
+    let corpus, hasCorpus = digest(fixture + "corpus.txt")
+    let runner, hasRunner = digest(probe.Runner)
+    let compiler, hasCompiler = digest(probe.Compiler)
+    let report, hasReport = digest(probe.Report.Root + "/legacy-equivalence.tsv")
+    if !hasReference || !hasExpected || !hasCorpus || !hasRunner || !hasCompiler || !hasReport ||
+        !raw.TextContains(reference, "revision=21487c1102476acdb93eeb49e881cf757daca2f6\n") ||
+        !raw.TextContains(reference, "corpus_sha256=" + corpus + "\n") ||
+        !raw.TextContains(reference, "normalized_report_sha256=" + report + "\n") {
+        return failure("legacy equivalence input differs from its accepted corpus")
+    }
+    return record(probe.Report, "legacy-reference.txt", reference) &&
+        record(probe.Report, "legacy-accepted-artifacts.tsv", expected) &&
+        record(probe.Report, "legacy-candidate.txt", "runner_sha256=" + runner + "\ncompiler_sha256=" + compiler + "\n")
+}
+
+fn forbiddenToolEnvironment(axiom text, clean text, scratch text, evidence Evidence, env []text) -> ([]text, bool) {
+    let path text = scratch + "/forbidden-tools"
+    let backend text = scratch + "/sentinel-backend.axb"
+    let artifact text = scratch + "/sentinel.axb"
+    let sentinel text = scratch + "/sentinel"
+    let probeLog text = scratch + "/sentinel-probe.log"
+    let callsLog text = scratch + "/forbidden-tool.log"
+    if !raw.Mkdir(path) || !raw.Mkdir(scratch + "/subject-home") || !raw.Mkdir(scratch + "/subject-tmp") ||
+        !raw.AtomicWrite(callsLog, []byte{}) {
+        failure("could not create the forbidden-tool control")
+        return env, false
+    }
+    if !job(evidence, "build-sentinel-backend", axiom,
+        []text{"build", "-o", backend, clean + "/bootstrap/native.backend.ax"}, env, 120000, evidence.MemoryFloor) ||
+        !job(evidence, "build-sentinel", axiom,
+        []text{"build", "-o", artifact, clean + "/test/release/native-forbidden-tool.ax"}, env, 30000, 0) ||
+        !job(evidence, "emit-sentinel", axiom,
+        []text{"run", backend, "--", "build", "-o", sentinel, artifact}, env, 30000, 0) {
+        return env, false
+    }
+    let tools []text = []text{"go", "gofmt", "cgo", "python", "python3", "clang", "cc", "gcc", "ld", "xcrun",
+        "swift", "swiftc", "zig", "rustc", "cargo", "codesign", "install_name_tool", "curl", "wget", "nc", "git", "ssh"}
+    for i := 0; i < len(tools); i++ {
+        if !job(evidence, "sentinel-link-" + tools[i], "/bin/ln", []text{"-s", sentinel, path + "/" + tools[i]}, env, 5000, 0) {
+            return env, false
+        }
+    }
+    let pathSetting text = "PATH=" + path + ":/usr/bin:/bin"
+    let probePath []text = append(copyEnvironment(env), pathSetting)
+    let probeEnv []text = append(probePath, "AXIOM_VERIFY_SENTINEL_LOG=" + probeLog)
+    if !jobExpected(evidence, "sentinel-control", "/usr/bin/env", []text{"go", "version"}, probeEnv, 5000, 0, 99) {
+        return env, false
+    }
+    let invocation, read = raw.ReadText(probeLog, 4096)
+    if !read || invocation != "go\n" || !record(evidence, "sentinel-control.log", invocation) {
+        failure("forbidden-tool control did not record the invocation")
+        return env, false
+    }
+
+    var restricted []text = append(copyEnvironment(env), pathSetting)
+    restricted = append(restricted, "AXIOM_VERIFY_SENTINEL_LOG=" + callsLog)
+    restricted = append(restricted, "HOME=" + scratch + "/subject-home")
+    restricted = append(restricted, "TMPDIR=" + scratch + "/subject-tmp")
+    let invalid []text = []text{"AXIOM_GO", "GOROOT", "GOPATH", "GOCACHE", "GOMODCACHE", "PYTHONHOME", "PYTHONPATH", "SDKROOT", "DEVELOPER_DIR"}
+    for i := 0; i < len(invalid); i++ {
+        restricted = append(restricted, invalid[i] + "=" + scratch + "/unavailable/" + invalid[i])
+    }
+    return restricted, true
+}
+
+fn copyEnvironment(environment []text) -> []text {
+    var copy []text = make([]text, len(environment))
+    for i := 0; i < len(environment); i++ {
+        copy[i] = environment[i]
+    }
+    return copy
+}
+
+fn compileProbe(probe NativeProbe, label text, source text, destination text) -> bool {
+    return job(probe.Report, "compile-" + label, probe.Runner,
+        []text{"run", probe.Compiler, "--", "build", "-o", destination, source}, probe.SubjectEnv, 30000, 0)
+}
+
+fn verifyCompilerTokenLimit(probe NativeProbe) -> bool {
+    let source text = probe.Work + "/token-limit.ax"
+    let destination text = probe.Work + "/token-limit.axb"
+    let prefix text = "module main\nfn main() -> i32 { "
+    let suffix text = " return 0 }\n"
+    let count int = 262145
+    var bytes []byte = make([]byte, len(prefix) + count + len(suffix))
+    for i := 0; i < len(prefix); i++ {
+        bytes[i] = prefix[i]
+    }
+    for i := len(prefix); i < len(prefix) + count; i++ {
+        bytes[i] = ';'
+    }
+    for i := 0; i < len(suffix); i++ {
+        bytes[len(prefix) + count + i] = suffix[i]
+    }
+    if !raw.AtomicWrite(source, bytes) {
+        return failure("could not stage token limit source")
+    }
+    let environment []text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_DIAGNOSTIC_STAGE=1")
+    if !jobExpected(probe.Report, "compiler-token-limit", probe.Runner, []text{"build", "-o", destination, source},
+            environment, 300000, probe.Report.MemoryFloor, 1) ||
+        !evidenceContains(probe.Report, "compiler-token-limit.stderr", "AX105: lexer: token limit exceeds 262144") {
+        return false
+    }
+    if raw.Exists(destination) {
+        return failure("token limit rejection published an artifact")
+    }
+    return true
+}
+
+fn verifyLoopback(probe NativeProbe) -> bool {
+    let clientArtifact text = probe.Work + "/loopback-client.axb"
+    let client text = probe.Work + "/loopback-client"
+    let service text = probe.Work + "/loopback-service.axb"
+    let package text = probe.Source + "/lang-examples/http-json-service"
+    if !compileProbe(probe, "loopback-client", probe.Source + "/test/release/native-loopback-probe.ax", clientArtifact) ||
+        !emitProbe(probe, "loopback-client", clientArtifact, client, "", 0) ||
+        !job(probe.Report, "compile-loopback-service", probe.Runner, []text{"build", "-o", service, package},
+            probe.SubjectEnv, 30000, 0) {
+        return false
+    }
+    let network []text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_CAPABILITIES=network")
+    return job(probe.Report, "loopback-http", client, []text{probe.Runner, service}, network, 30000, 0) &&
+        evidenceContains(probe.Report, "loopback-http.stdout", "\"peakRSSBytes\":")
+}
+
+fn emitProbe(probe NativeProbe, label text, input text, target text, listing text, expected int) -> bool {
+    let environment []text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_NATIVE_LISTING=" + listing)
+    return jobExpected(probe.Report, "emit-" + label, probe.Runner,
+        []text{"run", probe.Backend, "--", "build", "-o", target, input}, environment, 30000, 0, expected)
+}
+
+fn nativePair(probe NativeProbe, label text, source text) -> bool {
+    let a text = probe.Work + "/native-a/" + label
+    let b text = probe.Work + "/native-b/" + label
+    if !compileProbe(probe, label + "-a", source, a + ".axb") ||
+        !compileProbe(probe, label + "-b", source, b + ".axb") ||
+        !sameFile(a + ".axb", b + ".axb") ||
+        !emitProbe(probe, label + "-native-a", a + ".axb", a, "", 0) ||
+        !emitProbe(probe, label + "-native-b", b + ".axb", b, "", 0) ||
+        !sameFile(a, b) {
+        return failure("native outputs differ for " + label)
+    }
+    if !jobExpected(probe.Report, label + "-native-a-run", a, []text{}, probe.SubjectEnv, 30000, 0, 42) ||
+        !jobExpected(probe.Report, label + "-native-b-run", b, []text{}, probe.SubjectEnv, 30000, 0, 42) {
+        return false
+    }
+    return true
+}
+
+fn verifyNative(probe NativeProbe) -> bool {
+    if !raw.Mkdir(probe.Work + "/native-a") || !raw.Mkdir(probe.Work + "/native-b") {
+        return failure("could not create native probe output roots")
+    }
+    let path text = probe.Source + "/testdata/"
+    let stem text = probe.Work + "/"
+    let arm text = path + "m62/627-aarch64/"
+    let control text = path + "m64/"
+    let encoder text = stem + "encoder.axb"
+    if !copyFile(control + "638-aarch64/encoder.ax", stem + "encoder.ax") ||
+        !copyFile(probe.Source + "/bootstrap/native.arm64.ax", stem + "native.arm64.ax") ||
+        !compileProbe(probe, "arm64-encoder", stem + "encoder.ax", encoder) ||
+        !job(probe.Report, "arm64-encoder-run", probe.Runner, []text{"run", encoder}, probe.SubjectEnv, 30000, 0) ||
+        !evidenceContains(probe.Report, "arm64-encoder-run.stdout", "42\n") {
+        return failure("AArch64 instruction encoder probes failed")
+    }
+    let sources []text = []text{control + "638-aarch64/tag.ax", arm + "arithmetic.ax", arm + "calls.ax",
+        arm + "control.ax", arm + "memory.ax", path + "m62/627-native-backend/main.ax"}
+    let labels []text = []text{"tag", "arithmetic", "calls", "control", "memory", "native-backend"}
+    var sourceInventory text = ""
+    for i := 0; i < len(sources); i++ {
+        let label text = labels[i]
+        let hash, read = digest(sources[i])
+        if !read {
+            return failure("could not hash native probe source " + sources[i])
+        }
+        sourceInventory += hash + "  " + sources[i][len(probe.Source) + 1:] + "\n"
+        if !nativePair(probe, label, sources[i]) {
+            return false
+        }
+        if label != "native-backend" && !verifyListing(probe, label, stem + "native-a/" + label + ".axb") {
+            return false
+        }
+    }
+    let first, listedA = portableInventory(stem + "native-a")
+    let second, listedB = portableInventory(stem + "native-b")
+    if !listedA || !listedB || first != second {
+        return failure("native probe inventories differ across output roots")
+    }
+    if !record(probe.Report, "native-probe-sources.inventory", sourceInventory) ||
+        !record(probe.Report, "native-a.inventory", first) || !record(probe.Report, "native-b.inventory", second) {
+        return false
+    }
+    let target text = stem + "native-a/native-backend"
+    let shape []text = []text{"Load command", "__TEXT", "__DATA", "__LINKEDIT", "LC_MAIN", "LC_DYLD_INFO_ONLY",
+        "LC_SYMTAB", "LC_DYSYMTAB", "LC_CODE_SIGNATURE"}
+    if !job(probe.Report, "native-file-type", "/usr/bin/file", []text{target}, probe.HostEnv, 30000, 0) ||
+        !evidenceContains(probe.Report, "native-file-type.stdout", "Mach-O 64-bit executable arm64") ||
+        !job(probe.Report, "native-layout", "/usr/bin/otool", []text{"-l", target}, probe.HostEnv, 30000, 0) ||
+        !job(probe.Report, "native-fixups", "/usr/bin/dyld_info", []text{"-fixups", target}, probe.HostEnv, 30000, 0) ||
+        !job(probe.Report, "native-probe-signature", "/usr/bin/codesign", []text{"--verify", "--strict", target}, probe.HostEnv, 30000, 0) ||
+        !job(probe.Report, "native-tag-signature", "/usr/bin/codesign",
+            []text{"--verify", "--strict", stem + "native-a/tag"}, probe.HostEnv, 30000, 0) {
+        return false
+    }
+    for i := 0; i < len(shape); i++ {
+        if !evidenceContains(probe.Report, "native-layout.stdout", shape[i]) {
+            return false
+        }
+    }
+    return verifyNativeRejections(probe, arm, control) && verifyNativeBranches(probe.Report)
+}
+
+fn verifyListing(probe NativeProbe, label text, input text) -> bool {
+    let a text = probe.Work + "/native-a/" + label
+    let listedA text = a + "-listed"
+    let listedB text = probe.Work + "/native-b/" + label + "-listed"
+    if !emitProbe(probe, label + "-listing-a", input, listedA, listedA + ".tsv", 0) ||
+        !emitProbe(probe, label + "-listing-b", input, listedB, listedB + ".tsv", 0) ||
+        !sameFile(a, listedA) || !sameFile(a, listedB) || !sameFile(listedA + ".tsv", listedB + ".tsv") {
+        return failure("native listing changed between outputs for " + label)
+    }
+    let reference text = raw.Getenv("AXIOM_M64_REFERENCE_BACKEND")
+    if reference != "" {
+        let target text = probe.Work + "/" + label + "-reference"
+        if !job(probe.Report, label + "-reference", probe.Runner, []text{"run", reference, "--", "build", "-o", target, input},
+            probe.SubjectEnv, 30000, 0) || !sameFile(a, target) {
+            return failure("native reference output differs for " + label)
+        }
+    }
+    if !job(probe.Report, label + "-machine-words", "/usr/bin/otool",
+        []text{"-s", "__TEXT", "__text", a}, probe.HostEnv, 30000, 0) {
+        return false
+    }
+    let listing, listed = raw.ReadText(listedA + ".tsv", 1048576)
+    let machine, read = raw.ReadText(probe.Report.Root + "/" + label + "-machine-words.stdout", 1048576)
+    if !listed || !read || !record(probe.Report, label + ".tsv", listing) || !listingMatches(listing, machine) {
+        return failure("native listing disagrees with independent machine words for " + label)
+    }
+    if label == "tag" && !containsTagAddition(listing) {
+        return failure("did not find native.Tag additions in the machine listing")
+    }
+    return true
+}
+
+fn listingMatches(listing text, machine text) -> bool {
+    let rows []text = splitFields(common.Trim(listing), '\n')
+    let words []text = splitFields(common.Trim(machine), '\n')
+    if len(rows) < 3 || len(words) < 3 {
+        return false
+    }
+    var listed []text = []text{}
+    for i := 2; i < len(rows); i++ {
+        let fields []text = splitFields(rows[i], '\t')
+        if len(fields) < 3 || fields[0] != raw.Decimal((i - 2) * 4) || fields[2] == "" {
+            return false
+        }
+        listed = append(listed, fields[1])
+    }
+    var index int = 0
+    for i := 2; i < len(words); i++ {
+        let fields []text = whitespaceFields(words[i])
+        if len(fields) < 2 {
+            return false
+        }
+        for j := 1; j < len(fields); j++ {
+            if index >= len(listed) || lowercaseHex(fields[j]) != listed[index] {
+                return false
+            }
+            index++
+        }
+    }
+    return index == len(listed)
+}
+
+fn containsTagAddition(listing text) -> bool {
+    let rows []text = splitFields(listing, '\n')
+    var previous text = ""
+    for i := 2; i < len(rows); i++ {
+        let columns []text = splitFields(rows[i], '\t')
+        if len(columns) >= 4 {
+            if previous == "8b000000" && columns[1] == "91000400" && columns[2] == "add" && columns[3] == "x0, x0, #1" {
+                return true
+            }
+            previous = columns[1]
+        }
+    }
+    return false
+}
+
+fn verifyNativeBranches(evidence Evidence) -> bool {
+    let names []text = []text{"control", "calls"}
+    var forward bool = false
+    var backward bool = false
+    var linked bool = false
+    var conditional bool = false
+    for i := 0; i < len(names); i++ {
+        let input, read = raw.ReadText(evidence.Root + "/" + names[i] + ".tsv", 1048576)
+        if !read {
+            return failure("could not read branch listing " + names[i])
+        }
+        let lines []text = splitFields(input, '\n')
+        let labels map[text]bool = make(map[text]bool)
+        for j := 2; j < len(lines); j++ {
+            let fields []text = splitFields(lines[j], '\t')
+            if len(fields) >= 5 && fields[4] != "" {
+                labels[fields[0]] = true
+            }
+        }
+        for j := 2; j < len(lines); j++ {
+            let fields []text = splitFields(lines[j], '\t')
+            if len(fields) >= 4 {
+                let mnemonic text = fields[2]
+                let cond bool = common.HasPrefix(mnemonic, "b.")
+                if mnemonic == "b" || mnemonic == "bl" || cond {
+                    if len(fields) < 6 || !labels[fields[5]] || fields[3] != fields[5] {
+                        return failure("native branch target has no matching label in " + names[i])
+                    }
+                    let pc, pcOK = unsignedWord(fields[0], 10)
+                    let target, targetOK = unsignedWord(fields[5], 10)
+                    let instruction, wordOK = unsignedWord(fields[1], 16)
+                    if !pcOK || !targetOK || !wordOK {
+                        return failure("invalid native branch operands")
+                    }
+                    var span int = 67108864
+                    var word int = instruction
+                    if cond {
+                        span = 524288
+                        word /= 32
+                        conditional = true
+                    }
+                    var displacement int = word % span
+                    if displacement >= span / 2 {
+                        displacement -= span
+                    }
+                    if pc + displacement * 4 != target {
+                        return failure("native branch displacement differs from listing")
+                    }
+                    forward = forward || target > pc
+                    backward = backward || target < pc
+                    linked = linked || mnemonic == "bl"
+                }
+            }
+        }
+    }
+    if !forward || !backward || !linked || !conditional {
+        return failure("native branch listings lack a required branch form")
+    }
+    return true
+}
+
+fn verifyNativeRejections(probe NativeProbe, arm text, control text) -> bool {
+    let stem text = probe.Work + "/"
+    if !compileProbe(probe, "unsupported", arm + "unsupported.ax", stem + "unsupported.axb") ||
+        !emitProbe(probe, "unsupported", stem + "unsupported.axb", stem + "unsupported", "", 1) ||
+        !compileProbe(probe, "unresolved", control + "639-fixups/unresolved.ax", stem + "unresolved.axb") ||
+        !emitProbe(probe, "unresolved", stem + "unresolved.axb", stem + "unresolved", stem + "unresolved.tsv", 1) ||
+        !evidenceContains(probe.Report, "emit-unresolved.stderr", "unresolved branch target missingBranchTarget") ||
+        !compileProbe(probe, "invalid-register", control + "638-aarch64/invalid-register.ax", stem + "invalid-register.axb") ||
+        !emitProbe(probe, "invalid-register", stem + "invalid-register.axb", stem + "invalid-register", "", 1) ||
+        !evidenceContains(probe.Report, "emit-invalid-register.stderr", "instruction operands do not fit the AArch64 form") {
+        return false
+    }
+    let paths []text = []text{"unsupported", "unresolved", "unresolved.tsv", "invalid-register"}
+    for i := 0; i < len(paths); i++ {
+        if raw.Exists(stem + paths[i]) {
+            return failure("rejected native build published " + paths[i])
+        }
+    }
+    if !raw.AtomicWrite(stem + "existing", []byte("existing executable\n")) ||
+        !raw.AtomicWrite(stem + "existing.tsv", []byte("existing listing\n")) ||
+        !emitProbe(probe, "executable-collision", stem + "native-a/tag.axb", stem + "existing", stem + "unexpected.tsv", 2) ||
+        !emitProbe(probe, "listing-collision", stem + "native-a/tag.axb", stem + "unexpected", stem + "existing.tsv", 2) {
+        return false
+    }
+    let executable, aOK = raw.ReadText(stem + "existing", 1048576)
+    let listing, bOK = raw.ReadText(stem + "existing.tsv", 1048576)
+    if !aOK || !bOK || executable != "existing executable\n" || listing != "existing listing\n" ||
+        raw.Exists(stem + "unexpected") || raw.Exists(stem + "unexpected.tsv") {
+        return failure("native publication did not preserve an existing destination")
+    }
+    return true
+}
+
+fn evidenceContains(evidence Evidence, name text, fragment text) -> bool {
+    let value, read = raw.ReadText(evidence.Root + "/" + name, 1048576)
+    if !read || !raw.TextContains(value, fragment) {
+        return failure(name + " lacks " + common.Trim(fragment))
+    }
+    return true
+}
+
+fn copyFile(from text, to text) -> bool {
+    let contents, read = raw.ReadBytes(from, 16777216)
+    if !read || !raw.AtomicWrite(to, contents) {
+        return failure("could not stage " + from)
+    }
+    return true
+}
+
+fn sameFile(left text, right text) -> bool {
+    let a, aOK = raw.ReadBytes(left, 16777216)
+    let b, bOK = raw.ReadBytes(right, 16777216)
+    return aOK && bOK && text(a) == text(b)
+}
+
+fn splitFields(input text, separator byte) -> []text {
+    var results []text = []text{}
+    var start int = 0
+    for i := 0; i < len(input); i++ {
+        if input[i] == separator {
+            results = append(results, input[start:i])
+            start = i + 1
+        }
+    }
+    return append(results, input[start:])
+}
+
+fn whitespaceFields(input text) -> []text {
+    var results []text = []text{}
+    var start int = 0
+    for i := 0; i < len(input); i++ {
+        if common.IsSpace(input[i]) {
+            if i > start {
+                results = append(results, input[start:i])
+            }
+            start = i + 1
+        }
+    }
+    if len(input) > start {
+        results = append(results, input[start:])
+    }
+    return results
+}
+
+fn lowercaseHex(input text) -> text {
+    var bytes []byte = []byte(input)
+    for i := 0; i < len(bytes); i++ {
+        if bytes[i] >= 'A' && bytes[i] <= 'F' {
+            bytes[i] += 32
+        }
+    }
+    return text(bytes)
+}
+
+fn unsignedWord(input text, base int) -> (int, bool) {
+    if input == "" || len(input) > 10 {
+        return 0, false
+    }
+    var value int = 0
+    for i := 0; i < len(input); i++ {
+        var digit int = base
+        if common.IsDigit(input[i]) {
+            digit = int(input[i] - '0')
+        } else if input[i] >= 'a' && input[i] <= 'f' {
+            digit = int(input[i] - 'a') + 10
+        }
+        if digit >= base {
+            return 0, false
+        }
+        value = value * base + digit
+    }
+    return value, true
+}
+
+fn reproduce(probe NativeProbe, release text, shipped text) -> bool {
+    let scratch text = probe.Work
+    let evidence Evidence = probe.Report
+    let env []text = probe.SubjectEnv
+    let first text = scratch + "/t1"
+    let second text = scratch + "/t2"
+    let nativeTrace text = evidence.Root + "/native-rebuild.trace"
+    let firstTrace text = evidence.Root + "/t1.trace"
+    let secondTrace text = evidence.Root + "/t2.trace"
+    var initial []text = append(copyEnvironment(env), "AXIOM_NATIVE_REBUILD_TRACE=" + nativeTrace)
+    initial = append(initial, "AXIOM_REBUILD_TRACE=" + firstTrace)
+    if !job(evidence, "native-self-rebuild", release + "/scripts/rebuild-m62.sh",
+        []text{first}, initial, 1800000, evidence.MemoryFloor) {
+        return false
+    }
+    let rebuilt, read = digest(first + "/axiom")
+    if !read || rebuilt != shipped || !sameFile(release + "/axiom", first + "/axiom") {
+        return failure("stock and rebuilt native runners differ")
+    }
+    let trace, traceRead = raw.ReadText(nativeTrace, 1048576)
+    if !traceRead || !raw.TextContains(trace, "input-runner " + shipped + "\n") ||
+        !raw.TextContains(trace, "r1 " + shipped + "\nr2 " + shipped + "\n") {
+        return failure("native rebuild trace does not match the stock runner")
+    }
+    var next []text = append(copyEnvironment(env), "AXIOM_RUNNER=" + first + "/axiom")
+    next = append(next, "AXIOM_BUILDER=" + first + "/compiler.axb")
+    next = append(next, "AXIOM_REBUILD_TRACE=" + secondTrace)
+    if !job(evidence, "portable-self-rebuild", first + "/scripts/rebuild-m61.sh",
+        []text{second}, next, 1800000, evidence.MemoryFloor) {
+        return false
+    }
+    let a, listedA = portableInventory(first)
+    let b, listedB = portableInventory(second)
+    if !listedA || !listedB {
+        return failure("could not read rebuilt portable inventories")
+    }
+    if !record(evidence, "t1.inventory", a) || !record(evidence, "t2.inventory", b) ||
+        !record(evidence, "r1.sha256", shipped + "\n") || !record(evidence, "r2.sha256", rebuilt + "\n") {
+        return false
+    }
+    if a != b || !sameFile(firstTrace, secondTrace) {
+        return failure("portable rebuild inventories differ")
+    }
+    if !sameFile(release + "/toolchain.axb", first + "/toolchain.axb") {
+        return failure("rebuilt portable toolchain differs from the stock archive")
+    }
+    let paths, listed = raw.ListTree(first)
+    if !listed {
+        return failure("could not enumerate the first portable rebuild")
+    }
+    for i := 0; i < len(paths); i++ {
+        let path text = paths[i]
+        if path != "axiom" && path != "SHA256SUMS" && !sameFile(first + "/" + path, second + "/" + path) {
+            return failure("portable rebuilds differ at " + path)
+        }
+    }
+    return verifyRebuiltCompiler(probe, first, second)
+}
+
+fn verifyRebuiltCompiler(probe NativeProbe, first text, second text) -> bool {
+    let fixture text = probe.Source + "/testdata/m6/602-language/main.ax"
+    let stockOutput text = probe.Work + "/stock-program.axb"
+    let a text = probe.Work + "/t1-program.axb"
+    let b text = probe.Work + "/t2-program.axb"
+    if !sameFile(probe.Compiler, first + "/compiler.axb") ||
+        !sameFile(probe.Compiler, second + "/compiler.axb") {
+        return failure("rebuilt compiler differs from the installed compiler")
+    }
+    if !job(probe.Report, "stock-compiler-probe", probe.Runner, []text{"build", "-o", stockOutput, fixture},
+            probe.SubjectEnv, 30000, 0) ||
+        !job(probe.Report, "t1-compiler-probe", probe.Runner, []text{"run", first + "/compiler.axb", "--", "build", "-o", a, fixture},
+            probe.SubjectEnv, 30000, 0) ||
+        !job(probe.Report, "t2-compiler-probe", probe.Runner, []text{"run", second + "/compiler.axb", "--", "build", "-o", b, fixture},
+            probe.SubjectEnv, 30000, 0) {
+        return false
+    }
+    if !sameFile(stockOutput, a) || !sameFile(stockOutput, b) {
+        return failure("rebuilt compilers emitted different fixture artifacts")
+    }
+    return true
+}
+
+fn digest(path text) -> (text, bool) {
+    let data, read = raw.ReadBytes(path, 16777216)
+    if !read {
+        return "", false
+    }
+    return raw.Hex(raw.SHA256(data)), true
+}
+
+fn portableInventory(root text) -> (text, bool) {
+    let paths, listed = raw.ListTree(root)
+    if !listed {
+        return "", false
+    }
+    var result text = ""
+    for i := 0; i < len(paths); i++ {
+        let path text = paths[i]
+        if path != "axiom" && path != "SHA256SUMS" {
+            let hash, read = digest(root + "/" + path)
+            if !read {
+                return "", false
+            }
+            result += hash + "  " + path + "\n"
+        }
+    }
+    return result, true
+}
+
+fn record(evidence Evidence, name text, value text) -> bool {
+    if !raw.AtomicWrite(evidence.Root + "/" + name, []byte(value)) {
+        return failure("could not write evidence " + name)
+    }
+    return true
+}
+
+fn job(evidence Evidence, name text, executable text, args []text, env []text, timeout int, floor int) -> bool {
+    return jobExpected(evidence, name, executable, args, env, timeout, floor, 0)
+}
+
+fn jobExpected(evidence Evidence, name text, executable text, args []text, env []text, timeout int, floor int, expected int) -> bool {
+    let stdout, stderr, status, outcome = raw.VerifyRun(executable, args, env, timeout, floor)
+    let conditions text = "outcome=" + raw.Decimal(outcome) + "\nexit=" + raw.Decimal(status) +
+        "\ntimeoutMs=" + raw.Decimal(timeout) + "\nmemoryFreeFloor=" + raw.Decimal(floor) + "\n"
+    if !record(evidence, name + ".stdout", stdout) || !record(evidence, name + ".stderr", stderr) ||
+        !record(evidence, name + ".status", conditions) {
+        return false
+    }
+    if outcome != 0 || status != expected {
+        return failure(name + " failed. See " + evidence.Root + "/" + name + ".status")
+    }
+    cli.Out("PASS " + name + "\n")
+    return true
+}

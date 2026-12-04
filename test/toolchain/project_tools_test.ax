@@ -1,0 +1,71 @@
+module projectTools
+use std.test
+use fixture_support
+
+fn TestFormatterWorkspace() {
+    fixture_support.Stage("m84/compact.ax", "project/main.ax")
+    fixture_support.Stage("m84/compact.ax", "project/nested/another.ax")
+    fixture_support.Stage("m84/compact.ax", "original.ax")
+    let original text = fixture_support.ReadFixtureText("original.ax")
+    let preview test.CommandResult = fixture_support.Run([]text{"fmt", "--stdout", "project/main.ax"}, 0)
+    fixture_support.EqualFiles("original.ax", "project/main.ax")
+    fixture_support.RequireText(preview.Stdout, "return Bump!(41) |> identity")
+    fixture_support.Run([]text{"build", "-o", "before.axb", "project/main.ax"}, 0)
+
+    let changes test.CommandResult = fixture_support.Run([]text{"fmt", "--check", "project", "project/main.ax"}, 1)
+    var lines int = 0
+    for i := 0; i < len(changes.Stdout); i++ {
+        if changes.Stdout[i] == '\n' {
+            lines++
+        }
+    }
+    fixture_support.Require(lines == 2, "expected two changes, got " + changes.Stdout)
+    fixture_support.Run([]text{"fmt", "project"}, 0)
+    fixture_support.Require(fixture_support.ReadFixtureText("project/main.ax") == preview.Stdout, "write differs from preview")
+    fixture_support.Run([]text{"fmt", "--check", "project"}, 0)
+    fixture_support.Run([]text{"build", "-o", "after.axb", "project/main.ax"}, 0)
+    fixture_support.EqualFiles("before.axb", "after.axb")
+    let ran test.CommandResult = fixture_support.Run([]text{"run", "after.axb"}, 0)
+    fixture_support.Require(ran.Stdout == "42\n", "formatted program returned " + ran.Stdout)
+
+    fixture_support.WriteText("project/main.ax", original)
+    fixture_support.Stage("m17/project-tools/invalid-format.ax", "project/nested/bad.ax")
+    fixture_support.Run([]text{"fmt", "project"}, 2)
+    fixture_support.EqualFiles("original.ax", "project/main.ax")
+}
+
+fn TestInstalledTestDiscovery() {
+    fixture_support.Stage("regression/collections_test.ax", "collections_test.ax")
+    fixture_support.Stage("regression/language_test.ax", "language_test.ax")
+    let explicit test.CommandResult = fixture_support.Run([]text{"test", "."}, 0)
+    fixture_support.RequireText(explicit.Stdout, "4 tests, 0 failures\n")
+
+    let filter test.CommandResult = fixture_support.Run([]text{"test", "language_test.ax", "--run", "TestQuot", "--json"}, 0)
+    fixture_support.RequireText(filter.Stdout, "\"test\":\"regression/language_test.ax:TestQuotation\",\"outcome\":\"pass\"")
+    fixture_support.RequireText(filter.Stdout, "{\"event\":\"summary\",\"tests\":1,\"failures\":0}\n")
+
+    let recursive test.CommandResult = fixture_support.Run([]text{"test", "./..."}, 0)
+    let defaultRoot test.CommandResult = fixture_support.Run([]text{"test"}, 0)
+    fixture_support.Require(explicit.Stdout == recursive.Stdout && explicit.Stdout == defaultRoot.Stdout,
+        "default/recursive output differs from explicit output")
+
+    fixture_support.Stage("m41/regressions/m3/passing", "passing")
+    let passing test.CommandResult = fixture_support.Run([]text{"test", "passing"}, 0)
+    fixture_support.RequireText(passing.Stdout, "3 tests, 0 failures\n")
+    fixture_support.Stage("m41/regressions/m3/failing", "failing")
+    let failing test.CommandResult = fixture_support.Run([]text{"test", "--json", "failing"}, 1)
+    fixture_support.RequireText(failing.Stdout, "\"outcome\":\"fail\"")
+}
+
+fn TestTypedCollectionPipelines() {
+    fixture_support.Stage("m81/pipeline.ax", "pipeline.ax")
+    fixture_support.Run([]text{"build", "-o", "pipeline.axb", "pipeline.ax"}, 0)
+    let ran test.CommandResult = fixture_support.Run([]text{"run", "pipeline.axb"}, 0)
+    fixture_support.Require(ran.Stdout == "42\n", "pipeline returned " + ran.Stdout)
+    fixture_support.Stage("m81/incompatible.ax", "incompatible.ax")
+    let rejected test.CommandResult = fixture_support.Run([]text{"check", "incompatible.ax"}, 1)
+    fixture_support.RequireText(rejected.Stderr, "cannot use i32 as text argument")
+    fixture_support.Stage("regression", "regression")
+    let filtered test.CommandResult = fixture_support.Run([]text{"test", "--run", "TestCollectionStages", "regression"}, 0)
+    fixture_support.RequireText(filtered.Stdout, "1 tests, 0 failures\n")
+}
