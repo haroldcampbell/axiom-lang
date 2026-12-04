@@ -6,17 +6,22 @@ use tooling.json
 type TestOptions struct {
     Root text
     Prefix text
+    Fixtures text
     JSON bool
 }
 
 fn options(args []text) -> (TestOptions, bool) {
-    let settings TestOptions = TestOptions{Root: "", Prefix: "", JSON: false}
+    let settings TestOptions = TestOptions{Root: "", Prefix: "", Fixtures: "", JSON: false}
     for index := 0; index < len(args); index++ {
         let argument text = args[index]
         if argument == "--run" && settings.Prefix == "" && index+1 < len(args) {
             index++
             settings.Prefix = args[index]
             if settings.Prefix == "" { return settings, false }
+        } else if argument == "--fixtures" && settings.Fixtures == "" && index+1 < len(args) {
+            index++
+            settings.Fixtures = args[index]
+            if settings.Fixtures == "" { return settings, false }
         } else if argument == "--json" && !settings.JSON {
             settings.JSON = true
         } else if argument != "" && argument[0] != '-' && settings.Root == "" {
@@ -31,7 +36,11 @@ fn options(args []text) -> (TestOptions, bool) {
 
 fn Command(args []text) -> int {
     let settings, valid = options(args)
-    if !valid { return common.Operational("usage", "axiom test [--run PREFIX] [--json] [ROOT|FILE_test.ax]") }
+    if !valid { return common.Operational("usage", "axiom test [--fixtures ROOT] [--run PREFIX] [--json] [ROOT|FILE_test.ax]") }
+    if settings.Fixtures != "" {
+        settings.Fixtures = raw.TestFixtureRoot(settings.Fixtures)
+        if settings.Fixtures == "" { return common.Operational("discovery", "expected a fixture root directory") }
+    }
     var root text = settings.Root
     var files []text = []text{}
     if raw.IsDir(root) {
@@ -69,7 +78,7 @@ fn runTests(settings TestOptions, root text, files []text, work text) -> int {
             let current frontend.FunctionInfo = cases[caseIndex]
             var qualified text = unit.Module + "." + current.Name
             if unit.Module == "main" { qualified = current.Name }
-            let output, diagnostic, status = raw.ArtifactCall(artifact, qualified, current.Name)
+            let output, diagnostic, status = raw.ArtifactTestCall(artifact, qualified, current.Name, settings.Fixtures)
             var relative text = raw.PathRelative(root, file)
             if root == "." { relative = raw.PathClean(file) }
             let identity text = unit.Module + "/" + relative + ":" + current.Name
