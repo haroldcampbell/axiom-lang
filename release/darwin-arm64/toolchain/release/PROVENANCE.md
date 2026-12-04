@@ -1,4 +1,4 @@
-# Axiom M16 release provenance
+# Axiom M17 release provenance
 
 The checked-in `darwin/arm64` `axiom` executable is the sole Axiom-native
 runner seed. It verifies and executes ABF version 1 and supplies host ABI
@@ -53,6 +53,12 @@ M16 adds fixture staging and bounded command capture to the installed test
 runner. The native runner adds test-context operations to host ABI version 1.
 The portable artifact format and existing host operations retain their
 encodings. The runner can execute artifacts built with M15.
+
+M17 adds isolated environment and stdin for test commands, concurrent
+fixture invocations, and first-party release qualification. The archived
+Axiom command records the guarded native and portable rebuilds and checks
+the exact installed source closure. The retained operational installation,
+packaging, and rebuild scripts remain part of the release.
 
 All active compiler, command, package, API, native-runner and standard-library
 policy is maintained in the Axiom sources declared by `ACTIVE-SOURCES.txt`.
