@@ -93,11 +93,15 @@ type Frame struct {
     ReturnLabel text
 }
 
-fn objectField(source text, name text) -> (text, bool) {
+fn decodeObject(source text) -> []text {
     var fields []text = []text{}
     var ok bool = false
     fields, ok = raw.JSONObject(source)
-    if !ok { return "", false }
+    if !ok { return []text{} }
+    return fields
+}
+
+fn fieldValue(fields []text, name text) -> (text, bool) {
     for index := 0; index+1 < len(fields); index += 2 {
         if fields[index] == name { return fields[index+1], true }
     }
@@ -112,18 +116,30 @@ fn stringValue(source text) -> text {
     return value
 }
 
+fn objectField(source text, name text) -> (text, bool) {
+    return fieldValue(decodeObject(source), name)
+}
+
 fn stringField(source text, name text) -> text {
+    return decodedString(decodeObject(source), name)
+}
+
+fn decodedString(fields []text, name text) -> text {
     var value text = ""
     var ok bool = false
-    value, ok = objectField(source, name)
+    value, ok = fieldValue(fields, name)
     if !ok { return "" }
     return stringValue(value)
 }
 
 fn arrayField(source text, name text) -> []text {
+    return decodedArray(decodeObject(source), name)
+}
+
+fn decodedArray(fields []text, name text) -> []text {
     var value text = ""
     var ok bool = false
-    value, ok = objectField(source, name)
+    value, ok = fieldValue(fields, name)
     if !ok || value == "null" { return []text{} }
     var result []text = []text{}
     result, ok = raw.JSONArray(value)
@@ -364,10 +380,11 @@ fn localOffset(frame Frame, name text) -> int {
 }
 
 fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> bool {
-    let operation text = stringField(expression, "op")
+    let fields []text = decodeObject(expression)
+    let operation text = decodedString(fields, "op")
     if operation == "literal" {
-        let token text = stringField(expression, "token")
-        let literal text = stringField(expression, "text")
+        let token text = decodedString(fields, "token")
+        let literal text = decodedString(fields, "text")
         if token == "INT" {
             let value int = decimal(literal)*2+1
             if value < 0 || value > 2147483647 { return false }
@@ -386,10 +403,10 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
         return false
     }
     if operation == "name" {
-        let name text = stringField(expression, "name")
+        let name text = decodedString(fields, "name")
         if name == "true" { movImmediate(compiler, 0, 3); return true }
         if name == "false" { movImmediate(compiler, 0, 1); return true }
-        let offset int = localOffset(frame, stringField(expression, "name"))
+        let offset int = localOffset(frame, decodedString(fields, "name"))
         if offset < 0 { return false }
         loadFrame(compiler, 0, offset)
         return true
@@ -398,14 +415,14 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
         var left text = ""
         var right text = ""
         var ok bool = false
-        left, ok = objectField(expression, "x")
+        left, ok = fieldValue(fields, "x")
         if !ok || !compileExpression(compiler, frame, left) { return false }
         let leftOffset int = addLocal(frame, "", 1)
         storeFrame(compiler, 0, leftOffset)
-        right, ok = objectField(expression, "y")
+        right, ok = fieldValue(fields, "y")
         if !ok || !compileExpression(compiler, frame, right) { return false }
         loadFrame(compiler, 1, leftOffset)
-        let token text = stringField(expression, "token")
+        let token text = decodedString(fields, "token")
         if token == "+" {
             emit(compiler, arm64.AddRegister(0, 1, 0))
             emit(compiler, arm64.SubImmediate(0, 0, 1))
@@ -455,9 +472,9 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
     if operation == "unary" {
         var operand text = ""
         var ok bool = false
-        operand, ok = objectField(expression, "x")
+        operand, ok = fieldValue(fields, "x")
         if !ok || !compileExpression(compiler, frame, operand) { return false }
-        let token text = stringField(expression, "token")
+        let token text = decodedString(fields, "token")
         if token == "!" {
             emit(compiler, arm64.CompareImmediate(0, 1))
             booleanResult(compiler, arm64.Eq())
@@ -475,11 +492,11 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
         var base text = ""
         var index text = ""
         var ok bool = false
-        base, ok = objectField(expression, "x")
+        base, ok = fieldValue(fields, "x")
         if !ok || !compileExpression(compiler, frame, base) { return false }
         let baseOffset int = addLocal(frame, "", 1)
         storeFrame(compiler, 0, baseOffset)
-        index, ok = objectField(expression, "y")
+        index, ok = fieldValue(fields, "y")
         if !ok || !compileExpression(compiler, frame, index) { return false }
         emit(compiler, arm64.ShiftRightOne(1, 0))
         loadFrame(compiler, 0, baseOffset)
@@ -489,9 +506,9 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
     if operation == "call" {
         var target text = ""
         var ok bool = false
-        target, ok = objectField(expression, "x")
+        target, ok = fieldValue(fields, "x")
         if !ok { return false }
-        let arguments []text = arrayField(expression, "args")
+        let arguments []text = decodedArray(fields, "args")
         let targetName text = stringField(target, "name")
         if stringField(target, "op") == "select" {
             var receiver text = ""
@@ -543,7 +560,8 @@ fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> b
 }
 
 fn conditionFalse(compiler NativeCompiler, frame Frame, expression text, target text) -> bool {
-    if stringField(expression, "op") != "binary" {
+    let fields []text = decodeObject(expression)
+    if decodedString(fields, "op") != "binary" {
         if !compileExpression(compiler, frame, expression) { return false }
         emit(compiler, arm64.CompareImmediate(0, 3))
         conditionalBranch(compiler, target, arm64.Ne())
@@ -552,15 +570,15 @@ fn conditionFalse(compiler NativeCompiler, frame Frame, expression text, target 
     var left text = ""
     var right text = ""
     var ok bool = false
-    left, ok = objectField(expression, "x")
+    left, ok = fieldValue(fields, "x")
     if !ok || !compileExpression(compiler, frame, left) { return false }
     let leftOffset int = addLocal(frame, "", 1)
     storeFrame(compiler, 0, leftOffset)
-    right, ok = objectField(expression, "y")
+    right, ok = fieldValue(fields, "y")
     if !ok || !compileExpression(compiler, frame, right) { return false }
     loadFrame(compiler, 1, leftOffset)
     emit(compiler, arm64.Compare(1, 0))
-    let token text = stringField(expression, "token")
+    let token text = decodedString(fields, "token")
     if token == "==" { conditionalBranch(compiler, target, arm64.Ne()); return true }
     if token == "!=" { conditionalBranch(compiler, target, arm64.Eq()); return true }
     if token == "<" { conditionalBranch(compiler, target, arm64.Ge()); return true }
@@ -571,12 +589,13 @@ fn conditionFalse(compiler NativeCompiler, frame Frame, expression text, target 
 }
 
 fn compileMake(compiler NativeCompiler, frame Frame, expression text) -> (int, bool) {
-    if stringField(expression, "op") != "call" { return 0, false }
+    let fields []text = decodeObject(expression)
+    if decodedString(fields, "op") != "call" { return 0, false }
     var target text = ""
     var ok bool = false
-    target, ok = objectField(expression, "x")
+    target, ok = fieldValue(fields, "x")
     if !ok || stringField(target, "name") != "make" { return 0, false }
-    let arguments []text = arrayField(expression, "args")
+    let arguments []text = decodedArray(fields, "args")
     if len(arguments) != 2 || stringField(arguments[1], "op") != "literal" { return 0, false }
     let count int = decimal(stringField(arguments[1], "text"))
     if count <= 0 || count > 16 { return 0, false }
@@ -615,10 +634,11 @@ fn compileComposite(compiler NativeCompiler, frame Frame, expression text) -> (i
 }
 
 fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> bool {
-    let operation text = stringField(statement, "op")
+    let fields []text = decodeObject(statement)
+    let operation text = decodedString(fields, "op")
     if operation == "declare" {
-        let names []text = arrayField(statement, "names")
-        let expressions []text = arrayField(statement, "exprs")
+        let names []text = decodedArray(fields, "names")
+        let expressions []text = decodedArray(fields, "exprs")
         if len(names) != 1 || len(expressions) != 1 { return false }
         var valueOffset int = 0
         var ok bool = false
@@ -634,16 +654,16 @@ fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> boo
         return true
     }
     if operation == "return" {
-        let expressions []text = arrayField(statement, "exprs")
+        let expressions []text = decodedArray(fields, "exprs")
         if len(expressions) != 1 || !compileExpression(compiler, frame, expressions[0]) { return false }
         branch(compiler, frame.ReturnLabel, false)
         return true
     }
     if operation == "assign" {
-        let left []text = arrayField(statement, "left")
-        let expressions []text = arrayField(statement, "exprs")
+        let left []text = decodedArray(fields, "left")
+        let expressions []text = decodedArray(fields, "exprs")
         if len(left) != 1 || len(expressions) != 1 { return false }
-        let token text = stringField(statement, "token")
+        let token text = decodedString(fields, "token")
         if stringField(left[0], "op") == "name" {
             let name text = stringField(left[0], "name")
             var offset int = localOffset(frame, name)
@@ -688,14 +708,14 @@ fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> boo
     if operation == "incdec" {
         var expression text = ""
         var ok bool = false
-        expression, ok = objectField(statement, "expr")
+        expression, ok = fieldValue(fields, "expr")
         if !ok || stringField(expression, "op") != "name" { return false }
         let offset int = localOffset(frame, stringField(expression, "name"))
         if offset < 0 { return false }
         loadFrame(compiler, 0, offset)
-        if stringField(statement, "token") == "++" {
+        if decodedString(fields, "token") == "++" {
             emit(compiler, arm64.AddImmediate(0, 0, 2))
-        } else if stringField(statement, "token") == "--" {
+        } else if decodedString(fields, "token") == "--" {
             emit(compiler, arm64.SubImmediate(0, 0, 2))
         } else { return false }
         storeFrame(compiler, 0, offset)
@@ -707,15 +727,15 @@ fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> boo
         let finished text = "$endif-" + raw.Decimal(compiler.Serial)
         var condition text = ""
         var ok bool = false
-        condition, ok = objectField(statement, "expr")
+        condition, ok = fieldValue(fields, "expr")
         if !ok || !conditionFalse(compiler, frame, condition, otherwise) {
             raw.CLIErr("native backend: unsupported condition " + condition + "\n")
             return false
         }
-        if !compileStatements(compiler, frame, arrayField(statement, "body")) { return false }
+        if !compileStatements(compiler, frame, decodedArray(fields, "body")) { return false }
         branch(compiler, finished, false)
         mark(compiler, otherwise)
-        if !compileStatements(compiler, frame, arrayField(statement, "else")) { return false }
+        if !compileStatements(compiler, frame, decodedArray(fields, "else")) { return false }
         mark(compiler, finished)
         return true
     }
@@ -727,13 +747,13 @@ fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> boo
         var condition text = ""
         var post text = ""
         var ok bool = false
-        initial, ok = objectField(statement, "init")
+        initial, ok = fieldValue(fields, "init")
         if ok && initial != "null" && !compileStatement(compiler, frame, initial) { return false }
         mark(compiler, start)
-        condition, ok = objectField(statement, "expr")
+        condition, ok = fieldValue(fields, "expr")
         if ok && condition != "null" && !conditionFalse(compiler, frame, condition, finished) { return false }
-        if !compileStatements(compiler, frame, arrayField(statement, "body")) { return false }
-        post, ok = objectField(statement, "post")
+        if !compileStatements(compiler, frame, decodedArray(fields, "body")) { return false }
+        post, ok = fieldValue(fields, "post")
         if ok && post != "null" && !compileStatement(compiler, frame, post) { return false }
         branch(compiler, start, false)
         mark(compiler, finished)
@@ -742,7 +762,7 @@ fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> boo
     if operation == "expr" {
         var expression text = ""
         var ok bool = false
-        expression, ok = objectField(statement, "expr")
+        expression, ok = fieldValue(fields, "expr")
         if !ok || !compileExpression(compiler, frame, expression) {
             raw.CLIErr("native backend: unsupported expression " + expression + "\n")
             return false
@@ -753,9 +773,10 @@ fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> boo
 }
 
 fn compileFunction(compiler NativeCompiler, function text) -> bool {
-    let name text = stringField(function, "name")
-    let params []text = arrayField(function, "params")
-    let body []text = arrayField(function, "body")
+    let fields []text = decodeObject(function)
+    let name text = decodedString(fields, "name")
+    let params []text = decodedArray(fields, "params")
+    let body []text = decodedArray(fields, "body")
     compiler.Serial++
     let returnLabel text = "$return-" + raw.Decimal(compiler.Serial)
     var frame Frame = Frame{Names: []text{}, Offsets: []int{}, ReturnLabel: returnLabel}
@@ -781,8 +802,9 @@ fn compileFunction(compiler NativeCompiler, function text) -> bool {
 }
 
 fn compileProgram(payload text) -> (NativeCompiler, bool) {
-    let functions []text = arrayField(payload, "functions")
-    let entry text = stringField(payload, "entry")
+    let fields []text = decodeObject(payload)
+    let functions []text = decodedArray(fields, "functions")
+    let entry text = decodedString(fields, "entry")
     var compiler NativeCompiler = NativeCompiler{Code: []byte{}, Data: []byte{}, Symbols: []Symbol{}, Patches: []Patch{}, Layout: macho.Layout()}
     if len(functions) == 0 || entry == "" { return compiler, false }
     mark(compiler, "$native-entry")

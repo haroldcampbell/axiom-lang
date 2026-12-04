@@ -1,9 +1,12 @@
-# Axiom M16 release provenance
+# Axiom M18 release provenance
 
 The checked-in `darwin/arm64` `axiom` executable is the sole Axiom-native
 runner seed. It verifies and executes ABF version 1 and supplies host ABI
-version 1. Its exact target, Axiom implementation revision and SHA-256 are
-recorded in `toolchain/stage0.json` and the release `PROVENANCE.json`. The
+version 1. Its exact target, source provenance and SHA-256 are recorded in
+`toolchain/stage0.json` and the release `PROVENANCE.json`. For a working-tree
+bundle, the revision identifies the base checkout and the implementation
+snapshot digest identifies the ordered SHA-256 inventory of the declared
+bootstrap sources and rebuild scripts. The
 runner's callable operation inventory is `toolchain/runner-dispatch.txt`; its
 digest is recorded beside the runner digest and equals the declared host ABI
 operation set exactly.
@@ -53,6 +56,18 @@ M16 adds fixture staging and bounded command capture to the installed test
 runner. The native runner adds test-context operations to host ABI version 1.
 The portable artifact format and existing host operations retain their
 encodings. The runner can execute artifacts built with M15.
+
+M17 adds isolated environment and stdin for test commands, concurrent
+fixture invocations, and first-party release qualification. The archived
+Axiom command records the guarded native and portable rebuilds and checks
+the exact installed source closure. The retained operational installation,
+packaging, and rebuild scripts remain part of the release.
+
+M18 splits development, native proof, and distribution build targets.
+The portable sidecars retain independent entry points and share lexed source
+in the paired rebuild. The native runner and backend reuse structured lookup
+work while preserving ABF and host ABI version 1. Release qualification
+retains the exact checked archive and its digest.
 
 All active compiler, command, package, API, native-runner and standard-library
 policy is maintained in the Axiom sources declared by `ACTIVE-SOURCES.txt`.

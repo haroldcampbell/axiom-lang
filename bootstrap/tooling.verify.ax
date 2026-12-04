@@ -140,6 +140,10 @@ fn qualify(root text, scratch text, evidence Evidence) -> bool {
     if !shippedOK || !installedOK || shipped != installed {
         return failure("installed runner differs from the stock archive")
     }
+    if !sameFile(release + "/compiler.axb", prefix + "/lib/axiom/compiler.axb") ||
+        !sameFile(release + "/toolchain.axb", prefix + "/lib/axiom/toolchain.axb") {
+        return failure("installed payloads differ from the stock archive")
+    }
     if !verifySourceClosure(clean, release, prefix, evidence) {
         return false
     }
@@ -194,7 +198,12 @@ fn qualify(root text, scratch text, evidence Evidence) -> bool {
         record(evidence, "migration-pending.txt", common.Join(legacy, "\n") + "\n")
         return failure("legacy verifier coverage still requires migration")
     }
-    return true
+    let archiveBytes, archiveRead = raw.ReadBytes(archive, 16777216)
+    if !archiveRead { return failure("could not retain the qualified archive") }
+    if !raw.WriteExclusive(evidence.Root + "/release.tar.gz", archiveBytes, 384) {
+        return failure("could not publish the qualified archive")
+    }
+    return record(evidence, "release.tar.gz.sha256", raw.Hex(raw.SHA256(archiveBytes)) + "  release.tar.gz\n")
 }
 
 fn verifyCleanSource(clean text, evidence Evidence, name text) -> bool {
@@ -856,9 +865,11 @@ fn job(evidence Evidence, name text, executable text, args []text, env []text, t
 }
 
 fn jobExpected(evidence Evidence, name text, executable text, args []text, env []text, timeout int, floor int, expected int) -> bool {
+    let started int = raw.MonotonicMillis()
     let stdout, stderr, status, outcome = raw.VerifyRun(executable, args, env, timeout, floor)
     let conditions text = "outcome=" + raw.Decimal(outcome) + "\nexit=" + raw.Decimal(status) +
-        "\ntimeoutMs=" + raw.Decimal(timeout) + "\nmemoryFreeFloor=" + raw.Decimal(floor) + "\n"
+        "\ntimeoutMs=" + raw.Decimal(timeout) + "\nmemoryFreeFloor=" + raw.Decimal(floor) +
+        "\nelapsedMs=" + raw.Decimal(raw.MonotonicMillis() - started) + "\n"
     if !record(evidence, name + ".stdout", stdout) || !record(evidence, name + ".stderr", stderr) ||
         !record(evidence, name + ".status", conditions) {
         return false

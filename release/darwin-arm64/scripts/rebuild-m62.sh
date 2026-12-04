@@ -1,8 +1,13 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -ne 1 ]; then
-  echo 'usage: scripts/rebuild-m62.sh EMPTY_OUTPUT_DIRECTORY' >&2
+mode=distribution
+case "${1:-}" in
+  --runner) mode=runner; shift ;;
+  --native) mode=native; shift ;;
+esac
+if [ "$#" -ne 1 ] || [ -z "$1" ] || [ "${1#--}" != "$1" ]; then
+  echo 'usage: scripts/rebuild-m62.sh [--runner|--native] EMPTY_OUTPUT_DIRECTORY' >&2
   exit 2
 fi
 
@@ -50,6 +55,12 @@ printf 'input-runner %s\ninput-compiler %s\n' "$(file_hash "$runner")" "$(file_h
 observed=0
 "$scratch/r1" --native-self-test || observed=$?
 [ "$observed" -eq 42 ] || { echo "rebuild: R1 self-test returned $observed" >&2; exit 1; }
+if [ "$mode" = runner ]; then
+  cp "$scratch/r1" "$output/axiom"
+  printf 'r1 %s\n' "$(file_hash "$scratch/r1")" >> "$trace"
+  echo 'rebuilt development native runner'
+  exit 0
+fi
 
 "$scratch/r1" run "$compiler" -- build -o "$scratch/backend-r1.axb" "$root/bootstrap/native.backend.ax"
 "$scratch/r1" run "$compiler" -- build -o "$scratch/runner-r1.axb" "$root/bootstrap/native.runner.ax"
@@ -61,6 +72,11 @@ cmp "$scratch/r1" "$scratch/r2"
 r1_hash=$(file_hash "$scratch/r1")
 printf 'backend-payload %s\nrunner-payload %s\nr1 %s\nr2 %s\n' \
   "$(file_hash "$scratch/backend-r1.axb")" "$(file_hash "$scratch/runner-r1.axb")" "$r1_hash" "$(file_hash "$scratch/r2")" >> "$trace"
+if [ "$mode" = native ]; then
+  cp "$scratch/r1" "$output/axiom"
+  echo 'verified native self-rebuild (R1 and R2)'
+  exit 0
+fi
 AXIOM_RUNNER="$scratch/r1" AXIOM_BUILDER="$compiler" AXIOM_EXPECTED_RUNNER_SHA256="$r1_hash" \
   "$root/scripts/rebuild-m61.sh" "$scratch/portable"
 cp -R "$scratch/portable/." "$output/"

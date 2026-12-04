@@ -490,6 +490,16 @@ fn runtimeContext(program int, cliArguments int) -> int {
 	let context int = wrapperCode(10)
 	dictionarySet(context, stringObject("program"), program)
 	dictionarySet(context, stringObject("functions"), newDictionary())
+	dictionarySet(context, stringObject("constants"), runtimeConstants())
+	let builtins int = newDictionary()
+	registerOperation(builtins, "len", 1)
+	registerOperation(builtins, "make", 2)
+	registerOperation(builtins, "append", 3)
+	registerOperation(builtins, "copy", 4)
+	registerOperation(builtins, "cap", 5)
+	registerOperation(builtins, "delete", 6)
+	registerOperation(builtins, "new", 7)
+	dictionarySet(context, stringObject("builtins"), builtins)
 	dictionarySet(context, stringObject("types"), newDictionary())
 	dictionarySet(context, stringObject("depth"), boxedInteger(0))
 	dictionarySet(context, stringObject("error"), nullObject())
@@ -524,6 +534,7 @@ fn runtimeContext(program int, cliArguments int) -> int {
 		}
 		dictionarySet(dictionaryGet(context, stringObject("functions")), qualified, function)
 	}
+	dictionarySet(context, stringObject("functionSuffixes"), indexFunctionSuffixes(dictionaryGet(context, stringObject("functions"))))
 	let types int = stringField(program, "types")
 	if ! isNull(types) {
 		for index := 0; index < arrayCount(types); index ++ {
@@ -569,14 +580,17 @@ fn valueInteger(value int) -> int {
 fn valueEqual(left int, right int) -> bool {
 	if isNull(left) { return isNull(right)}
 	if left == right { return true}
-	if hasWrapperCode(left, 1) { return textEqual(left, right)}
+	if hasWrapperCode(left, 1) {
+		if ! hasWrapperCode(right, 1) { return false }
+		return equalTextData(left, right)
+	}
 	if objectIsClass(left, native.GlobalLoad(3)) {
 		if ! objectIsClass(right, native.GlobalLoad(3)) { return false}
 		return stringEqual(left, right)
 	}
 	if objectIsClass(left, native.GlobalLoad(7)) {
 		if ! objectIsClass(right, native.GlobalLoad(7)) { return false}
-		return valueInteger(left) == valueInteger(right)
+		return integerValue(left) == integerValue(right)
 	}
 	return false
 }
@@ -643,7 +657,7 @@ fn binaryValue(context int, token int, left int, right int) -> int {
 }
 
 fn textFromData(data int) -> int {
-	let result int = wrapper("text")
+	let result int = wrapperCode(1)
 	dictionarySet(result, stringObject("data"), data)
 	return result
 }
@@ -658,10 +672,13 @@ fn textBytes(value int) -> int { return message0(textData(value), "bytes")}
 fn textToString(value int) -> int {
 	return message2(message0(classNamed("NSString"), "alloc"), "initWithData:encoding:", textData(value), native.Untag(4))
 }
-fn textEqual(left int, right int) -> bool {
-	if ! hasWrapperKind(left, "text") { return false}
-	if ! hasWrapperKind(right, "text") { return false}
+fn equalTextData(left int, right int) -> bool {
 	return native.Tag(message1(textData(left), "isEqualToData:", textData(right))) == 1
+}
+fn textEqual(left int, right int) -> bool {
+	if ! hasWrapperCode(left, 1) { return false}
+	if ! hasWrapperCode(right, 1) { return false}
+	return equalTextData(left, right)
 }
 fn textAppend(left int, right int) -> int {
 	let data int = message0(textData(left), "mutableCopy")
@@ -929,13 +946,14 @@ fn namedType(name text) -> int {
 }
 
 fn builtinCall(context int, name int, arguments int) -> int {
-	if stringEqual(name, stringObject("len")) {
+	let code int = integerValue(dictionaryGet(dictionaryGet(context, stringObject("builtins")), name))
+	if code == 1 {
 		let result int = newArray()
 		if arrayCount(arguments) != 1 { return runtimeFail(context, stringObject("len expects one argument"))}
 		arrayAdd(result, boxedInteger(valueLength(arrayAt(arguments, 0))))
 		return result
 	}
-	if stringEqual(name, stringObject("make")) {
+	if code == 2 {
 		if arrayCount(arguments) < 1 { return runtimeFail(context, stringObject("make expects a type"))}
 		let typed int = arrayAt(arguments, 0)
 		if ! hasWrapperKind(typed, "type") { return runtimeFail(context, stringObject("make expects a type"))}
@@ -964,7 +982,7 @@ fn builtinCall(context int, name int, arguments int) -> int {
 		}
 		return runtimeFail(context, stringObject("unsupported make type"))
 	}
-	if stringEqual(name, stringObject("append")) {
+	if code == 3 {
 		if arrayCount(arguments) < 2 { return runtimeFail(context, stringObject("append expects values"))}
 		let source int = arrayAt(arguments, 0)
 		if hasWrapperKind(source, "bytes") {
@@ -980,7 +998,7 @@ fn builtinCall(context int, name int, arguments int) -> int {
 		arrayAdd(values, source)
 		return values
 	}
-	if stringEqual(name, stringObject("copy")) {
+	if code == 4 {
 		if arrayCount(arguments) != 2 { return runtimeFail(context, stringObject("copy expects two arguments"))}
 		let destination int = arrayAt(arguments, 0)
 		let source int = arrayAt(arguments, 1)
@@ -1006,17 +1024,17 @@ fn builtinCall(context int, name int, arguments int) -> int {
 		}
 		return runtimeFail(context, stringObject("copy expects matching slices"))
 	}
-	if stringEqual(name, stringObject("cap")) {
+	if code == 5 {
 		let values int = newArray()
 		arrayAdd(values, boxedInteger(valueLength(arrayAt(arguments, 0))))
 		return values
 	}
-	if stringEqual(name, stringObject("delete")) {
+	if code == 6 {
 		let mapping int = arrayAt(arguments, 0)
 		dictionaryRemove(dictionaryGet(mapping, stringObject("entries")), valueMapKey(arrayAt(arguments, 1)))
 		return newArray()
 	}
-	if stringEqual(name, stringObject("new")) {
+	if code == 7 {
 		let typed int = arrayAt(arguments, 0)
 		let cell int = newArray()
 		if hasWrapperKind(typed, "type") { arrayAdd(cell, zeroValue(dictionaryGet(typed, stringObject("value"))))} else { arrayAdd(cell, nullObject())}
@@ -1029,43 +1047,68 @@ fn builtinCall(context int, name int, arguments int) -> int {
 	return native.Null()
 }
 
-fn constantValue(name int) -> int {
-	if stringEqual(name, stringObject("wire.FormatProtobuf")) { return boxedInteger(1)}
-	if stringEqual(name, stringObject("wire.FormatMessagePack")) { return boxedInteger(2)}
-	if stringEqual(name, stringObject("wire.FormatGob")) { return boxedInteger(3)}
-	if stringEqual(name, stringObject("wire.StatusOK")) { return boxedInteger(0)}
-	if stringEqual(name, stringObject("wire.StatusEOF")) { return boxedInteger(1)}
-	if stringEqual(name, stringObject("wire.StatusMalformed")) { return boxedInteger(2)}
-	if stringEqual(name, stringObject("wire.StatusTruncated")) { return boxedInteger(3)}
-	if stringEqual(name, stringObject("wire.StatusLimit")) { return boxedInteger(4)}
-	if stringEqual(name, stringObject("wire.StatusUnsupported")) { return boxedInteger(5)}
-	if stringEqual(name, stringObject("store.StatusOK")) { return boxedInteger(0)}
-	if stringEqual(name, stringObject("store.StatusDenied")) { return boxedInteger(1)}
-	if stringEqual(name, stringObject("store.StatusInvalid")) { return boxedInteger(2)}
-	if stringEqual(name, stringObject("store.StatusUnavailable")) { return boxedInteger(3)}
-	if stringEqual(name, stringObject("store.StatusCorrupt")) { return boxedInteger(4)}
-	if stringEqual(name, stringObject("http.StatusOK")) { return boxedInteger(0)}
-	if stringEqual(name, stringObject("http.StatusDenied")) { return boxedInteger(1)}
-	if stringEqual(name, stringObject("http.StatusInvalidConfig")) { return boxedInteger(2)}
-	if stringEqual(name, stringObject("http.StatusUnavailable")) { return boxedInteger(3)}
-	if stringEqual(name, stringObject("http.StatusServeFailed")) { return boxedInteger(4)}
-	if stringEqual(name, stringObject("sqlite.StatusOK")) { return boxedInteger(0)}
-	if stringEqual(name, stringObject("sqlite.StatusDenied")) { return boxedInteger(1)}
-	if stringEqual(name, stringObject("sqlite.StatusInvalidHandle")) { return boxedInteger(2)}
-	if stringEqual(name, stringObject("sqlite.StatusUnavailable")) { return boxedInteger(3)}
-	if stringEqual(name, stringObject("sqlite.StatusSQL")) { return boxedInteger(4)}
-	if stringEqual(name, stringObject("python.StatusOK")) { return boxedInteger(0)}
-	if stringEqual(name, stringObject("python.StatusDenied")) { return boxedInteger(1)}
-	if stringEqual(name, stringObject("python.StatusInvalid")) { return boxedInteger(2)}
-	if stringEqual(name, stringObject("python.StatusUnavailable")) { return boxedInteger(3)}
-	if stringEqual(name, stringObject("python.StatusException")) { return boxedInteger(4)}
-	if stringEqual(name, stringObject("python.StatusTimeout")) { return boxedInteger(5)}
-	if stringEqual(name, stringObject("python.StatusOutputLimit")) { return boxedInteger(6)}
-	if stringEqual(name, stringObject("host.StatusOK")) { return boxedInteger(0)}
-	if stringEqual(name, stringObject("host.StatusDenied")) { return boxedInteger(1)}
-	if stringEqual(name, stringObject("host.StatusError")) { return boxedInteger(2)}
-	if stringEqual(name, stringObject("host.StatusPanic")) { return boxedInteger(3)}
-	return native.Null()
+fn runtimeConstants() -> int {
+	let values int = newDictionary()
+	registerOperation(values, "wire.FormatProtobuf", 1)
+	registerOperation(values, "wire.FormatMessagePack", 2)
+	registerOperation(values, "wire.FormatGob", 3)
+	registerOperation(values, "wire.StatusOK", 0)
+	registerOperation(values, "wire.StatusEOF", 1)
+	registerOperation(values, "wire.StatusMalformed", 2)
+	registerOperation(values, "wire.StatusTruncated", 3)
+	registerOperation(values, "wire.StatusLimit", 4)
+	registerOperation(values, "wire.StatusUnsupported", 5)
+	registerOperation(values, "store.StatusOK", 0)
+	registerOperation(values, "store.StatusDenied", 1)
+	registerOperation(values, "store.StatusInvalid", 2)
+	registerOperation(values, "store.StatusUnavailable", 3)
+	registerOperation(values, "store.StatusCorrupt", 4)
+	registerOperation(values, "http.StatusOK", 0)
+	registerOperation(values, "http.StatusDenied", 1)
+	registerOperation(values, "http.StatusInvalidConfig", 2)
+	registerOperation(values, "http.StatusUnavailable", 3)
+	registerOperation(values, "http.StatusServeFailed", 4)
+	registerOperation(values, "sqlite.StatusOK", 0)
+	registerOperation(values, "sqlite.StatusDenied", 1)
+	registerOperation(values, "sqlite.StatusInvalidHandle", 2)
+	registerOperation(values, "sqlite.StatusUnavailable", 3)
+	registerOperation(values, "sqlite.StatusSQL", 4)
+	registerOperation(values, "python.StatusOK", 0)
+	registerOperation(values, "python.StatusDenied", 1)
+	registerOperation(values, "python.StatusInvalid", 2)
+	registerOperation(values, "python.StatusUnavailable", 3)
+	registerOperation(values, "python.StatusException", 4)
+	registerOperation(values, "python.StatusTimeout", 5)
+	registerOperation(values, "python.StatusOutputLimit", 6)
+	registerOperation(values, "host.StatusOK", 0)
+	registerOperation(values, "host.StatusDenied", 1)
+	registerOperation(values, "host.StatusError", 2)
+	registerOperation(values, "host.StatusPanic", 3)
+	return values
+}
+
+fn indexFunctionSuffixes(functions int) -> int {
+	let suffixes int = newDictionary()
+	let keys int = message0(functions, "allKeys")
+	let dot int = stringObject(".")
+	for index := 0; index < arrayCount(keys); index ++ {
+		let key int = arrayAt(keys, index)
+		let parts int = message1(key, "componentsSeparatedByString:", dot)
+		let count int = arrayCount(parts)
+		if count >= 2 {
+			let function int = dictionaryGet(functions, key)
+			var suffix int = arrayAt(parts, count - 1)
+			for part := count - 2; part >= 0; part -- {
+				if dictionaryGet(suffixes, suffix) == native.Null() {
+					dictionarySet(suffixes, suffix, function)
+				} else {
+					dictionarySet(suffixes, suffix, nullObject())
+				}
+				if part > 0 { suffix = appendString(appendString(arrayAt(parts, part), dot), suffix) }
+			}
+		}
+	}
+	return suffixes
 }
 
 fn findRuntimeFunction(context int, name int, module int) -> int {
@@ -1077,16 +1120,8 @@ fn findRuntimeFunction(context int, name int, module int) -> int {
 	}
 	let exact int = dictionaryGet(functions, name)
 	if exact != native.Null() { return exact}
-	let keys int = message0(functions, "allKeys")
-	let suffix int = appendString(stringObject("."), name)
-	var match int = native.Null()
-	for index := 0; index < arrayCount(keys); index ++ {
-		let candidate int = arrayAt(keys, index)
-		if native.Tag(message1(candidate, "hasSuffix:", suffix)) == 1 {
-			if match != native.Null() { return native.Null()}
-			match = dictionaryGet(functions, candidate)
-		}
-	}
+	let match int = dictionaryGet(dictionaryGet(context, stringObject("functionSuffixes")), name)
+	if isNull(match) { return native.Null() }
 	return match
 }
 
@@ -1243,12 +1278,12 @@ fn jsonObjectHasDuplicate(value int) -> bool {
 	return false
 }
 fn jsonObjectFragments(context int, value int) -> int {
-	if jsonObjectHasDuplicate(value) { return native.Null()}
 	let data int = jsonData(value)
 	if data == native.Null() { return native.Null()}
 	let cache int = dictionaryGet(context, stringObject("jsonObjects"))
 	let cached int = dictionaryGet(cache, data)
 	if cached != native.Null() { return cached}
+	if jsonObjectHasDuplicate(value) { return native.Null()}
 	var cacheCount int = integerValue(dictionaryGet(context, stringObject("jsonObjectCount")))
 	if cacheCount >= 256 {
 		message0(cache, "removeAllObjects")
@@ -3322,7 +3357,7 @@ fn evaluateOperation(context int, expression int, environment int, module int, o
 		let kind int = wrapperKind(value)
 		if kind == 3 {
 			let qualified int = appendString(appendString(dictionaryGet(value, stringObject("name")), stringObject(".")), name)
-			let constant int = constantValue(qualified)
+			let constant int = dictionaryGet(dictionaryGet(context, stringObject("constants")), qualified)
 			if constant != native.Null() { return constant}
 			return symbolValue(qualified)
 		}
@@ -3703,6 +3738,22 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 	if boolValue(stringField(program, "driver")) {
 		let items int = dictionaryGet(cliArguments, stringObject("items"))
 		if ! commandOnly {
+			if arrayCount(items) == 1 {
+				if textEqual(arrayAt(items, 0), textFromString(stringObject("supports-build-pair"))) {
+					if findFunction(program, stringObject("bootstrapPair")) == native.Null() { return 2 }
+					return 0
+				}
+			}
+			if arrayCount(items) == 5 {
+				if textEqual(arrayAt(items, 0), textFromString(stringObject("build-pair"))) {
+					if findFunction(program, stringObject("bootstrapPair")) == native.Null() { return 2 }
+					let values int = newArray()
+					arrayAdd(values, cliArguments)
+					result = evaluateNamed(program, stringObject("bootstrapPair"), values, cliArguments)
+					if result == native.Null() { writeRuntimeFailure(); return 2 }
+					return i32(valueInteger(result))
+				}
+			}
 			if arrayCount(items) == 4 {
 				if textEqual(arrayAt(items, 0), textFromString(stringObject("build"))) {
 					if textEqual(arrayAt(items, 1), textFromString(stringObject("-o"))) {

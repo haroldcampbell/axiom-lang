@@ -18,6 +18,19 @@ fn build(path text, output text) -> int {
     return compile(path, output, true, false, true)
 }
 
+fn bootstrapPair(args []text) -> int {
+    if len(args) != 5 { return 2 }
+    let reuse map[text] frontend.LexedSource = make(map[text] frontend.LexedSource)
+    let trace text = raw.Getenv("AXIOM_COMPILER_TRACE")
+    var firstTrace text = ""
+    var secondTrace text = ""
+    if trace != "" { firstTrace = trace + ".compiler"; secondTrace = trace + ".toolchain" }
+    let policies []frontend.PackagePolicy = []frontend.PackagePolicy{}
+    let first int = compileWithInputs(args[1], args[2], true, false, false, policies, reuse, firstTrace)
+    if first != 0 { return first }
+    return compileWithInputs(args[3], args[4], true, false, false, policies, reuse, secondTrace)
+}
+
 fn buildTest(path text, output text) -> int {
     return compile(path, output, false, true, false)
 }
@@ -53,7 +66,10 @@ fn compile(path text, output text, requireEntry bool, testing bool, allowReuse b
 }
 
 fn compileWithPolicy(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy) -> int {
-    let trace text = raw.Getenv("AXIOM_COMPILER_TRACE")
+    return compileWithInputs(path, output, requireEntry, testing, allowReuse, policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"))
+}
+
+fn compileWithInputs(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text) -> int {
     let times profile.Times = profile.Start(trace)
     let input text = raw.PathClean(path)
     var source text = ""
@@ -63,7 +79,9 @@ fn compileWithPolicy(path text, output text, requireEntry bool, testing bool, al
     times.Load = profile.Elapsed(times)
     var program frontend.FrontProgram
     var status int = 0
-	if len(policies) == 0 {
+	if shared != nil {
+		program, status = frontend.PrepareShared(input, source, trace != "", shared)
+	} else if len(policies) == 0 {
 		program, status = frontend.Prepare(input, source, requireEntry, testing, trace != "")
 	} else {
 		program, status = frontend.PreparePackage(input, source, requireEntry, testing, trace != "", policies)

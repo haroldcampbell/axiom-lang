@@ -102,6 +102,13 @@ type UnitInfo struct {
 	Checked bool
 }
 
+// The token slice is read-only after lexing. Each root still gets its own
+// declarations, import graph and semantic annotations.
+type LexedSource struct {
+	Source text
+	Tokens []FrontToken
+}
+
 type ModuleSource struct {
 	Text text
 	Status int
@@ -165,6 +172,8 @@ type FrontProgram struct {
 	PackagePolicies[] PackagePolicy
 	Profile bool
 	LexMillis int
+	LexReuse map[text] LexedSource
+	LexHits int
 	ParseMillis int
 	ResolveMillis int
 	SourceReads int
@@ -286,7 +295,7 @@ fn newProgram() -> FrontProgram{
 		Directories : make(map[text] DirectoryIndex), DirectoryKnown : make(map[text] bool),
 		PackagePolicies : [] PackagePolicy{},
 		FailureKind : "",
-		LexMillis : 0, ParseMillis : 0, ResolveMillis : 0, SourceReads : 0, SourceHits : 0, BodyParses : 0, BodyParseMillis : 0,
+		LexMillis : 0, LexHits : 0, ParseMillis : 0, ResolveMillis : 0, SourceReads : 0, SourceHits : 0, BodyParses : 0, BodyParseMillis : 0,
 	}
 }
 
@@ -320,6 +329,12 @@ fn TestDeclarations(path text, source text) -> (UnitInfo, bool) {
 fn Prepare(path text, source text, requireEntry bool, testing bool, profile bool) -> (FrontProgram, int) {
 	let program FrontProgram = newProgram()
 	return prepare(program, path, source, requireEntry, testing, profile)
+}
+
+fn PrepareShared(path text, source text, profile bool, reuse map[text] LexedSource) -> (FrontProgram, int) {
+	let program FrontProgram = newProgram()
+	program.LexReuse = reuse
+	return prepare(program, path, source, true, false, profile)
 }
 
 fn PreparePackage(path text, source text, requireEntry bool, testing bool, profile bool, policies[] PackagePolicy) -> (FrontProgram, int) {
@@ -442,7 +457,20 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 	var lexMessage text = ""
 	var start int = 0
 	if program.Profile{ start = raw.MonotonicMillis()}
-	tokens, lexOK, lexStart, lexEnd, lexMessage = lex(source)
+	if program.LexReuse != nil {
+		let saved LexedSource = program.LexReuse[clean]
+		if saved != nil && saved.Source == source {
+			tokens = saved.Tokens
+			lexOK = true
+			program.LexHits ++
+		}
+	}
+	if ! lexOK {
+		tokens, lexOK, lexStart, lexEnd, lexMessage = lex(source)
+		if lexOK && program.LexReuse != nil {
+			program.LexReuse[clean] = LexedSource{ Source : source, Tokens : tokens}
+		}
+	}
 	if program.Profile{
 		let now int = raw.MonotonicMillis()
 		program.LexMillis += now - start
@@ -1059,28 +1087,45 @@ fn skipBlock(cursor Cursor) -> int {
 		return current(cursor).End
 	}
 	var end int = previousEnd(cursor)
-	for depth > 0 && value(cursor) != "eof" && ! cursor.Failed{
-		if value(cursor) == "{" {
+	for depth > 0 && ! cursor.Failed{
+		let token FrontToken = cursor.Tokens[cursor.Pos]
+		if token.Value == "eof" { break }
+		if token.Value == "{" {
 			depth ++
 			cursor.Nesting ++
 			if cursor.Nesting > cursor.MaximumNesting{ cursor.MaximumNesting = cursor.Nesting}
 			if cursor.Nesting > 256 { fail(cursor, current(cursor).Start, current(cursor).End, "nesting limit exceeds 256")}
 		}
-		if value(cursor) == "}" { depth --; cursor.Nesting --}
-		end = current(cursor).End
-		advance(cursor)
+		if token.Value == "}" { depth --; cursor.Nesting --}
+		end = token.End
+		cursor.Pos ++
 	}
 	if depth != 0 && ! cursor.Failed{ fail(cursor, current(cursor).Start, current(cursor).End, "expected }")}
 	return end
+}
+
+fn lexByteClasses() -> []byte {
+	let classes []byte = make([]byte, 256)
+	classes[' '] = 1
+	classes['\t'] = 1
+	classes['\n'] = 1
+	classes['\r'] = 1
+	classes['_'] = 2
+	for value := int('A'); value <= int('Z'); value ++ { classes[value] = 2 }
+	for value := int('a'); value <= int('z'); value ++ { classes[value] = 2 }
+	for value := int('0'); value <= int('9'); value ++ { classes[value] = 3 }
+	return classes
 }
 
 fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 	var tokens[] FrontToken = [] FrontToken{}
 	var pos int = 0
 	let length int = len(source)
+	let classes []byte = lexByteClasses()
 	for pos < length {
 		let currentByte byte = source[pos]
-		if whitespace(currentByte) {
+		let byteClass byte = classes[currentByte]
+		if byteClass == 1 {
 			pos ++
 		} else if currentByte == '/' && pos + 1 < length && source[pos + 1] == '/' {
 			pos += 2
@@ -1091,16 +1136,16 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 			for pos + 1 < length && !(source[pos] == '*' && source[pos + 1] == '/') { pos ++}
 			if pos + 1 >= length { return tokens, false, start, length, "unterminated block comment"}
 			pos += 2
-		} else if letter(currentByte) {
+		} else if byteClass == 2 {
 			let start int = pos
 			pos ++
-			for pos < length && identifierByte(source[pos]) { pos ++}
+			for pos < length && classes[source[pos]] >= 2 { pos ++}
 			let word text = source[start : pos]
 			tokens = append(tokens, FrontToken{ Kind : word, Class : "identifier", Value : word, Start : start, End : pos})
-		} else if digit(currentByte) {
+		} else if byteClass == 3 {
 			let start int = pos
 			pos ++
-			for pos < length && identifierByte(source[pos]) { pos ++}
+			for pos < length && classes[source[pos]] >= 2 { pos ++}
 			tokens = append(tokens, FrontToken{ Kind : "number", Class : "number", Value : source[start : pos], Start : start, End : pos})
 		} else if currentByte == '"' || currentByte == '\'' || currentByte == '`' {
 			let start int = pos
@@ -1120,20 +1165,30 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 		} else {
 			let start int = pos
 			pos ++
-			var symbol text = source[start : pos]
-			if pos < length {
-				let pair text = source[start : pos + 1]
-				if pair == "->" || pair == ":=" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == "&&" || pair == "||" || pair == "++" || pair == "--" || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" || pair == "%=" || pair == "<<" || pair == ">>" || pair == "&^" || pair == "|>" {
-					pos ++
-					symbol = pair
-				}
+			if pos < length && joinsSymbol(currentByte, source[pos]) {
+				pos ++
 			}
-			tokens = append(tokens, FrontToken{ Kind : symbol, Class : "symbol", Value : symbol, Start : start, End : pos, Precedence : semanticPrecedence(symbol)})
+			let symbol text = source[start : pos]
+			tokens = append(tokens, FrontToken{ Kind : symbol, Class : "symbol", Value : symbol, Start : start, End : pos, Precedence : lexPrecedence(currentByte, symbol)})
 		}
 		if len(tokens) > 262144 { return tokens, false,-1, pos, "token limit exceeds 262144"}
 	}
 	tokens = append(tokens, FrontToken{ Kind : "eof", Value : "eof", Start : length, End : length})
 	return tokens, true, 0, 0, ""
+}
+
+fn joinsSymbol(first byte, next byte) -> bool {
+	if next == '=' { return first == ':' || first == '=' || first == '!' || first == '<' || first == '>' || first == '+' || first == '-' || first == '*' || first == '/' || first == '%' }
+	if next == first { return first == '&' || first == '|' || first == '+' || first == '-' || first == '<' || first == '>' }
+	if next == '>' { return first == '-' || first == '|' }
+	return first == '&' && next == '^'
+}
+
+fn lexPrecedence(first byte, symbol text) -> int {
+	if first == '|' || first == '&' || first == '=' || first == '!' || first == '<' || first == '>' || first == '+' || first == '-' || first == '^' || first == '*' || first == '/' || first == '%' {
+		return semanticPrecedence(symbol)
+	}
+	return 0
 }
 
 fn FormatCompatible(before text, after text) -> bool {

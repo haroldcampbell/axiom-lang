@@ -1,8 +1,13 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -ne 1 ]; then
-  echo 'usage: scripts/rebuild-m61.sh EMPTY_OUTPUT_DIRECTORY' >&2
+mode=distribution
+case "${1:-}" in
+  --compiler) mode=compiler; shift ;;
+  --toolchain) mode=toolchain; shift ;;
+esac
+if [ "$#" -ne 1 ] || [ -z "$1" ] || [ "${1#--}" != "$1" ]; then
+  echo 'usage: scripts/rebuild-m61.sh [--compiler|--toolchain] EMPTY_OUTPUT_DIRECTORY' >&2
   exit 2
 fi
 
@@ -49,6 +54,13 @@ trace=${AXIOM_REBUILD_TRACE:-/dev/null}
 printf 'runner darwin/arm64 %s\n' "$observed_runner" >> "$trace"
 printf 'builder %s\n' "$(shasum -a 256 "$builder" | cut -d' ' -f1)" >> "$trace"
 
+if [ "$mode" != distribution ]; then
+  printf 'invoke runner compiler build %s.axb\n' "$mode" >> "$trace"
+  "$runner" run "$builder" -- build -o "$output/$mode.axb" "$root/bootstrap/$mode.ax"
+  echo "rebuilt development $mode.axb"
+  exit 0
+fi
+
 while IFS= read -r record; do
   source=${record%% ->*}
   case "$source" in
@@ -70,10 +82,16 @@ for required in bootstrap/compiler.ax bootstrap/toolchain.ax scripts/rebuild-m61
   grep -Fq "$required ->" "$manifest" || { echo "undeclared active source: $required" >&2; exit 1; }
 done
 
-printf 'invoke runner compiler build compiler.axb\n' >> "$trace"
-"$runner" run "$builder" -- build -o "$output/compiler.axb" "$root/bootstrap/compiler.ax"
-printf 'invoke runner compiler build toolchain.axb\n' >> "$trace"
-"$runner" run "$builder" -- build -o "$output/toolchain.axb" "$root/bootstrap/toolchain.ax"
+if "$runner" run "$builder" -- supports-build-pair >/dev/null 2>&1; then
+  printf 'invoke runner compiler build-pair compiler.axb toolchain.axb\n' >> "$trace"
+  "$runner" run "$builder" -- build-pair "$root/bootstrap/compiler.ax" "$output/compiler.axb" \
+    "$root/bootstrap/toolchain.ax" "$output/toolchain.axb"
+else
+  printf 'invoke runner compiler build compiler.axb\n' >> "$trace"
+  "$runner" run "$builder" -- build -o "$output/compiler.axb" "$root/bootstrap/compiler.ax"
+  printf 'invoke runner compiler build toolchain.axb\n' >> "$trace"
+  "$runner" run "$builder" -- build -o "$output/toolchain.axb" "$root/bootstrap/toolchain.ax"
+fi
 
 mkdir -p "$output/src/stdlib"
 sed -n 's/^\(bootstrap\/stdlib\.[^ ]*\.ax\) ->.*/\1/p' "$manifest" | while IFS= read -r source; do
@@ -92,9 +110,14 @@ builder_hash=$(shasum -a 256 "$builder" | cut -d' ' -f1)
 compiler_hash=$(shasum -a 256 "$output/compiler.axb" | cut -d' ' -f1)
 toolchain_hash=$(shasum -a 256 "$output/toolchain.axb" | cut -d' ' -f1)
 stage0_revision=$(sed -n 's/.*"provenanceRevision":"\([0-9a-f]*\)".*/\1/p' "$stage0")
+stage0_snapshot=$(sed -n 's/.*"implementationSnapshotSHA256":"\([0-9a-f]*\)".*/\1/p' "$stage0")
+snapshot_field=
+if [ -n "$stage0_snapshot" ]; then
+  snapshot_field=",\"implementationSnapshotSHA256\":\"$stage0_snapshot\""
+fi
 dispatch_hash=$(shasum -a 256 "$root/toolchain/runner-dispatch.txt" | cut -d' ' -f1)
 cat > "$output/PROVENANCE.json" <<EOF
-{"schema":1,"sourceManifestSHA256":"$manifest_hash","runner":{"target":"darwin/arm64","provenanceRevision":"$stage0_revision","sha256":"$observed_runner","dispatchSHA256":"$dispatch_hash"},"payloads":{"compiler.axb":{"builderSHA256":"$builder_hash","sha256":"$compiler_hash"},"toolchain.axb":{"builderSHA256":"$builder_hash","sha256":"$toolchain_hash"}}}
+{"schema":1,"sourceManifestSHA256":"$manifest_hash","runner":{"target":"darwin/arm64","provenanceRevision":"$stage0_revision","sha256":"$observed_runner","dispatchSHA256":"$dispatch_hash"$snapshot_field},"payloads":{"compiler.axb":{"builderSHA256":"$builder_hash","sha256":"$compiler_hash"},"toolchain.axb":{"builderSHA256":"$builder_hash","sha256":"$toolchain_hash"}}}
 EOF
 
 (cd "$output" && find . -type f ! -name SHA256SUMS -print | sed 's#^./##' | LC_ALL=C sort | while IFS= read -r path; do shasum -a 256 "$path"; done > SHA256SUMS)
