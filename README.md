@@ -9,6 +9,9 @@ compiler, assembler, linker or network access.
 
 ## Install and use
 
+For syntax highlighting in VS Code, see the
+[private extension installation instructions](editors/vscode/README.md).
+
 ```sh
 prefix=$(mktemp -d)
 ./scripts/install.sh "$prefix"

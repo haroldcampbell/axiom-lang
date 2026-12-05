@@ -1,0 +1,83 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const { Registry, INITIAL } = require("vscode-textmate");
+const oniguruma = require("vscode-oniguruma");
+
+const extension = path.join(__dirname, "..");
+const readJSON = (name) => JSON.parse(readFileSync(path.join(extension, name), "utf8"));
+
+async function main() {
+  const manifest = readJSON("package.json");
+  const [language] = manifest.contributes.languages;
+  const [contribution] = manifest.contributes.grammars;
+  assert.equal(language.id, "axiom");
+  assert.deepEqual(language.extensions, [".ax"]);
+  assert.equal(contribution.language, language.id);
+  assert.deepEqual(readJSON(language.configuration).comments, {
+    lineComment: "//",
+    blockComment: ["/*", "*/"]
+  });
+
+  await oniguruma.loadWASM(readFileSync(require.resolve("vscode-oniguruma/release/onig.wasm")));
+  const registry = new Registry({
+    onigLib: Promise.resolve({
+      createOnigScanner: oniguruma.createOnigScanner,
+      createOnigString: oniguruma.createOnigString
+    }),
+    loadGrammar: async () => readJSON(contribution.path)
+  });
+  const grammar = await registry.loadGrammar(contribution.scopeName);
+  assert.equal(contribution.scopeName, "source.axiom");
+  const lines = readFileSync(path.join(__dirname, "highlighting.ax"), "utf8").split("\n");
+  let state = INITIAL;
+  const tokens = lines.map((line) => {
+    const result = grammar.tokenizeLine(line, state);
+    state = result.ruleStack;
+    return result.tokens;
+  });
+
+  function check(lineStart, fragment, expected) {
+    const lineIndex = lines.findIndex((line) => line.trimStart().startsWith(lineStart));
+    assert.ok(lineIndex >= 0, lineStart);
+    const start = lines[lineIndex].indexOf(fragment);
+    assert.ok(start >= 0, fragment);
+    for (let offset = start; offset < start + fragment.length; offset += 1) {
+      const token = tokens[lineIndex].find(({ startIndex, endIndex }) =>
+        startIndex <= offset && offset < endIndex
+      );
+      assert.equal(token?.scopes[0], contribution.scopeName);
+      assert.equal(token?.scopes.at(-1), expected, `${lineStart}: ${fragment} at ${offset}`);
+    }
+  }
+
+  check("module", "main", "entity.name.namespace.axiom");
+  check("use", "std.syntax", "entity.name.namespace.axiom");
+  check("/*", "Nested-looking /* delimiters end here", "comment.block.axiom");
+  check("/*", "Score", "entity.name.type.axiom");
+  check("/*", "42", "constant.numeric.integer.axiom");
+  check("//", '"not text"', "comment.line.double-slash.axiom");
+  check("macro", "Twice", "entity.name.function.axiom");
+  check("macro", "i32", "support.type.primitive.axiom");
+  check("return quote", "quote!", "keyword.other.quote.axiom");
+  check("return quote", "splice", "support.function.splice.axiom");
+  check("fn main", "main", "entity.name.function.axiom");
+  check("let return_value", "return_value", "source.axiom");
+  check("let return_value", "quote!", "string.quoted.double.axiom");
+  check("let return_value", '\\"', "constant.character.escape.axiom");
+  check("let return_value", "/* delimiter */", "string.quoted.double.axiom");
+  check("let raw", "// literal", "string.quoted.other.raw.axiom");
+  check("line two", "\\n /* literal */", "string.quoted.other.raw.axiom");
+  check("let marker", "\\x41", "constant.character.escape.axiom");
+  check("let quote", "quote", "source.axiom");
+  check("let quote", "true", "constant.language.axiom");
+  check("if quote", "len", "support.function.builtin.axiom");
+  check("return Twice!", "Twice!", "entity.name.function.macro.axiom");
+  check("return Twice!", "|>", "keyword.operator.axiom");
+  console.log("23 highlighting checks passed");
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
