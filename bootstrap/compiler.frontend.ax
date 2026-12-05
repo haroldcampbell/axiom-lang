@@ -23,9 +23,30 @@ type ImportInfo struct {
 type ParameterInfo struct {
 	Name text
 	Type text
+	SourceType text
 	Start int
 	End int
 	TypeEnd int
+}
+
+type TypeParameterInfo struct {
+	Name text
+	Constraint text
+	Start int
+	End int
+}
+
+type AliasInfo struct {
+	Name text
+	Module text
+	Path text
+	Parameters[] TypeParameterInfo
+	Target text
+	Start int
+	End int
+	NameStart int
+	NameEnd int
+	Public bool
 }
 
 type FunctionInfo struct {
@@ -34,7 +55,9 @@ type FunctionInfo struct {
 	Path text
 	Source text
 	Params[] ParameterInfo
+	TypeParameters[] TypeParameterInfo
 	Results[] text
+	SourceResults[] text
 	ResultStart int
 	ResultEnd int
 	Start int
@@ -98,6 +121,7 @@ type UnitInfo struct {
 	Imports[] ImportInfo
 	Functions[] FunctionInfo
 	Records[] RecordInfo
+	Aliases[] AliasInfo
 	Enums[] EnumInfo
 	Tokens[] FrontToken
 	MaximumNesting int
@@ -159,6 +183,8 @@ type FrontProgram struct {
 	Functions map[text][] FunctionInfo
 	Records map[text] bool
 	RecordDecls map[text] RecordInfo
+	Aliases map[text] AliasInfo
+	AliasNames map[text] bool
 	Enums map[text] EnumInfo
 	EnumNames map[text] bool
 	EnumCount int
@@ -248,6 +274,7 @@ type BodyNode struct {
 	Declared TypeSyntax
 	Params[] ParameterInfo
 	Results[] text
+	TypeArguments[] text
 	Checked ExpressionInfo
 	EnumHelper text
 	HelperEnum EnumInfo
@@ -277,6 +304,7 @@ type SemanticContext struct {
 	MacroDepth int
 	QuoteDepth int
 	TemplateParameters[] ParameterInfo
+	IntegerTypes map[text] bool
 }
 
 type BodyParser struct {
@@ -298,6 +326,7 @@ fn newProgram() -> FrontProgram{
 		Units : [] UnitInfo{}, States : make(map[text] int), UnitByPath : make(map[text] int),
 		EmitOrder : [] int {}, Functions : make(map[text][] FunctionInfo),
 		Records : make(map[text] bool), RecordDecls : make(map[text] RecordInfo),
+		Aliases : make(map[text] AliasInfo), AliasNames : make(map[text] bool),
 		Enums : make(map[text] EnumInfo), EnumNames : make(map[text] bool), EnumCount : 0,
 		MacroCount : 0, MacroWork : 0, Expansions : [] MacroExpansion{}, References : [] DirectReference{}, ActiveMacros : make(map[text] bool),
 		Fields : make(map[text] text), Parents : make(map[text][] int),
@@ -535,6 +564,7 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 	}
 	var functions[] FunctionInfo = [] FunctionInfo{}
 	var records[] RecordInfo = [] RecordInfo{}
+	var typeAliases[] AliasInfo = []AliasInfo{}
 	var enums[] EnumInfo = [] EnumInfo{}
 	var declarations map[text] bool = make(map[text] bool)
 	for value(cursor) != "eof" && ! cursor.Failed{
@@ -562,6 +592,17 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 				}
 				declarations[declared.Name] = true
 				enums = append(enums, declared)
+				continue
+			}
+			if cursor.Pos + 2 < len(tokens) && (tokens[cursor.Pos + 2].Value == "=" || tokens[cursor.Pos + 2].Value == "<") {
+				let declared AliasInfo = declarationAlias(cursor, clean, module)
+				if cursor.Failed { rejectCursor(program, clean, source, cursor, "parser"); return false }
+				if declarations[declared.Name] {
+					reject(program, clean, source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
+					return false
+				}
+				declarations[declared.Name] = true
+				typeAliases = append(typeAliases, declared)
 				continue
 			}
 			var record RecordInfo = RecordInfo{}
@@ -599,7 +640,7 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 		return false
 	}
 	let unitIndex int = len(program.Units)
-	program.Units = append(program.Units, UnitInfo{ Path : clean, Source : source, Module : module, Imports : imports, Functions : functions, Records : records, Enums : enums, Tokens : tokens, MaximumNesting : cursor.MaximumNesting, Entry : entry})
+	program.Units = append(program.Units, UnitInfo{ Path : clean, Source : source, Module : module, Imports : imports, Functions : functions, Records : records, Aliases: typeAliases, Enums : enums, Tokens : tokens, MaximumNesting : cursor.MaximumNesting, Entry : entry})
 	program.UnitByPath[clean] = unitIndex + 1
 	if program.Profile{ program.ParseMillis += raw.MonotonicMillis() - start}
 	return true
@@ -926,6 +967,49 @@ fn scopeCovers(scopes[] text, effect text) -> bool {
 	return false
 }
 
+fn parseTypeParameters(cursor Cursor) -> []TypeParameterInfo {
+	var parameters[] TypeParameterInfo = []TypeParameterInfo{}
+	if value(cursor) != "<" { return parameters }
+	advance(cursor)
+	var names map[text] bool = make(map[text] bool)
+	for value(cursor) != ">" && value(cursor) != ">>" && value(cursor) != "eof" && !cursor.Failed {
+		let token FrontToken = current(cursor)
+		let name text = identifier(cursor)
+		var constraint text = ""
+		if value(cursor) == ":" { advance(cursor); constraint = qualified(cursor) }
+		if names[name] { fail(cursor, token.Start, token.End, "duplicate type parameter " + name) }
+		if constraint != "" && constraint != "Integer" { fail(cursor, token.Start, previousEnd(cursor), "unknown type constraint " + constraint) }
+		names[name] = true
+		parameters = append(parameters, TypeParameterInfo{Name: name, Constraint: constraint, Start: token.Start, End: previousEnd(cursor)})
+		if value(cursor) == "," { advance(cursor) } else { break }
+	}
+	expectTypeClose(cursor)
+	if len(parameters) == 0 { fail(cursor, previousEnd(cursor), previousEnd(cursor), "generic declaration requires a type parameter") }
+	return parameters
+}
+
+fn expectTypeClose(cursor Cursor) -> bool {
+	if value(cursor) == ">>" {
+		cursor.Tokens[cursor.Pos].Value = ">"
+		cursor.Tokens[cursor.Pos].Kind = ">"
+		return true
+	}
+	return expect(cursor, ">")
+}
+
+fn declarationAlias(cursor Cursor, path text, module text) -> AliasInfo {
+	let start int = current(cursor).Start
+	expect(cursor, "type")
+	let nameStart int = current(cursor).Start
+	let name text = identifier(cursor)
+	let nameEnd int = previousEnd(cursor)
+	let parameters[] TypeParameterInfo = parseTypeParameters(cursor)
+	expect(cursor, "=")
+	let target text = parseType(cursor)
+	return AliasInfo{Name: name, Module: module, Path: path, Parameters: parameters, Target: target,
+		Start: start, End: previousEnd(cursor), NameStart: nameStart, NameEnd: nameEnd, Public: publicName(name)}
+}
+
 fn declarationType(cursor Cursor, path text, source text, module text) -> RecordInfo{
 	let start int = current(cursor).Start
 	expect(cursor, "type")
@@ -1083,6 +1167,7 @@ fn declarationFunction(cursor Cursor, path text, source text, module text) -> Fu
 	let nameStart int = current(cursor).Start
 	let name text = identifier(cursor)
 	let nameEnd int = previousEnd(cursor)
+	let typeParameters[] TypeParameterInfo = parseTypeParameters(cursor)
 	expect(cursor, "(")
 	var params[] ParameterInfo = [] ParameterInfo{}
 	var names map[text] bool = make(map[text] bool)
@@ -1093,7 +1178,7 @@ fn declarationFunction(cursor Cursor, path text, source text, module text) -> Fu
 		let parameterType text = parseType(cursor)
 		if names[parameter]{ fail(cursor, parameterStart, parameterEnd, "duplicate parameter " + parameter)}
 		names[parameter] = true
-		params = append(params, ParameterInfo{ Name : parameter, Type : parameterType, Start : parameterStart, End : parameterEnd, TypeEnd : previousEnd(cursor)})
+		params = append(params, ParameterInfo{ Name : parameter, Type : parameterType, SourceType : parameterType, Start : parameterStart, End : parameterEnd, TypeEnd : previousEnd(cursor)})
 		if value(cursor) == "," { advance(cursor)} else { break}
 	}
 	expect(cursor, ")")
@@ -1122,7 +1207,9 @@ fn declarationFunction(cursor Cursor, path text, source text, module text) -> Fu
 	let bodyStart int = current(cursor).Start
 	let bodyToken int = cursor.Pos
 	let bodyEnd int = skipBlock(cursor)
-	let function FunctionInfo = FunctionInfo{ Name : name, Module : module, Path : path, Source : source, Params : params, Results : results,
+	var sourceResults[] text = []text{}
+	for index := 0; index < len(results); index ++ { sourceResults = append(sourceResults, results[index]) }
+	let function FunctionInfo = FunctionInfo{ Name : name, Module : module, Path : path, Source : source, Params : params, TypeParameters: typeParameters, Results : results, SourceResults : sourceResults,
 		ResultStart : resultStart, ResultEnd : resultEnd, Start : start, NameStart : nameStart, NameEnd : nameEnd, BodyStart : bodyStart,
 		BodyEnd : bodyEnd, BodyToken : bodyToken, Public : publicName(name), Macro : macroDeclaration}
 	function.Signature = signatureType(function)
@@ -1182,7 +1269,17 @@ fn parseTypeSyntax(cursor Cursor) -> TypeSyntax{
 		}
 		return TypeSyntax{ Kind : "function", Canonical : functionType(params, results)}
 	}
-	let name text = qualified(cursor)
+	var name text = qualified(cursor)
+	if value(cursor) == "<" {
+		advance(cursor)
+		var arguments[] text = []text{}
+		for value(cursor) != ">" && value(cursor) != ">>" && value(cursor) != "eof" && !cursor.Failed {
+			arguments = append(arguments, parseType(cursor))
+			if value(cursor) == "," { advance(cursor) } else { break }
+		}
+		expectTypeClose(cursor)
+		name += "<" + join(arguments) + ">"
+	}
 	if name == "any" { return TypeSyntax{ Kind : "any", Canonical : name}}
 	return TypeSyntax{ Kind : "named", Spelling : name, Canonical : normalizeType(name)}
 }
@@ -1333,6 +1430,28 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 	var declarations map[text] bool = make(map[text] bool)
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit UnitInfo = program.Units[unitIndex]
+		for index := 0; index < len(unit.Aliases); index ++ {
+			let declared AliasInfo = unit.Aliases[index]
+			let key text = declared.Module + "." + declared.Name
+			if declarations[key] {
+				reject(program, declared.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
+				return declarationFailure(program, quiet)
+			}
+			declarations[key] = true
+			program.Aliases[key] = declared
+			program.AliasNames[key] = true
+		}
+	}
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let unit UnitInfo = program.Units[unitIndex]
+		for index := 0; index < len(unit.Aliases); index ++ {
+			let alias AliasInfo = unit.Aliases[index]
+			expandDeclaredType(program, unit, alias.Target, alias.Parameters, alias.NameStart, alias.NameEnd)
+			if program.Failed { return declarationFailure(program, quiet) }
+		}
+	}
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let unit UnitInfo = program.Units[unitIndex]
 		for index := 0; index < len(unit.Enums); index ++ {
 			let declared EnumInfo = unit.Enums[index]
 			let key text = enumIdentity(declared.Module, declared.Name)
@@ -1362,6 +1481,7 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex ++ {
 				let field FieldInfo = record.Fields[fieldIndex]
 				let fieldKey text = record.Name + "." + field.Name
+				field.Type = expandDeclaredType(program, unit, field.Type, []TypeParameterInfo{}, field.Start, field.End)
 				if program.EnumCount > 0 { field.Type = resolveEnumType(program, unit, field.Type, field.Start, field.End)}
 				if program.Fields[fieldKey] == "" {
 					program.Fields[fieldKey] = field.Type
@@ -1380,16 +1500,16 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 				return declarationFailure(program, quiet)
 			}
 			declarations[key] = true
-			if program.EnumCount > 0 {
-				for index := 0; index < len(function.Params); index ++ {
-					let param ParameterInfo = function.Params[index]
-					param.Type = resolveEnumType(program, unit, param.Type, param.Start, param.End)
-				}
-				for index := 0; index < len(function.Results); index ++ {
-					function.Results[index] = resolveEnumType(program, unit, function.Results[index], function.NameStart, function.NameEnd)
-				}
-				function.Signature = signatureType(function)
+			for index := 0; index < len(function.Params); index ++ {
+				let param ParameterInfo = function.Params[index]
+				param.Type = expandDeclaredType(program, unit, param.Type, function.TypeParameters, param.Start, param.End)
+				if program.EnumCount > 0 { param.Type = resolveEnumType(program, unit, param.Type, param.Start, param.End) }
 			}
+			for index := 0; index < len(function.Results); index ++ {
+				function.Results[index] = expandDeclaredType(program, unit, function.Results[index], function.TypeParameters, function.NameStart, function.NameEnd)
+				if program.EnumCount > 0 { function.Results[index] = resolveEnumType(program, unit, function.Results[index], function.NameStart, function.NameEnd) }
+			}
+			function.Signature = signatureType(function)
 			var functions[] FunctionInfo = program.Functions[function.Name]
 			if len(functions) == 0 { functions = [] FunctionInfo{}}
 			program.Functions[function.Name] = append(functions, function)
@@ -1892,6 +2012,18 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode{
 	var node BodyNode = initial
 	for ! cursor.Failed{
 		let token FrontToken = current(cursor)
+		if token.Value == "<" && token.Start == node.End && (node.Kind == "name" || node.Kind == "select") {
+			advance(cursor)
+			var arguments[] text = []text{}
+			for value(cursor) != ">" && value(cursor) != ">>" && value(cursor) != "eof" && !cursor.Failed {
+				arguments = append(arguments, parseType(cursor))
+				if value(cursor) == "," { advance(cursor) } else { break }
+			}
+			expectTypeClose(cursor)
+			if len(arguments) == 0 { fail(cursor, token.Start, previousEnd(cursor), "generic function use requires a type argument") }
+			node.TypeArguments = arguments
+			continue
+		}
 		let macroCall bool = token.Value == "!" && token.Start == node.End &&
 		cursor.Pos + 1 < len(cursor.Tokens) && cursor.Tokens[cursor.Pos + 1].Value == "("
 		if token.Value == "(" || macroCall {
@@ -2049,7 +2181,12 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, qui
 			if ! reused {
 				var syntaxLimit int = len(function.Source) + 1
 				if cursor.Failed{ syntaxLimit = cursor.Failure}
-				let context SemanticContext = SemanticContext{ Program : program, Unit : unit, Function : function, Bindings : [] BindingInfo{}, Scope : 0, Lambda : 0, SyntaxLimit : syntaxLimit, QuoteDepth : 0}
+				let integerTypes map[text] bool = make(map[text] bool)
+				for parameterIndex := 0; parameterIndex < len(function.TypeParameters); parameterIndex ++ {
+					let parameter TypeParameterInfo = function.TypeParameters[parameterIndex]
+					if parameter.Constraint == "Integer" { integerTypes[parameter.Name] = true }
+				}
+				let context SemanticContext = SemanticContext{ Program : program, Unit : unit, Function : function, Bindings : [] BindingInfo{}, Scope : 0, Lambda : 0, SyntaxLimit : syntaxLimit, QuoteDepth : 0, IntegerTypes : integerTypes}
 				addParameters(context, function.Params, 0)
 				let returned bool = checkBlock(context, body)
 				if ! program.Failed && ! cursor.Failed && len(function.Results) > 0 && ! returned {
@@ -2164,7 +2301,9 @@ fn checkReturn(context SemanticContext, node BodyNode) -> bool {
 
 fn checkLocalDeclaration(context SemanticContext, node BodyNode) -> bool {
 	let names[] FrontToken = node.Names
-	let declared text = resolveEnumType(context.Program, context.Unit, node.Declared.Canonical, names[0].Start, node.End)
+	let expanded text = expandDeclaredType(context.Program, context.Unit, node.Declared.Canonical, context.Function.TypeParameters, names[0].Start, node.End)
+	let declared text = resolveEnumType(context.Program, context.Unit, expanded, names[0].Start, node.End)
+	if declared != "" { node.Declared.Canonical = declared }
 	if hasPrefix(declared, "enum:") {
 		node.Declared.Spelling = "i32"
 		node.EnumZero = len(node.Operands) == 0
@@ -2530,7 +2669,9 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		if token.Value == "true" || token.Value == "false" {
 			return ExpressionInfo{ Type : "bool", Start : token.Start, End : node.End}
 		}
-		return resolveName(context, token.Value, token.Start, node.End)
+		let resolved ExpressionInfo = resolveName(context, token.Value, token.Start, node.End)
+		if len(node.TypeArguments) > 0 { return specializeGenericCallable(context, resolved, node.TypeArguments, []ExpressionInfo{}) }
+		return resolved
 	}
 	if node.Kind == "binary" {
 		var result ExpressionInfo = checkExpression(context, node.Operands[0])
@@ -2568,8 +2709,9 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			let matches[] FunctionInfo = functionMatches(context.Program, context.Unit, "splice")
 			if context.Template || len(matches) == 0 { return checkSplice(context, node)}
 		}
-		let callable ExpressionInfo = checkExpression(context, node.Operands[0])
+		var callable ExpressionInfo = checkExpression(context, node.Operands[0])
 		let arguments[] ExpressionInfo = checkExpressions(context, node.Operands[1 :])
+		callable = specializeGenericCallable(context, callable, named.TypeArguments, arguments)
 		if contains(callable.Binding, ".") && ! callable.Assignable{
 			context.Program.References = append(context.Program.References, DirectReference{
 				CallerModule : context.Function.Module, CallerName : context.Function.Name,
@@ -2598,7 +2740,11 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		if hasPrefix(callable.Type, "enum-helper:") { return checkEnumHelper(context, node, callable.Type[12 :], arguments)}
 		return callExpression(context, callable, node.Operands[1 :], arguments, callable.Start, node.End)
 	}
-	if node.Kind == "select" { return checkSelect(context, node)}
+	if node.Kind == "select" {
+		let resolved ExpressionInfo = checkSelect(context, node)
+		if len(node.TypeArguments) > 0 { return specializeGenericCallable(context, resolved, node.TypeArguments, []ExpressionInfo{}) }
+		return resolved
+	}
 	if node.Kind == "index" || node.Kind == "slice" {
 		let base ExpressionInfo = checkExpression(context, node.Operands[0])
 		for index := 1; index < len(node.Operands); index ++ {
@@ -2671,7 +2817,7 @@ fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] Body
 }
 
 fn checkTypeOperand(context SemanticContext, node BodyNode) {
-	if node.Declared.Kind == "map" && ! comparable(node.Declared.Arguments[0].Canonical) {
+	if node.Declared.Kind == "map" && ! comparable(mapKey(node.Declared.Canonical)) {
 		reject(context.Program, context.Function.Path, context.Function.Source, node.Token.Start, node.End, "AX102", "map key must be comparable", "checker")
 	}
 	if node.Declared.Kind == "named" {
@@ -2698,7 +2844,7 @@ fn checkUnary(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		resultType = "*" + inner.Type
 	} else if operator.Value == "*" {
 		if hasPrefix(inner.Type, "*") { resultType = inner.Type[1 :]} else { resultType = "any"}
-	} else if ! numeric(inner.Type) {
+	} else if ! numericFor(context, inner.Type) {
 		reject(context.Program, context.Function.Path, context.Function.Source, inner.Start, inner.End, "AX102", "numeric unary operator requires a number", "checker")
 	}
 	return ExpressionInfo{ Type : resultType, Name : inner.Name, Binding : inner.Binding, Start : operator.Start, End : inner.End, Assignable : false, Mutable : inner.Mutable}
@@ -2717,7 +2863,13 @@ fn checkSelect(context SemanticContext, node BodyNode) -> ExpressionInfo{
 
 fn checkFunctionLiteral(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	var paramTypes[] text = [] text {}
-	for index := 0; index < len(node.Params); index ++ { paramTypes = append(paramTypes, node.Params[index].Type)}
+	for index := 0; index < len(node.Params); index ++ {
+		node.Params[index].Type = expandDeclaredType(context.Program, context.Unit, node.Params[index].Type, context.Function.TypeParameters, node.Params[index].Start, node.Params[index].End)
+		paramTypes = append(paramTypes, node.Params[index].Type)
+	}
+	for index := 0; index < len(node.Results); index ++ {
+		node.Results[index] = expandDeclaredType(context.Program, context.Unit, node.Results[index], context.Function.TypeParameters, node.Token.Start, node.End)
+	}
 	let saved FunctionInfo = context.Function
 	context.Function = FunctionInfo{ Path : saved.Path, Source : saved.Source, Results : node.Results}
 	context.Lambda ++
@@ -2810,6 +2962,129 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 		reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "unresolved name in macro template " + name, "macro")
 	}
 	return ExpressionInfo{ Type : "any", Name : name, Start : start, End : end}
+}
+
+fn declaredFunctionForBinding(program FrontProgram, binding text) -> FunctionInfo {
+	if binding == "" { return FunctionInfo{} }
+	let candidates[] FunctionInfo = program.Functions[finalName(binding)]
+	for index := 0; index < len(candidates); index ++ {
+		let candidate FunctionInfo = candidates[index]
+		if candidate.Module + "." + candidate.Name == binding { return candidate }
+	}
+	return FunctionInfo{}
+}
+
+fn concreteGenericType(value text) -> text {
+	if value == "number" { return "i32" }
+	return value
+}
+
+fn inferGenericType(pattern text, actual text, parameters map[text] bool, bindings map[text] text) -> bool {
+	if parameters[pattern] {
+		let concrete text = concreteGenericType(actual)
+		if bindings[pattern] == "" { bindings[pattern] = concrete; return true }
+		return assignable(bindings[pattern], concrete) && assignable(concrete, bindings[pattern])
+	}
+	if hasPrefix(pattern, "*") && hasPrefix(actual, "*") { return inferGenericType(pattern[1:], actual[1:], parameters, bindings) }
+	if hasPrefix(pattern, "[]") && hasPrefix(actual, "[]") { return inferGenericType(pattern[2:], actual[2:], parameters, bindings) }
+	if hasPrefix(pattern, "[") && hasPrefix(actual, "[") {
+		let patternElement text = indexedType(pattern)
+		let actualElement text = indexedType(actual)
+		if patternElement != "" && actualElement != "" { return inferGenericType(patternElement, actualElement, parameters, bindings) }
+	}
+	if hasPrefix(pattern, "map[") && hasPrefix(actual, "map[") {
+		return inferGenericType(mapKey(pattern), mapKey(actual), parameters, bindings) &&
+			inferGenericType(indexedType(pattern), indexedType(actual), parameters, bindings)
+	}
+	if hasPrefix(pattern, "fn(") && hasPrefix(actual, "fn(") {
+		let patternParams[] text = functionParameters(pattern)
+		let actualParams[] text = functionParameters(actual)
+		let patternResults[] text = functionResults(pattern)
+		let actualResults[] text = functionResults(actual)
+		if len(patternParams) != len(actualParams) || len(patternResults) != len(actualResults) { return false }
+		for index := 0; index < len(patternParams); index ++ {
+			if !inferGenericType(patternParams[index], actualParams[index], parameters, bindings) { return false }
+		}
+		for index := 0; index < len(patternResults); index ++ {
+			if !inferGenericType(patternResults[index], actualResults[index], parameters, bindings) { return false }
+		}
+		return true
+	}
+	return assignable(pattern, actual)
+}
+
+fn substituteGenericType(value text, bindings map[text] text) -> text {
+	if bindings[value] != "" { return bindings[value] }
+	if hasPrefix(value, "*") { return "*" + substituteGenericType(value[1:], bindings) }
+	if hasPrefix(value, "[]") { return "[]" + substituteGenericType(value[2:], bindings) }
+	if hasPrefix(value, "[") {
+		var close int = 1
+		for close < len(value) && value[close] != ']' { close ++ }
+		if close < len(value) { return value[:close+1] + substituteGenericType(value[close+1:], bindings) }
+	}
+	if hasPrefix(value, "map[") {
+		return "map[" + substituteGenericType(mapKey(value), bindings) + "]" + substituteGenericType(indexedType(value), bindings)
+	}
+	if hasPrefix(value, "fn(") {
+		let params[] text = functionParameters(value)
+		let results[] text = functionResults(value)
+		for index := 0; index < len(params); index ++ { params[index] = substituteGenericType(params[index], bindings) }
+		for index := 0; index < len(results); index ++ { results[index] = substituteGenericType(results[index], bindings) }
+		return functionType(params, results)
+	}
+	return value
+}
+
+fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, explicit[] text, arguments[] ExpressionInfo) -> ExpressionInfo {
+	if !contains(callable.Binding, ".") {
+		if len(explicit) > 0 {
+			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "generic specialization requires a declared function", "checker")
+		}
+		return callable
+	}
+	let declared FunctionInfo = declaredFunctionForBinding(context.Program, callable.Binding)
+	if len(declared.TypeParameters) == 0 {
+		if len(explicit) > 0 {
+			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "function " + finalName(callable.Name) + " is not generic", "checker")
+		}
+		return callable
+	}
+	let parameters map[text] bool = make(map[text] bool)
+	let bindings map[text] text = make(map[text] text)
+	for index := 0; index < len(declared.TypeParameters); index ++ { parameters[declared.TypeParameters[index].Name] = true }
+	if len(explicit) > 0 {
+		if len(explicit) != len(declared.TypeParameters) {
+			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "generic function " + declared.Name + " expects " + raw.Decimal(len(declared.TypeParameters)) + " type arguments", "checker")
+			return callable
+		}
+		for index := 0; index < len(explicit); index ++ {
+			bindings[declared.TypeParameters[index].Name] = expandDeclaredType(context.Program, context.Unit, explicit[index], context.Function.TypeParameters, callable.Start, callable.End)
+		}
+	} else {
+		var count int = len(arguments)
+		if len(declared.Params) < count { count = len(declared.Params) }
+		for index := 0; index < count; index ++ {
+			inferGenericType(declared.Params[index].Type, arguments[index].Type, parameters, bindings)
+		}
+	}
+	for index := 0; index < len(declared.TypeParameters); index ++ {
+		let parameter TypeParameterInfo = declared.TypeParameters[index]
+		let bound text = bindings[parameter.Name]
+		if bound == "" {
+			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "cannot infer type argument " + parameter.Name + " for " + declared.Name, "checker")
+			continue
+		}
+		if parameter.Constraint == "Integer" && bound != "i32" && bound != "int" && !context.IntegerTypes[bound] {
+			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "type argument " + bound + " does not satisfy Integer", "checker")
+		}
+	}
+	let expected[] text = functionParameters(declared.Signature)
+	let results[] text = functionResults(declared.Signature)
+	for index := 0; index < len(expected); index ++ { expected[index] = substituteGenericType(expected[index], bindings) }
+	for index := 0; index < len(results); index ++ { results[index] = substituteGenericType(results[index], bindings) }
+	var specialized ExpressionInfo = callable
+	specialized.Type = functionType(expected, results)
+	return specialized
 }
 
 fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] BodyNode, arguments[] ExpressionInfo, start int, end int) -> ExpressionInfo{
@@ -2914,7 +3189,7 @@ fn binaryExpression(context SemanticContext, left ExpressionInfo, operator Front
 		return ExpressionInfo{ Type : "bool", Start : start, End : end}
 	}
 	if operator.Value == "+" && (left.Type == "text" || right.Type == "text") { return ExpressionInfo{ Type : "text", Start : start, End : end}}
-	if numeric(left.Type) && numeric(right.Type) {
+	if numericFor(context, left.Type) && numericFor(context, right.Type) {
 		if left.Type == "number" && right.Type == "number" && operator.Value == "+" {
 			let sum int = decimal(context.Function.Source[left.Start : left.End]) + decimal(context.Function.Source[right.Start : right.End])
 			if sum > 2147483647 { reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "constant overflows i32", "checker")}
@@ -3018,6 +3293,134 @@ fn signatureType(function FunctionInfo) -> text {
 	return functionType(params, function.Results)
 }
 
+fn expandDeclaredType(program FrontProgram, unit UnitInfo, value text, parameters[] TypeParameterInfo, start int, end int) -> text {
+	let bindings map[text] text = make(map[text] text)
+	for index := 0; index < len(parameters); index ++ { bindings[parameters[index].Name] = parameters[index].Name }
+	return expandTypeValue(program, unit, value, bindings, make(map[text] bool), start, end)
+}
+
+fn expandTypeValue(program FrontProgram, unit UnitInfo, value text, bindings map[text] text, active map[text] bool, start int, end int) -> text {
+	if bindings[value] != "" { return bindings[value] }
+	if hasPrefix(value, "*") { return "*" + expandTypeValue(program, unit, value[1:], bindings, active, start, end) }
+	if hasPrefix(value, "[") {
+		var close int = 1
+		for close < len(value) && value[close] != ']' { close ++ }
+		if close < len(value) { return value[:close+1] + expandTypeValue(program, unit, value[close+1:], bindings, active, start, end) }
+	}
+	if hasPrefix(value, "map[") {
+		let key text = mapKey(value)
+		let element text = indexedType(value)
+		return "map[" + expandTypeValue(program, unit, key, bindings, active, start, end) + "]" + expandTypeValue(program, unit, element, bindings, active, start, end)
+	}
+	if hasPrefix(value, "fn(") {
+		let params[] text = functionParameters(value)
+		let results[] text = functionResults(value)
+		for index := 0; index < len(params); index ++ { params[index] = expandTypeValue(program, unit, params[index], bindings, active, start, end) }
+		for index := 0; index < len(results); index ++ { results[index] = expandTypeValue(program, unit, results[index], bindings, active, start, end) }
+		return functionType(params, results)
+	}
+	var base text = value
+	var arguments[] text = []text{}
+	let angle int = topTypeAngle(value)
+	if angle >= 0 {
+		base = value[:angle]
+		arguments = splitTypeArguments(value[angle+1:len(value)-1])
+	}
+	let alias AliasInfo = visibleAlias(program, unit, base)
+	if alias.Name == "" {
+		if len(arguments) > 0 { reject(program, unit.Path, unit.Source, start, end, "AX102", "unknown generic type " + base, "checker") }
+		return value
+	}
+	if !alias.Public && alias.Module != unit.Module {
+		reject(program, unit.Path, unit.Source, start, end, "AX102", "inaccessible type alias " + base, "checker")
+		return value
+	}
+	if len(arguments) != len(alias.Parameters) {
+		reject(program, unit.Path, unit.Source, start, end, "AX102", "type alias " + alias.Name + " expects " + raw.Decimal(len(alias.Parameters)) + " type arguments", "checker")
+		return value
+	}
+	let identity text = alias.Module + "." + alias.Name
+	if active[identity] {
+		reject(program, unit.Path, unit.Source, start, end, "AX102", "type alias cycle through " + alias.Name, "checker")
+		return value
+	}
+	active[identity] = true
+	let aliasBindings map[text] text = make(map[text] text)
+	for index := 0; index < len(alias.Parameters); index ++ {
+		aliasBindings[alias.Parameters[index].Name] = expandTypeValue(program, unit, arguments[index], bindings, active, start, end)
+	}
+	let aliasUnit UnitInfo = unitForPath(program, alias.Path)
+	let expanded text = expandTypeValue(program, aliasUnit, alias.Target, aliasBindings, active, start, end)
+	active[identity] = false
+	return expanded
+}
+
+fn visibleAlias(program FrontProgram, unit UnitInfo, name text) -> AliasInfo {
+	if !contains(name, ".") {
+		let localKey text = unit.Module + "." + name
+		if program.AliasNames[localKey] { return program.Aliases[localKey] }
+		for index := 0; index < len(unit.Imports); index ++ {
+			let imported UnitInfo = unitForPath(program, unit.Imports[index].Path)
+			let candidateKey text = imported.Module + "." + name
+			if program.AliasNames[candidateKey] { return program.Aliases[candidateKey] }
+		}
+		return AliasInfo{Name: ""}
+	}
+	let prefix text = prefixName(name)
+	let leaf text = finalName(name)
+	if prefix == unit.Module {
+		let localKey text = unit.Module + "." + leaf
+		if program.AliasNames[localKey] { return program.Aliases[localKey] }
+		return AliasInfo{Name: ""}
+	}
+	for index := 0; index < len(unit.Imports); index ++ {
+		let imported ImportInfo = unit.Imports[index]
+		if matchesImportPrefix(imported, prefix) {
+			let importedUnit UnitInfo = unitForPath(program, imported.Path)
+			let importedKey text = importedUnit.Module + "." + leaf
+			if program.AliasNames[importedKey] { return program.Aliases[importedKey] }
+			return AliasInfo{Name: ""}
+		}
+	}
+	return AliasInfo{Name: ""}
+}
+
+fn unitForPath(program FrontProgram, path text) -> UnitInfo {
+	for index := 0; index < len(program.Units); index ++ { if program.Units[index].Path == path { return program.Units[index] } }
+	return UnitInfo{}
+}
+
+fn topTypeAngle(value text) -> int {
+	var round int = 0
+	var square int = 0
+	for index := 0; index < len(value); index ++ {
+		if value[index] == '(' { round ++ }
+		if value[index] == ')' { round -- }
+		if value[index] == '[' { square ++ }
+		if value[index] == ']' { square -- }
+		if value[index] == '<' && round == 0 && square == 0 { return index }
+	}
+	return -1
+}
+
+fn splitTypeArguments(value text) -> []text {
+	var result[] text = []text{}
+	if value == "" { return result }
+	var start int = 0
+	var depth int = 0
+	for index := 0; index <= len(value); index ++ {
+		if index == len(value) || value[index] == ',' && depth == 0 {
+			result = append(result, value[start:index])
+			start = index + 1
+		} else if value[index] == '<' || value[index] == '(' || value[index] == '[' {
+			depth ++
+		} else if value[index] == '>' || value[index] == ')' || value[index] == ']' {
+			depth --
+		}
+	}
+	return result
+}
+
 fn recordExists(program FrontProgram, module text, name text) -> bool {
 	if contains(name, ".") { return program.Records["." + finalName(prefixName(name)) + "." + finalName(name)]}
 	return program.Records[module + "." + name]
@@ -3103,6 +3506,7 @@ fn assignable(wanted text, got text) -> bool {
 }
 
 fn numeric(value text) -> bool { return value == "number" || value == "i32" || value == "int" || value == "byte" || value == "char"}
+fn numericFor(context SemanticContext, value text) -> bool { return numeric(value) || context.IntegerTypes[value] }
 fn primitive(value text) -> bool { let normalized text = normalizeType(value); return normalized == "i32" || normalized == "int" || normalized == "bool" || normalized == "byte" || normalized == "char" || normalized == "text" || normalized == "any"}
 fn comparable(value text) -> bool { return !hasPrefix(value, "[]") && ! hasPrefix(value, "map[") && ! hasPrefix(value, "fn(")}
 

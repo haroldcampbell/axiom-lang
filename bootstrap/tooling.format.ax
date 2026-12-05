@@ -98,8 +98,11 @@ fn canonical(source text) -> text {
     var level int = 0
     var previous Token
     var unary bool = false
+    var genericDepth int = 0
     for index := 0; index < len(tokens); index++ {
         let current Token = tokens[index]
+		let opensGeneric bool = current.Value == "<" && current.Start == previous.End &&
+			(previous.Kind == "word" || previous.Value == ">" || previous.Value == "]")
         if current.Value == "}" && level > 0 { level-- }
         var newlines int = 0
         if index > 0 {
@@ -115,11 +118,14 @@ fn canonical(source text) -> text {
                 if newlines > 1 { output += "\n" }
             }
             for indent := 0; indent < level; indent++ { output += "\t" }
-        } else if needsSpace(previous, current, unary) {
+        } else if needsSpace(previous, current, unary, genericDepth, opensGeneric) {
             output += " "
         }
         output += current.Value
         if current.Value == "{" { level++ }
+		if opensGeneric { genericDepth++ }
+		if current.Value == ">" && genericDepth > 0 { genericDepth-- }
+		if current.Value == ">>" && genericDepth > 0 { genericDepth -= 2; if genericDepth < 0 { genericDepth = 0 } }
         unary = unaryOperator(previous, current)
         previous = current
     }
@@ -183,17 +189,20 @@ fn scan(source text) -> []Token {
     return result
 }
 
-fn needsSpace(previous Token, current Token, previousUnary bool) -> bool {
+fn needsSpace(previous Token, current Token, previousUnary bool, genericDepth int, opensGeneric bool) -> bool {
     if previous.Value == "" { return false }
     if current.Kind == "comment" { return true }
     if previous.Kind == "comment" { return false }
     if previous.Value == "@" { return false }
+	if opensGeneric || genericDepth > 0 && (current.Value == ">" || current.Value == ">>") { return false }
+	if previous.Value == "<" && genericDepth > 0 { return false }
     if previous.Value == "." || current.Value == "!" || (previous.Value == "!" && current.Value == "(") {
         return previous.End != current.Start
     }
-    if current.Value == "," || current.Value == ")" || current.Value == "]" || current.Value == "}" || current.Value == ";" || current.Value == "." { return false }
+    if current.Value == "," || current.Value == ":" || current.Value == ")" || current.Value == "]" || current.Value == "}" || current.Value == ";" || current.Value == "." { return false }
     if previous.Value == "(" || previous.Value == "[" || previous.Value == "." { return false }
     if current.Value == "(" && (previous.Kind == "word" || previous.Value == ")" || previous.Value == "]") { return false }
+	if current.Value == "(" && (previous.Value == ">" || previous.Value == ">>") { return false }
     if current.Value == "[" && (previous.Kind == "word" || previous.Value == ")" || previous.Value == "]") { return false }
     if current.Value == "{" && (previous.Value == "]" || previous.Kind == "word" && common.IsUpper(previous.Value[0])) { return false }
     if unaryOperator(previous, current) || previousUnary { return false }

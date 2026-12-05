@@ -1,0 +1,47 @@
+module generics
+use std.test
+
+fn require(condition bool, message text) {
+	if !condition { raw.TestFail(message) }
+}
+
+fn run(args []text, expected i32) -> test.CommandResult {
+	let result test.CommandResult = test.RunAxiom(args)
+	require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+		"expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) +
+		"\nstdout: " + result.Stdout + "\nstderr: " + result.Stderr)
+	return result
+}
+
+fn TestAliasesAndGenericCallbacks() {
+	test.Assert(test.StageFixture("m21", "m21"))
+	run([]text{"check", "m21/generics.ax"}, 0)
+	run([]text{"build", "-o", "generic-one.axb", "m21/generics.ax"}, 0)
+	let executed test.CommandResult = run([]text{"run", "generic-one.axb"}, 0)
+	require(executed.Stdout == "m21:42\n0\n", executed.Stdout)
+	run([]text{"build", "-o", "generic-two.axb", "m21/generics.ax"}, 0)
+	let first, firstOK = raw.ReadBytes("generic-one.axb", 4194304)
+	let second, secondOK = raw.ReadBytes("generic-two.axb", 4194304)
+	require(firstOK && secondOK && raw.Hex(raw.SHA256(first)) == raw.Hex(raw.SHA256(second)), "generic builds differ")
+
+	run([]text{"check", "m21/imported/main.ax"}, 0)
+	let formatted test.CommandResult = run([]text{"fmt", "--stdout", "m21/generics.ax"}, 0)
+	require(raw.TextContains(formatted.Stdout, "Apply<i32, i32>"), formatted.Stdout)
+	require(raw.TextContains(formatted.Stdout, "Transform<Endomorphism<T>>"), formatted.Stdout)
+}
+
+fn TestGenericDiagnostics() {
+	test.Assert(test.StageFixture("m21", "m21"))
+	let cycle test.CommandResult = run([]text{"check", "m21/cycle.ax"}, 1)
+	require(raw.TextContains(cycle.Stderr, "type alias cycle"), cycle.Stderr)
+	let arity test.CommandResult = run([]text{"check", "m21/wrong-arity.ax"}, 1)
+	require(raw.TextContains(arity.Stderr, "expects 2 type arguments"), arity.Stderr)
+	let hidden test.CommandResult = run([]text{"check", "m21/private-import/main.ax"}, 1)
+	require(raw.TextContains(hidden.Stderr, "inaccessible type alias"), hidden.Stderr)
+	let constrained test.CommandResult = run([]text{"check", "m21/integer-text.ax"}, 1)
+	require(raw.TextContains(constrained.Stderr, "does not satisfy Integer"), constrained.Stderr)
+	let body test.CommandResult = run([]text{"check", "m21/unconstrained.ax"}, 1)
+	require(raw.TextContains(body.Stderr, "operator type mismatch"), body.Stderr)
+	let conflict test.CommandResult = run([]text{"check", "m21/conflict.ax"}, 1)
+	require(raw.TextContains(conflict.Stderr, "cannot use text as i32 argument"), conflict.Stderr)
+}
