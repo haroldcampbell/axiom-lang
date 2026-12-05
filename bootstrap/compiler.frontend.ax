@@ -2901,6 +2901,7 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 	if name == "len" { return ExpressionInfo{ Type : "builtin:len", Name : name, Start : start, End : end}}
 	if name == "append" { return ExpressionInfo{ Type : "builtin:append", Name : name, Start : start, End : end}}
 	if name == "make" { return ExpressionInfo{ Type : "builtin:make", Name : name, Start : start, End : end}}
+	if name == "typeName" { return ExpressionInfo{ Type : "builtin:typeName", Name : name, Start : start, End : end}}
 	if hasPrefix(name, "enums.") && hasEnumsImport(context.Unit) {
 		let helper text = finalName(name)
 		if name == "enums." + helper && (helper == "TryParse" || helper == "IsDefined" || helper == "Value") {
@@ -3089,6 +3090,12 @@ fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, e
 
 fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] BodyNode, arguments[] ExpressionInfo, start int, end int) -> ExpressionInfo{
 	if callable.Type == "builtin:len" { return ExpressionInfo{ Type : "int", Start : start, End : end}}
+	if callable.Type == "builtin:typeName" {
+		if len(arguments) != 1 || !referenceType(arguments[0].Type) {
+			reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "typeName expects one reference value", "checker")
+		}
+		return ExpressionInfo{ Type : "text", Start : start, End : end}
+	}
 	if callable.Type == "builtin:append" {
 		if len(arguments) == 0 { return ExpressionInfo{ Type : "any", Start : start, End : end}}
 		return ExpressionInfo{ Type : arguments[0].Type, Start : start, End : end}
@@ -3479,6 +3486,8 @@ fn requireMutable(context SemanticContext, expression ExpressionInfo) {
 fn assignable(wanted text, got text) -> bool {
 	if wanted == got { return true}
 	if hasPrefix(wanted, "enum:") || hasPrefix(got, "enum:") { return false}
+	if wanted == "interface" { return referenceType(got) }
+	if got == "interface" { return wanted == "any" }
 	if wanted == "any" || got == "any" { return true}
 	if hasPrefix(wanted, "[]") && hasPrefix(got, "[]") { return assignable(wanted[2 :], got[2 :])}
 	if hasPrefix(wanted, "*") && hasPrefix(got, "*") { return assignable(wanted[1 :], got[1 :])}
@@ -3507,7 +3516,12 @@ fn assignable(wanted text, got text) -> bool {
 
 fn numeric(value text) -> bool { return value == "number" || value == "i32" || value == "int" || value == "byte" || value == "char"}
 fn numericFor(context SemanticContext, value text) -> bool { return numeric(value) || context.IntegerTypes[value] }
-fn primitive(value text) -> bool { let normalized text = normalizeType(value); return normalized == "i32" || normalized == "int" || normalized == "bool" || normalized == "byte" || normalized == "char" || normalized == "text" || normalized == "any"}
+fn primitive(value text) -> bool { let normalized text = normalizeType(value); return normalized == "i32" || normalized == "int" || normalized == "bool" || normalized == "byte" || normalized == "char" || normalized == "text" || normalized == "any" || normalized == "interface"}
+fn referenceType(value text) -> bool {
+	if value == "interface" || value == "text" { return true }
+	if value == "any" || value == "number" || value == "i32" || value == "int" || value == "bool" || value == "byte" || value == "char" || hasPrefix(value, "enum:") { return false }
+	return hasPrefix(value, "[]") || hasPrefix(value, "[") || hasPrefix(value, "map[") || hasPrefix(value, "*") || hasPrefix(value, "fn(") || value != ""
+}
 fn comparable(value text) -> bool { return !hasPrefix(value, "[]") && ! hasPrefix(value, "map[") && ! hasPrefix(value, "fn(")}
 
 fn indexedType(value text) -> text {
