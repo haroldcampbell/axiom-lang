@@ -502,6 +502,7 @@ fn runtimeContext(program int, cliArguments int) -> int {
 	dictionarySet(context, stringObject("builtins"), builtins)
 	dictionarySet(context, stringObject("types"), newDictionary())
 	dictionarySet(context, stringObject("depth"), boxedInteger(0))
+	dictionarySet(context, stringObject("protectedDepth"), boxedInteger(0))
 	dictionarySet(context, stringObject("error"), nullObject())
 	dictionarySet(context, stringObject("cliArguments"), cliArguments)
 	dictionarySet(context, stringObject("captureChannels"), boolean(false))
@@ -3209,6 +3210,20 @@ fn callFunctionInner(context int, function int, captured int, arguments int) -> 
 }
 
 fn callFunction(context int, function int, captured int, arguments int) -> int {
+	let protectedDepth int = integerValue(dictionaryGet(context, stringObject("protectedDepth")))
+	if protectedDepth > 0 {
+		return callFunctionInner(context, function, captured, arguments)
+	}
+	if boolValue(stringField(function, "protected")) {
+		let protectedPool int = newAutoreleasePool()
+		dictionarySet(context, stringObject("protectedDepth"), boxedInteger(1))
+		let protectedResult int = callFunctionInner(context, function, captured, arguments)
+		dictionarySet(context, stringObject("protectedDepth"), boxedInteger(0))
+		retainObject(protectedResult)
+		drainAutoreleasePool(protectedPool)
+		autoreleaseObject(protectedResult)
+		return protectedResult
+	}
 	// A call is the useful lifetime boundary for interpreted compiler work:
 	// environments retain all live language values, while parser/encoder
 	// temporaries and completed return-flow wrappers can be reclaimed here.
@@ -3656,6 +3671,9 @@ fn executeStatementsInner(context int, statements int, environment int, module i
 }
 fn executeStatements(context int, statements int, environment int, module int) -> int {
 	if isNull(statements) { return native.Null()}
+	if integerValue(dictionaryGet(context, stringObject("protectedDepth"))) > 0 {
+		return executeStatementsInner(context, statements, environment, module)
+	}
 	// Drain once per executed statement list rather than once per individual
 	// statement. Containers retain live values, while this batches temporary
 	// Foundation objects created by expression evaluation.
@@ -3767,6 +3785,16 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 		}
 		if ! commandOnly {
 			if result == native.Null() {
+				if arrayCount(items) == 4 {
+					if textEqual(arrayAt(items, 0), textFromString(stringObject("check"))) {
+						if textEqual(arrayAt(items, 1), textFromString(stringObject("--scope-policy"))) {
+							let values int = newArray()
+							arrayAdd(values, arrayAt(items, 3))
+							arrayAdd(values, arrayAt(items, 2))
+							result = evaluateNamed(program, stringObject("checkWithScopePolicy"), values, cliArguments)
+						}
+					}
+				}
 				if arrayCount(items) == 2 {
 					if textEqual(arrayAt(items, 0), textFromString(stringObject("check"))) {
 						let values int = newArray()

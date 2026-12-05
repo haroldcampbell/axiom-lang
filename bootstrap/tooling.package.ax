@@ -55,6 +55,7 @@ fn BuildCommand(args []text) -> int {
     var cache text = ""
     var locked bool = false
     var offline bool = false
+	var scopePolicy text = ""
     var index int = 0
     for index < len(args) {
         if args[index] == "-o" && index+1 < len(args) && output == "" {
@@ -69,6 +70,9 @@ fn BuildCommand(args []text) -> int {
         } else if args[index] == "--cache" && index+1 < len(args) && cache == "" {
             cache = args[index+1]
             index += 2
+		} else if args[index] == "--scope-policy" && index+1 < len(args) && scopePolicy == "" {
+			scopePolicy = args[index+1]
+			index += 2
         } else if input == "" && args[index] != "" && args[index][0] != '-' {
             input = args[index]
             index++
@@ -77,8 +81,11 @@ fn BuildCommand(args []text) -> int {
         }
     }
     if output == "" || input == "" { return buildUsage() }
-    if !raw.IsDir(input) { return build(input, output) }
-    return buildLockedPackage(input, output, cache, locked || offline)
+	if !raw.IsDir(input) {
+		if scopePolicy != "" { return buildWithScopePolicy(input, output, scopePolicy) }
+		return build(input, output)
+	}
+	return buildLockedPackage(input, output, cache, locked || offline, scopePolicy)
 }
 
 fn ResolveCommand(args []text) -> int {
@@ -183,7 +190,7 @@ fn resolve(root text, repository text, requestedCache text) -> int {
     return 0
 }
 
-fn buildLockedPackage(root text, output text, requestedCache text, mandatory bool) -> int {
+fn buildLockedPackage(root text, output text, requestedCache text, mandatory bool, scopePolicy text) -> int {
     var cache text = requestedCache
     var rootPackage PackageData = PackageData{}
     var ok bool = false
@@ -248,7 +255,12 @@ fn buildLockedPackage(root text, output text, requestedCache text, mandatory boo
         cli.Err(root + ":1:1: AX104: expected src/main.ax with an executable main declaration\n")
         return 1
     }
-	let status int = buildPackageWithPolicy(entry, output, policies)
+	var status int = 0
+	if scopePolicy != "" {
+		status = buildPackageWithPoliciesAndScope(entry, output, policies, scopePolicy)
+	} else {
+		status = buildPackageWithPolicy(entry, output, policies)
+	}
     raw.RemoveAll(work)
     return status
 }
@@ -689,7 +701,7 @@ fn reject(message text) -> int {
 }
 
 fn buildUsage() -> int {
-    cli.Err("usage: axiom build -o OUTPUT INPUT.ax\n")
+    cli.Err("usage: axiom build [--scope-policy FILE] -o OUTPUT INPUT\n")
     return 2
 }
 

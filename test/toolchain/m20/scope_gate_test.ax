@@ -1,0 +1,47 @@
+module scopeGate
+use std.test
+
+fn require(condition bool, message text) {
+    if !condition { raw.TestFail(message) }
+}
+
+fn run(args []text, environment []text, expected i32) -> test.CommandResult {
+    let result test.CommandResult = test.RunAxiomWith(test.Command{Args: args, Environment: environment})
+    require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+        "expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) +
+        "\nstdout: " + result.Stdout + "\nstderr: " + result.Stderr)
+    return result
+}
+
+fn TestExecutableScopePolicy() {
+    test.Assert(test.StageFixture("m20", "m20"))
+    run([]text{"check", "--scope-policy", "m20/store-policy.json", "m20/store-only.ax"}, []text{}, 0)
+    let denied test.CommandResult = run(
+        []text{"check", "--scope-policy", "m20/store-policy.json", "m20/network-helper.ax"},
+        []text{"AXIOM_CAPABILITIES=network"}, 1)
+    require(raw.TextContains(denied.Stderr, "scope gate rejects network"), denied.Stderr)
+    require(raw.TextContains(denied.Stderr, "main.report -> main.fetch -> http.MetricsJSON"), denied.Stderr)
+
+    run([]text{"check", "--scope-policy", "m20/no-scopes-policy.json", "m20/known-callback.ax"}, []text{}, 0)
+    let unknown test.CommandResult = run([]text{"check", "m20/unknown-callback.ax"}, []text{}, 1)
+    require(raw.TextContains(unknown.Stderr, "scope gate rejects unknown.callback"), unknown.Stderr)
+
+    test.Assert(raw.AtomicWrite("existing.axb", []byte("sentinel\n")))
+    run([]text{"build", "--scope-policy", "m20/store-policy.json", "-o", "existing.axb", "m20/network-helper.ax"},
+        []text{"AXIOM_CAPABILITIES=network"}, 1)
+    let existing, read = raw.ReadText("existing.axb", 64)
+    test.Assert(read && existing == "sentinel\n")
+}
+
+fn TestRestrictedFunctionGroups() {
+    test.Assert(test.StageFixture("m20", "m20"))
+    run([]text{"check", "m20/protected-kernel.ax"}, []text{}, 0)
+    run([]text{"build", "-o", "kernel.axb", "m20/protected-kernel.ax"}, []text{}, 0)
+    test.Assert(run([]text{"run", "kernel.axb"}, []text{}, 0).Stdout == "42\n")
+
+    let allocation test.CommandResult = run([]text{"check", "m20/protected-allocation.ax"}, []text{}, 1)
+    require(raw.TextContains(allocation.Stderr, "scope gate rejects memory.allocate"), allocation.Stderr)
+    let unused test.CommandResult = run([]text{"check", "m20/protected-unused-filesystem.ax"}, []text{}, 1)
+    require(raw.TextContains(unused.Stderr, "scope gate rejects filesystem"), unused.Stderr)
+    require(raw.TextContains(unused.Stderr, "main.Unused -> fs.Open"), unused.Stderr)
+}

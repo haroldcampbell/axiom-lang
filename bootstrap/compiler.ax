@@ -18,6 +18,10 @@ fn build(path text, output text) -> int {
     return compile(path, output, true, false, true)
 }
 
+fn buildWithScopePolicy(path text, output text, policyPath text) -> int {
+	return compileWithScopePolicy(path, output, true, false, true, []frontend.PackagePolicy{}, policyPath)
+}
+
 fn bootstrapPair(args []text) -> int {
     if len(args) != 5 { return 2 }
     let reuse map[text] frontend.LexedSource = make(map[text] frontend.LexedSource)
@@ -43,8 +47,16 @@ fn buildPackageWithPolicy(path text, output text, policies[] frontend.PackagePol
 	return compileWithPolicy(path, output, true, false, false, policies)
 }
 
+fn buildPackageWithPoliciesAndScope(path text, output text, policies[] frontend.PackagePolicy, policyPath text) -> int {
+	return compileWithScopePolicy(path, output, true, false, false, policies, policyPath)
+}
+
 fn check(path text) -> int {
     return compile(path, "", false, false, true)
+}
+
+fn checkWithScopePolicy(path text, policyPath text) -> int {
+	return compileWithScopePolicy(path, "", false, false, true, []frontend.PackagePolicy{}, policyPath)
 }
 
 fn inspect(path text) -> int {
@@ -66,10 +78,26 @@ fn compile(path text, output text, requireEntry bool, testing bool, allowReuse b
 }
 
 fn compileWithPolicy(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy) -> int {
-    return compileWithInputs(path, output, requireEntry, testing, allowReuse, policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"))
+	return compileWithInputsAndScopes(path, output, requireEntry, testing, allowReuse, policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"), []text{}, false)
+}
+
+fn compileWithScopePolicy(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy, policyPath text) -> int {
+	var allowed[] text = []text{}
+	var ok bool = false
+	var message text = ""
+	allowed, ok, message = readScopePolicy(policyPath)
+	if !ok {
+		raw.CLIErr("scope-policy: " + policyPath + ": " + message + "\n")
+		return 1
+	}
+	return compileWithInputsAndScopes(path, output, requireEntry, testing, allowReuse, policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"), allowed, true)
 }
 
 fn compileWithInputs(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text) -> int {
+	return compileWithInputsAndScopes(path, output, requireEntry, testing, allowReuse, policies, shared, trace, []text{}, false)
+}
+
+fn compileWithInputsAndScopes(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text, allowed[] text, scopeGate bool) -> int {
     let times profile.Times = profile.Start(trace)
     let input text = raw.PathClean(path)
     var source text = ""
@@ -102,12 +130,38 @@ fn compileWithInputs(path text, output text, requireEntry bool, testing bool, al
             reuse = cachePlan.Reuse
         }
     }
-    status = frontend.CheckSemantics(program, reuse, requireEntry || testing)
+	let retainScopeBodies bool = scopeGate || frontend.HasScopeGroups(program)
+    status = frontend.CheckSemantics(program, reuse, requireEntry || testing || retainScopeBodies)
     times.Check = profile.Elapsed(times) - program.BodyParseMillis
+	if status == 0 { status = frontend.CheckScopes(program, allowed, scopeGate) }
     if status == 0 { status = compileChecked(program, times, output, requireEntry, testing) }
     if status == 0 && len(reuse) > 0 { cache.Save(cachePlan) }
     if trace != "" { profile.Write(times, program, reuse, status) }
     return status
+}
+
+fn readScopePolicy(path text) -> ([]text, bool, text) {
+	var source text = ""
+	var read bool = false
+	source, read = raw.ReadText(raw.PathClean(path), 1048576)
+	if !read { return []text{}, false, "unavailable or exceeds the 1048576-byte limit" }
+	var fields[] text = []text{}
+	var ok bool = false
+	fields, ok = raw.JSONObject(source)
+	if !ok { return []text{}, false, "expected a JSON object with unique fields" }
+	if len(fields) != 2 || fields[0] != "allowedScopes" { return []text{}, false, "expected only allowedScopes" }
+	var encoded[] text = []text{}
+	encoded, ok = raw.JSONArray(fields[1])
+	if !ok { return []text{}, false, "allowedScopes must be an array" }
+	var scopes[] text = []text{}
+	for index := 0; index < len(encoded); index ++ {
+		var scope text = ""
+		scope, ok = raw.JSONString(encoded[index])
+		if !ok || !frontend.ValidScope(scope) { return []text{}, false, "allowedScopes must contain valid scope strings" }
+		for prior := 0; prior < len(scopes); prior ++ { if scopes[prior] == scope { return []text{}, false, "allowedScopes contains a duplicate scope" } }
+		scopes = append(scopes, scope)
+	}
+	return scopes, true, ""
 }
 
 fn compileChecked(program frontend.FrontProgram, times profile.Times, output text, requireEntry bool, testing bool) -> int {
@@ -129,7 +183,7 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
             parameters = append(parameters, quoteName("$splice" + raw.Decimal(slot)))
         }
         let body text = "[{\"op\":\"return\",\"exprs\":[" + lowerExpression(expansion.Expression) + "]}]"
-        state.Functions = append(state.Functions, encodeFunction(expansion.Name, expansion.Module, parameters, body))
+        state.Functions = append(state.Functions, encodeFunction(expansion.Name, expansion.Module, parameters, body, false))
     }
     times.Lower = profile.Elapsed(times)
     var entry text = "axiomEntry"
@@ -163,7 +217,7 @@ fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool) {
         let params []text = lowerParameters(function.Params)
         var name text = function.Name
         if requireEntry && unit.Entry && !state.Driver && name == "main" { name = "axiomEntry" }
-        state.Functions = append(state.Functions, encodeFunction(name, unit.Module, params, body))
+        state.Functions = append(state.Functions, encodeFunction(name, unit.Module, params, body, function.Protected))
         if function.Name == "main" || state.Entry == "" {
             state.Entry = function.Name
             if unit.Module != "main" { state.Entry = unit.Module + "." + function.Name }
@@ -171,8 +225,10 @@ fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool) {
     }
 }
 
-fn encodeFunction(name text, module text, params []text, body text) -> text {
-    return "{\"name\":" + quoteName(name) + ",\"module\":" + quoteName(module) + ",\"params\":" + nullableArray(params) + ",\"body\":" + body + "}"
+fn encodeFunction(name text, module text, params []text, body text, protected bool) -> text {
+	var protection text = ""
+	if protected { protection = ",\"protected\":true" }
+    return "{\"name\":" + quoteName(name) + ",\"module\":" + quoteName(module) + ",\"params\":" + nullableArray(params) + protection + ",\"body\":" + body + "}"
 }
 
 // Identifier, keyword and qualified-name spellings have no JSON escapes.
@@ -376,7 +432,7 @@ fn lowerOperand(node frontend.BodyNode) -> text {
         return "{\"op\":\"slice\",\"x\":" + lowerExpression(node.Operands[0]) + ",\"args\":" + arrayJSON(lowerExpressions(node.Operands[1:])) + "}"
     }
     if kind == "function" {
-        let function text = encodeFunction("", "", lowerParameters(node.Params), lowerBlock(node.Operands[0]))
+        let function text = encodeFunction("", "", lowerParameters(node.Params), lowerBlock(node.Operands[0]), false)
         return "{\"op\":\"function\",\"function\":" + function + "}"
     }
     if kind == "type" { return "{\"op\":\"type\",\"type\":" + lowerType(node.Declared) + "}" }
@@ -447,7 +503,7 @@ fn lowerEnumHelper(declared frontend.EnumInfo, helper text, argument text) -> te
         body = append(body, "{\"op\":\"if\",\"expr\":" + condition + ",\"body\":[" + lowerEnumReturn(returned) + "]}")
     }
     body = append(body, lowerEnumReturn(fallback))
-    let function text = encodeFunction("", "", []text{quoteName("value")}, arrayJSON(body))
+    let function text = encodeFunction("", "", []text{quoteName("value")}, arrayJSON(body), false)
     return "{\"op\":\"call\",\"x\":{\"op\":\"function\",\"function\":" + function + "},\"args\":[" + argument + "]}"
 }
 

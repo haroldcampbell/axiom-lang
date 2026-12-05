@@ -46,6 +46,9 @@ type FunctionInfo struct {
 	Signature text
 	Public bool
 	Macro bool
+	PermittedScopes[] text
+	RejectedScopes[] text
+	Protected bool
 	Body BodyNode
 	CompatibilityAt int
 	CompatibilityMessage text
@@ -129,6 +132,7 @@ type DirectReference struct {
 	End int
 	TargetModule text
 	TargetName text
+	Callback bool
 }
 
 type PackageEdge struct {
@@ -281,6 +285,12 @@ type BodyParser struct {
 	Unit UnitInfo
 	CompatibilityAt int
 	CompatibilityMessage text
+}
+
+type ScopeRule struct {
+	Allowed[] text
+	Rejected[] text
+	EnforceAllowlist bool
 }
 
 fn newProgram() -> FrontProgram{
@@ -528,7 +538,18 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 	var enums[] EnumInfo = [] EnumInfo{}
 	var declarations map[text] bool = make(map[text] bool)
 	for value(cursor) != "eof" && ! cursor.Failed{
-		if value(cursor) == "type" {
+		if value(cursor) == "@" {
+			let grouped[] FunctionInfo = declarationScopeGroup(cursor, clean, source, module)
+			for groupIndex := 0; groupIndex < len(grouped); groupIndex ++ {
+				let function FunctionInfo = grouped[groupIndex]
+				if declarations[function.Name]{
+					reject(program, clean, source, function.NameStart, function.NameEnd, "AX102", "duplicate declaration " + function.Name, "resolver")
+					return false
+				}
+				declarations[function.Name] = true
+				functions = append(functions, function)
+			}
+		} else if value(cursor) == "type" {
 			if cursor.Pos + 2 < len(tokens) && tokens[cursor.Pos + 2].Value == "enum" {
 				let declared EnumInfo = declarationEnum(cursor, module, clean)
 				if cursor.Failed{
@@ -814,6 +835,95 @@ fn recordModuleNames(index DirectoryIndex, name text, path text) {
 			}
 		}
 	}
+}
+
+fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> []FunctionInfo {
+	var permitted[] text = []text{}
+	var rejected[] text = []text{}
+	var seenPermitted bool = false
+	var seenRejected bool = false
+	for value(cursor) == "@" && !cursor.Failed {
+		advance(cursor)
+		let annotation FrontToken = current(cursor)
+		let name text = identifier(cursor)
+		if name != "permitted_scopes" && name != "rejected_scopes" {
+			fail(cursor, annotation.Start, annotation.End, "unknown declaration annotation " + name)
+			return []FunctionInfo{}
+		}
+		if name == "permitted_scopes" && seenPermitted || name == "rejected_scopes" && seenRejected {
+			fail(cursor, annotation.Start, annotation.End, "duplicate scope annotation " + name)
+			return []FunctionInfo{}
+		}
+		expect(cursor, "(")
+		var values[] text = []text{}
+		for value(cursor) != ")" && value(cursor) != "eof" && !cursor.Failed {
+			let literal FrontToken = current(cursor)
+			if literal.Class != "string" {
+				fail(cursor, literal.Start, literal.End, "scope annotation expects string literals")
+				return []FunctionInfo{}
+			}
+			advance(cursor)
+			let scope text = DecodeLiteral(literal.Value)
+			if !validScopeName(scope) || textMember(values, scope) {
+				fail(cursor, literal.Start, literal.End, "invalid or duplicate scope " + scope)
+				return []FunctionInfo{}
+			}
+			values = append(values, scope)
+			if value(cursor) == "," { advance(cursor) } else { break }
+		}
+		expect(cursor, ")")
+		if len(values) == 0 {
+			fail(cursor, annotation.Start, previousEnd(cursor), "scope annotation requires at least one scope")
+			return []FunctionInfo{}
+		}
+		if name == "permitted_scopes" { permitted = values; seenPermitted = true }
+		if name == "rejected_scopes" { rejected = values; seenRejected = true }
+	}
+	expect(cursor, "{")
+	var functions[] FunctionInfo = []FunctionInfo{}
+	for value(cursor) != "}" && value(cursor) != "eof" && !cursor.Failed {
+		if value(cursor) != "fn" {
+			fail(cursor, current(cursor).Start, current(cursor).End, "scope group expects function declarations")
+			return functions
+		}
+		let function FunctionInfo = declarationFunction(cursor, path, source, module)
+		function.PermittedScopes = permitted
+		function.RejectedScopes = rejected
+		function.Protected = scopeCovers(rejected, "memory.reclaim") || scopeCovers(rejected, "memory.gc")
+		functions = append(functions, function)
+	}
+	expect(cursor, "}")
+	if len(functions) == 0 {
+		fail(cursor, previousEnd(cursor), previousEnd(cursor), "scope group requires at least one function")
+	}
+	return functions
+}
+
+fn validScopeName(value text) -> bool {
+	if value == "" || value[0] == '.' || value[len(value)-1] == '.' { return false }
+	for index := 0; index < len(value); index ++ {
+		let current byte = value[index]
+		if current == '.' { if index > 0 && value[index-1] == '.' { return false }; continue }
+		if current >= 'a' && current <= 'z' { continue }
+		if current >= '0' && current <= '9' { continue }
+		if current == '_' || current == '-' { continue }
+		return false
+	}
+	return true
+}
+
+fn ValidScope(value text) -> bool { return validScopeName(value) }
+
+fn textMember(values[] text, wanted text) -> bool {
+	for index := 0; index < len(values); index ++ { if values[index] == wanted { return true } }
+	return false
+}
+
+fn scopeCovers(scopes[] text, effect text) -> bool {
+	for index := 0; index < len(scopes); index ++ {
+		if scopes[index] == effect || hasPrefix(effect, scopes[index] + ".") { return true }
+	}
+	return false
 }
 
 fn declarationType(cursor Cursor, path text, source text, module text) -> RecordInfo{
@@ -2466,6 +2576,16 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 				Path : context.Function.Path, Start : callable.Start, End : callable.End,
 				TargetModule : prefixName(callable.Binding), TargetName : finalName(callable.Binding),
 			})
+			for argumentIndex := 0; argumentIndex < len(arguments); argumentIndex ++ {
+				let argument ExpressionInfo = arguments[argumentIndex]
+				if contains(argument.Binding, ".") && hasPrefix(argument.Type, "fn(") {
+					context.Program.References = append(context.Program.References, DirectReference{
+						CallerModule: prefixName(callable.Binding), CallerName: finalName(callable.Binding),
+						Path: context.Function.Path, Start: argument.Start, End: argument.End,
+						TargetModule: prefixName(argument.Binding), TargetName: finalName(argument.Binding), Callback: true,
+					})
+				}
+			}
 		}
 		if callable.Type == "any" && callable.Name != "" && callable.Name[0] >= 'A' && callable.Name[0] <= 'Z' &&
 		! contains(callable.Name, ".") && ! callable.Assignable{
@@ -3098,4 +3218,143 @@ fn decimalLiteral(value text) -> bool {
 	if len(value) == 0 { return false}
 	for index := 0; index < len(value); index ++ { if ! digit(value[index]) { return false}}
 	return true
+}
+
+fn CheckScopes(program FrontProgram, allowed[] text, checkEntry bool) -> int {
+	var entry FunctionInfo
+	var found bool = false
+	let root UnitInfo = program.Units[0]
+	for index := 0; index < len(root.Functions); index ++ {
+		if root.Functions[index].Name == "main" { entry = root.Functions[index]; found = true }
+	}
+	if found && checkEntry {
+		let rule ScopeRule = ScopeRule{Allowed: allowed, Rejected: []text{}, EnforceAllowlist: true}
+		if !checkScopeRoot(program, entry, rule) { return report(program) }
+	}
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let unit UnitInfo = program.Units[unitIndex]
+		for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex ++ {
+			let function FunctionInfo = unit.Functions[functionIndex]
+			if len(function.PermittedScopes) == 0 && len(function.RejectedScopes) == 0 { continue }
+			let rule ScopeRule = ScopeRule{Allowed: function.PermittedScopes, Rejected: function.RejectedScopes,
+				EnforceAllowlist: len(function.PermittedScopes) > 0}
+			if !checkScopeRoot(program, function, rule) { return report(program) }
+		}
+	}
+	return 0
+}
+
+fn HasScopeGroups(program FrontProgram) -> bool {
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		for functionIndex := 0; functionIndex < len(program.Units[unitIndex].Functions); functionIndex ++ {
+			let function FunctionInfo = program.Units[unitIndex].Functions[functionIndex]
+			if len(function.PermittedScopes) > 0 || len(function.RejectedScopes) > 0 { return true }
+		}
+	}
+	return false
+}
+
+fn checkScopeRoot(program FrontProgram, root FunctionInfo, rule ScopeRule) -> bool {
+	let visited map[text] bool = make(map[text] bool)
+	return checkScopeFunction(program, root, rule, visited, []text{root.Module + "." + root.Name}, root.Path, root.NameStart, root.NameEnd)
+}
+
+fn checkScopeFunction(program FrontProgram, function FunctionInfo, rule ScopeRule, visited map[text] bool, path[] text, sourcePath text, start int, end int) -> bool {
+	let key text = function.Path + "\x00" + function.Module + "." + function.Name
+	if visited[key] { return true }
+	visited[key] = true
+	let effect text = functionScopeEffect(function)
+	if effect != "" {
+		if scopeRuleDenies(rule, effect) { return rejectScope(program, sourcePath, function.Source, start, end, effect, path) }
+		return true
+	}
+	if standardScopeModule(function) { return true }
+	if !checkScopeBody(program, function, function.Body, rule, path) { return false }
+	for index := 0; index < len(program.References); index ++ {
+		let reference DirectReference = program.References[index]
+		if reference.CallerModule != function.Module || reference.CallerName != function.Name || reference.Path != function.Path { continue }
+		var target FunctionInfo
+		var found bool = false
+		let candidates[] FunctionInfo = program.Functions[reference.TargetName]
+		for candidateIndex := 0; candidateIndex < len(candidates); candidateIndex ++ {
+			if candidates[candidateIndex].Module == reference.TargetModule { target = candidates[candidateIndex]; found = true; break }
+		}
+		if !found { continue }
+		let next[] text = append(path, target.Module + "." + target.Name)
+		if !checkScopeFunction(program, target, rule, visited, next, reference.Path, reference.Start, reference.End) { return false }
+	}
+	return true
+}
+
+fn standardScopeModule(function FunctionInfo) -> bool {
+	if hasPrefix(function.Path, "std.") { return true }
+	if contains(function.Path, "/src/stdlib/") { return true }
+	return false
+}
+
+fn functionScopeEffect(function FunctionInfo) -> text {
+	let module text = finalName(function.Module)
+	if module == "store" { return "store" }
+	if module == "http" { return "network" }
+	if module == "fs" || module == "io" || module == "path" { return "filesystem" }
+	if module == "sqlite" { return "database" }
+	if module == "python" { return "process" }
+	if module == "host" { return "host" }
+	if module == "mem" || module == "collections" { return "memory.allocate" }
+	return ""
+}
+
+fn checkScopeBody(program FrontProgram, function FunctionInfo, node BodyNode, rule ScopeRule, path[] text) -> bool {
+	if node.Kind == "call" && len(node.Operands) > 0 {
+		let callable BodyNode = node.Operands[0]
+		let checked ExpressionInfo = callable.Checked
+		if checked.Assignable && hasPrefix(checked.Type, "fn(") && !knownCallbackTarget(program, function) {
+			return rejectScope(program, function.Path, function.Source, checked.Start, checked.End, "unknown.callback", append(path, "indirect callback"))
+		}
+		if hasPrefix(checked.Name, "raw.") || hasPrefix(checked.Binding, "raw.") {
+			return rejectScope(program, function.Path, function.Source, checked.Start, checked.End, "unknown.native", append(path, checked.Name))
+		}
+		if checked.Name == "make" || checked.Name == "append" {
+			if scopeRuleDenies(rule, "memory.allocate") {
+				return rejectScope(program, function.Path, function.Source, checked.Start, checked.End, "memory.allocate", append(path, checked.Name))
+			}
+		}
+	}
+	if node.Kind == "function" || node.Kind == "composite" {
+		if scopeRuleDenies(rule, "memory.allocate") {
+			return rejectScope(program, function.Path, function.Source, node.Token.Start, node.End, "memory.allocate", append(path, node.Kind))
+		}
+	}
+	for index := 0; index < len(node.Operands); index ++ {
+		if !checkScopeBody(program, function, node.Operands[index], rule, path) { return false }
+	}
+	return true
+}
+
+fn knownCallbackTarget(program FrontProgram, function FunctionInfo) -> bool {
+	for index := 0; index < len(program.References); index ++ {
+		let reference DirectReference = program.References[index]
+		if reference.Callback && reference.CallerModule == function.Module && reference.CallerName == function.Name { return true }
+	}
+	return false
+}
+
+fn scopeRuleDenies(rule ScopeRule, effect text) -> bool {
+	if scopeCovers(rule.Rejected, effect) { return true }
+	if !rule.EnforceAllowlist { return false }
+	return !scopeCovers(rule.Allowed, effect)
+}
+
+fn rejectScope(program FrontProgram, path text, source text, start int, end int, effect text, chain[] text) -> bool {
+	reject(program, path, source, start, end, "AX106", "scope gate rejects " + effect + " via " + scopePath(chain), "scope")
+	return false
+}
+
+fn scopePath(values[] text) -> text {
+	var result text = ""
+	for index := 0; index < len(values); index ++ {
+		if index > 0 { result += " -> " }
+		result += values[index]
+	}
+	return result
 }
