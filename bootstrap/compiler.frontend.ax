@@ -308,6 +308,7 @@ type SemanticContext struct {
 	QuoteDepth int
 	TemplateParameters[] ParameterInfo
 	IntegerTypes map[text] bool
+	PropagationAllowed bool
 }
 
 type BodyParser struct {
@@ -2040,6 +2041,11 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode{
 	var node BodyNode = initial
 	for ! cursor.Failed{
 		let token FrontToken = current(cursor)
+		if token.Value == "?" {
+			advance(cursor)
+			node = BodyNode{ Kind : "propagate", Token : token, End : token.End, Operands : [] BodyNode{ node}}
+			continue
+		}
 		if token.Value == "<" && token.Start == node.End && (node.Kind == "name" || node.Kind == "select") {
 			advance(cursor)
 			var arguments[] text = []text{}
@@ -2336,7 +2342,14 @@ fn checkLocalDeclaration(context SemanticContext, node BodyNode) -> bool {
 		node.Declared.Spelling = "i32"
 		node.EnumZero = len(node.Operands) == 0
 	}
+	let propagates bool = len(node.Operands) == 1 && node.Operands[0].Kind == "propagate"
+	if propagates && len(names) != 1 {
+		reject(context.Program, context.Function.Path, context.Function.Source, names[0].Start, node.End, "AX102", "result propagation requires one local binding", "checker")
+		return false
+	}
+	context.PropagationAllowed = propagates
 	let values[] ExpressionInfo = fitUnknown(expandExpressions(checkAssignmentExpressions(context, node.Operands, len(names))), len(names))
+	context.PropagationAllowed = false
 	if len(values) > 0 && len(values) != len(names) {
 		if len(values) != 1 || ! hasPrefix(values[0].Type, "tuple(") {
 			reject(context.Program, context.Function.Path, context.Function.Source, names[0].Start, names[len(names) - 1].End, "AX102", "assignment count mismatch", "checker")
@@ -2677,6 +2690,29 @@ fn checkEnumHelper(context SemanticContext, node BodyNode, helper text, args[] E
 
 fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	let token FrontToken = node.Token
+	if node.Kind == "propagate" {
+		if ! context.PropagationAllowed {
+			reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102", "result propagation is only allowed in a one-name local initializer", "checker")
+			return ExpressionInfo{ Type : "any", Start : token.Start, End : node.End}
+		}
+		context.PropagationAllowed = false
+		let inner ExpressionInfo = checkExpression(context, node.Operands[0])
+		context.PropagationAllowed = true
+		if ! hasPrefix(inner.Type, "tuple(") {
+			reject(context.Program, context.Function.Path, context.Function.Source, inner.Start, node.End, "AX102", "result propagation requires a (T, bool) result", "checker")
+			return ExpressionInfo{ Type : "any", Start : inner.Start, End : node.End}
+		}
+		let types[] text = splitTypes(inner.Type[6 : len(inner.Type) - 1])
+		if len(types) != 2 || types[1] != "bool" {
+			reject(context.Program, context.Function.Path, context.Function.Source, inner.Start, node.End, "AX102", "result propagation requires a (T, bool) result", "checker")
+			return ExpressionInfo{ Type : "any", Start : inner.Start, End : node.End}
+		}
+		if len(context.Function.Results) != 2 || context.Function.Results[0] != types[0] || context.Function.Results[1] != "bool" {
+			reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102", "propagated result must match the enclosing function results", "checker")
+			return ExpressionInfo{ Type : types[0], Start : inner.Start, End : node.End}
+		}
+		return ExpressionInfo{ Type : types[0], Start : inner.Start, End : node.End}
+	}
 	if node.Kind == "quote" {
 		if ! importsSyntax(context.Unit) {
 			reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102", "quotation requires use std.syntax", "checker")

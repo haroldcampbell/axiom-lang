@@ -1,0 +1,41 @@
+module resultPropagation
+use std.test
+use fixture_support
+
+fn require(condition bool, message text) {
+	if !condition { raw.TestFail(message) }
+}
+
+fn run(args []text, expected i32) -> test.CommandResult {
+	let result test.CommandResult = test.RunAxiom(args)
+	require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+		"expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) +
+		"\nstdout: " + result.Stdout + "\nstderr: " + result.Stderr)
+	return result
+}
+
+fn TestResultPropagation() {
+	test.Assert(test.StageFixture("m24", "m24"))
+	run([]text{"check", "m24/result.ax"}, 0)
+	run([]text{"build", "-o", "result.axb", "m24/result.ax"}, 0)
+	let executed test.CommandResult = run([]text{"run", "result.axb"}, 0)
+	require(executed.Stdout == "42\n", executed.Stdout)
+}
+
+fn TestResultPropagationDiagnosticsAndFormatting() {
+	test.Assert(test.StageFixture("m24", "m24"))
+	let scalar test.CommandResult = run([]text{"check", "m24/not-pair.ax"}, 1)
+	require(raw.TextContains(scalar.Stderr, "requires a (T, bool) result"), scalar.Stderr)
+	let shape test.CommandResult = run([]text{"check", "m24/not-bool.ax"}, 1)
+	require(raw.TextContains(shape.Stderr, "requires a (T, bool) result"), shape.Stderr)
+	let mismatch test.CommandResult = run([]text{"check", "m24/mismatch.ax"}, 1)
+	require(raw.TextContains(mismatch.Stderr, "must match the enclosing function results"), mismatch.Stderr)
+	let placement test.CommandResult = run([]text{"check", "m24/placement.ax"}, 1)
+	require(raw.TextContains(placement.Stderr, "only allowed in a one-name local initializer"), placement.Stderr)
+	let multiple test.CommandResult = run([]text{"check", "m24/multiple.ax"}, 1)
+	require(raw.TextContains(multiple.Stderr, "requires one local binding"), multiple.Stderr)
+	run([]text{"fmt", "m24/compact.ax"}, 0)
+	let formatted text = fixture_support.ReadFixtureText("m24/compact.ax")
+	require(raw.TextContains(formatted, "Source(ok)?"), formatted)
+	run([]text{"fmt", "--check", "m24/compact.ax"}, 0)
+}
