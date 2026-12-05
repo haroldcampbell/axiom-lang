@@ -219,7 +219,7 @@ fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool) {
         if requireEntry && unit.Entry && !state.Driver && name == "main" { name = "axiomEntry" }
 		var runtimeModule text = function.RuntimeModule
 		if runtimeModule == "" { runtimeModule = unit.Module }
-		state.Functions = append(state.Functions, encodeFunction(name, runtimeModule, params, body, function.Protected))
+		state.Functions = append(state.Functions, encodeFunctionWithRequirements(name, runtimeModule, params, body, function.Protected, lowerRequirements(function)))
         if function.Name == "main" || state.Entry == "" {
             state.Entry = function.Name
             if unit.Module != "main" { state.Entry = unit.Module + "." + function.Name }
@@ -228,9 +228,29 @@ fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool) {
 }
 
 fn encodeFunction(name text, module text, params []text, body text, protected bool) -> text {
+	return encodeFunctionWithRequirements(name, module, params, body, protected, "")
+}
+
+fn encodeFunctionWithRequirements(name text, module text, params []text, body text, protected bool, requirements text) -> text {
 	var protection text = ""
 	if protected { protection = ",\"protected\":true" }
-    return "{\"name\":" + quoteName(name) + ",\"module\":" + quoteName(module) + ",\"params\":" + nullableArray(params) + protection + ",\"body\":" + body + "}"
+	var required text = ""
+	if requirements != "" { required = ",\"requires\":" + requirements }
+    return "{\"name\":" + quoteName(name) + ",\"module\":" + quoteName(module) + ",\"params\":" + nullableArray(params) + protection + required + ",\"body\":" + body + "}"
+}
+
+fn lowerRequirements(function frontend.FunctionInfo) -> text {
+	if len(function.RequiredScopes) == 0 { return "" }
+	var requirements[] text = []text{}
+	for index := 0; index < len(function.RequiredScopes); index ++ {
+		var parameterIndex int = -1
+		for candidate := 0; candidate < len(function.Params); candidate ++ {
+			if function.Params[candidate].Name == function.RequiredParameters[index] { parameterIndex = candidate }
+		}
+		let message text = "authorization denied entering " + function.Name + " requiring scope " + function.RequiredScopes[index]
+		requirements = append(requirements, "{\"message\":" + quote(message) + ",\"parameter\":" + raw.Decimal(parameterIndex) + ",\"scope\":" + quote(function.RequiredScopes[index]) + "}")
+	}
+	return arrayJSON(requirements)
 }
 
 // Identifier, keyword and qualified-name spellings have no JSON escapes.

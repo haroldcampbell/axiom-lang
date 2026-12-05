@@ -3208,11 +3208,43 @@ fn isBuiltinTypeName(name int) -> bool {
 	return stringEqual(name, stringObject("text"))
 }
 
+fn requiredCapabilityValid(context int, capability int, scope int) -> bool {
+	if ! hasWrapperCode(capability, 2) { return false}
+	let fields int = dictionaryGet(capability, native.GlobalLoad(56))
+	if fields == native.Null() { return false}
+	let scopeValue int = dictionaryGet(fields, stringObject("Scope"))
+	let tokenValue int = dictionaryGet(fields, stringObject("Token"))
+	if scopeValue == native.Null() { return false}
+	if tokenValue == native.Null() { return false}
+	let actualScope int = textToString(scopeValue)
+	let token int = textToString(tokenValue)
+	if actualScope == native.Null() { return false}
+	if token == native.Null() { return false}
+	if ! stringEqual(actualScope, scope) { return false}
+	let observed int = dictionaryGet(dictionaryGet(context, stringObject("capabilities")), token)
+	if observed == native.Null() { return false}
+	return stringEqual(observed, scope)
+}
+
 fn callFunctionInner(context int, function int, captured int, arguments int) -> int {
 	let depth int = integerValue(dictionaryGet(context, stringObject("depth")))
 	if depth >= 1024 { return runtimeFail(context, stringObject("call depth limit exceeded"))}
 	let params int = stringField(function, "params")
 	if arrayCount(params) != arrayCount(arguments) { return runtimeFail(context, stringObject("argument count mismatch"))}
+	let requirements int = stringField(function, "requires")
+	if ! isNull(requirements) {
+		for index := 0; index < arrayCount(requirements); index ++ {
+			let requirement int = arrayAt(requirements, index)
+			let parameter int = integerValue(stringField(requirement, "parameter"))
+			let scope int = stringField(requirement, "scope")
+			var valid bool = parameter >= 0
+			if valid { valid = parameter < arrayCount(arguments) }
+			if valid { valid = requiredCapabilityValid(context, arrayAt(arguments, parameter), scope) }
+			if ! valid {
+				return runtimeFail(context, stringField(requirement, "message"))
+			}
+		}
+	}
 	dictionarySet(context, stringObject("depth"), boxedInteger(depth + 1))
 	let environment int = newEnvironment(captured)
 	for index := 0; index < arrayCount(params); index ++ { environmentDefine(environment, arrayAt(params, index), arrayAt(arguments, index))}

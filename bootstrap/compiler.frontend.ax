@@ -73,6 +73,10 @@ type FunctionInfo struct {
 	PermittedScopes[] text
 	RejectedScopes[] text
 	Complexity text
+	RequiredScopes[] text
+	RequiredParameters[] text
+	RequirementStarts[] int
+	RequirementEnds[] int
 	Protected bool
 	Body BodyNode
 	CompatibilityAt int
@@ -573,7 +577,12 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 	var declarations map[text] bool = make(map[text] bool)
 	for value(cursor) != "eof" && ! cursor.Failed{
 		if value(cursor) == "@" {
-			let grouped[] FunctionInfo = declarationScopeGroup(cursor, clean, source, module)
+			var grouped[] FunctionInfo = []FunctionInfo{}
+			if cursor.Pos + 1 < len(tokens) && tokens[cursor.Pos + 1].Value == "requires" {
+				grouped = append(grouped, declarationRequiredFunction(cursor, clean, source, module))
+			} else {
+				grouped = declarationScopeGroup(cursor, clean, source, module)
+			}
 			for groupIndex := 0; groupIndex < len(grouped); groupIndex ++ {
 				let function FunctionInfo = grouped[groupIndex]
 				if declarations[function.Name]{
@@ -951,6 +960,58 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 		fail(cursor, previousEnd(cursor), previousEnd(cursor), "scope group requires at least one function")
 	}
 	return functions
+}
+
+fn declarationRequiredFunction(cursor Cursor, path text, source text, module text) -> FunctionInfo {
+	var scopes[] text = []text{}
+	var parameters[] text = []text{}
+	var starts[] int = []int{}
+	var ends[] int = []int{}
+	for value(cursor) == "@" && !cursor.Failed {
+		let start int = current(cursor).Start
+		advance(cursor)
+		let annotation FrontToken = current(cursor)
+		let name text = identifier(cursor)
+		if name != "requires" {
+			fail(cursor, annotation.Start, annotation.End, "expected requires annotation")
+			return FunctionInfo{}
+		}
+		expect(cursor, "(")
+		let literal FrontToken = current(cursor)
+		if literal.Class != "string" {
+			fail(cursor, literal.Start, literal.End, "requires expects a literal scope")
+			return FunctionInfo{}
+		}
+		advance(cursor)
+		let scope text = DecodeLiteral(literal.Value)
+		if !validScopeName(scope) {
+			fail(cursor, literal.Start, literal.End, "invalid required scope " + scope)
+			return FunctionInfo{}
+		}
+		expect(cursor, ",")
+		let parameter text = identifier(cursor)
+		expect(cursor, ")")
+		for index := 0; index < len(scopes); index ++ {
+			if scopes[index] == scope && parameters[index] == parameter {
+				fail(cursor, start, previousEnd(cursor), "duplicate capability requirement")
+				return FunctionInfo{}
+			}
+		}
+		scopes = append(scopes, scope)
+		parameters = append(parameters, parameter)
+		starts = append(starts, start)
+		ends = append(ends, previousEnd(cursor))
+	}
+	if value(cursor) != "fn" {
+		fail(cursor, current(cursor).Start, current(cursor).End, "requires annotation expects a function declaration")
+		return FunctionInfo{}
+	}
+	let function FunctionInfo = declarationFunction(cursor, path, source, module)
+	function.RequiredScopes = scopes
+	function.RequiredParameters = parameters
+	function.RequirementStarts = starts
+	function.RequirementEnds = ends
+	return function
 }
 
 fn validScopeName(value text) -> bool {
@@ -1533,6 +1594,24 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 				let param ParameterInfo = function.Params[index]
 				param.Type = expandDeclaredType(program, unit, param.Type, function.TypeParameters, param.Start, param.End)
 				if program.EnumCount > 0 { param.Type = resolveEnumType(program, unit, param.Type, param.Start, param.End) }
+			}
+			for requirementIndex := 0; requirementIndex < len(function.RequiredScopes); requirementIndex ++ {
+				let wanted text = function.RequiredParameters[requirementIndex]
+				var found bool = false
+				for parameterIndex := 0; parameterIndex < len(function.Params); parameterIndex ++ {
+					let parameter ParameterInfo = function.Params[parameterIndex]
+					if parameter.Name == wanted {
+						found = true
+						if parameter.Type != "authority.Capability" {
+							reject(program, function.Path, function.Source, function.RequirementStarts[requirementIndex], function.RequirementEnds[requirementIndex], "AX102", "required parameter " + wanted + " must have type authority.Capability", "checker")
+							return declarationFailure(program, quiet)
+						}
+					}
+				}
+				if !found {
+					reject(program, function.Path, function.Source, function.RequirementStarts[requirementIndex], function.RequirementEnds[requirementIndex], "AX102", "unknown required capability parameter " + wanted, "checker")
+					return declarationFailure(program, quiet)
+				}
 			}
 			for index := 0; index < len(function.Results); index ++ {
 				function.Results[index] = expandDeclaredType(program, unit, function.Results[index], function.TypeParameters, function.NameStart, function.NameEnd)

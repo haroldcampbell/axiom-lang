@@ -1,0 +1,38 @@
+module main
+use std.authority
+use std.cli
+use guard
+
+fn capability(mode text) -> authority.Capability {
+	cli.Out("argument\n")
+	if mode == "valid-direct" || mode == "valid-callback" || mode == "recursive" {
+		let value, ok = authority.Request("reports.read")
+		if ok { return value }
+	}
+	if mode == "wrong" {
+		let value, ok = authority.Request("store")
+		if ok { return value }
+	}
+	if mode == "partial" { return authority.Capability{Scope: "reports.read"} }
+	if mode == "forged" { return authority.Capability{Scope: "reports.read", Token: "foreign-token"} }
+	return authority.Capability{}
+}
+
+fn main() -> i32 {
+	let args []text = cli.Args()
+	let mode text = args[0]
+	if mode == "valid-direct" { return guard.Guarded(capability(mode)) }
+	if mode == "valid-callback" {
+		let callback fn(authority.Capability) -> i32 = guard.Guarded
+		return callback(capability(mode))
+	}
+	if mode == "recursive" { return guard.Recurse(capability(mode), 2) }
+	if mode == "both" || mode == "both-missing" {
+		let reports, reportsOK = authority.Request("reports.read")
+		let storage, storageOK = authority.Request("store")
+		if !reportsOK { return guard.Both(authority.Capability{}, storage) }
+		if mode == "both-missing" || !storageOK { return guard.Both(reports, authority.Capability{}) }
+		return guard.Both(reports, storage)
+	}
+	return guard.Guarded(capability(mode))
+}

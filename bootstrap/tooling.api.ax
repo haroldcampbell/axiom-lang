@@ -215,7 +215,7 @@ fn declarationSymbol(packageName text, moduleName text, name text, source text, 
             }
             if !ok { return Symbol{}, false, message }
         }
-        let signature text = "{\"params\":" + json.RenderStringArray(parameters) + ",\"results\":" + json.RenderStringArray(results) + "}"
+        let signature text = "{\"params\":" + json.RenderStringArray(parameters) + ",\"results\":" + json.RenderStringArray(results) + apiRequirements(source, functionAt) + "}"
         return Symbol{Package: packageName, Module: moduleName, Kind: "function", Name: name, Signature: signature}, true, ""
     }
     let typeNeedle text = "type " + name + " struct"
@@ -260,6 +260,40 @@ fn declarationSymbol(packageName text, moduleName text, name text, source text, 
     return Symbol{Package: packageName, Module: moduleName, Kind: "record", Name: name, Signature: "{\"fields\":" + renderRawArray(fields) + "}"}, true, ""
 }
 
+fn apiRequirements(source text, functionAt int) -> text {
+	var reversed[] text = []text{}
+	var cursor int = functionAt
+	var scanning bool = true
+	for scanning {
+		while cursor > 0 && common.IsSpace(source[cursor - 1]) { cursor-- }
+		if cursor == 0 { break }
+		var start int = cursor
+		for start > 0 && source[start - 1] != '\n' { start-- }
+		let line text = common.Trim(source[start:cursor])
+		if !common.HasPrefix(line, "@requires(") { break }
+		var firstQuote int = -1
+		var secondQuote int = -1
+		var comma int = -1
+		for index := 0; index < len(line); index++ {
+			if line[index] == '"' {
+				if firstQuote < 0 { firstQuote = index } else if secondQuote < 0 { secondQuote = index }
+			}
+			if line[index] == ',' && comma < 0 { comma = index }
+		}
+		if firstQuote < 0 || secondQuote <= firstQuote || comma <= secondQuote { break }
+		var end int = len(line)
+		while end > comma && (line[end - 1] == ')' || common.IsSpace(line[end - 1])) { end-- }
+		let scope text = line[firstQuote + 1:secondQuote]
+		let parameter text = common.Trim(line[comma + 1:end])
+		reversed = append(reversed, "{\"parameter\":" + json.Quote(parameter) + ",\"scope\":" + json.Quote(scope) + "}")
+		cursor = start
+	}
+	if len(reversed) == 0 { return "" }
+	var values[] text = []text{}
+	for index := len(reversed) - 1; index >= 0; index-- { values = append(values, reversed[index]) }
+	return ",\"requires\":" + renderRawArray(values)
+}
+
 fn signatureList(source text, moduleName text, packageName text, visible []text, named bool) -> ([]text, bool, text) {
     let parts []text = splitTop(source, ',')
     var result []text = []text{}
@@ -284,6 +318,7 @@ fn signatureList(source text, moduleName text, packageName text, visible []text,
 
 fn signatureType(source text, moduleName text, packageName text, visible []text) -> (text, bool, text) {
     let value text = common.Trim(source)
+	if value == "authority.Capability" { return "std.authority.Capability", true, "" }
     if value == "i32" { return "I32", true, "" }
     if value == "int" { return "Int", true, "" }
     if value == "text" { return "Text", true, "" }
