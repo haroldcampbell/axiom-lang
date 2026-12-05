@@ -1,0 +1,46 @@
+module criticalSections
+use std.test
+use fixture_support
+use package_fixture
+
+fn require(condition bool, message text) {
+	if !condition { raw.TestFail(message) }
+}
+
+fn run(args []text, expected i32) -> test.CommandResult {
+	let result test.CommandResult = test.RunAxiom(args)
+	require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+		"expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) +
+		"\nstdout: " + result.Stdout + "\nstderr: " + result.Stderr)
+	return result
+}
+
+fn TestComplexityBoundedGroups() {
+	test.Assert(test.StageFixture("m23", "m23"))
+	run([]text{"check", "m23/complexity-valid.ax"}, 0)
+	run([]text{"build", "-o", "bounded.axb", "m23/complexity-valid.ax"}, 0)
+	require(run([]text{"run", "bounded.axb"}, 0).Stdout == "42\n", "bounded output")
+
+	let wider test.CommandResult = run([]text{"check", "m23/constant-linear.ax"}, 1)
+	require(raw.TextContains(wider.Stderr, "linear call main.Scan"), wider.Stderr)
+	let unknown test.CommandResult = run([]text{"check", "m23/unannotated.ax"}, 1)
+	require(raw.TextContains(unknown.Stderr, "unbounded call main.Helper"), unknown.Stderr)
+	let nested test.CommandResult = run([]text{"check", "m23/nested.ax"}, 1)
+	require(raw.TextContains(nested.Stderr, "nested loop"), nested.Stderr)
+	let recursive test.CommandResult = run([]text{"check", "m23/recursive.ax"}, 1)
+	require(raw.TextContains(recursive.Stderr, "recursion"), recursive.Stderr)
+	let scope test.CommandResult = run([]text{"check", "m23/scope-composition.ax"}, 1)
+	require(raw.TextContains(scope.Stderr, "scope gate rejects filesystem"), scope.Stderr)
+}
+
+fn TestSideBySidePackageReleases() {
+	package_fixture.StageRepository("versioned-repo", []text{"m23/versioned/v1", "m23/versioned/v2"})
+	fixture_support.Stage("m23/versioned/client", "versioned-client")
+	package_fixture.Resolve("versioned-repo", "versioned-cache", "versioned-client", 0)
+	let first text = fixture_support.ReadFixtureText("versioned-client/axiom.lock")
+	require(raw.TextContains(first, "\"release\":\"1.0.0\"") && raw.TextContains(first, "\"release\":\"2.0.0\""), first)
+	package_fixture.Resolve("versioned-repo", "versioned-cache", "versioned-client", 0)
+	require(fixture_support.ReadFixtureText("versioned-client/axiom.lock") == first, "lockfile changed")
+	package_fixture.BuildLocked("versioned-cache", "versioned-client", "versioned.axb", 0)
+	package_fixture.Require42("versioned.axb")
+}

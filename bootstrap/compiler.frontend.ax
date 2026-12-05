@@ -52,6 +52,7 @@ type AliasInfo struct {
 type FunctionInfo struct {
 	Name text
 	Module text
+	RuntimeModule text
 	Path text
 	Source text
 	Params[] ParameterInfo
@@ -71,6 +72,7 @@ type FunctionInfo struct {
 	Macro bool
 	PermittedScopes[] text
 	RejectedScopes[] text
+	Complexity text
 	Protected bool
 	Body BodyNode
 	CompatibilityAt int
@@ -252,6 +254,7 @@ type ExpressionInfo struct {
 	Assignable bool
 	Mutable bool
 	Binding text
+	RuntimeBinding text
 	EnumTag text
 }
 
@@ -881,17 +884,18 @@ fn recordModuleNames(index DirectoryIndex, name text, path text) {
 fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> []FunctionInfo {
 	var permitted[] text = []text{}
 	var rejected[] text = []text{}
+	var complexity text = ""
 	var seenPermitted bool = false
 	var seenRejected bool = false
 	for value(cursor) == "@" && !cursor.Failed {
 		advance(cursor)
 		let annotation FrontToken = current(cursor)
 		let name text = identifier(cursor)
-		if name != "permitted_scopes" && name != "rejected_scopes" {
+		if name != "permitted_scopes" && name != "rejected_scopes" && name != "complexity" {
 			fail(cursor, annotation.Start, annotation.End, "unknown declaration annotation " + name)
 			return []FunctionInfo{}
 		}
-		if name == "permitted_scopes" && seenPermitted || name == "rejected_scopes" && seenRejected {
+		if name == "permitted_scopes" && seenPermitted || name == "rejected_scopes" && seenRejected || name == "complexity" && complexity != "" {
 			fail(cursor, annotation.Start, annotation.End, "duplicate scope annotation " + name)
 			return []FunctionInfo{}
 		}
@@ -905,7 +909,7 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 			}
 			advance(cursor)
 			let scope text = DecodeLiteral(literal.Value)
-			if !validScopeName(scope) || textMember(values, scope) {
+			if name != "complexity" && (!validScopeName(scope) || textMember(values, scope)) {
 				fail(cursor, literal.Start, literal.End, "invalid or duplicate scope " + scope)
 				return []FunctionInfo{}
 			}
@@ -919,6 +923,13 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 		}
 		if name == "permitted_scopes" { permitted = values; seenPermitted = true }
 		if name == "rejected_scopes" { rejected = values; seenRejected = true }
+		if name == "complexity" {
+			if len(values) != 1 || values[0] != "constant" && values[0] != "linear" {
+				fail(cursor, annotation.Start, previousEnd(cursor), "complexity expects constant or linear")
+				return []FunctionInfo{}
+			}
+			complexity = values[0]
+		}
 	}
 	expect(cursor, "{")
 	var functions[] FunctionInfo = []FunctionInfo{}
@@ -930,6 +941,7 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 		let function FunctionInfo = declarationFunction(cursor, path, source, module)
 		function.PermittedScopes = permitted
 		function.RejectedScopes = rejected
+		function.Complexity = complexity
 		function.Protected = scopeCovers(rejected, "memory.reclaim") || scopeCovers(rejected, "memory.gc")
 		functions = append(functions, function)
 	}
@@ -1211,7 +1223,7 @@ fn declarationFunction(cursor Cursor, path text, source text, module text) -> Fu
 	for index := 0; index < len(results); index ++ { sourceResults = append(sourceResults, results[index]) }
 	let function FunctionInfo = FunctionInfo{ Name : name, Module : module, Path : path, Source : source, Params : params, TypeParameters: typeParameters, Results : results, SourceResults : sourceResults,
 		ResultStart : resultStart, ResultEnd : resultEnd, Start : start, NameStart : nameStart, NameEnd : nameEnd, BodyStart : bodyStart,
-		BodyEnd : bodyEnd, BodyToken : bodyToken, Public : publicName(name), Macro : macroDeclaration}
+		BodyEnd : bodyEnd, BodyToken : bodyToken, Public : publicName(name), Macro : macroDeclaration, Complexity : ""}
 	function.Signature = signatureType(function)
 	return function
 }
@@ -1421,6 +1433,16 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
 	return checkDeclarationsWith(program, requireEntry, testing, false)
 }
 
+fn duplicatePackageRelease(program FrontProgram, policyIndex int) -> bool {
+	if policyIndex < 0 || policyIndex >= len(program.PackagePolicies) { return false }
+	let packageName text = program.PackagePolicies[policyIndex].Package
+	var count int = 0
+	for index := 0; index < len(program.PackagePolicies); index ++ {
+		if program.PackagePolicies[index].Package == packageName { count++ }
+	}
+	return count > 1
+}
+
 fn declarationFailure(program FrontProgram, quiet bool) -> int {
 	if quiet { return 1}
 	return report(program)
@@ -1490,7 +1512,13 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 		}
 		for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex ++ {
 			let function FunctionInfo = unit.Functions[functionIndex]
-			let key text = function.Module + "." + function.Name
+			let policyIndex int = packagePolicyForPath(program, function.Path)
+			var key text = function.Module + "." + function.Name
+			function.RuntimeModule = function.Module
+			if policyIndex > 0 && duplicatePackageRelease(program, policyIndex) {
+				key = raw.Decimal(policyIndex) + "\x00" + key
+				function.RuntimeModule = function.Module + "__p" + raw.Decimal(policyIndex)
+			}
 			if function.Macro && (len(function.Results) != 1 || function.Name == "main") {
 				reject(program, function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", "a macro requires one result and a name other than main", "checker")
 				return declarationFailure(program, quiet)
@@ -2451,7 +2479,8 @@ fn checkExpression(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	node.Checked = resolved
 	let staticPackageName bool = len(context.Program.PackagePolicies) > 0 && packageFunctionBinding(context.Unit, resolved)
 	if (context.Template || staticPackageName) && ! resolved.Assignable && hasPrefix(resolved.Type, "fn(") && len(resolved.Binding) > 0 {
-		node.StaticName = resolved.Binding
+		node.StaticName = resolved.RuntimeBinding
+		if node.StaticName == "" { node.StaticName = resolved.Binding }
 		if hasPrefix(node.StaticName, "main.") { node.StaticName = node.StaticName[5 :]}
 	}
 	return resolved
@@ -2952,7 +2981,8 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 		if match.Module != context.Unit.Module && ! match.Public{
 			reject(context.Program, context.Function.Path, context.Function.Source, start + len(name) - len(finalName(name)), end, "AX102", "unresolved or private name " + name, "checker")
 		}
-		return ExpressionInfo{ Type : match.Signature, Name : name, Start : start, End : end, Binding : match.Module + "." + match.Name}
+		return ExpressionInfo{ Type : match.Signature, Name : name, Start : start, End : end, Binding : match.Module + "." + match.Name,
+			RuntimeBinding : match.RuntimeModule + "." + match.Name}
 	}
 	let hiddenPath text = hiddenFunctionPath(context.Program, context.Unit, name)
 	if hiddenPath != "" {
@@ -3653,10 +3683,12 @@ fn CheckScopes(program FrontProgram, allowed[] text, checkEntry bool) -> int {
 		let unit UnitInfo = program.Units[unitIndex]
 		for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex ++ {
 			let function FunctionInfo = unit.Functions[functionIndex]
-			if len(function.PermittedScopes) == 0 && len(function.RejectedScopes) == 0 { continue }
-			let rule ScopeRule = ScopeRule{Allowed: function.PermittedScopes, Rejected: function.RejectedScopes,
-				EnforceAllowlist: len(function.PermittedScopes) > 0}
-			if !checkScopeRoot(program, function, rule) { return report(program) }
+			if len(function.PermittedScopes) > 0 || len(function.RejectedScopes) > 0 {
+				let rule ScopeRule = ScopeRule{Allowed: function.PermittedScopes, Rejected: function.RejectedScopes,
+					EnforceAllowlist: len(function.PermittedScopes) > 0}
+				if !checkScopeRoot(program, function, rule) { return report(program) }
+			}
+			if function.Complexity != "" && !checkComplexityRoot(program, function) { return report(program) }
 		}
 	}
 	return 0
@@ -3666,10 +3698,77 @@ fn HasScopeGroups(program FrontProgram) -> bool {
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		for functionIndex := 0; functionIndex < len(program.Units[unitIndex].Functions); functionIndex ++ {
 			let function FunctionInfo = program.Units[unitIndex].Functions[functionIndex]
-			if len(function.PermittedScopes) > 0 || len(function.RejectedScopes) > 0 { return true }
+			if len(function.PermittedScopes) > 0 || len(function.RejectedScopes) > 0 || function.Complexity != "" { return true }
 		}
 	}
 	return false
+}
+
+fn complexityRank(value text) -> int {
+	if value == "constant" { return 1 }
+	if value == "linear" { return 2 }
+	return 0
+}
+
+fn bodyLoopDepth(node BodyNode, depth int) -> int {
+	var current int = depth
+	if node.Kind == "for" || node.Kind == "for-condition" || node.Kind == "for-clause" { current++ }
+	var maximum int = current
+	for index := 0; index < len(node.Operands); index ++ {
+		let child int = bodyLoopDepth(node.Operands[index], current)
+		if child > maximum { maximum = child }
+	}
+	return maximum
+}
+
+fn rejectComplexity(program FrontProgram, function FunctionInfo, start int, end int, message text) -> bool {
+	reject(program, function.Path, function.Source, start, end, "AX107", "complexity " + function.Complexity + " rejects " + message, "complexity")
+	return false
+}
+
+fn checkComplexityBody(program FrontProgram, function FunctionInfo, node BodyNode) -> bool {
+	if node.Kind == "call" && len(node.Operands) > 0 {
+		let checked ExpressionInfo = node.Operands[0].Checked
+		if hasPrefix(checked.Name, "raw.") || hasPrefix(checked.Binding, "raw.") {
+			return rejectComplexity(program, function, checked.Start, checked.End, "raw or host boundary")
+		}
+		if checked.Assignable && hasPrefix(checked.Type, "fn(") && !knownCallbackTarget(program, function) {
+			return rejectComplexity(program, function, checked.Start, checked.End, "unknown callback")
+		}
+	}
+	for index := 0; index < len(node.Operands); index ++ {
+		if !checkComplexityBody(program, function, node.Operands[index]) { return false }
+	}
+	return true
+}
+
+fn checkComplexityRoot(program FrontProgram, function FunctionInfo) -> bool {
+	let rank int = complexityRank(function.Complexity)
+	let loops int = bodyLoopDepth(function.Body, 0)
+	if rank == 1 && loops > 0 { return rejectComplexity(program, function, function.NameStart, function.NameEnd, "loop") }
+	if rank == 2 && loops > 1 { return rejectComplexity(program, function, function.NameStart, function.NameEnd, "nested loop") }
+	if !checkComplexityBody(program, function, function.Body) { return false }
+	for index := 0; index < len(program.References); index ++ {
+		let reference DirectReference = program.References[index]
+		if reference.CallerModule != function.Module || reference.CallerName != function.Name || reference.Path != function.Path { continue }
+		if reference.TargetModule == function.Module && reference.TargetName == function.Name {
+			return rejectComplexity(program, function, reference.Start, reference.End, "recursion")
+		}
+		let candidates[] FunctionInfo = program.Functions[reference.TargetName]
+		var target FunctionInfo
+		var found bool = false
+		for candidateIndex := 0; candidateIndex < len(candidates); candidateIndex ++ {
+			if candidates[candidateIndex].Module == reference.TargetModule { target = candidates[candidateIndex]; found = true; break }
+		}
+		if found && standardScopeModule(target) { continue }
+		if !found || complexityRank(target.Complexity) == 0 {
+			return rejectComplexity(program, function, reference.Start, reference.End, "unbounded call " + reference.TargetModule + "." + reference.TargetName)
+		}
+		if complexityRank(target.Complexity) > rank {
+			return rejectComplexity(program, function, reference.Start, reference.End, target.Complexity + " call " + reference.TargetModule + "." + reference.TargetName)
+		}
+	}
+	return true
 }
 
 fn checkScopeRoot(program FrontProgram, root FunctionInfo, rule ScopeRule) -> bool {

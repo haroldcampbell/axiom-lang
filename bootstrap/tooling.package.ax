@@ -141,9 +141,9 @@ fn resolve(root text, repository text, requestedCache text) -> int {
         if dependency.Package == rootPackage.Manifest.Package {
             return reject(dependencyLabel(dependency, item.Via) + ": dependency refers to root package")
         }
-        let existing int = lockedRecordIndex(records, dependency.Package)
+		let existing int = lockedRecordIndex(records, dependency.Package, dependency.Release)
         if existing >= 0 {
-            if records[existing].Release != dependency.Release || records[existing].API != dependency.API {
+			if records[existing].API != dependency.API {
                 return reject("conflicting dependency: " + dependencyLabel(dependency, item.Via))
             }
             continue
@@ -228,8 +228,8 @@ fn buildLockedPackage(root text, output text, requestedCache text, mandatory boo
     }
     for dependencyIndex := 0; dependencyIndex < len(rootPackage.Manifest.Dependencies); dependencyIndex++ {
         let dependency Dependency = rootPackage.Manifest.Dependencies[dependencyIndex]
-        let recordIndex int = lockedRecordIndex(records, dependency.Package)
-        if recordIndex < 0 || records[recordIndex].Release != dependency.Release || records[recordIndex].API != dependency.API {
+		let recordIndex int = lockedRecordIndex(records, dependency.Package, dependency.Release)
+		if recordIndex < 0 || records[recordIndex].API != dependency.API {
             return reject("stale or invalid lockfile")
         }
     }
@@ -277,7 +277,7 @@ fn packagePolicies(sourceRoot text, packages[] PackageData, records[] LockedReco
 		let root text = stagedSourceRoot(sourceRoot, packageIndex)
 		var api text = ""
 		var exports[] text = [] text{}
-		let recordIndex int = lockedRecordIndex(records, item.Manifest.Package)
+		let recordIndex int = lockedRecordIndex(records, item.Manifest.Package, item.Manifest.Release)
 		if recordIndex >= 0 {
 			api = records[recordIndex].API
 			var found bool = false
@@ -287,7 +287,7 @@ fn packagePolicies(sourceRoot text, packages[] PackageData, records[] LockedReco
 		var edges[] frontend.PackageEdge = [] frontend.PackageEdge{}
 		for dependencyIndex := 0; dependencyIndex < len(item.Manifest.Dependencies); dependencyIndex++ {
 			let dependency Dependency = item.Manifest.Dependencies[dependencyIndex]
-			let target int = packageDataIndex(packages, dependency.Package)
+			let target int = packageDataIndex(packages, dependency.Package, dependency.Release)
 			if target < 0 { continue}
 			let targetRoot text = stagedSourceRoot(sourceRoot, target)
 			edges = append(edges, frontend.PackageEdge{Alias: dependency.Alias, TargetRoot: targetRoot, TargetPackage: dependency.Package})
@@ -298,9 +298,9 @@ fn packagePolicies(sourceRoot text, packages[] PackageData, records[] LockedReco
 	return policies
 }
 
-fn packageDataIndex(packages[] PackageData, packageName text) -> int {
+fn packageDataIndex(packages[] PackageData, packageName text, release text) -> int {
 	for index := 0; index < len(packages); index++ {
-		if packages[index].Manifest.Package == packageName { return index}
+		if packages[index].Manifest.Package == packageName && packages[index].Manifest.Release == release { return index}
 	}
 	return-1
 }
@@ -508,7 +508,7 @@ fn parseLock(source text) -> ([]LockedRecord, text, bool) {
         if !present || !ok { return []LockedRecord{}, "", false }
         rawValue, present = json.Field(recordFields, "api")
         if present { api, ok = json.String(rawValue) }
-        if !present || !ok || !validPackageID(packageName) || !validRelease(release) || !validDigest(digest) || !validView(api) || lockedRecordIndex(records, packageName) >= 0 { return []LockedRecord{}, "", false }
+		if !present || !ok || !validPackageID(packageName) || !validRelease(release) || !validDigest(digest) || !validView(api) || lockedRecordIndex(records, packageName, release) >= 0 { return []LockedRecord{}, "", false }
         records = append(records, LockedRecord{Package: packageName, Release: release, Digest: digest, API: api})
     }
     return records, fingerprint, true
@@ -587,11 +587,12 @@ fn copySources(packageData PackageData, destination text) -> bool {
 
 fn sortLockedRecords(records []LockedRecord) -> []LockedRecord {
     var keys []text = []text{}
-    for index := 0; index < len(records); index++ { keys = append(keys, records[index].Package) }
+	for index := 0; index < len(records); index++ { keys = append(keys, records[index].Package + "\x00" + records[index].Release) }
     keys = raw.SortText(keys)
     var sorted []LockedRecord = []LockedRecord{}
     for keyIndex := 0; keyIndex < len(keys); keyIndex++ {
-        let recordIndex int = lockedRecordIndex(records, keys[keyIndex])
+		let separator int = common.Index(keys[keyIndex], "\x00")
+		let recordIndex int = lockedRecordIndex(records, keys[keyIndex][:separator], keys[keyIndex][separator+1:])
         sorted = append(sorted, records[recordIndex])
     }
     return sorted
@@ -604,9 +605,9 @@ fn snapshotRecordIndex(records []SnapshotRecord, packageName text, release text)
     return -1
 }
 
-fn lockedRecordIndex(records []LockedRecord, packageName text) -> int {
+fn lockedRecordIndex(records []LockedRecord, packageName text, release text) -> int {
     for index := 0; index < len(records); index++ {
-        if records[index].Package == packageName { return index }
+		if records[index].Package == packageName && records[index].Release == release { return index }
     }
     return -1
 }
