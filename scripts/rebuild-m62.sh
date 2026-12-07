@@ -77,7 +77,9 @@ if [ "$mode" = native ]; then
   echo 'verified native self-rebuild (R1 and R2)'
   exit 0
 fi
-AXIOM_RUNNER="$scratch/r1" AXIOM_BUILDER="$compiler" AXIOM_EXPECTED_RUNNER_SHA256="$r1_hash" \
+"$scratch/r1" run "$compiler" -- build -o "$scratch/c1.axb" "$root/bootstrap/compiler.ax"
+printf 'portable-builder %s\n' "$(file_hash "$scratch/c1.axb")" >> "$trace"
+AXIOM_RUNNER="$scratch/r1" AXIOM_BUILDER="$scratch/c1.axb" AXIOM_EXPECTED_RUNNER_SHA256="$r1_hash" \
   "$root/scripts/rebuild-m61.sh" "$scratch/portable"
 cp -R "$scratch/portable/." "$output/"
 cp "$scratch/r1" "$output/axiom"

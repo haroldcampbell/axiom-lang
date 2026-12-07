@@ -230,7 +230,35 @@ fn booleanResult(compiler NativeCompiler, condition int) {
     emit(compiler, arm64.AddImmediate(0, 0, 1))
 }
 
+fn compileRawInteger(compiler NativeCompiler, frame Frame, name text, arguments []text) -> bool {
+    if len(arguments) != 2 { return false }
+    if !compileExpression(compiler, frame, arguments[0]) { return false }
+    let offset int = addLocal(frame, "", 1)
+    storeFrame(compiler, 0, offset)
+    if !compileExpression(compiler, frame, arguments[1]) { return false }
+    loadFrame(compiler, 1, offset)
+    if name == "RawLess" || name == "RawEqual" {
+        emit(compiler, arm64.Compare(1, 0))
+        if name == "RawEqual" { booleanResult(compiler, 0) } else { booleanResult(compiler, 11) }
+        return true
+    }
+    var instruction int = -1
+    if name == "RawAdd" { instruction = arm64.AddRegister(0, 1, 0) }
+    if name == "RawSub" { instruction = arm64.SubRegister(0, 1, 0) }
+    if name == "RawMul" { instruction = arm64.Mul(0, 1, 0) }
+    if name == "RawDiv" { instruction = arm64.SignedDiv(0, 1, 0) }
+    if name == "RawAnd" { instruction = arm64.And(0, 1, 0) }
+    if name == "RawOr" { instruction = arm64.Or(0, 1, 0) }
+    if name == "RawXor" { instruction = arm64.Xor(0, 1, 0) }
+    if name == "RawShiftLeft" { instruction = arm64.ShiftLeft(0, 1, 0) }
+    if name == "RawShiftRight" { instruction = arm64.ShiftRightSigned(0, 1, 0) }
+    if instruction == -1 { return false }
+    emit(compiler, instruction)
+    return true
+}
+
 fn compileNativeCall(compiler NativeCompiler, frame Frame, name text, arguments []text) -> bool {
+    if len(name) > 3 && name[:3] == "Raw" { return compileRawInteger(compiler, frame, name, arguments) }
     if name == "Null" && len(arguments) == 0 {
         movImmediate(compiler, 0, 0)
         return true
@@ -382,7 +410,15 @@ fn localOffset(frame Frame, name text) -> int {
 fn compileExpression(compiler NativeCompiler, frame Frame, expression text) -> bool {
     let fields []text = decodeObject(expression)
     let operation text = decodedString(fields, "op")
+    if operation == "integer-conversion" {
+        let width, hasWidth = fieldValue(fields, "fixed")
+        if !hasWidth || (width != "32" && width != "63") { return false }
+        let operand, hasOperand = fieldValue(fields, "x")
+        return hasOperand && compileExpression(compiler, frame, operand)
+    }
     if operation == "literal" {
+        let wide, present = fieldValue(fields, "wide")
+        if present && wide == "true" { return false }
         let token text = decodedString(fields, "token")
         let literal text = decodedString(fields, "text")
         if token == "INT" {
@@ -842,7 +878,7 @@ fn decodeABF(data []byte) -> (text, bool) {
     if len(data) < 52 || len(data) > 16777216 { return "", false }
     let magic []byte = []byte("AXIOMABF")
     for index := 0; index < len(magic); index++ { if data[index] != magic[index] { return "", false } }
-    if data[8] != 1 || data[9] != 0 || data[10] != 1 || data[11] != 0 { return "", false }
+    if (data[8] != 1 && data[8] != 2) || data[9] != 0 || data[10] != 1 || data[11] != 0 { return "", false }
     let length int = littleU64(data, 12)
     if length != len(data)-52 { return "", false }
     let payload []byte = data[52:]

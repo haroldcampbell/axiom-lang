@@ -234,9 +234,15 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
     if entry == "" {
         return diagnostics.Report(root.Path, root.Source, 0, tokenEnd(root.Source, 0), "AX102", "missing executable declaration", "checker")
     }
-    let payload text = "{\"schema\":1,\"hostABI\":1,\"driver\":" + boolJSON(state.Driver) +
-        ",\"entry\":" + quoteName(entry) + ",\"functions\":" + arrayJSON(state.Functions) +
+    let contents text = ",\"entry\":" + quoteName(entry) + ",\"functions\":" + arrayJSON(state.Functions) +
         ",\"types\":" + nullableArray(state.Types) + "}"
+    var schema text = "1"
+    if raw.TextContains(contents, ",\"fixed\":") || raw.TextContains(contents, ",\"wide\":true") ||
+        raw.TextContains(contents, "\"name\":\"i64\"") ||
+        raw.TextContains(contents, "\"TextParseI64\"") ||
+        raw.TextContains(contents, ",\"fixedTargets\":") || raw.TextContains(contents, ",\"genericFixed\":") ||
+        raw.TextContains(contents, "{\"op\":\"fixed-function\"") { schema = "2" }
+    let payload text = "{\"schema\":" + schema + ",\"hostABI\":1,\"driver\":" + boolJSON(state.Driver) + contents
     times.Encode = profile.Elapsed(times)
     let status int = backend.Publish(payload, output)
     times.Publish = profile.Elapsed(times)
@@ -377,10 +383,26 @@ fn lowerStatement(node frontend.BodyNode) -> text {
     if node.Kind == "assign" {
         let values text = arrayJSON(lowerAssignmentExpressions(node.Operands[1].Operands, len(node.Operands[0].Operands)))
         let left text = arrayJSON(lowerExpressions(node.Operands[0].Operands))
-        return "{\"op\":\"assign\",\"token\":" + quoteName(node.Token.Value) + ",\"exprs\":" + values + ",\"left\":" + left + "}"
+        var fixed text = ""
+        if node.Token.Value != "=" && node.Token.Value != ":=" {
+            var widths []text = []text{}
+            var hasFixed bool = false
+            for index := 0; index < len(node.Operands[0].Operands); index++ {
+                let operand frontend.ExpressionInfo = node.Operands[0].Operands[index].Checked
+                let type text = operand.Type
+                var width text = "0"
+                if type == "i32" { width = "32" }
+                if type == "i64" { width = "64" }
+                if len(operand.IntegerParameter) > 0 { width = quoteName("$fixed:" + operand.IntegerParameter) }
+                if width != "0" { hasFixed = true }
+                widths = append(widths, width)
+            }
+            if hasFixed { fixed = ",\"fixedTargets\":" + arrayJSON(widths) }
+        }
+        return "{\"op\":\"assign\",\"token\":" + quoteName(node.Token.Value) + ",\"exprs\":" + values + ",\"left\":" + left + fixed + "}"
     }
     if node.Kind == "incdec" {
-        return "{\"op\":\"incdec\",\"token\":" + quoteName(node.Token.Value) + ",\"expr\":" + lowerExpression(node.Operands[0]) + "}"
+        return "{\"op\":\"incdec\",\"token\":" + quoteName(node.Token.Value) + ",\"expr\":" + lowerExpression(node.Operands[0]) + fixedOperation(node.Operands[0].Checked) + "}"
     }
     return "{\"op\":\"expr\",\"expr\":" + lowerExpression(node.Operands[0]) + "}"
 }
@@ -406,6 +428,13 @@ fn lowerDeclaration(node frontend.BodyNode) -> text {
         var defaults []text = []text{}
         for index := 0; index < len(node.Names); index++ { defaults = append(defaults, literal("INT", "0")) }
         encoded += ",\"exprs\":" + arrayJSON(defaults)
+    }
+    if len(node.Operands) == 0 && (node.Declared.Canonical == "i32" || node.Declared.Canonical == "i64") {
+        var zeros []text = []text{}
+        var zero text = literal("INT", "0")
+        if node.Declared.Canonical == "i64" { zero = "{\"op\":\"literal\",\"token\":\"INT\",\"text\":\"0\",\"wide\":true}" }
+        for index := 0; index < len(node.Names); index++ { zeros = append(zeros, zero) }
+        encoded += ",\"exprs\":" + arrayJSON(zeros)
     }
     return encoded + ",\"names\":" + arrayJSON(names) + ",\"types\":" + nullableArray(types) + "}"
 }
@@ -446,9 +475,34 @@ fn lowerCommaOKIndex(node frontend.BodyNode) -> text {
 }
 
 fn lowerExpression(node frontend.BodyNode) -> text {
+    if len(node.WideLiteral) > 0 {
+        return "{\"op\":\"literal\",\"token\":\"INT\",\"text\":" + quote(node.WideLiteral) + ",\"wide\":true}"
+    }
+    if node.IntegerConversion {
+        return "{\"op\":\"integer-conversion\",\"x\":" + lowerExpression(node.Operands[1]) + ",\"fixed\":" + raw.Decimal(node.FixedCast) + "}"
+    }
     let value text = lowerOperand(node)
+    if len(node.Checked.IntegerBindings) > 0 && node.Kind != "parentheses" {
+        var bindings []text = []text{}
+        for index := 0; index < len(node.Checked.IntegerBindings); index++ {
+            let binding frontend.IntegerBinding = node.Checked.IntegerBindings[index]
+            bindings = append(bindings, "{\"name\":" + quoteName("$fixed:" + binding.Parameter) +
+                ",\"binding\":" + quoteName(binding.Type) + "}")
+        }
+        return "{\"op\":\"fixed-function\",\"x\":" + value + ",\"bindings\":" + arrayJSON(bindings) + "}"
+    }
+    if node.FixedCast > 0 {
+        return "{\"op\":\"integer-conversion\",\"x\":" + value + ",\"fixed\":" + raw.Decimal(node.FixedCast) + "}"
+    }
     if len(node.CompareBacking.Name) > 0 { return lowerEnumHelper(node.CompareBacking, "Value", value) }
     return value
+}
+
+fn fixedOperation(value frontend.ExpressionInfo) -> text {
+    if value.Type == "i32" { return ",\"fixed\":32" }
+    if value.Type == "i64" { return ",\"fixed\":64" }
+    if len(value.IntegerParameter) > 0 { return ",\"genericFixed\":" + quoteName("$fixed:" + value.IntegerParameter) }
+    return ""
 }
 
 fn lowerOperand(node frontend.BodyNode) -> text {
@@ -472,15 +526,24 @@ fn lowerOperand(node frontend.BodyNode) -> text {
     if kind == "binary" {
         var result text = lowerExpression(node.Operands[0])
         for index := 0; index < len(node.Operators); index++ {
+            var fixed text = ""
+            if index < len(node.FixedOperations) && node.FixedOperations[index] > 0 {
+                fixed = ",\"fixed\":" + raw.Decimal(node.FixedOperations[index])
+            }
+            if index < len(node.GenericOperations) && len(node.GenericOperations[index]) > 0 {
+                fixed = ",\"genericFixed\":" + quoteName("$fixed:" + node.GenericOperations[index])
+            }
             result = "{\"op\":\"binary\",\"token\":" + quote(node.Operators[index].Value) + ",\"x\":" + result +
-                ",\"y\":" + lowerExpression(node.Operands[index+1]) + "}"
+                ",\"y\":" + lowerExpression(node.Operands[index+1]) + fixed + "}"
         }
         return result
     }
     if kind == "unary" {
         let x text = lowerExpression(node.Operands[0])
         if token == "*" { return "{\"op\":\"deref\",\"x\":" + x + "}" }
-        return "{\"op\":\"unary\",\"token\":" + quote(token) + ",\"x\":" + x + "}"
+        var fixed text = ""
+        if token == "-" { fixed = fixedOperation(node.Checked) }
+        return "{\"op\":\"unary\",\"token\":" + quote(token) + ",\"x\":" + x + fixed + "}"
     }
     if kind == "call" {
         if len(node.EnumHelper) > 0 {
@@ -489,7 +552,7 @@ fn lowerOperand(node frontend.BodyNode) -> text {
         }
         let callee frontend.BodyNode = node.Operands[0]
         var x text = ""
-        if callee.Kind == "name" && len(callee.StaticName) == 0 { x = lowerName(normalizeType(callee.Token.Value)) } else { x = lowerExpression(callee) }
+        if callee.Kind == "name" && len(callee.StaticName) == 0 && len(callee.Checked.IntegerBindings) == 0 { x = lowerName(normalizeType(callee.Token.Value)) } else { x = lowerExpression(callee) }
         return "{\"op\":\"call\",\"x\":" + x + ",\"args\":" + nullableArray(lowerExpressions(node.Operands[1:])) + "}"
     }
     if kind == "select" {

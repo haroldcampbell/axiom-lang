@@ -1,0 +1,67 @@
+module fixedIntegers
+use std.test
+use fixture_support
+use semantic_fixture
+
+fn run(args []text, expected i32) -> test.CommandResult {
+    let result test.CommandResult = test.RunAxiom(args)
+    if result.Outcome != test.CommandOutcome.Exited || result.ExitStatus != expected {
+        raw.TestFail("unexpected integer fixture result\n" + result.Stdout + result.Stderr)
+    }
+    return result
+}
+
+fn TestFixedIntegerBoundaries() {
+    test.Assert(test.StageFixture("m26", "m26"))
+    run([]text{"build", "-o", "boundaries.axb", "m26/boundaries.ax"}, 0)
+    let result test.CommandResult = run([]text{"run", "boundaries.axb"}, 0)
+    test.Assert(result.Stdout == "9223372036854775807\n")
+}
+
+fn TestFixedIntegerRuntimeChecks() {
+    test.Assert(test.StageFixture("m26", "m26"))
+    run([]text{"build", "-o", "overflow.axb", "m26/overflow.ax"}, 0)
+    let overflow test.CommandResult = run([]text{"run", "overflow.axb"}, 2)
+    test.Assert(raw.TextContains(overflow.Stderr, "i32 overflow"))
+    run([]text{"build", "-o", "narrow.axb", "m26/narrow.ax"}, 0)
+    let narrow test.CommandResult = run([]text{"run", "narrow.axb"}, 2)
+    test.Assert(raw.TextContains(narrow.Stderr, "i32 overflow"))
+    run([]text{"build", "-o", "runtime.axb", "m26/runtime.ax"}, 0)
+    let cases []text = []text{"divide", "shift", "shift-overflow", "narrow", "increment", "compound"}
+    let diagnostics []text = []text{"i64 overflow", "shift count out of range", "i64 overflow",
+        "int overflow", "i32 overflow", "i32 overflow"}
+    for index := 0; index < len(cases); index++ {
+        let outcome test.CommandResult = run([]text{"run", "runtime.axb", "--", cases[index]}, 2)
+        test.Assert(raw.TextContains(outcome.Stderr, diagnostics[index]))
+    }
+}
+
+fn TestFixedIntegerDiagnostics() {
+    test.Assert(test.StageFixture("m26", "m26"))
+    let overflow test.CommandResult = run([]text{"check", "m26/static-overflow.ax"}, 1)
+    test.Assert(raw.TextContains(overflow.Stderr, "i64 overflow"))
+    let literal test.CommandResult = run([]text{"check", "m26/wide-literal.ax"}, 1)
+    test.Assert(raw.TextContains(literal.Stderr, "integer literal out of i64 range"))
+    let mixed test.CommandResult = run([]text{"check", "m26/mixed.ax"}, 1)
+    test.Assert(raw.TextContains(mixed.Stderr, "mixed i64 operands"))
+    let reference test.CommandResult = run([]text{"check", "m26/interface.ax"}, 1)
+    test.Assert(raw.TextContains(reference.Stderr, "cannot use i64 as interface argument"))
+}
+
+fn TestFixedIntegerAPISignatures() {
+    fixture_support.Stage("m25/package", "package")
+    let path text = "package/src/guard.ax"
+    let baseline test.CommandResult = run([]text{"api", "emit", "--view", "1", "package"}, 0)
+    fixture_support.WriteText("baseline.json", baseline.Stdout)
+    let source text = fixture_support.ReadFixtureText(path)
+    fixture_support.WriteText(path, semantic_fixture.Replace(
+        semantic_fixture.Replace(source, "-> i32", "-> i64"), "return 42", "return 9223372036854775807"))
+    let entry text = "package/src/main.ax"
+    fixture_support.WriteText(entry, semantic_fixture.Replace(fixture_support.ReadFixtureText(entry),
+        "return guard.Guarded(authority.Capability{})", "return i32(guard.Guarded(authority.Capability{}))"))
+    let inspected test.CommandResult = run([]text{"inspect", "--workspace", "package", "--format", "json"}, 0)
+    test.Assert(raw.TextContains(inspected.Stdout, "\"results\":[\"i64\"]"))
+    let changed test.CommandResult = run([]text{"api", "check", "--baseline", "baseline.json",
+        "--digest", semantic_fixture.Digest(baseline.Stdout), "package"}, 1)
+    test.Assert(raw.TextContains(changed.Stdout, "signature-changed"))
+}

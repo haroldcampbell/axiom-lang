@@ -104,6 +104,8 @@ fn initializeFoundation() -> int {
 	registerOperation(operations, "branch", 22)
 	registerOperation(operations, "label", 23)
 	registerOperation(operations, "missing", 24)
+	registerOperation(operations, "integer-conversion", 25)
+	registerOperation(operations, "fixed-function", 28)
 	registerOperation(operations, "==", 101)
 	registerOperation(operations, "!=", 102)
 	registerOperation(operations, "&&", 103)
@@ -223,8 +225,10 @@ fn artifactProgram(path int) -> int {
 	if call3(symbol("memcmp"), bytes, "AXIOMABF", native.Untag(8)) != native.Null() { return rejectArtifact("invalid Axiom binary magic")}
 	let version int = native.LoadU16(native.PointerAdd(bytes, 8))
 	if version != 1 {
-		native.GlobalStore(10, appendString(stringObject("unsupported Axiom binary version "), valueDescription(boxedInteger(version))))
-		return native.Null()
+		if version != 2 {
+			native.GlobalStore(10, appendString(stringObject("unsupported Axiom binary version "), valueDescription(boxedInteger(version))))
+			return native.Null()
+		}
 	}
 	let hostABI int = native.LoadU16(native.PointerAdd(bytes, 10))
 	if hostABI != 1 {
@@ -245,7 +249,7 @@ fn artifactProgram(path int) -> int {
 	let program int = message3(classNamed("NSJSONSerialization"), "JSONObjectWithData:options:error:", payload, native.Untag(1), native.Null())
 	if program == native.Null() { return rejectArtifact("decode Axiom binary: invalid JSON")}
 	normalizeOperations(program)
-	if integerValue(stringField(program, "schema")) != 1 { return rejectArtifact("Axiom binary metadata does not match header")}
+	if integerValue(stringField(program, "schema")) != version { return rejectArtifact("Axiom binary metadata does not match header")}
 	if integerValue(stringField(program, "hostABI")) != 1 { return rejectArtifact("Axiom binary metadata does not match header")}
 	let functions int = stringField(program, "functions")
 	let count int = arrayCount(functions)
@@ -319,6 +323,7 @@ fn boolean(value bool) -> int {
 fn appendString(left int, right int) -> int { return message1(left, "stringByAppendingString:", right)}
 fn valueDescription(value int) -> int {
 	if isNull(value) { return stringObject("<nil>")}
+	if hasWrapperCode(value, 16) { return message0(wideNumber(value), "stringValue") }
 	if hasWrapperKind(value, "text") {
 		let decoded int = textToString(value)
 		if decoded != native.Null() { return decoded}
@@ -579,9 +584,108 @@ fn valueInteger(value int) -> int {
 	if objectIsClass(value, native.GlobalLoad(7)) { return integerValue(value)}
 	return 0
 }
+fn wideNumber(value int) -> int {
+	return dictionaryGet(value, stringObject("number"))
+}
+fn wideInteger(bits int) -> int {
+	let value int = wrapperCode(16)
+	dictionarySet(value, stringObject("number"), call3(native.GlobalLoad(0), native.GlobalLoad(7), native.GlobalLoad(33), bits))
+	return value
+}
+fn integerBits(value int) -> int {
+	if hasWrapperCode(value, 16) { return call2(native.GlobalLoad(0), wideNumber(value), native.GlobalLoad(22)) }
+	return call2(native.GlobalLoad(0), value, native.GlobalLoad(22))
+}
+fn integerFits(bits int, width int) -> bool {
+	if width == 64 { return true }
+	let limit int = native.RawShiftLeft(native.Untag(1), native.Untag(width - 1))
+	if native.RawLess(bits, native.RawSub(native.Null(), limit)) { return false }
+	return native.RawLess(bits, limit)
+}
+fn fixedOverflow(context int, width int) -> int {
+	if width == 32 { return runtimeFail(context, stringObject("i32 overflow")) }
+	if width == 63 { return runtimeFail(context, stringObject("int overflow")) }
+	return runtimeFail(context, stringObject("i64 overflow"))
+}
+fn fixedInteger(context int, bits int, width int) -> int {
+	if !integerFits(bits, width) { return fixedOverflow(context, width) }
+	if width == 64 { return wideInteger(bits) }
+	return boxedInteger(native.Tag(bits))
+}
+fn checkedIntegerOperation(context int, token int, left int, right int, width int) -> int {
+	let zero int = native.Null()
+	let a int = integerBits(left)
+	let b int = integerBits(right)
+	let negativeA bool = native.RawLess(a, zero)
+	let negativeB bool = native.RawLess(b, zero)
+	var result int = zero
+	if token == 105 {
+		result = native.RawAdd(a, b)
+		if negativeA == negativeB {
+			if native.RawLess(result, zero) != negativeA { return fixedOverflow(context, width) }
+		}
+	}
+	if token == 106 {
+		result = native.RawSub(a, b)
+		if negativeA != negativeB {
+			if native.RawLess(result, zero) != negativeA { return fixedOverflow(context, width) }
+		}
+	}
+	if token == 107 {
+		result = native.RawMul(a, b)
+		if !native.RawEqual(b, zero) {
+			if !native.RawEqual(native.RawDiv(result, b), a) { return fixedOverflow(context, width) }
+			if negativeA == negativeB {
+				if native.RawLess(result, zero) { return fixedOverflow(context, width) }
+			}
+		}
+	}
+	if token == 108 {
+		if native.RawEqual(b, zero) { return runtimeFail(context, stringObject("division by zero")) }
+		result = native.RawDiv(a, b)
+		if negativeA == negativeB {
+			if native.RawLess(result, zero) { return fixedOverflow(context, width) }
+		}
+	}
+	if token == 109 {
+		if native.RawEqual(b, zero) { return runtimeFail(context, stringObject("division by zero")) }
+		result = native.RawSub(a, native.RawMul(native.RawDiv(a, b), b))
+	}
+	if token == 114 { result = native.RawAnd(a, b) }
+	if token == 115 { result = native.RawOr(a, b) }
+	if token == 116 { result = native.RawXor(a, b) }
+	if token >= 117 {
+		if negativeB { return runtimeFail(context, stringObject("fixed-width shift count out of range")) }
+		if !native.RawLess(b, native.Untag(width)) { return runtimeFail(context, stringObject("fixed-width shift count out of range")) }
+		if token == 117 {
+			result = native.RawShiftLeft(a, b)
+			if !native.RawEqual(native.RawShiftRight(result, b), a) { return fixedOverflow(context, width) }
+		} else { result = native.RawShiftRight(a, b) }
+	}
+	return fixedInteger(context, result, width)
+}
+fn checkI64Constant(arguments int) -> int {
+	let token int = operationNameCode(textToString(arrayAt(arguments, 0)))
+	let empty int = textFromString(stringObject(""))
+	if token < 105 { return hostResult2(empty, empty) }
+	if token > 109 {
+		if token < 114 { return hostResult2(empty, empty) }
+	}
+	if token > 118 { return hostResult2(empty, empty) }
+	let left int = wideInteger(message0(textToString(arrayAt(arguments, 1)), "longLongValue"))
+	let right int = wideInteger(message0(textToString(arrayAt(arguments, 2)), "longLongValue"))
+	let state int = newDictionary()
+	let result int = checkedIntegerOperation(state, token, left, right, 64)
+	if result == native.Null() { return hostResult2(empty, textFromString(runtimeError(state))) }
+	return hostResult2(textFromString(valueDescription(result)), empty)
+}
 fn valueEqual(left int, right int) -> bool {
 	if isNull(left) { return isNull(right)}
 	if left == right { return true}
+	if hasWrapperCode(left, 16) {
+		if !hasWrapperCode(right, 16) { return false }
+		return native.RawEqual(integerBits(left), integerBits(right))
+	}
 	if hasWrapperCode(left, 1) {
 		if ! hasWrapperCode(right, 1) { return false }
 		return equalTextData(left, right)
@@ -597,6 +701,13 @@ fn valueEqual(left int, right int) -> bool {
 	return false
 }
 fn valueCompare(left int, right int) -> int {
+	if hasWrapperCode(left, 16) {
+		let a int = integerBits(left)
+		let b int = integerBits(right)
+		if native.RawLess(a, b) { return -1 }
+		if native.RawLess(b, a) { return 1 }
+		return 0
+	}
 	if hasWrapperCode(left, 1) {
 		if ! hasWrapperCode(right, 1) { return 1}
 		var length int = textLength(left)
@@ -619,6 +730,17 @@ fn valueCompare(left int, right int) -> int {
 }
 
 fn binaryValue(context int, token int, left int, right int) -> int {
+	return binaryValueAtWidth(context, token, left, right, 0)
+}
+fn binaryValueAtWidth(context int, token int, left int, right int, width int) -> int {
+	if width == 64 {
+		if token == 101 { return boolean(native.RawEqual(integerBits(left), integerBits(right))) }
+		if token == 102 { return boolean(!native.RawEqual(integerBits(left), integerBits(right))) }
+		if token == 110 { return boolean(native.RawLess(integerBits(left), integerBits(right))) }
+		if token == 111 { return boolean(!native.RawLess(integerBits(right), integerBits(left))) }
+		if token == 112 { return boolean(native.RawLess(integerBits(right), integerBits(left))) }
+		if token == 113 { return boolean(!native.RawLess(integerBits(left), integerBits(right))) }
+	}
 	if token == 101 { return boolean(valueEqual(left, right))}
 	if token == 102 { return boolean(!valueEqual(left, right))}
 	if token == 103 {
@@ -628,6 +750,14 @@ fn binaryValue(context int, token int, left int, right int) -> int {
 	if token == 104 {
 		if valueTruth(left) { return boolean(true)}
 		return boolean(valueTruth(right))
+	}
+	if token >= 105 {
+		var checked bool = token <= 109
+		if token >= 114 { checked = true }
+		if checked {
+			if hasWrapperCode(left, 16) { return checkedIntegerOperation(context, token, left, right, 64) }
+			if width > 0 { return checkedIntegerOperation(context, token, left, right, width) }
+		}
 	}
 	if token == 105 {
 		if hasWrapperCode(left, 1) {
@@ -713,6 +843,7 @@ fn textMapKey(value int) -> int {
 }
 fn valueMapKey(value int) -> int {
 	if hasWrapperKind(value, "text") { return textMapKey(value)}
+	if hasWrapperCode(value, 16) { return appendString(stringObject("i64:"), message0(wideNumber(value), "stringValue")) }
 	if objectIsClass(value, native.GlobalLoad(7)) { return appendString(stringObject("i:"), valueDescription(value))}
 	return appendString(stringObject("p:"), valueDescription(value))
 }
@@ -741,6 +872,7 @@ fn zeroValue(type int) -> int {
 		if stringEqual(name, stringObject("int")) { return boxedInteger(0)}
 		if stringEqual(name, stringObject("int32")) { return boxedInteger(0)}
 		if stringEqual(name, stringObject("i32")) { return boxedInteger(0)}
+		if stringEqual(name, stringObject("i64")) { return wideInteger(native.Null()) }
 		if stringEqual(name, stringObject("byte")) { return boxedInteger(0)}
 	}
 	return nullObject()
@@ -1391,7 +1523,9 @@ fn publishArtifact(payload int, output int) -> int {
 	let header int = message1(classNamed("NSMutableData"), "dataWithLength:", native.Untag(52))
 	let bytes int = message0(header, "mutableBytes")
 	call3(symbol("memcpy"), bytes, "AXIOMABF", native.Untag(8))
-	native.StoreU16(native.PointerAdd(bytes, 8), 1)
+	var version int = 1
+	if call3(symbol("memcmp"), message0(payloadData, "bytes"), "{\"schema\":2,", native.Untag(12)) == native.Null() { version = 2 }
+	native.StoreU16(native.PointerAdd(bytes, 8), version)
 	native.StoreU16(native.PointerAdd(bytes, 10), 1)
 	native.StoreU64(native.PointerAdd(bytes, 12), length)
 	call3(symbol("CC_SHA256"), message0(payloadData, "bytes"), native.Untag(length), native.PointerAdd(bytes, 20))
@@ -1585,6 +1719,18 @@ fn closeTestPoll(slot int) {
 }
 
 fn testErrno() -> int { return readTestWord(call0(symbol("__error")))}
+
+fn parseI64Decimal(value int) -> int {
+	let bytes int = testCString(value)
+	if bytes == native.Null() { return hostResult2(wideInteger(native.Null()), boolean(false)) }
+	let errno int = call0(symbol("__error"))
+	call3(symbol("memset"), errno, native.Null(), native.Untag(4))
+	let bits int = call3(symbol("strtoll"), bytes, native.Null(), native.Untag(10))
+	let ok bool = readTestWord(errno) == 0
+	call1(symbol("free"), bytes)
+	if !ok { return hostResult2(wideInteger(native.Null()), boolean(false)) }
+	return hostResult2(wideInteger(bits), boolean(true))
+}
 
 fn drainTestChannel(slot int, data int, buffer int, limit int) -> int {
 	if ! testPollOpen(slot) { return 0}
@@ -3127,6 +3273,7 @@ fn hostCore(context int, name int, arguments int) -> int {
 		return newArray()
 	}
 	if stringEqual(name, stringObject("raw.TextByteLen")) { return hostResult1(boxedInteger(textLength(arrayAt(arguments, 0))))}
+	if stringEqual(name, stringObject("raw.TextParseI64")) { return parseI64Decimal(arrayAt(arguments, 0)) }
 	if stringEqual(name, stringObject("raw.TextValidUTF8")) { return hostResult1(boolean(textToString(arrayAt(arguments, 0)) != native.Null()))}
 	if stringEqual(name, stringObject("raw.TextContains")) {
 		let source int = textToString(arrayAt(arguments, 0))
@@ -3476,6 +3623,7 @@ fn hostJSON(context int, name int, arguments int) -> int {
 }
 
 fn hostCall(context int, name int, arguments int) -> int {
+	if stringEqual(name, stringObject("raw.CheckI64Constant")) { return checkI64Constant(arguments) }
 	if native.Tag(message1(name, "hasPrefix:", appendString(stringObject("raw."), stringObject("JSON")))) == 1 {
 		let json int = hostJSON(context, name, arguments)
 		if json != native.Null() { return json}
@@ -3595,6 +3743,9 @@ fn callFunction(context int, function int, captured int, arguments int) -> int {
 
 fn callValue(context int, callable int, arguments int, environment int, module int) -> int {
 	let kind int = wrapperKind(callable)
+	if kind == 18 {
+		return callFunction(context, stringField(callable, "function"), stringField(callable, "environment"), arguments)
+	}
 	if kind == 6 {
 		return callFunction(context, dictionaryGet(callable, stringObject("function")), dictionaryGet(callable, stringObject("environment")), arguments)
 	}
@@ -3645,7 +3796,11 @@ fn evaluatePrimary(context int, expression int, environment int, module int, ope
 	if operation == 2 {
 		let token int = operationCode(tokenField(expression))
 		let text int = stringField(expression, "text")
-		if token == 120 { return boxedInteger(native.Tag(message0(text, "longLongValue")))}
+		if token == 120 {
+			let bits int = message0(text, "longLongValue")
+			if boolValue(stringField(expression, "wide")) { return wideInteger(bits) }
+			return boxedInteger(native.Tag(bits))
+		}
 		if token == 121 {
 			let bytes int = stringBytes(text)
 			return boxedInteger(native.LoadU8(bytes))
@@ -3659,6 +3814,38 @@ fn evaluatePrimary(context int, expression int, environment int, module int, ope
 }
 
 fn evaluateOperation(context int, expression int, environment int, module int, operation int) -> int {
+	if operation == 28 {
+		let callable int = evaluate(context, xField(expression), environment, module)
+		if callable == native.Null() { return native.Null() }
+		let function int = findRuntimeFunction(context, nameField(callable), module)
+		if function == native.Null() { return runtimeFail(context, stringObject("unresolved specialized function")) }
+		let widths int = newEnvironment(nullObject())
+		let bindings int = stringField(expression, "bindings")
+		for index := 0; index < arrayCount(bindings); index ++ {
+			let binding int = arrayAt(bindings, index)
+			let type int = stringField(binding, "binding")
+			var width int = boxedInteger(0)
+			if stringEqual(type, stringObject("i32")) { width = boxedInteger(32)
+			} else if stringEqual(type, stringObject("i64")) { width = boxedInteger(64)
+			} else if !stringEqual(type, stringObject("int")) {
+				width = environmentGet(environment, appendString(stringObject("$fixed:"), type))
+			}
+			if width == native.Null() { return runtimeFail(context, stringObject("missing integer specialization")) }
+			environmentDefine(widths, nameField(binding), width)
+		}
+		let result int = wrapperCode(18)
+		dictionarySet(result, stringObject("function"), function)
+		dictionarySet(result, stringObject("environment"), widths)
+		return result
+	}
+	if operation == 25 {
+		let value int = evaluate(context, xField(expression), environment, module)
+		if value == native.Null() { return native.Null() }
+		if !hasWrapperCode(value, 16) {
+			if !objectIsClass(value, native.GlobalLoad(7)) { return runtimeFail(context, stringObject("integer conversion requires an integer")) }
+		}
+		return fixedInteger(context, integerBits(value), integerValue(stringField(expression, "fixed")))
+	}
 	if operation == 5 {
 		let left int = evaluate(context, xField(expression), environment, module)
 		if left == native.Null() { return native.Null()}
@@ -3671,7 +3858,7 @@ fn evaluateOperation(context int, expression int, environment int, module int, o
 		}
 		let right int = evaluate(context, yField(expression), environment, module)
 		if right == native.Null() { return native.Null()}
-		return binaryValue(context, token, left, right)
+		return binaryValueAtWidth(context, token, left, right, fixedWidthAt(expression, environment))
 	}
 	if operation == 6 {
 		let token int = operationCode(tokenField(expression))
@@ -3688,8 +3875,14 @@ fn evaluateOperation(context int, expression int, environment int, module int, o
 		let value int = evaluate(context, operand, environment, module)
 		if value == native.Null() { return native.Null()}
 		if token == 119 { return boolean(!valueTruth(value))}
-		if token == 106 { return boxedInteger(-valueInteger(value))}
-		if token == 105 { return boxedInteger(valueInteger(value))}
+		if token == 106 {
+			if hasWrapperCode(value, 16) { return checkedIntegerOperation(context, 106, boxedInteger(0), value, 64) }
+			return binaryValueAtWidth(context, 106, boxedInteger(0), value, fixedWidthAt(expression, environment))
+		}
+		if token == 105 {
+			if hasWrapperCode(value, 16) { return value }
+			return boxedInteger(valueInteger(value))
+		}
 		return runtimeFail(context, stringObject("unsupported unary operator"))
 	}
 	if operation == 7 {
@@ -3748,6 +3941,12 @@ fn evaluateOperation(context int, expression int, environment int, module int, o
 		return arrayAt(dictionaryGet(pointer, stringObject("cell")), 0)
 	}
 	return native.Null()
+}
+
+fn fixedWidthAt(node int, environment int) -> int {
+	let binding int = stringField(node, "genericFixed")
+	if binding != native.Null() { return integerValue(environmentGet(environment, binding)) }
+	return integerValue(stringField(node, "fixed"))
 }
 
 fn evaluate(context int, expression int, environment int, module int) -> int {
@@ -3818,14 +4017,12 @@ fn assignTarget(context int, target int, value int, environment int, module int,
 	return false
 }
 
-fn compoundValue(context int, token int, current int, replacement int) -> int {
-	if token == 126 { return binaryValue(context, 105, current, replacement)}
-	if token == 127 { return binaryValue(context, 106, current, replacement)}
-	if token == 128 { return binaryValue(context, 107, current, replacement)}
-	if token == 129 { return binaryValue(context, 108, current, replacement)}
-	if token == 130 { return binaryValue(context, 109, current, replacement)}
-	if token == 131 { return binaryValue(context, 114, current, replacement)}
-	if token == 132 { return binaryValue(context, 115, current, replacement)}
+fn compoundValue(context int, token int, current int, replacement int, width int) -> int {
+	if token >= 126 {
+		if token <= 130 { return binaryValueAtWidth(context, token - 21, current, replacement, width) }
+	}
+	if token == 131 { return binaryValueAtWidth(context, 114, current, replacement, width) }
+	if token == 132 { return binaryValueAtWidth(context, 115, current, replacement, width) }
 	return replacement
 }
 
@@ -3863,6 +4060,7 @@ fn executeAssignment(context int, statement int, environment int, module int) ->
 	let values int = evaluateList(context, expressionsField(statement), environment, module)
 	if values == native.Null() { return native.Null()}
 	let targets int = stringField(statement, "left")
+	let widths int = stringField(statement, "fixedTargets")
 	if arrayCount(values) != arrayCount(targets) { return runtimeFail(context, stringObject("assignment count mismatch"))}
 	let token int = operationCode(tokenField(statement))
 	for index := 0; index < arrayCount(targets); index ++ {
@@ -3872,7 +4070,14 @@ fn executeAssignment(context int, statement int, environment int, module int) ->
 			if token != 125 {
 				let current int = evaluate(context, target, environment, module)
 				if current == native.Null() { return native.Null()}
-				value = compoundValue(context, token, current, value)
+				var width int = 0
+				if !isNull(widths) {
+					let descriptor int = arrayAt(widths, index)
+					if objectIsClass(descriptor, native.GlobalLoad(3)) {
+						width = integerValue(environmentGet(environment, descriptor))
+					} else { width = integerValue(descriptor) }
+				}
+				value = compoundValue(context, token, current, value, width)
 				if value == native.Null() { return native.Null()}
 			}
 		}
@@ -3990,7 +4195,9 @@ fn executeStatement(context int, statement int, environment int, module int) -> 
 		if current == native.Null() { return native.Null()}
 		var delta int = 1
 		if operationCode(tokenField(statement)) == 133 { delta =-1}
-		if ! assignTarget(context, target, boxedInteger(valueInteger(current) + delta), environment, module, false) { return native.Null()}
+		let value int = binaryValueAtWidth(context, 105, current, boxedInteger(delta), fixedWidthAt(statement, environment))
+		if value == native.Null() { return native.Null() }
+		if ! assignTarget(context, target, value, environment, module, false) { return native.Null()}
 		return native.Null()
 	}
 	if operation == 19 { return executeIf(context, statement, environment, module)}
