@@ -1,0 +1,52 @@
+module main
+use std.authority
+use std.cli
+use std.process
+
+fn finish(result process.Result) -> i32 {
+    if result.Outcome == process.Outcome.Exited { return result.ExitCode }
+    if result.Outcome == process.Outcome.Denied { cli.Err("process authorization denied\n"); return 3 }
+    if result.Outcome == process.Outcome.LaunchFailed { cli.Err("runner launch failed\n"); return 4 }
+    if result.Outcome == process.Outcome.TimedOut { cli.Err("runner timed out\n"); return 5 }
+    if result.Outcome == process.Outcome.Signaled { cli.Err("runner terminated by signal\n"); return 6 }
+    if result.Outcome == process.Outcome.CleanupFailed { cli.Err("runner cleanup failed\n"); return 7 }
+    cli.Err("invalid runner invocation\n")
+    return 2
+}
+
+fn rebuild(grant authority.Capability, args []text) -> i32 {
+    let request process.Request = process.Request{Executable: args[0], Directory: args[1],
+        Args: []text{"run", args[2], "--", "supports-build-pair"}, Environment: []text{}, TimeoutMS: 300000,
+        Stdout: process.StreamMode.Discard, Stderr: process.StreamMode.Discard}
+    let probe process.Result = process.Run(grant, request)
+    if probe.Outcome != process.Outcome.Exited { return finish(probe) }
+    request.Stdout = process.StreamMode.Inherit
+    request.Stderr = process.StreamMode.Inherit
+    if probe.ExitCode == 0 {
+        request.Args = []text{"run", args[2], "--", "build-pair", args[3], args[4], args[5], args[6]}
+        return finish(process.Run(grant, request))
+    }
+    request.Args = []text{"run", args[2], "--", "build", "-o", args[4], args[3]}
+    let compiler i32 = finish(process.Run(grant, request))
+    if compiler != 0 { return compiler }
+    request.Args = []text{"run", args[2], "--", "build", "-o", args[6], args[5]}
+    return finish(process.Run(grant, request))
+}
+
+fn main() -> i32 {
+    let args []text = cli.Args()
+    if len(args) != 7 {
+        cli.Err("usage: RUNNER CWD BUILDER COMPILER_SOURCE COMPILER_OUTPUT TOOLCHAIN_SOURCE TOOLCHAIN_OUTPUT\n")
+        cli.Exit(2)
+        return 2
+    }
+    let grant, authorized = authority.Request("process.exec")
+    if !authorized {
+        cli.Err("process authorization denied\n")
+        cli.Exit(3)
+        return 3
+    }
+    let status i32 = rebuild(grant, args)
+    cli.Exit(status)
+    return status
+}

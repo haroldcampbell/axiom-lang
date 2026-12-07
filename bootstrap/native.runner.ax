@@ -1619,6 +1619,297 @@ fn testCommandClock() -> int {
 	return native.Tag(call1(symbol("clock_gettime_nsec_np"), native.Untag(8))) / 1000000
 }
 
+fn processTextLength(value int) -> int {
+	if ! hasWrapperKind(value, "text") { return -1 }
+	let length int = textLength(value)
+	if length > 65536 { return -1 }
+	if length > 0 {
+		if call3(symbol("memchr"), textBytes(value), native.Null(), native.Untag(length)) != native.Null() { return -1 }
+	}
+	return length
+}
+
+fn processPathLength(value int) -> int {
+	let length int = processTextLength(value)
+	if length <= 0 { return -1 }
+	if length >= 4096 { return -1 }
+	if native.LoadU8(textBytes(value)) != 47 { return -1 }
+	return length
+}
+
+fn processRequestValid(request int) -> bool {
+	let executableLength int = processPathLength(recordGet(request, "Executable"))
+	let directoryLength int = processPathLength(recordGet(request, "Directory"))
+	if executableLength < 0 { return false }
+	if directoryLength < 0 { return false }
+	let timeout int = valueInteger(recordGet(request, "TimeoutMS"))
+	if timeout <= 0 { return false }
+	if timeout > 300000 { return false }
+	let stdout int = valueInteger(recordGet(request, "Stdout"))
+	let stderr int = valueInteger(recordGet(request, "Stderr"))
+	let outLimit int = valueInteger(recordGet(request, "StdoutBytes"))
+	let errLimit int = valueInteger(recordGet(request, "StderrBytes"))
+	if !validProcessStream(stdout, outLimit) { return false }
+	if !validProcessStream(stderr, errLimit) { return false }
+	let args int = dictionaryGet(recordGet(request, "Args"), stringObject("items"))
+	let environment int = dictionaryGet(recordGet(request, "Environment"), stringObject("items"))
+	if arrayCount(args) > 256 { return false }
+	if arrayCount(environment) > 256 { return false }
+	var size int = executableLength + directoryLength + 2
+	for index := 0; index < arrayCount(args); index++ {
+		let length int = processTextLength(arrayAt(args, index))
+		if length < 0 { return false }
+		size += length + 1
+		if size > 65536 { return false }
+	}
+	let seen int = newDictionary()
+	for index := 0; index < arrayCount(environment); index++ {
+		let item int = arrayAt(environment, index)
+		let length int = processTextLength(item)
+		if length <= 0 { return false }
+		size += length + 1
+		if size > 65536 { return false }
+		let key int = testEnvKey(item)
+		let keyLength int = textLength(key)
+		if keyLength == 0 { return false }
+		if keyLength == length { return false }
+		let bytes int = textBytes(key)
+		for offset := 0; offset < keyLength; offset++ {
+			let digit int = native.LoadU8(native.PointerAdd(bytes, offset))
+			if !validProcessKeyByte(digit, offset) { return false }
+		}
+		let name int = textToString(key)
+		if dictionaryGet(seen, name) != native.Null() { return false }
+		dictionarySet(seen, name, boolean(true))
+	}
+	return size <= 65536
+}
+
+fn validProcessStream(mode int, limit int) -> bool {
+	if mode < 0 { return false }
+	if mode > 2 { return false }
+	if mode != 2 { return limit == 0 }
+	if limit < 0 { return false }
+	return limit <= 1048576
+}
+
+fn validProcessKeyByte(digit int, offset int) -> bool {
+	if digit >= 65 { if digit <= 90 { return true } }
+	if digit >= 97 { if digit <= 122 { return true } }
+	if digit == 95 { return true }
+	if offset == 0 { return false }
+	if digit < 48 { return false }
+	return digit <= 57
+}
+
+fn processEnvironment(items int) -> int {
+	let envp int = call2(symbol("calloc"), native.Untag(arrayCount(items) + 1), native.Untag(8))
+	if envp == native.Null() { return native.Null() }
+	for index := 0; index < arrayCount(items); index++ {
+		let item int = testCString(arrayAt(items, index))
+		if item == native.Null() { freeTestArgv(envp); return native.Null() }
+		native.StoreU64(native.PointerAdd(envp, index * 8), native.Tag(item))
+	}
+	return envp
+}
+
+fn processPipe(pipes int, mode int) -> bool {
+	if mode != 2 { return true }
+	if native.Tag(call1(symbol("pipe"), pipes)) != 0 { return false }
+	let readFD int = readTestWord(pipes)
+	let writeFD int = readTestWord(native.PointerAdd(pipes, 4))
+	if testCloseOnExec(readFD) { if testCloseOnExec(writeFD) { return true } }
+	closeTestFD(readFD)
+	closeTestFD(writeFD)
+	return false
+}
+
+fn processStreamAction(actions int, mode int, channel int, pipe int) -> bool {
+	if mode == 1 { return true }
+	let descriptor int = native.Untag(channel)
+	if mode == 0 {
+		return native.Tag(call5(symbol("posix_spawn_file_actions_addopen"), actions, descriptor, "/dev/null", native.Untag(1), native.Null())) == 0
+	}
+	let readFD int = native.Untag(readTestWord(pipe))
+	let writeFD int = native.Untag(readTestWord(native.PointerAdd(pipe, 4)))
+	if native.Tag(call3(symbol("posix_spawn_file_actions_adddup2"), actions, writeFD, descriptor)) != 0 { return false }
+	if native.Tag(call2(symbol("posix_spawn_file_actions_addclose"), actions, readFD)) != 0 { return false }
+	return native.Tag(call2(symbol("posix_spawn_file_actions_addclose"), actions, writeFD)) == 0
+}
+
+fn configureProcessSpawn(actions int, attributes int, request int, pipes int, mask int) -> bool {
+	let changeDirectory int = symbol("posix_spawn_file_actions_addchdir_np")
+	if changeDirectory == native.Null() { return false }
+	let directory int = testCString(recordGet(request, "Directory"))
+	if directory == native.Null() { return false }
+	let changed bool = native.Tag(call2(changeDirectory, actions, directory)) == 0
+	call1(symbol("free"), directory)
+	if !changed { return false }
+	if native.Tag(call5(symbol("posix_spawn_file_actions_addopen"), actions, native.Null(), "/dev/null", native.Null(), native.Null())) != 0 { return false }
+	if !processStreamAction(actions, valueInteger(recordGet(request, "Stdout")), 1, pipes) { return false }
+	if !processStreamAction(actions, valueInteger(recordGet(request, "Stderr")), 2, native.PointerAdd(pipes, 8)) { return false }
+	if native.Tag(call2(symbol("posix_spawnattr_setpgroup"), attributes, native.Null())) != 0 { return false }
+	if native.Tag(call2(symbol("posix_spawnattr_setsigmask"), attributes, mask)) != 0 { return false }
+	return native.Tag(call2(symbol("posix_spawnattr_setflags"), attributes, native.Untag(10))) == 0
+}
+
+fn spawnProcess(request int, argv int, envp int, pipes int, mask int) -> int {
+	let storage int = call2(symbol("calloc"), native.Untag(3), native.Untag(8))
+	if storage == native.Null() { return 0 }
+	let attributes int = native.PointerAdd(storage, 8)
+	let pid int = native.PointerAdd(storage, 16)
+	var launched int = 0
+	if native.Tag(call1(symbol("posix_spawn_file_actions_init"), storage)) == 0 {
+		if native.Tag(call1(symbol("posix_spawnattr_init"), attributes)) == 0 {
+			if configureProcessSpawn(storage, attributes, request, pipes, mask) {
+				if native.Tag(call6(symbol("posix_spawn"), pid, loadTestPointer(argv), storage, attributes, argv, envp)) == 0 {
+					launched = readTestWord(pid)
+				}
+			}
+			call1(symbol("posix_spawnattr_destroy"), attributes)
+		}
+		call1(symbol("posix_spawn_file_actions_destroy"), storage)
+	}
+	call1(symbol("free"), storage)
+	return launched
+}
+
+fn attachProcessPipe(poll int, pipe int, mode int, started bool) {
+	if mode == 2 {
+		closeTestFD(readTestWord(native.PointerAdd(pipe, 4)))
+		if started { setTestPollDescriptor(poll, readTestWord(pipe)) } else { closeTestFD(readTestWord(pipe)) }
+	}
+}
+
+fn startProcess(request int, argv int, envp int, poll int, mask int) -> int {
+	let pipes int = call2(symbol("calloc"), native.Untag(2), native.Untag(8))
+	if pipes == native.Null() { return 0 }
+	let errPipe int = native.PointerAdd(pipes, 8)
+	let stdout int = valueInteger(recordGet(request, "Stdout"))
+	let stderr int = valueInteger(recordGet(request, "Stderr"))
+	var pid int = 0
+	if processPipe(pipes, stdout) {
+		if processPipe(errPipe, stderr) {
+			pid = spawnProcess(request, argv, envp, pipes, mask)
+			attachProcessPipe(native.PointerAdd(poll, 8), errPipe, stderr, pid > 0)
+		}
+		attachProcessPipe(poll, pipes, stdout, pid > 0)
+	}
+	call1(symbol("free"), pipes)
+	return pid
+}
+
+fn processExecResult(out int, err int, status int, outcome int) -> int {
+	let result int = newArray()
+	arrayAdd(result, bytesValue(out))
+	arrayAdd(result, bytesValue(err))
+	arrayAdd(result, boxedInteger(status))
+	arrayAdd(result, boxedInteger(outcome))
+	return result
+}
+
+fn stopPublicProcess(pid int, waitStatus int) -> bool {
+	// ESRCH is also expected when the group has already exited.
+	var sent bool = native.Tag(call2(symbol("kill"), native.Untag(0 - pid), native.Untag(9))) == 0
+	if !sent { sent = testErrno() == 3 }
+	if !sent { call2(symbol("kill"), native.Untag(pid), native.Untag(9)) }
+	let deadline int = testCommandClock() + 2000
+	for testCommandClock() < deadline {
+		let waited int = testWait(pid, waitStatus, 1)
+		if waited == pid {
+			if sent { return true }
+			// Darwin may deny signalling a group that contains only the
+			// already-exited child. Reaping lets us distinguish an empty
+			// group from one whose live descendants could not be stopped.
+			if native.Tag(call2(symbol("kill"), native.Untag(0 - pid), native.Null())) == 0 { return false }
+			return testErrno() == 3
+		}
+		if waited != 0 { return false }
+		call1(symbol("usleep"), native.Untag(10000))
+	}
+	return false
+}
+
+fn supervisePublicProcess(request int, pid int, poll int, control int, out int, err int, buffer int) -> int {
+	let errSlot int = native.PointerAdd(poll, 8)
+	let pending int = native.PointerAdd(control, 8)
+	let waitStatus int = native.PointerAdd(control, 12)
+	let deadline int = testCommandClock() + valueInteger(recordGet(request, "TimeoutMS"))
+	let outLimit int = valueInteger(recordGet(request, "StdoutBytes"))
+	let errLimit int = valueInteger(recordGet(request, "StderrBytes"))
+	var outcome int = 0
+	for outcome == 0 {
+		let left int = deadline - testCommandClock()
+		if testCommandInterrupted(pending, false) { outcome = 7 } else if left <= 0 { outcome = 5 } else {
+			var delay int = left
+			if delay > 20 { delay = 20 }
+			if testChannelsClosed(poll, errSlot) {
+				let waited int = testWait(pid, waitStatus, 1)
+				if waited == pid {
+					let status int = readTestWord(waitStatus)
+					if (status & 127) != 0 { return processExecResult(out, err, status & 127, 4) }
+					return processExecResult(out, err, (status >> 8) & 255, 3)
+				}
+				if waited != 0 { outcome = 7 }
+			}
+			if outcome == 0 {
+				let ready int = native.Tag(call3(symbol("poll"), poll, native.Untag(2), native.Untag(delay)))
+				if ready < 0 { if testErrno() != 4 { outcome = 7 } }
+				if ready > 0 {
+					let outState int = drainTestChannel(poll, out, buffer, outLimit)
+					let errState int = drainTestChannel(errSlot, err, buffer, errLimit)
+					if outState == 4 { outcome = 6 }
+					if errState == 4 { outcome = 6 }
+					if outState == 1 { outcome = 7 }
+					if errState == 1 { outcome = 7 }
+				}
+			}
+		}
+	}
+	closeTestPoll(poll)
+	closeTestPoll(errSlot)
+	if !stopPublicProcess(pid, waitStatus) { outcome = 7 }
+	return processExecResult(out, err, 0, outcome)
+}
+
+fn publicProcess(context int, request int, token int) -> int {
+	let out int = message0(classNamed("NSMutableData"), "data")
+	let err int = message0(classNamed("NSMutableData"), "data")
+	let scope int = dictionaryGet(dictionaryGet(context, stringObject("capabilities")), textToString(token))
+	if scope == native.Null() { return processExecResult(out, err, 0, 1) }
+	if !stringEqual(scope, stringObject("process.exec")) { return processExecResult(out, err, 0, 1) }
+	if !launcherGrantsScope(scope) { return processExecResult(out, err, 0, 1) }
+	if !processRequestValid(request) { return processExecResult(out, err, 0, 0) }
+	let executable int = textToString(recordGet(request, "Executable"))
+	if executable == native.Null() { return processExecResult(out, err, 0, 0) }
+	let args int = dictionaryGet(recordGet(request, "Args"), stringObject("items"))
+	let environment int = dictionaryGet(recordGet(request, "Environment"), stringObject("items"))
+	let argv int = testArgv(executable, args)
+	let envp int = processEnvironment(environment)
+	let storage int = call2(symbol("calloc"), native.Untag(1), native.Untag(16416))
+	var result int = processExecResult(out, err, 0, 2)
+	var allocated bool = argv != native.Null()
+	if envp == native.Null() { allocated = false }
+	if storage == native.Null() { allocated = false }
+	if allocated {
+		let original int = native.PointerAdd(storage, 4)
+		let poll int = native.PointerAdd(storage, 16)
+		if blockJobSignals(storage, original) {
+			setTestPollDescriptor(poll, -1)
+			setTestPollDescriptor(native.PointerAdd(poll, 8), -1)
+			let pid int = startProcess(request, argv, envp, poll, original)
+			if pid > 0 {
+				result = supervisePublicProcess(request, pid, poll, storage, out, err, native.PointerAdd(storage, 32))
+			}
+			call3(symbol("pthread_sigmask"), native.Untag(3), original, native.Null())
+		}
+	}
+	if argv != native.Null() { freeTestArgv(argv) }
+	if envp != native.Null() { freeTestArgv(envp) }
+	call1(symbol("free"), storage)
+	return result
+}
+
 fn testCommandInterrupted(pending int, probe bool) -> bool {
 	if probe { return true}
 	if httpSignalPending(pending) { return true}
@@ -2630,6 +2921,13 @@ fn hostSQLite(context int, name int, arguments int) -> int {
 	return native.Null()
 }
 
+fn launcherGrantsScope(scope int) -> bool {
+	let configured int = call1(symbol("getenv"), "AXIOM_CAPABILITIES")
+	if configured == native.Null() { return false }
+	let values int = message1(stringObject(configured), "componentsSeparatedByString:", stringObject(","))
+	return native.Tag(message1(values, "containsObject:", scope)) == 1
+}
+
 fn hostCore(context int, name int, arguments int) -> int {
 	if stringEqual(name, stringObject("raw.ArtifactFingerprint")) {
 		return hostResult1(dictionaryGet(dictionaryGet(context, stringObject("program")), stringObject("artifactFingerprint")))
@@ -2713,10 +3011,7 @@ fn hostCore(context int, name int, arguments int) -> int {
 		return runtimeFail(context, message)
 	}
 	if stringEqual(name, stringObject("raw.CapabilityGranted")) {
-		let configured int = call1(symbol("getenv"), "AXIOM_CAPABILITIES")
-		if configured == native.Null() { return hostResult1(boolean(false))}
-		let values int = message1(stringObject(configured), "componentsSeparatedByString:", stringObject(","))
-		return hostResult1(boolean(native.Tag(message1(values, "containsObject:", textToString(arrayAt(arguments, 0)))) == 1))
+		return hostResult1(boolean(launcherGrantsScope(textToString(arrayAt(arguments, 0)))))
 	}
 	if stringEqual(name, stringObject("raw.CapabilityToken")) {
 		let scope int = textToString(arrayAt(arguments, 0))
@@ -2769,6 +3064,9 @@ fn hostCore(context int, name int, arguments int) -> int {
 		if scope == native.Null() { return hostResult1(processResult(empty, empty, 1))}
 		if ! stringEqual(scope, stringObject("process")) { return hostResult1(processResult(empty, empty, 1))}
 		return hostResult1(processInvoke(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2), valueInteger(arrayAt(arguments, 3)), valueInteger(arrayAt(arguments, 4)), valueInteger(arrayAt(arguments, 5))))
+	}
+	if stringEqual(name, stringObject("raw.ProcessExec")) {
+		return publicProcess(context, arrayAt(arguments, 0), arrayAt(arguments, 1))
 	}
 	if stringEqual(name, stringObject("raw.ProcessMetricsJSON")) {
 		return hostResult1(textFromString(stringObject("{\"peakRSSBytes\":0}\n")))

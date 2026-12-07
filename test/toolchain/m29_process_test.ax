@@ -1,0 +1,54 @@
+module m29Process
+use std.test
+use fixture_support
+
+fn run(grants text, requested text, directory text, mode text) -> test.CommandResult {
+    let result test.CommandResult = test.RunAxiomWith(test.Command{Args: []text{"run", "process.axb", "--", requested, directory, mode},
+        Environment: []text{"AXIOM_CAPABILITIES=" + grants}})
+    test.Assert(result.Outcome == test.CommandOutcome.Exited)
+    return result
+}
+
+fn TestM29ProcessBoundary() {
+    fixture_support.Stage("m29/process.ax", "process.ax")
+    test.Assert(raw.Mkdir("work with spaces"))
+    let absolute text = raw.TestFixtureRoot("work with spaces")
+    fixture_support.Require(absolute != "", "missing absolute workspace")
+    fixture_support.Run([]text{"build", "-o", "process.axb", "process.ax"}, 0)
+    let fidelity test.CommandResult = run("process.exec", "process.exec", absolute, "fidelity")
+    fixture_support.Require(fidelity.Stdout == "exited\n<><with space><x;y><present><unset>\n" + absolute + "\n", fidelity.Stdout + fidelity.Stderr)
+    test.EqualI32(fidelity.ExitStatus, 7)
+    test.Assert(fidelity.Stderr == "err")
+    test.Assert(run("", "process.exec", absolute, "exit").Stdout == "denied\n")
+    test.Assert(run("process", "process", absolute, "exit").Stdout == "denied\n")
+    let foreign test.CommandResult = run("process.exec", "process.exec", absolute, "token")
+    test.Assert(foreign.Stdout != "")
+    let wrong test.CommandResult = test.RunAxiomWith(test.Command{
+        Args: []text{"run", "process.axb", "--", "process.exec", absolute, "wrong-context", foreign.Stdout},
+        Environment: []text{"AXIOM_CAPABILITIES=process.exec"}})
+    test.Assert(wrong.Outcome == test.CommandOutcome.Exited && wrong.Stdout == "denied\n")
+    test.Assert(run("process.exec", "process.exec", absolute, "relative").Stdout == "invalid\n")
+    test.Assert(run("process.exec", "process.exec", absolute, "duplicate").Stdout == "invalid\n")
+    test.Assert(run("process.exec", "process.exec", absolute, "nul").Stdout == "invalid\n")
+    test.Assert(run("process.exec", "process.exec", absolute, "missing").Stdout == "launchFailed\n")
+    test.Assert(run("process.exec", "process.exec", absolute, "signal").Stdout == "signaled\n")
+    test.Assert(run("process.exec", "process.exec", absolute, "timeout").Stdout == "timeout\n")
+    let capture test.CommandResult = run("process.exec", "process.exec", absolute, "exact")
+    test.Assert(capture.Stdout == "exited\n123" && capture.Stderr == "err")
+    test.Assert(run("process.exec", "process.exec", absolute, "overflow").Stdout == "overflow\n12")
+    let inherited test.CommandResult = run("process.exec", "process.exec", absolute, "inherit")
+    test.Assert(inherited.Stdout == "inheritedexited\n" && inherited.Stderr == "")
+    fixture_support.WriteText("deny.json", "{\"allowedScopes\":[\"memory.allocate\"]}")
+    let rejected test.CommandResult = fixture_support.Run([]text{"check", "--scope-policy", "deny.json", "process.ax"}, 1)
+    fixture_support.RequireText(rejected.Stderr, "process.exec")
+}
+
+fn TestM29LaunchGrantCannotBeMinted() {
+    fixture_support.Stage("m29/forged.ax", "forged.ax")
+    fixture_support.Run([]text{"build", "-o", "forged.axb", "forged.ax"}, 0)
+    let workspace text = raw.TestFixtureRoot(".")
+    let result test.CommandResult = test.RunAxiomWith(test.Command{
+        Args: []text{"run", "forged.axb", "--", workspace}, Environment: []text{"AXIOM_CAPABILITIES="}})
+    fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.Stdout == "42\n", result.Stdout + result.Stderr)
+    test.Assert(!test.WorkspaceExists("launched"))
+}
