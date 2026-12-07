@@ -152,6 +152,7 @@ fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, boo
     if !ok { return []Symbol{}, false, "could not inspect package source" }
     var sources []text = []text{}
     var modules []text = []text{}
+    var paths []text = []text{}
     for index := 0; index < len(files); index++ {
         if !common.HasSuffix(files[index], ".ax") { continue }
         var source text = ""
@@ -159,7 +160,10 @@ fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, boo
         if !ok { return []Symbol{}, false, files[index] + ": unavailable" }
         sources = append(sources, source)
         modules = append(modules, declaredModule(source))
+        paths = append(paths, files[index])
     }
+    let parsed map[int][]frontend.FunctionInfo = make(map[int][]frontend.FunctionInfo)
+    let parsedSources map[int]bool = make(map[int]bool)
     var symbols []Symbol = []Symbol{}
     for exportIndex := 0; exportIndex < len(exports); exportIndex++ {
         let full text = exports[exportIndex]
@@ -171,7 +175,13 @@ fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, boo
             if modules[sourceIndex] != moduleName { continue }
             var symbol Symbol = Symbol{}
             var message text = ""
-            symbol, ok, message = declarationSymbol(packageData.Manifest.Package, moduleName, name, sources[sourceIndex], exports)
+            if !parsedSources[sourceIndex] {
+                let functions, diagnostic = frontend.PublishedFunctions(paths[sourceIndex], sources[sourceIndex])
+                if diagnostic != "" { return []Symbol{}, false, paths[sourceIndex] + ": " + diagnostic }
+                parsed[sourceIndex] = functions
+                parsedSources[sourceIndex] = true
+            }
+            symbol, ok, message = declarationSymbol(packageData.Manifest.Package, moduleName, name, sources[sourceIndex], exports, parsed[sourceIndex])
             if message != "" { return []Symbol{}, false, "view " + full + ": " + message }
             if ok {
                 if found { return []Symbol{}, false, "duplicate declaration " + full }
@@ -184,38 +194,23 @@ fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, boo
     return symbols, true, ""
 }
 
-fn declarationSymbol(packageName text, moduleName text, name text, source text, visible []text) -> (Symbol, bool, text) {
-    let functionNeedle text = "fn " + name + "("
-    let functionAt int = common.Index(source, functionNeedle)
-    if functionAt >= 0 {
-        let parametersStart int = functionAt + len(functionNeedle)
-        let parametersEnd int = closing(source, parametersStart, '(', ')')
-        if parametersEnd < 0 { return Symbol{}, false, "invalid function signature" }
+fn declarationSymbol(packageName text, moduleName text, name text, source text, visible []text, functions []frontend.FunctionInfo) -> (Symbol, bool, text) {
+    for functionIndex := 0; functionIndex < len(functions); functionIndex++ {
+        let declared frontend.FunctionInfo = functions[functionIndex]
+        if declared.Macro || declared.Name != name { continue }
         var parameters []text = []text{}
-        var ok bool = false
-        var message text = ""
-        parameters, ok, message = signatureList(source[parametersStart:parametersEnd], moduleName, packageName, visible, true)
-        if !ok { return Symbol{}, false, message }
-        var results []text = []text{}
-        var cursor int = parametersEnd+1
-        for cursor < len(source) && common.IsSpace(source[cursor]) { cursor++ }
-        if cursor+1 < len(source) && source[cursor:cursor+2] == "->" {
-            cursor += 2
-            for cursor < len(source) && common.IsSpace(source[cursor]) { cursor++ }
-            var end int = cursor
-            if cursor < len(source) && source[cursor] == '(' {
-                end = closing(source, cursor+1, '(', ')')
-                if end < 0 { return Symbol{}, false, "invalid result signature" }
-                results, ok, message = signatureList(source[cursor+1:end], moduleName, packageName, visible, false)
-            } else {
-                for end < len(source) && source[end] != '{' && source[end] != '\n' { end++ }
-                var result text = ""
-                result, ok, message = signatureType(common.Trim(source[cursor:end]), moduleName, packageName, visible)
-                if ok { results = append(results, result) }
-            }
+        for index := 0; index < len(declared.Params); index++ {
+            let normalized, ok, message = signatureType(declared.Params[index].Type, moduleName, packageName, visible)
             if !ok { return Symbol{}, false, message }
+            parameters = append(parameters, normalized)
         }
-        let signature text = "{\"params\":" + json.RenderStringArray(parameters) + ",\"results\":" + json.RenderStringArray(results) + apiRequirements(source, functionAt) + "}"
+        var results []text = []text{}
+        for index := 0; index < len(declared.Results); index++ {
+            let normalized, ok, message = signatureType(declared.Results[index], moduleName, packageName, visible)
+            if !ok { return Symbol{}, false, message }
+            results = append(results, normalized)
+        }
+        let signature text = "{\"params\":" + json.RenderStringArray(parameters) + ",\"results\":" + json.RenderStringArray(results) + apiRequirements(declared) + "}"
         return Symbol{Package: packageName, Module: moduleName, Kind: "function", Name: name, Signature: signature}, true, ""
     }
     let typeNeedle text = "type " + name + " struct"
@@ -260,60 +255,14 @@ fn declarationSymbol(packageName text, moduleName text, name text, source text, 
     return Symbol{Package: packageName, Module: moduleName, Kind: "record", Name: name, Signature: "{\"fields\":" + renderRawArray(fields) + "}"}, true, ""
 }
 
-fn apiRequirements(source text, functionAt int) -> text {
-	var reversed[] text = []text{}
-	var cursor int = functionAt
-	var scanning bool = true
-	for scanning {
-		while cursor > 0 && common.IsSpace(source[cursor - 1]) { cursor-- }
-		if cursor == 0 { break }
-		var start int = cursor
-		for start > 0 && source[start - 1] != '\n' { start-- }
-		let line text = common.Trim(source[start:cursor])
-		if !common.HasPrefix(line, "@requires(") { break }
-		var firstQuote int = -1
-		var secondQuote int = -1
-		var comma int = -1
-		for index := 0; index < len(line); index++ {
-			if line[index] == '"' {
-				if firstQuote < 0 { firstQuote = index } else if secondQuote < 0 { secondQuote = index }
-			}
-			if line[index] == ',' && comma < 0 { comma = index }
-		}
-		if firstQuote < 0 || secondQuote <= firstQuote || comma <= secondQuote { break }
-		var end int = len(line)
-		while end > comma && (line[end - 1] == ')' || common.IsSpace(line[end - 1])) { end-- }
-		let scope text = line[firstQuote + 1:secondQuote]
-		let parameter text = common.Trim(line[comma + 1:end])
-		reversed = append(reversed, "{\"parameter\":" + json.Quote(parameter) + ",\"scope\":" + json.Quote(scope) + "}")
-		cursor = start
-	}
-	if len(reversed) == 0 { return "" }
-	var values[] text = []text{}
-	for index := len(reversed) - 1; index >= 0; index-- { values = append(values, reversed[index]) }
-	return ",\"requires\":" + renderRawArray(values)
-}
-
-fn signatureList(source text, moduleName text, packageName text, visible []text, named bool) -> ([]text, bool, text) {
-    let parts []text = splitTop(source, ',')
-    var result []text = []text{}
-    for index := 0; index < len(parts); index++ {
-        let part text = common.Trim(parts[index])
-        if part == "" { continue }
-        var rawType text = part
-        if named {
-            let split int = firstSpace(part)
-            if split <= 0 { return []text{}, false, "invalid parameter signature" }
-            rawType = common.Trim(part[split:])
-        }
-        var normalized text = ""
-        var ok bool = false
-        var message text = ""
-        normalized, ok, message = signatureType(rawType, moduleName, packageName, visible)
-        if !ok { return []text{}, false, message }
-        result = append(result, normalized)
+fn apiRequirements(function frontend.FunctionInfo) -> text {
+    if len(function.RequiredScopes) == 0 { return "" }
+    var values []text = []text{}
+    for index := 0; index < len(function.RequiredScopes); index++ {
+        values = append(values, "{\"parameter\":" + json.Quote(function.RequiredParameters[index]) +
+            ",\"scope\":" + json.Quote(function.RequiredScopes[index]) + "}")
     }
-    return result, true, ""
+    return ",\"requires\":" + renderRawArray(values)
 }
 
 fn signatureType(source text, moduleName text, packageName text, visible []text) -> (text, bool, text) {
@@ -451,23 +400,6 @@ fn renderRawArray(values []text) -> text {
         result += values[index]
     }
     return result + "]"
-}
-
-fn splitTop(source text, separator byte) -> []text {
-    var values []text = []text{}
-    var start int = 0
-    var depth int = 0
-    for index := 0; index <= len(source); index++ {
-        if index == len(source) || source[index] == separator && depth == 0 {
-            values = append(values, source[start:index])
-            start = index+1
-        } else if source[index] == '(' || source[index] == '[' {
-            depth++
-        } else if source[index] == ')' || source[index] == ']' {
-            depth--
-        }
-    }
-    return values
 }
 
 fn closing(source text, start int, opening byte, closingByte byte) -> int {

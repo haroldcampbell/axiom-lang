@@ -63,3 +63,46 @@ fn TestCapabilityDiagnosticsFormattingAndSignatures() {
 	let changed test.CommandResult = run([]text{"api", "check", "--baseline", "baseline.json", "--digest", semantic_fixture.Digest(baseline.Stdout), "package"}, []text{}, 1)
 	require(raw.TextContains(changed.Stdout, "\"change\":\"signature-changed\""), changed.Stdout)
 }
+
+fn TestPublishedRequirementsUseCompilerDeclarations() {
+	fixture_support.Stage("m25/package", "package")
+	let args []text = []text{"api", "emit", "--view", "1", "package"}
+	let path text = "package/src/guard.ax"
+	let original text = fixture_support.ReadFixtureText(path)
+	let baseline test.CommandResult = run(args, []text{}, 0)
+	fixture_support.WriteText("baseline.json", baseline.Stdout)
+	let compare []text = []text{"api", "check", "--baseline", "baseline.json", "--digest", semantic_fixture.Digest(baseline.Stdout), "package"}
+
+	let annotation text = "@requires(\"reports.read\", grant)"
+	let layout text = "@requires (\n    `reports.read`, grant\n)\n// Permission for the report"
+	fixture_support.WriteText(path, semantic_fixture.Replace(original, annotation, layout))
+	run([]text{"check", path}, []text{}, 0)
+	let exported test.CommandResult = run(args, []text{}, 0)
+	require(raw.TextContains(exported.Stdout, "\"requires\":[{\"parameter\":\"grant\",\"scope\":\"reports.read\"}]"), exported.Stdout)
+	run(compare, []text{}, 0)
+
+	fixture_support.WriteText(path, semantic_fixture.Replace(original, annotation, ""))
+	let removed test.CommandResult = run(compare, []text{}, 1)
+	require(raw.TextContains(removed.Stdout, "\"change\":\"signature-changed\""), removed.Stdout)
+
+	fixture_support.WriteText(path, semantic_fixture.Replace(original, annotation, annotation + "\n@requires(\"reports.write\", grant)"))
+	let added test.CommandResult = run(compare, []text{}, 1)
+	require(raw.TextContains(added.Stdout, "\"scope\":\"reports.write\""), added.Stdout)
+
+	fixture_support.WriteText(path, semantic_fixture.Replace(original, annotation, "@requires(\"\", grant)"))
+	let invalid test.CommandResult = run(args, []text{}, 1)
+	require(invalid.Stdout == "" && raw.TextContains(invalid.Stderr, "invalid required scope"), invalid.Stderr)
+}
+
+fn TestPublishedFunctionAcceptsSignatureSpacing() {
+	fixture_support.Stage("m25/package", "package")
+	let path text = "package/src/guard.ax"
+	let original text = fixture_support.ReadFixtureText(path)
+	let spaced text = semantic_fixture.Replace(original, "@requires(", "@requires   (")
+	fixture_support.WriteText(path, semantic_fixture.Replace(spaced, "Guarded(grant authority.Capability)", "Guarded   (   grant authority.Capability    )"))
+	run([]text{"check", path}, []text{}, 0)
+	let exported test.CommandResult = run([]text{"api", "emit", "--view", "1", "package"}, []text{}, 0)
+	require(raw.TextContains(exported.Stdout, "\"requires\":[{\"parameter\":\"grant\",\"scope\":\"reports.read\"}]"), exported.Stdout)
+	let formatted test.CommandResult = run([]text{"fmt", "--stdout", path}, []text{}, 0)
+	require(raw.TextContains(formatted.Stdout, "@requires(\"reports.read\", grant)\nfn Guarded(grant authority.Capability)"), formatted.Stdout)
+}
