@@ -3543,17 +3543,24 @@ fn callFunctionInner(context int, function int, captured int, arguments int) -> 
 			}
 		}
 	}
+	// The runtime context's parent slot is reserved here for the optional
+	// trace pointer. Its key is interned before any user execution.
+	let trace int = scopeTraceState(context)
+	if trace != native.Null() { traceEnter(trace, function, depth) }
 	dictionarySet(context, stringObject("depth"), boxedInteger(depth + 1))
 	let environment int = newEnvironment(captured)
 	for index := 0; index < arrayCount(params); index ++ { environmentDefine(environment, arrayAt(params, index), arrayAt(arguments, index))}
 	let flow int = executeStatements(context, bodyField(function), environment, stringField(function, "module"))
 	dictionarySet(context, stringObject("depth"), boxedInteger(depth))
 	if flow == native.Null() {
-		if runtimeOK(context) { return newArray()}
+		let success bool = runtimeOK(context)
+		if trace != native.Null() { traceLeave(trace, function, depth, flow, success) }
+		if success { return newArray()}
 		let detail int = appendString(appendString(stringField(function, "name"), stringObject(": ")), runtimeError(context))
 		dictionarySet(context, stringObject("error"), detail)
 		return native.Null()
 	}
+	if trace != native.Null() { traceLeave(trace, function, depth, flow, true) }
 	if stringEqual(flowKind(flow), stringObject("return")) { return dictionaryGet(flow, stringObject("values"))}
 	return newArray()
 }
@@ -3561,6 +3568,7 @@ fn callFunctionInner(context int, function int, captured int, arguments int) -> 
 fn callFunction(context int, function int, captured int, arguments int) -> int {
 	let protectedDepth int = integerValue(dictionaryGet(context, stringObject("protectedDepth")))
 	if protectedDepth > 0 {
+		traceProtectedCounter(context, 80)
 		return callFunctionInner(context, function, captured, arguments)
 	}
 	if boolValue(stringField(function, "protected")) {
@@ -3570,6 +3578,7 @@ fn callFunction(context int, function int, captured int, arguments int) -> int {
 		dictionarySet(context, stringObject("protectedDepth"), boxedInteger(0))
 		retainObject(protectedResult)
 		drainAutoreleasePool(protectedPool)
+		traceProtectedCounter(context, 88)
 		autoreleaseObject(protectedResult)
 		return protectedResult
 	}
@@ -4051,6 +4060,321 @@ fn evaluateEntry(program int, cliArguments int) -> int {
 	return arrayAt(values, 0)
 }
 
+// Trace storage contains an 80-byte state header, two protection counters,
+// 64 selected function pointers, 1024 call frames, fixed-size events, and
+// interned keys for the pilot adapter's result lookup.
+// The VM records into this allocation with native loads and stores only.
+fn traceFrame(state int, depth int) -> int { return native.PointerAdd(state, 608 + depth * 32) }
+fn traceEvent(state int, index int) -> int { return native.PointerAdd(state, 33376 + index * 192) }
+fn traceKeys(state int) -> int { return traceEvent(state, native.LoadU64(state)) }
+
+fn traceIncrement(state int, offset int) -> int {
+	let slot int = native.PointerAdd(state, offset)
+	let next int = native.LoadU64(slot) + 1
+	native.StoreU64(slot, next)
+	return next
+}
+
+fn traceProtectedCounter(context int, offset int) {
+	let state int = scopeTraceState(context)
+	if state != native.Null() { traceIncrement(state, offset) }
+}
+
+fn scopeTraceState(context int) -> int {
+	return native.Untag(integerValue(dictionaryGet(context, native.GlobalLoad(57))))
+}
+
+fn traceRecord(state int, kind int, id int, parent int, function int, status int, depth int) -> bool {
+	let count int = native.LoadU64(native.PointerAdd(state, 8))
+	if count >= native.LoadU64(state) { traceIncrement(state, 16); return false }
+	let record int = traceEvent(state, count)
+	let clock int = loadTestPointer(native.PointerAdd(state, 24))
+	let elapsed int = native.Tag(call1(clock, native.Untag(8))) - native.LoadU64(native.PointerAdd(state, 32))
+	native.StoreU64(record, kind)
+	native.StoreU64(native.PointerAdd(record, 8), elapsed)
+	native.StoreU64(native.PointerAdd(record, 16), id)
+	native.StoreU64(native.PointerAdd(record, 24), parent)
+	native.StoreU64(native.PointerAdd(record, 32), native.Tag(function))
+	native.StoreU64(native.PointerAdd(record, 40), status)
+	if kind >= 3 {
+		let first int = native.LoadU64(native.PointerAdd(state, 56))
+		var length int = depth - first + 1
+		if length > 16 { length = 16 }
+		for index := 0; index < length; index++ {
+			native.StoreU64(native.PointerAdd(record, 56 + index * 8), native.LoadU64(traceFrame(state, first + index)))
+		}
+		native.StoreU64(native.PointerAdd(record, 48), depth - first + 1)
+	}
+	native.StoreU64(native.PointerAdd(state, 8), count + 1)
+	return true
+}
+
+fn traceEnter(state int, function int, depth int) {
+	let frame int = traceFrame(state, depth)
+	let parent int = native.LoadU64(native.PointerAdd(state, 48))
+	native.StoreU64(frame, native.Tag(function))
+	native.StoreU64(native.PointerAdd(frame, 8), parent)
+	native.StoreU64(native.PointerAdd(frame, 16), native.LoadU64(native.PointerAdd(state, 56)))
+	native.StoreU64(native.PointerAdd(frame, 24), 0)
+	let roots int = native.LoadU64(native.PointerAdd(state, 72))
+	for index := 0; index < roots; index++ {
+		if loadTestPointer(native.PointerAdd(state, 96 + index * 8)) == function {
+			let region int = traceIncrement(state, 40)
+			native.StoreU64(native.PointerAdd(state, 48), region)
+			native.StoreU64(native.PointerAdd(state, 56), depth)
+			traceRecord(state, 1, region, parent, function, 0, depth)
+			index = roots
+		}
+	}
+	let region int = native.LoadU64(native.PointerAdd(state, 48))
+	if region > 0 {
+		if loadTestPointer(native.PointerAdd(state, 64)) == function {
+			let attempt int = traceIncrement(state, 40)
+			native.StoreU64(native.PointerAdd(frame, 24), attempt)
+			traceRecord(state, 3, attempt, region, function, 0, depth)
+		}
+	}
+}
+
+fn traceLeave(state int, function int, depth int, flow int, success bool) {
+	let frame int = traceFrame(state, depth)
+	let region int = native.LoadU64(native.PointerAdd(state, 48))
+	let parent int = native.LoadU64(native.PointerAdd(frame, 8))
+	let attempt int = native.LoadU64(native.PointerAdd(frame, 24))
+	if attempt > 0 {
+		var status int = -1
+		if success {
+			if flow != native.Null() {
+				let keys int = traceKeys(state)
+				let result int = arrayAt(dictionaryGet(flow, loadTestPointer(keys)), 0)
+				let fields int = dictionaryGet(result, native.GlobalLoad(56))
+				status = valueInteger(dictionaryGet(fields, loadTestPointer(native.PointerAdd(keys, 8))))
+			}
+		}
+		traceRecord(state, 4, attempt, region, function, status, depth)
+	}
+	if region != parent {
+		var status int = 0
+		if !success { status = 1 }
+		traceRecord(state, 2, region, parent, function, status, depth)
+		native.StoreU64(native.PointerAdd(state, 48), parent)
+		native.StoreU64(native.PointerAdd(state, 56), native.LoadU64(native.PointerAdd(frame, 16)))
+	}
+}
+
+fn traceFunctionName(function int) -> int {
+	let module int = stringField(function, "module")
+	let name int = stringField(function, "name")
+	if stringEqual(module, stringObject("main")) {
+		if stringEqual(name, stringObject("axiomEntry")) { return stringObject("main.main") }
+	}
+	return appendString(appendString(module, stringObject(".")), name)
+}
+
+fn findTraceFunction(program int, name int) -> int {
+	let functions int = stringField(program, "functions")
+	var selected int = native.Null()
+	for index := 0; index < arrayCount(functions); index++ {
+		let function int = arrayAt(functions, index)
+		if stringEqual(traceFunctionName(function), name) {
+			if selected != native.Null() { return native.Null() }
+			selected = function
+		}
+	}
+	return selected
+}
+
+fn loadTraceConfiguration(path int) -> int {
+	let source int = readFileData(path, 65536)
+	if source == native.Null() { return native.Null() }
+	let text int = textFromData(source)
+	if jsonObjectHasDuplicate(text) { return native.Null() }
+	let configuration int = jsonParse(text)
+	if !objectIsClass(configuration, native.GlobalLoad(12)) { return native.Null() }
+	if dictionaryCount(configuration) != 4 { return native.Null() }
+	return configuration
+}
+
+fn prepareTrace(program int, configuration int) -> int {
+	let roots int = stringField(configuration, "roots")
+	let scopes int = stringField(configuration, "scopes")
+	let capacity int = stringField(configuration, "maxEvents")
+	if !objectIsClass(roots, native.GlobalLoad(15)) { return native.Null() }
+	if !objectIsClass(scopes, native.GlobalLoad(15)) { return native.Null() }
+	if !objectIsClass(capacity, native.GlobalLoad(7)) { return native.Null() }
+	let count int = arrayCount(roots)
+	let maximum int = integerValue(capacity)
+	if count <= 0 { return native.Null() }
+	if count > 64 { return native.Null() }
+	if maximum <= 0 { return native.Null() }
+	if maximum > 4096 { return native.Null() }
+	if arrayCount(scopes) > 1 { return native.Null() }
+	if capacity == native.GlobalLoad(42) { return native.Null() }
+	if native.Tag(message1(capacity, "isEqualToNumber:", boxedInteger(maximum))) != 1 { return native.Null() }
+	if arrayCount(scopes) == 1 {
+		let scope int = arrayAt(scopes, 0)
+		if !objectIsClass(scope, native.GlobalLoad(3)) { return native.Null() }
+		if !stringEqual(scope, stringObject("store")) { return native.Null() }
+	}
+	let clock int = symbol("clock_gettime_nsec_np")
+	if clock == native.Null() { return native.Null() }
+	let selected int = newDictionary()
+	let functions int = newArray()
+	for index := 0; index < count; index++ {
+		let root int = arrayAt(roots, index)
+		if !objectIsClass(root, native.GlobalLoad(3)) { return native.Null() }
+		if dictionaryGet(selected, root) != native.Null() { return native.Null() }
+		let function int = findTraceFunction(program, root)
+		if function == native.Null() { return native.Null() }
+		arrayAdd(functions, function)
+		dictionarySet(selected, root, boolean(true))
+	}
+	let state int = call2(symbol("calloc"), native.Untag(1), native.Untag(33392 + maximum * 192))
+	if state == native.Null() { return native.Null() }
+	native.StoreU64(state, maximum)
+	let keys int = traceKeys(state)
+	native.StoreU64(keys, native.Tag(stringObject("values")))
+	native.StoreU64(native.PointerAdd(keys, 8), native.Tag(stringObject("Status")))
+	native.StoreU64(native.PointerAdd(state, 24), native.Tag(clock))
+	native.StoreU64(native.PointerAdd(state, 72), count)
+	for index := 0; index < count; index++ {
+		native.StoreU64(native.PointerAdd(state, 96 + index * 8), native.Tag(arrayAt(functions, index)))
+	}
+	if arrayCount(scopes) == 1 {
+		let adapter int = findTraceFunction(program, stringObject("store.Read"))
+		native.StoreU64(native.PointerAdd(state, 64), native.Tag(adapter))
+	}
+	return state
+}
+
+fn traceJSONEvent(event int) -> int {
+	let result int = newDictionary()
+	let kind int = native.LoadU64(event)
+	let id int = native.LoadU64(native.PointerAdd(event, 16))
+	let parent int = native.LoadU64(native.PointerAdd(event, 24))
+	let status int = native.LoadU64(native.PointerAdd(event, 40))
+	dictionarySet(result, stringObject("elapsedNS"), boxedInteger(native.LoadU64(native.PointerAdd(event, 8))))
+	if kind <= 2 {
+		var name int = stringObject("region.enter")
+		if kind == 2 {
+			name = stringObject("region.complete")
+			var completion int = stringObject("returned")
+			if status != 0 { completion = stringObject("error") }
+			dictionarySet(result, stringObject("outcome"), completion)
+		}
+		dictionarySet(result, stringObject("event"), name)
+		dictionarySet(result, stringObject("regionId"), boxedInteger(id))
+		if parent > 0 { dictionarySet(result, stringObject("parentId"), boxedInteger(parent)) }
+		dictionarySet(result, stringObject("root"), traceFunctionName(loadTestPointer(native.PointerAdd(event, 32))))
+	} else {
+		var name int = stringObject("operation.attempt")
+		if kind == 4 {
+			name = stringObject("operation.result")
+			var completion int = stringObject("completed")
+			if status == 1 { completion = stringObject("denied") }
+			if status < 0 { completion = stringObject("error") }
+			dictionarySet(result, stringObject("outcome"), completion)
+			if status >= 0 { dictionarySet(result, stringObject("status"), boxedInteger(status)) }
+		}
+		dictionarySet(result, stringObject("event"), name)
+		dictionarySet(result, stringObject("attemptId"), boxedInteger(id))
+		dictionarySet(result, stringObject("regionId"), boxedInteger(parent))
+		dictionarySet(result, stringObject("scope"), stringObject("store"))
+		dictionarySet(result, stringObject("operation"), stringObject("store.Read"))
+		let path int = newArray()
+		let length int = native.LoadU64(native.PointerAdd(event, 48))
+		var recorded int = length
+		if recorded > 16 { recorded = 16 }
+		for index := 0; index < recorded; index++ {
+			arrayAdd(path, traceFunctionName(loadTestPointer(native.PointerAdd(event, 56 + index * 8))))
+		}
+		dictionarySet(result, stringObject("callPath"), path)
+		if length > 16 { dictionarySet(result, stringObject("partialPath"), boolean(true)) }
+	}
+	return result
+}
+
+fn exportScopeTrace(program int, state int, fd int) -> bool {
+	let result int = newDictionary()
+	let events int = newArray()
+	let count int = native.LoadU64(native.PointerAdd(state, 8))
+	let dropped int = native.LoadU64(native.PointerAdd(state, 16))
+	for index := 0; index < count; index++ { arrayAdd(events, traceJSONEvent(traceEvent(state, index))) }
+	dictionarySet(result, stringObject("schemaVersion"), boxedInteger(1))
+	dictionarySet(result, stringObject("artifactSHA256"), textToString(stringField(program, "artifactFingerprint")))
+	dictionarySet(result, stringObject("events"), events)
+	dictionarySet(result, stringObject("dropped"), boxedInteger(dropped))
+	dictionarySet(result, stringObject("complete"), boolean(dropped == 0))
+	dictionarySet(result, stringObject("suppressedCallDrains"), boxedInteger(native.LoadU64(native.PointerAdd(state, 80))))
+	dictionarySet(result, stringObject("completedProtectedDrains"), boxedInteger(native.LoadU64(native.PointerAdd(state, 88))))
+	let encoded int = jsonEncode(result)
+	if encoded == native.Null() { return false }
+	let bytes int = textBytes(encoded)
+	let length int = textLength(encoded)
+	var offset int = 0
+	for offset < length {
+		let amount int = native.Tag(call3(symbol("write"), native.Untag(fd), native.PointerAdd(bytes, offset), native.Untag(length - offset)))
+		if amount > 0 { offset += amount
+		} else {
+			if amount == 0 { return false }
+			if testErrno() != 4 { return false }
+		}
+	}
+	return true
+}
+
+fn runTracedEntry(program int, arguments int, configPath int) -> int {
+	let configuration int = loadTraceConfiguration(configPath)
+	let output int = stringField(configuration, "output")
+	if !objectIsClass(output, native.GlobalLoad(3)) { writeCString(2, "scope-trace: invalid configuration\n"); return 2 }
+	let destination int = testCString(textFromString(output))
+	if destination == native.Null() { writeCString(2, "scope-trace: invalid output path\n"); return 2 }
+	let state int = prepareTrace(program, configuration)
+	if state == native.Null() {
+		call1(symbol("free"), destination)
+		writeCString(2, "scope-trace: invalid configuration or unsupported root\n")
+		return 2
+	}
+	// O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC on Darwin.
+	let fd int = native.Tag(call3(symbol("open"), destination, native.Untag(16779777), native.Null()))
+	if fd < 0 {
+		call1(symbol("free"), destination)
+		call1(symbol("free"), state)
+		writeCString(2, "scope-trace: cannot reserve output\n")
+		return 2
+	}
+	// open is variadic on Apple arm64. Set the mode with the fixed-signature
+	// operation, as the ordinary artifact publisher does.
+	if native.Tag(call2(symbol("fchmod"), native.Untag(fd), native.Untag(384))) != 0 {
+		closeTestFD(fd)
+		call1(symbol("unlink"), destination)
+		call1(symbol("free"), destination)
+		call1(symbol("free"), state)
+		writeCString(2, "scope-trace: cannot set output permissions\n")
+		return 2
+	}
+	call1(symbol("free"), destination)
+	let context int = runtimeContext(program, arguments)
+	let function int = dictionaryGet(dictionaryGet(context, stringObject("functions")), stringField(program, "entry"))
+	dictionarySet(context, native.GlobalLoad(57), boxedInteger(native.Tag(state)))
+	let clock int = loadTestPointer(native.PointerAdd(state, 24))
+	native.StoreU64(native.PointerAdd(state, 32), native.Tag(call1(clock, native.Untag(8))))
+	let values int = callFunction(context, function, nullObject(), newArray())
+	var exported bool = exportScopeTrace(program, state, fd)
+	let closed bool = native.Tag(closeTestFD(fd)) == 0
+	call1(symbol("free"), state)
+	if !closed { exported = false }
+	if !exported { writeCString(2, "scope-trace: export failed\n") }
+	if arrayCount(values) != 1 {
+		native.GlobalStore(11, runtimeError(context))
+		writeRuntimeFailure()
+		return 2
+	}
+	writeDescriptor(1, arrayAt(values, 0))
+	writeCString(1, "\n")
+	return 0
+}
+
 fn evaluateNamed(program int, name int, values int, cliArguments int) -> int {
 	let context int = runtimeContext(program, cliArguments)
 	if stringEqual(name, stringObject("command")) {
@@ -4138,6 +4462,23 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 		}
 		if ! commandOnly {
 			if result == native.Null() {
+				if arrayCount(items) > 2 {
+				if textEqual(arrayAt(items, 0), textFromString(stringObject("check"))) {
+					var reportRequested bool = false
+					for index := 1; index < arrayCount(items); index++ {
+						if textEqual(arrayAt(items, index), textFromString(stringObject("--scope-report"))) { reportRequested = true }
+					}
+					if reportRequested {
+					if findFunction(program, stringObject("checkScopeReport")) != native.Null() {
+						let values int = newArray()
+						arrayAdd(values, cliArguments)
+						result = evaluateNamed(program, stringObject("checkScopeReport"), values, cliArguments)
+						if result == native.Null() { writeRuntimeFailure(); return 2 }
+						return valueInteger(result)
+					}
+					}
+				}
+				}
 				if arrayCount(items) == 4 {
 					if textEqual(arrayAt(items, 0), textFromString(stringObject("check"))) {
 						if textEqual(arrayAt(items, 1), textFromString(stringObject("--scope-policy"))) {
@@ -4171,6 +4512,8 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 			}
 		}
 	} else {
+		let traceConfig int = call1(symbol("getenv"), "AXIOM_SCOPE_TRACE_CONFIG")
+		if traceConfig != native.Null() { return runTracedEntry(program, cliArguments, textFromCString(traceConfig)) }
 		result = evaluateEntry(program, cliArguments)
 	}
 	if result == native.Null() {

@@ -1,0 +1,136 @@
+module m27Scope
+use std.test
+use fixture_support
+
+fn stageRates() {
+    let names []text = []text{"rates.ax", "audit.ax", "protected.ax", "rejected.ax", "unknown-native.ax", "runtime-error.ax", "seed.ax", "allow-store.json", "deny-store.json"}
+    for index := 0; index < len(names); index++ { fixture_support.Stage("m27/" + names[index], names[index]) }
+}
+
+fn command(args []text, environment []text, status i32) -> test.CommandResult {
+    let result test.CommandResult = test.RunAxiomWith(test.Command{Args: args, Environment: environment})
+    fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == status,
+        args[0] + " returned " + raw.Decimal(result.ExitStatus) + "\n" + result.Stdout + result.Stderr)
+    return result
+}
+
+fn field(source text, wanted text) -> text {
+    let fields, ok = raw.JSONObject(source)
+    test.Assert(ok)
+    for index := 0; index+1 < len(fields); index += 2 {
+        if fields[index] == wanted { return fields[index+1] }
+    }
+    raw.TestFail("missing JSON field " + wanted)
+    return ""
+}
+
+fn sliceSpan(span text) -> text {
+    let path text = fixture_support.JSONTextField(span, "path")
+    let start, startOK = raw.JSONInt(field(span, "start"))
+    let end, endOK = raw.JSONInt(field(span, "end"))
+    test.Assert(startOK && endOK)
+    let source text = fixture_support.ReadFixtureText(path)
+    return source[start:end]
+}
+
+fn TestM27ScopeEvidence() {
+    stageRates()
+    let rich []text = []text{"AXIOM_DIAGNOSTIC_FORMAT=json-v1"}
+    let rejected test.CommandResult = command([]text{"check", "rejected.ax"}, rich, 1)
+    fixture_support.RequireText(rejected.Stderr, "\"code\":\"AX106\"")
+    fixture_support.RequireText(rejected.Stderr, "\"root\":\"main.RunRates\"")
+    fixture_support.RequireText(rejected.Stderr, "\"effect\":\"store\"")
+    fixture_support.RequireText(rejected.Stderr, "\"origin\":\"group\"")
+    fixture_support.RequireText(rejected.Stderr, "rates.ax")
+    test.Assert(sliceSpan(field(rejected.Stderr, "primary")) == "store.Read")
+    let details text = field(rejected.Stderr, "details")
+    let chain, chainOK = raw.JSONArray(field(details, "callChain"))
+    test.Assert(chainOK && len(chain) == 2)
+    test.Assert(sliceSpan(field(chain[0], "span")) == "rates.CalcRatesWithCache")
+    test.Assert(sliceSpan(field(chain[1], "span")) == "store.Read")
+    let legacy test.CommandResult = command([]text{"check", "rejected.ax"}, []text{"AXIOM_DIAGNOSTIC_FORMAT=json"}, 1)
+    test.Assert(!raw.TextContains(legacy.Stderr, "details"))
+    let executable test.CommandResult = command([]text{"check", "--scope-policy", "deny-store.json", "audit.ax"}, rich, 1)
+    fixture_support.RequireText(executable.Stderr, "\"origin\":\"executable\"")
+    fixture_support.RequireText(executable.Stderr, "notAllowlisted")
+    fixture_support.WriteText("sentinel", "keep")
+    command([]text{"build", "--scope-policy", "deny-store.json", "-o", "sentinel", "audit.ax"}, rich, 1)
+    test.Assert(fixture_support.ReadFixtureText("sentinel") == "keep")
+    command([]text{"build", "--scope-policy", "deny-store.json", "-o", "absent.axb", "audit.ax"}, rich, 1)
+    test.Assert(!test.WorkspaceExists("absent.axb"))
+    fixture_support.Stage("m20/unknown-callback.ax", "unknown-callback.ax")
+    fixture_support.RequireText(command([]text{"check", "unknown-callback.ax"}, rich, 1).Stderr, "unresolvedCallback")
+    fixture_support.RequireText(command([]text{"check", "unknown-native.ax"}, rich, 1).Stderr, "unclassifiedBoundary")
+}
+
+fn TestM27ScopeReport() {
+    stageRates()
+    let report test.CommandResult = fixture_support.Run([]text{"check", "--scope-report", "--scope-root", "main.RunRates", "audit.ax"}, 0)
+    fixture_support.RequireText(report.Stdout, "\"effect\":\"store\"")
+    fixture_support.RequireText(report.Stdout, "\"verdict\":\"permitted\"")
+    fixture_support.Stage("m27", "equivalent")
+    test.Assert(fixture_support.Run([]text{"check", "--scope-report", "--scope-root", "main.RunRates", "equivalent/audit.ax"}, 0).Stdout == report.Stdout)
+    let advisory test.CommandResult = fixture_support.Run([]text{"check", "--scope-report", "--scope-root", "rates.CalcRatesWithCache", "audit.ax"}, 0)
+    fixture_support.RequireText(advisory.Stdout, "\"verdict\":\"reachable\"")
+    let blocked []text = []text{"check", "--scope-report", "--scope-root", "main.RunRates", "rejected.ax"}
+    let denial test.CommandResult = fixture_support.Run(blocked, 1)
+    fixture_support.RequireText(denial.Stdout, "\"scopeVerdict\":\"rejected\"")
+    test.Assert(denial.Stderr != "")
+    let limited test.CommandResult = command(blocked, []text{"AXIOM_SCOPE_REPORT_STEPS=1"}, 1)
+    fixture_support.RequireText(limited.Stdout, "\"coverage\":\"limit\"")
+    test.Assert(fixture_support.Run([]text{"check", "--scope-report", "--scope-root", "absent.root", "audit.ax"}, 2).Stdout == "")
+}
+
+fn trace(artifact text, argument text, grant text, output text, roots text, maximum text, status i32) -> test.CommandResult {
+    fixture_support.WriteText("trace-config.json", "{\"roots\":" + roots + ",\"scopes\":[\"store\"],\"maxEvents\":" + maximum + ",\"output\":\"" + output + "\"}")
+    return command([]text{"run", artifact, "--", argument}, []text{"AXIOM_SCOPE_TRACE_CONFIG=trace-config.json", "AXIOM_CAPABILITIES=" + grant}, status)
+}
+
+fn TestM27ScopeTrace() {
+    stageRates()
+    fixture_support.Run([]text{"build", "--scope-policy", "allow-store.json", "-o", "audit.axb", "audit.ax"}, 0)
+    fixture_support.Run([]text{"build", "-o", "seed.axb", "seed.ax"}, 0)
+    let roots text = "[\"main.RunRates\",\"rates.CalcRatesWithCache\"]"
+    test.Assert(trace("audit.axb", "skip", "", "skip.json", roots, "64", 0).Stdout == "42\n")
+    let skip text = fixture_support.ReadFixtureText("skip.json")
+    fixture_support.RequireText(skip, "region.enter")
+    test.Assert(!raw.TextContains(skip, "operation.attempt"))
+    test.Assert(trace("audit.axb", "read", "", "denied.json", roots, "64", 0).Stdout == "1\n")
+    fixture_support.RequireText(fixture_support.ReadFixtureText("denied.json"), "\"outcome\":\"denied\"")
+    trace("audit.axb", "read", "store", "missing.json", roots, "64", 0)
+    fixture_support.RequireText(fixture_support.ReadFixtureText("missing.json"), "\"status\":3")
+    command([]text{"run", "seed.axb"}, []text{"AXIOM_CAPABILITIES=store"}, 0)
+    test.Assert(trace("audit.axb", "twice", "store", "twice.json", roots, "64", 0).Stdout == "42\n")
+    let twice text = fixture_support.ReadFixtureText("twice.json")
+    fixture_support.RequireText(twice, "\"status\":0")
+    fixture_support.RequireText(twice, "\"parentId\":1")
+    fixture_support.RequireText(twice, "\"attemptId\":6")
+    fixture_support.RequireText(twice, "\"artifactSHA256\":")
+    let events, eventsOK = raw.JSONArray(field(twice, "events"))
+    test.Assert(eventsOK && len(events) == 12)
+    var previous int = 0
+    for index := 0; index < len(events); index++ {
+        let elapsed, ok = raw.JSONInt(field(events[index], "elapsedNS"))
+        test.Assert(ok && elapsed >= previous)
+        previous = elapsed
+    }
+    command([]text{"run", "audit.axb", "--", "skip"}, []text{"AXIOM_SCOPE_TRACE_CONFIG=trace-config.json"}, 2)
+    test.Assert(trace("audit.axb", "skip", "", "unknown.json", "[\"main.NotThere\"]", "64", 2).Stdout == "")
+    test.Assert(!test.WorkspaceExists("unknown.json"))
+    fixture_support.WriteText("malformed.json", "{")
+    test.Assert(command([]text{"run", "audit.axb", "--", "skip"}, []text{"AXIOM_SCOPE_TRACE_CONFIG=malformed.json"}, 2).Stdout == "")
+    trace("audit.axb", "guarded", "", "guarded.json", "[\"main.Guarded\"]", "64", 2)
+    fixture_support.RequireText(fixture_support.ReadFixtureText("guarded.json"), "\"events\":[]")
+    fixture_support.Run([]text{"build", "-o", "runtime-error.axb", "runtime-error.ax"}, 0)
+    trace("runtime-error.axb", "", "", "error.json", "[\"main.Crash\"]", "64", 2)
+    fixture_support.RequireText(fixture_support.ReadFixtureText("error.json"), "\"outcome\":\"error\"")
+    fixture_support.Run([]text{"build", "-o", "protected.axb", "protected.ax"}, 0)
+    let before test.CommandResult = fixture_support.Run([]text{"run", "protected.axb"}, 0)
+    let after test.CommandResult = trace("protected.axb", "", "", "limited.json", "[\"main.Kernel\"]", "2", 0)
+    test.Assert(before.Stdout == "42\n" && before.Stdout == after.Stdout && before.Stderr == after.Stderr)
+    let limited text = fixture_support.ReadFixtureText("limited.json")
+    fixture_support.RequireText(limited, "\"complete\":false")
+    fixture_support.RequireText(limited, "\"dropped\":14")
+    fixture_support.RequireText(limited, "\"suppressedCallDrains\":8")
+    fixture_support.RequireText(limited, "\"completedProtectedDrains\":8")
+}

@@ -72,6 +72,8 @@ type FunctionInfo struct {
 	Macro bool
 	PermittedScopes[] text
 	RejectedScopes[] text
+	ScopeStart int
+	ScopeEnd int
 	Complexity text
 	RequiredScopes[] text
 	RequiredParameters[] text
@@ -327,6 +329,29 @@ type ScopeRule struct {
 	Allowed[] text
 	Rejected[] text
 	EnforceAllowlist bool
+	Origin text
+	Path text
+	Start int
+	End int
+}
+
+type ScopeEdge struct {
+	Name text
+	Path text
+	Start int
+	End int
+}
+
+type ScopeScan struct {
+	Root text
+	Rule ScopeRule
+	Visited map[text] bool
+	Seen map[text] bool
+	Findings[] text
+	Remaining int
+	Bytes int
+	Collect bool
+	Partial bool
 }
 
 fn newProgram() -> FrontProgram{
@@ -892,6 +917,7 @@ fn recordModuleNames(index DirectoryIndex, name text, path text) {
 }
 
 fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> []FunctionInfo {
+	let groupStart int = current(cursor).Start
 	var permitted[] text = []text{}
 	var rejected[] text = []text{}
 	var complexity text = ""
@@ -941,6 +967,7 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 			complexity = values[0]
 		}
 	}
+	let groupEnd int = previousEnd(cursor)
 	expect(cursor, "{")
 	var functions[] FunctionInfo = []FunctionInfo{}
 	for value(cursor) != "}" && value(cursor) != "eof" && !cursor.Failed {
@@ -951,6 +978,8 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 		let function FunctionInfo = declarationFunction(cursor, path, source, module)
 		function.PermittedScopes = permitted
 		function.RejectedScopes = rejected
+		function.ScopeStart = groupStart
+		function.ScopeEnd = groupEnd
 		function.Complexity = complexity
 		function.Protected = scopeCovers(rejected, "memory.reclaim") || scopeCovers(rejected, "memory.gc")
 		functions = append(functions, function)
@@ -3789,7 +3818,7 @@ fn decimalLiteral(value text) -> bool {
 	return true
 }
 
-fn CheckScopes(program FrontProgram, allowed[] text, checkEntry bool) -> int {
+fn CheckScopes(program FrontProgram, allowed[] text, checkEntry bool, policy text) -> int {
 	var entry FunctionInfo
 	var found bool = false
 	let root UnitInfo = program.Units[0]
@@ -3797,7 +3826,7 @@ fn CheckScopes(program FrontProgram, allowed[] text, checkEntry bool) -> int {
 		if root.Functions[index].Name == "main" { entry = root.Functions[index]; found = true }
 	}
 	if found && checkEntry {
-		let rule ScopeRule = ScopeRule{Allowed: allowed, Rejected: []text{}, EnforceAllowlist: true}
+		let rule ScopeRule = executableRule(allowed, policy)
 		if !checkScopeRoot(program, entry, rule) { return report(program) }
 	}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
@@ -3805,14 +3834,150 @@ fn CheckScopes(program FrontProgram, allowed[] text, checkEntry bool) -> int {
 		for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex ++ {
 			let function FunctionInfo = unit.Functions[functionIndex]
 			if len(function.PermittedScopes) > 0 || len(function.RejectedScopes) > 0 {
-				let rule ScopeRule = ScopeRule{Allowed: function.PermittedScopes, Rejected: function.RejectedScopes,
-					EnforceAllowlist: len(function.PermittedScopes) > 0}
+				let rule ScopeRule = groupRule(function)
 				if !checkScopeRoot(program, function, rule) { return report(program) }
 			}
 			if function.Complexity != "" && !checkComplexityRoot(program, function) { return report(program) }
 		}
 	}
 	return 0
+}
+
+fn executableRule(allowed[] text, path text) -> ScopeRule {
+	return ScopeRule{Allowed: allowed, Rejected: []text{}, EnforceAllowlist: true, Origin: "executable", Path: path}
+}
+
+fn groupRule(function FunctionInfo) -> ScopeRule {
+	return ScopeRule{Allowed: function.PermittedScopes, Rejected: function.RejectedScopes,
+		EnforceAllowlist: len(function.PermittedScopes) > 0, Origin: "group", Path: function.Path,
+		Start: function.ScopeStart, End: function.ScopeEnd}
+}
+
+fn qualifiedFunction(function FunctionInfo) -> text { return function.Module + "." + function.Name }
+
+fn reportPath(program FrontProgram, path text) -> text {
+	if hasPrefix(path, "std.") { return path }
+	let relative, ok = raw.PathRelative(raw.PathDir(program.Units[0].Path), path)
+	if ok { return relative }
+	return path
+}
+
+fn scopeSpan(path text, start int, end int) -> text {
+	return "{\"path\":" + raw.JSONQuote(path) + ",\"start\":" + raw.Decimal(start) + ",\"end\":" + raw.Decimal(end) + "}"
+}
+
+fn ruleJSON(program FrontProgram, rule ScopeRule, normalize bool) -> text {
+	if rule.Origin == "" { return "{\"origin\":\"advisory\"}" }
+	var path text = rule.Path
+	if normalize && path != "" { path = reportPath(program, path) }
+	var result text = "{\"origin\":" + raw.JSONQuote(rule.Origin)
+	if path != "" {
+		if rule.End > rule.Start { result += ",\"span\":" + scopeSpan(path, rule.Start, rule.End)
+		} else { result += ",\"path\":" + raw.JSONQuote(path) }
+	}
+	var allowed text = "["
+	for index := 0; index < len(rule.Allowed); index++ {
+		if index > 0 { allowed += "," }
+		allowed += raw.JSONQuote(rule.Allowed[index])
+	}
+	var rejected text = "["
+	for index := 0; index < len(rule.Rejected); index++ {
+		if index > 0 { rejected += "," }
+		rejected += raw.JSONQuote(rule.Rejected[index])
+	}
+	return result + ",\"allowed\":" + allowed + "],\"rejected\":" + rejected + "]}"
+}
+
+fn scopeChainJSON(program FrontProgram, path[] ScopeEdge, normalize bool) -> text {
+	var result text = "["
+	for index := 0; index < len(path); index++ {
+		if index > 0 { result += "," }
+		let edge ScopeEdge = path[index]
+		var source text = edge.Path
+		if normalize { source = reportPath(program, source) }
+		result += "{\"target\":" + raw.JSONQuote(edge.Name) + ",\"span\":" + scopeSpan(source, edge.Start, edge.End) + "}"
+	}
+	return result + "]"
+}
+
+fn selectedScopeRoot(program FrontProgram, name text) -> (FunctionInfo, bool) {
+	var result FunctionInfo
+	var found bool = false
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+		let unit UnitInfo = program.Units[unitIndex]
+		for index := 0; index < len(unit.Functions); index++ {
+			let function FunctionInfo = unit.Functions[index]
+			if qualifiedFunction(function) != name || function.Macro { continue }
+			if found { return function, false }
+			result = function
+			found = true
+		}
+	}
+	return result, found
+}
+
+fn ScopeSelectorsValid(program FrontProgram, selectors[] text) -> bool {
+	for index := 0; index < len(selectors); index++ {
+		let function, found = selectedScopeRoot(program, selectors[index])
+		if !found { raw.CLIErr("scope-report: unknown or ambiguous root " + selectors[index] + "\n"); return false }
+	}
+	return true
+}
+
+fn scopeRootReport(program FrontProgram, root FunctionInfo, rule ScopeRule, bound int) -> text {
+	let scan ScopeScan = ScopeScan{Root: qualifiedFunction(root), Rule: rule, Visited: make(map[text] bool),
+		Seen: make(map[text] bool), Findings: []text{}, Remaining: bound, Collect: true}
+	let rootEdge ScopeEdge = ScopeEdge{Name: scan.Root, Path: root.Path, Start: root.NameStart, End: root.NameEnd}
+	checkScopeFunction(program, root, scan, []ScopeEdge{}, rootEdge, root.Source)
+	var findings text = "["
+	for index := 0; index < len(scan.Findings); index++ {
+		if index > 0 { findings += "," }
+		findings += scan.Findings[index]
+	}
+	var coverage text = "complete"
+	if scan.Partial { coverage = "limit" }
+	return "{\"root\":" + raw.JSONQuote(scan.Root) + ",\"policy\":" + ruleJSON(program, rule, true) +
+		",\"coverage\":" + raw.JSONQuote(coverage) + ",\"findings\":" + findings + "]}"
+}
+
+fn ScopeReport(program FrontProgram, selectors[] text, allowed[] text, checkEntry bool, policy text, scopeRejected bool) -> text {
+	var bound int = 4096
+	let configured, ok = raw.JSONInt(raw.Getenv("AXIOM_SCOPE_REPORT_STEPS"))
+	if ok && configured > 0 && configured < bound { bound = configured }
+	var roots text = "["
+	var count int = 0
+	var partial bool = false
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+		let unit UnitInfo = program.Units[unitIndex]
+		for index := 0; index < len(unit.Functions); index++ {
+			let function FunctionInfo = unit.Functions[index]
+			if function.Macro { continue }
+			let entry bool = unitIndex == 0 && function.Name == "main"
+			let grouped bool = len(function.PermittedScopes) > 0 || len(function.RejectedScopes) > 0
+			if len(selectors) > 0 {
+				if !textMember(selectors, qualifiedFunction(function)) { continue }
+			} else if !entry && !grouped { continue }
+			if count >= 64 || len(roots) > 262144 { partial = true; continue }
+			if entry && checkEntry {
+				if count > 0 { roots += "," }
+				roots += scopeRootReport(program, function, executableRule(allowed, policy), bound)
+				count++
+			}
+			if grouped || !(entry && checkEntry) {
+				var rule ScopeRule = ScopeRule{Allowed: []text{}, Rejected: []text{}, Origin: "", Path: ""}
+				if grouped { rule = groupRule(function) }
+				if count > 0 { roots += "," }
+				roots += scopeRootReport(program, function, rule, bound)
+				count++
+			}
+		}
+	}
+	var verdict text = "passed"
+	if scopeRejected { verdict = "rejected" }
+	var coverage text = "complete"
+	if partial { coverage = "limit" }
+	return "{\"schemaVersion\":1,\"scopeVerdict\":" + raw.JSONQuote(verdict) +
+		",\"rootCoverage\":" + raw.JSONQuote(coverage) + ",\"roots\":" + roots + "]}\n"
 }
 
 fn HasScopeGroups(program FrontProgram) -> bool {
@@ -3893,22 +4058,34 @@ fn checkComplexityRoot(program FrontProgram, function FunctionInfo) -> bool {
 }
 
 fn checkScopeRoot(program FrontProgram, root FunctionInfo, rule ScopeRule) -> bool {
-	let visited map[text] bool = make(map[text] bool)
-	return checkScopeFunction(program, root, rule, visited, []text{root.Module + "." + root.Name}, root.Path, root.NameStart, root.NameEnd)
+	let scan ScopeScan = ScopeScan{Root: qualifiedFunction(root), Rule: rule, Visited: make(map[text] bool)}
+	let edge ScopeEdge = ScopeEdge{Name: scan.Root, Path: root.Path, Start: root.NameStart, End: root.NameEnd}
+	return checkScopeFunction(program, root, scan, []ScopeEdge{}, edge, root.Source)
 }
 
-fn checkScopeFunction(program FrontProgram, function FunctionInfo, rule ScopeRule, visited map[text] bool, path[] text, sourcePath text, start int, end int) -> bool {
+fn scopeStep(scan ScopeScan, depth int) -> bool {
+	if !scan.Collect { return true }
+	if scan.Remaining <= 0 || depth > 24 || len(scan.Findings) >= 128 || scan.Bytes >= 32768 {
+		scan.Partial = true
+		return false
+	}
+	scan.Remaining--
+	return true
+}
+
+fn checkScopeFunction(program FrontProgram, function FunctionInfo, scan ScopeScan, path[] ScopeEdge, incoming ScopeEdge, callerSource text) -> bool {
+	if !scopeStep(scan, len(path)) { return true }
 	let key text = function.Path + "\x00" + function.Module + "." + function.Name
-	if visited[key] { return true }
-	visited[key] = true
+	if scan.Visited[key] { return true }
+	scan.Visited[key] = true
 	let effect text = functionScopeEffect(function)
 	if effect != "" {
-		if scopeRuleDenies(rule, effect) { return rejectScope(program, sourcePath, function.Source, start, end, effect, path) }
-		return true
+		return scopeFinding(program, scan, path, incoming, callerSource, effect, "")
 	}
 	if standardScopeModule(function) { return true }
-	if !checkScopeBody(program, function, function.Body, rule, path) { return false }
+	if !checkScopeBody(program, function, function.Body, scan, path) { return false }
 	for index := 0; index < len(program.References); index ++ {
+		if !scopeStep(scan, len(path)) { break }
 		let reference DirectReference = program.References[index]
 		if reference.CallerModule != function.Module || reference.CallerName != function.Name || reference.Path != function.Path { continue }
 		var target FunctionInfo
@@ -3918,8 +4095,8 @@ fn checkScopeFunction(program FrontProgram, function FunctionInfo, rule ScopeRul
 			if candidates[candidateIndex].Module == reference.TargetModule { target = candidates[candidateIndex]; found = true; break }
 		}
 		if !found { continue }
-		let next[] text = append(path, target.Module + "." + target.Name)
-		if !checkScopeFunction(program, target, rule, visited, next, reference.Path, reference.Start, reference.End) { return false }
+		let edge ScopeEdge = ScopeEdge{Name: qualifiedFunction(target), Path: reference.Path, Start: reference.Start, End: reference.End}
+		if !checkScopeFunction(program, target, scan, append(path, edge), edge, function.Source) { return false }
 	}
 	return true
 }
@@ -3944,29 +4121,30 @@ fn functionScopeEffect(function FunctionInfo) -> text {
 	return ""
 }
 
-fn checkScopeBody(program FrontProgram, function FunctionInfo, node BodyNode, rule ScopeRule, path[] text) -> bool {
+fn checkScopeBody(program FrontProgram, function FunctionInfo, node BodyNode, scan ScopeScan, path[] ScopeEdge) -> bool {
+	if !scopeStep(scan, len(path)) { return true }
 	if node.Kind == "call" && len(node.Operands) > 0 {
 		let callable BodyNode = node.Operands[0]
 		let checked ExpressionInfo = callable.Checked
 		if checked.Assignable && hasPrefix(checked.Type, "fn(") && !knownCallbackTarget(program, function) {
-			return rejectScope(program, function.Path, function.Source, checked.Start, checked.End, "unknown.callback", append(path, "indirect callback"))
+			let edge ScopeEdge = ScopeEdge{Name: "indirect callback", Path: function.Path, Start: checked.Start, End: checked.End}
+			if !scopeFinding(program, scan, append(path, edge), edge, function.Source, "unknown.callback", "unresolvedCallback") { return false }
 		}
 		if hasPrefix(checked.Name, "raw.") || hasPrefix(checked.Binding, "raw.") {
-			return rejectScope(program, function.Path, function.Source, checked.Start, checked.End, "unknown.native", append(path, checked.Name))
+			let edge ScopeEdge = ScopeEdge{Name: checked.Name, Path: function.Path, Start: checked.Start, End: checked.End}
+			if !scopeFinding(program, scan, append(path, edge), edge, function.Source, "unknown.native", "unclassifiedBoundary") { return false }
 		}
 		if checked.Name == "make" || checked.Name == "append" {
-			if scopeRuleDenies(rule, "memory.allocate") {
-				return rejectScope(program, function.Path, function.Source, checked.Start, checked.End, "memory.allocate", append(path, checked.Name))
-			}
+			let edge ScopeEdge = ScopeEdge{Name: checked.Name, Path: function.Path, Start: checked.Start, End: checked.End}
+			if !scopeFinding(program, scan, append(path, edge), edge, function.Source, "memory.allocate", "") { return false }
 		}
 	}
 	if node.Kind == "function" || node.Kind == "composite" {
-		if scopeRuleDenies(rule, "memory.allocate") {
-			return rejectScope(program, function.Path, function.Source, node.Token.Start, node.End, "memory.allocate", append(path, node.Kind))
-		}
+		let edge ScopeEdge = ScopeEdge{Name: node.Kind, Path: function.Path, Start: node.Token.Start, End: node.End}
+		if !scopeFinding(program, scan, append(path, edge), edge, function.Source, "memory.allocate", "") { return false }
 	}
 	for index := 0; index < len(node.Operands); index ++ {
-		if !checkScopeBody(program, function, node.Operands[index], rule, path) { return false }
+		if !checkScopeBody(program, function, node.Operands[index], scan, path) { return false }
 	}
 	return true
 }
@@ -3979,22 +4157,41 @@ fn knownCallbackTarget(program FrontProgram, function FunctionInfo) -> bool {
 	return false
 }
 
-fn scopeRuleDenies(rule ScopeRule, effect text) -> bool {
-	if scopeCovers(rule.Rejected, effect) { return true }
-	if !rule.EnforceAllowlist { return false }
-	return !scopeCovers(rule.Allowed, effect)
-}
-
-fn rejectScope(program FrontProgram, path text, source text, start int, end int, effect text, chain[] text) -> bool {
-	reject(program, path, source, start, end, "AX106", "scope gate rejects " + effect + " via " + scopePath(chain), "scope")
-	return false
-}
-
-fn scopePath(values[] text) -> text {
-	var result text = ""
-	for index := 0; index < len(values); index ++ {
-		if index > 0 { result += " -> " }
-		result += values[index]
+fn scopeFinding(program FrontProgram, scan ScopeScan, chain[] ScopeEdge, at ScopeEdge, source text, effect text, unknown text) -> bool {
+	var reason text = unknown
+	var verdict text = "unknown"
+	var effectJSON text = ""
+	if unknown == "" {
+		if scopeCovers(scan.Rule.Rejected, effect) { reason = "explicitRejection"
+		} else if scan.Rule.EnforceAllowlist && !scopeCovers(scan.Rule.Allowed, effect) { reason = "notAllowlisted" }
+		verdict = "permitted"
+		if scan.Rule.Origin == "" { verdict = "reachable" }
+		if reason != "" { verdict = "rejected" }
+		if scan.Collect || reason != "" { effectJSON = ",\"effect\":" + raw.JSONQuote(effect) }
 	}
-	return result
+	if scan.Collect {
+		let key text = effect + "\x00" + reason
+		if scan.Seen[key] { return true }
+		scan.Seen[key] = true
+		var reasonJSON text = ""
+		if reason != "" { reasonJSON = ",\"reason\":" + raw.JSONQuote(reason) }
+		let finding text = "{\"verdict\":" + raw.JSONQuote(verdict) + effectJSON + reasonJSON +
+			",\"span\":" + scopeSpan(reportPath(program, at.Path), at.Start, at.End) +
+			",\"callChain\":" + scopeChainJSON(program, chain, true) + "}"
+		if scan.Bytes + len(finding) > 32768 { scan.Partial = true; return true }
+		scan.Bytes += len(finding)
+		scan.Findings = append(scan.Findings, finding)
+		return true
+	}
+	if reason == "" { return true }
+	var route text = scan.Root
+	for index := 0; index < len(chain); index++ { route += " -> " + chain[index].Name }
+	reject(program, at.Path, source, at.Start, at.End, "AX106", "scope gate rejects " + effect + " via " + route, "scope")
+	if raw.Getenv("AXIOM_DIAGNOSTIC_FORMAT") == "json-v1" {
+		let detail text = "{\"root\":" + raw.JSONQuote(scan.Root) + effectJSON +
+			",\"reason\":" + raw.JSONQuote(reason) + ",\"rule\":" + ruleJSON(program, scan.Rule, false) +
+			",\"callChain\":" + scopeChainJSON(program, chain, false) + "}"
+		program.FailureDetail = diagnostics.Detail{ScopeJSON: detail}
+	}
+	return false
 }

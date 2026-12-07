@@ -59,6 +59,48 @@ fn checkWithScopePolicy(path text, policyPath text) -> int {
 	return compileWithScopePolicy(path, "", false, false, true, []frontend.PackagePolicy{}, policyPath)
 }
 
+fn checkScopeReport(args[] text) -> int {
+	var input text = ""
+	var policy text = ""
+	var reportRequested bool = false
+	var roots[] text = []text{}
+	for index := 1; index < len(args); index++ {
+		let argument text = args[index]
+		if argument == "--scope-report" && !reportRequested { reportRequested = true
+		} else if argument == "--scope-policy" && policy == "" && index + 1 < len(args) && args[index + 1] != "" {
+			index++
+			policy = args[index]
+		} else if argument == "--scope-root" && index + 1 < len(args) && args[index + 1] != "" && len(roots) < 64 {
+			index++
+			roots = append(roots, args[index])
+		} else if input == "" && argument != "" && argument[0] != '-' { input = argument
+		} else { return scopeReportUsage() }
+	}
+	if !reportRequested || input == "" { return scopeReportUsage() }
+	var allowed[] text = []text{}
+	if policy != "" {
+		var valid bool = false
+		var message text = ""
+		allowed, valid, message = readScopePolicy(policy)
+		if !valid { raw.CLIErr("scope-policy: " + policy + ": " + message + "\n"); return 2 }
+	}
+	let source, ok = driver.Read(raw.PathClean(input))
+	if !ok { return 2 }
+	let program, prepared = frontend.Prepare(raw.PathClean(input), source, false, false, false)
+	if prepared != 0 { return prepared }
+	let checked int = frontend.CheckSemantics(program, []bool{}, true)
+	if checked != 0 { return checked }
+	if !frontend.ScopeSelectorsValid(program, roots) { return 2 }
+	let status int = frontend.CheckScopes(program, allowed, policy != "", policy)
+	raw.CLIOut(frontend.ScopeReport(program, roots, allowed, policy != "", policy, program.FailureStage == "scope"))
+	return status
+}
+
+fn scopeReportUsage() -> int {
+	raw.CLIErr("usage: axiom check --scope-report [--scope-root MODULE.FUNCTION] [--scope-policy FILE] INPUT\n")
+	return 2
+}
+
 fn inspect(path text) -> int {
     let input text = raw.PathClean(path)
     var source text = ""
@@ -78,7 +120,7 @@ fn compile(path text, output text, requireEntry bool, testing bool, allowReuse b
 }
 
 fn compileWithPolicy(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy) -> int {
-	return compileWithInputsAndScopes(path, output, requireEntry, testing, allowReuse, policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"), []text{}, false)
+	return compileWithInputsAndScopes(path, output, requireEntry, testing, allowReuse, policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"), []text{}, false, "")
 }
 
 fn compileWithScopePolicy(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy, policyPath text) -> int {
@@ -90,14 +132,14 @@ fn compileWithScopePolicy(path text, output text, requireEntry bool, testing boo
 		raw.CLIErr("scope-policy: " + policyPath + ": " + message + "\n")
 		return 1
 	}
-	return compileWithInputsAndScopes(path, output, requireEntry, testing, allowReuse, policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"), allowed, true)
+	return compileWithInputsAndScopes(path, output, requireEntry, testing, allowReuse, policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"), allowed, true, policyPath)
 }
 
 fn compileWithInputs(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text) -> int {
-	return compileWithInputsAndScopes(path, output, requireEntry, testing, allowReuse, policies, shared, trace, []text{}, false)
+	return compileWithInputsAndScopes(path, output, requireEntry, testing, allowReuse, policies, shared, trace, []text{}, false, "")
 }
 
-fn compileWithInputsAndScopes(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text, allowed[] text, scopeGate bool) -> int {
+fn compileWithInputsAndScopes(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text, allowed[] text, scopeGate bool, policy text) -> int {
     let times profile.Times = profile.Start(trace)
     let input text = raw.PathClean(path)
     var source text = ""
@@ -133,7 +175,7 @@ fn compileWithInputsAndScopes(path text, output text, requireEntry bool, testing
 	let retainScopeBodies bool = scopeGate || frontend.HasScopeGroups(program)
     status = frontend.CheckSemantics(program, reuse, requireEntry || testing || retainScopeBodies)
     times.Check = profile.Elapsed(times) - program.BodyParseMillis
-	if status == 0 { status = frontend.CheckScopes(program, allowed, scopeGate) }
+	if status == 0 { status = frontend.CheckScopes(program, allowed, scopeGate, policy) }
     if status == 0 { status = compileChecked(program, times, output, requireEntry, testing) }
     if status == 0 && len(reuse) > 0 { cache.Save(cachePlan) }
     if trace != "" { profile.Write(times, program, reuse, status) }
