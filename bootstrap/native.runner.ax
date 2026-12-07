@@ -105,6 +105,8 @@ fn initializeFoundation() -> int {
 	registerOperation(operations, "label", 23)
 	registerOperation(operations, "missing", 24)
 	registerOperation(operations, "integer-conversion", 25)
+	registerOperation(operations, "result-value", 26)
+	registerOperation(operations, "result-match", 27)
 	registerOperation(operations, "fixed-function", 28)
 	registerOperation(operations, "==", 101)
 	registerOperation(operations, "!=", 102)
@@ -3838,6 +3840,14 @@ fn evaluateOperation(context int, expression int, environment int, module int, o
 		dictionarySet(result, stringObject("environment"), widths)
 		return result
 	}
+	if operation == 26 {
+		let payload int = evaluate(context, xField(expression), environment, module)
+		if payload == native.Null() { return native.Null() }
+		let result int = wrapperCode(17)
+		dictionarySet(result, stringObject("success"), stringField(expression, "success"))
+		dictionarySet(result, stringObject("payload"), payload)
+		return result
+	}
 	if operation == 25 {
 		let value int = evaluate(context, xField(expression), environment, module)
 		if value == native.Null() { return native.Null() }
@@ -4034,6 +4044,14 @@ fn executeDeclaration(context int, statement int, environment int, module int) -
 		if ! boolValue(arrayAt(values, 1)) { return makeFlow("return", values)}
 	}
 	let names int = stringField(statement, "names")
+	if boolValue(stringField(statement, "typedPropagation")) {
+		if arrayCount(values) != 1 { return runtimeFail(context, stringObject("invalid propagated Result")) }
+		let result int = arrayAt(values, 0)
+		if !hasWrapperCode(result, 17) { return runtimeFail(context, stringObject("invalid propagated Result")) }
+		if !boolValue(stringField(result, "success")) { return makeFlow("return", values) }
+		environmentDefine(environment, arrayAt(names, 0), stringField(result, "payload"))
+		return native.Null()
+	}
 	let types int = stringField(statement, "types")
 	for index := 0; index < arrayCount(names); index ++ {
 		var value int = nullObject()
@@ -4177,6 +4195,23 @@ fn executeRange(context int, statement int, environment int, module int) -> int 
 fn executeStatement(context int, statement int, environment int, module int) -> int {
 	let operationName int = operationField(statement)
 	let operation int = operationCode(operationName)
+	if operation == 27 {
+		let result int = evaluate(context, stringField(statement, "expr"), environment, module)
+		if result == native.Null() { return native.Null() }
+		if !hasWrapperCode(result, 17) { return runtimeFail(context, stringObject("match requires a Result")) }
+		let success bool = boolValue(stringField(result, "success"))
+		let arms int = stringField(statement, "arms")
+		for index := 0; index < arrayCount(arms); index ++ {
+			let arm int = arrayAt(arms, index)
+			if boolValue(stringField(arm, "success")) == success {
+				let scope int = newEnvironment(environment)
+				let name int = nameField(arm)
+				if !stringEqual(name, stringObject("_")) { environmentDefine(scope, name, stringField(result, "payload")) }
+				return executeStatements(context, bodyField(arm), scope, module)
+			}
+		}
+		return runtimeFail(context, stringObject("missing Result arm"))
+	}
 	if operation == 13 { return executeStatements(context, bodyField(statement), newEnvironment(environment), module)}
 	if operation == 14 {
 		let values int = evaluateList(context, expressionsField(statement), environment, module)

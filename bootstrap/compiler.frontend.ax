@@ -307,6 +307,8 @@ type BodyNode struct {
 	ConstantInt int
 	ConstantIntKnown bool
 	ConstantWide text
+	ResultBranch text
+	TypedPropagation bool
 }
 
 type MacroExpansion struct {
@@ -2017,6 +2019,7 @@ fn readStatement(parser BodyParser) -> BodyNode{
 		}
 		return BodyNode{ Kind : "if", Token : token, End : previousEnd(cursor), Operands : parts}
 	}
+	if token.Value == "match" { return readResultMatch(parser, token) }
 	if token.Value == "for" { return readLoop(parser, token)}
 	if token.Value == "break" || token.Value == "continue" {
 		advance(cursor)
@@ -2024,6 +2027,26 @@ fn readStatement(parser BodyParser) -> BodyNode{
 	}
 	if token.Value == "{" { return readBody(parser)}
 	return readSimpleStatement(parser)
+}
+
+fn readResultMatch(parser BodyParser, token FrontToken) -> BodyNode {
+	let cursor Cursor = parser.Cursor
+	advance(cursor)
+	var parts[] BodyNode = []BodyNode{readExpression(parser, 1)}
+	expect(cursor, "{")
+	for value(cursor) != "}" && value(cursor) != "eof" && !cursor.Failed {
+		let branch FrontToken = current(cursor)
+		identifier(cursor)
+		expect(cursor, "(")
+		let name FrontToken = current(cursor)
+		identifier(cursor)
+		expect(cursor, ")")
+		let body BodyNode = readBody(parser)
+		parts = append(parts, BodyNode{Kind: "result-arm", Token: branch, End: body.End, Names: []FrontToken{name}, Operands: []BodyNode{body}})
+		if value(cursor) == ";" { advance(cursor) }
+	}
+	expect(cursor, "}")
+	return BodyNode{Kind: "result-match", Token: token, End: previousEnd(cursor), Operands: parts}
 }
 
 fn readLoop(parser BodyParser, token FrontToken) -> BodyNode{
@@ -2420,6 +2443,7 @@ fn checkStatement(context SemanticContext, node BodyNode) -> bool {
 	if node.Kind == "declare" {
 		return checkLocalDeclaration(context, node)
 	}
+	if node.Kind == "result-match" { return checkResultMatch(context, node) }
 	if node.Kind == "if" {
 		if ! checkCondition(context, node.Operands[0]) { return false}
 		let returned bool = checkBlock(context, node.Operands[1])
@@ -2434,6 +2458,43 @@ fn checkStatement(context SemanticContext, node BodyNode) -> bool {
 	if node.Kind == "block" { return checkBlock(context, node)}
 	if node.Kind != "branch" { checkSimpleStatement(context, node)}
 	return false
+}
+
+fn ResultTypeArguments(value text) -> []text {
+	if hasPrefix(value, "Result<") && len(value) > 8 { return splitTypeArguments(value[7 : len(value)-1]) }
+	return []text{}
+}
+
+fn checkResultMatch(context SemanticContext, node BodyNode) -> bool {
+	let input ExpressionInfo = checkExpression(context, node.Operands[0])
+	let types[] text = ResultTypeArguments(input.Type)
+	if len(types) != 2 {
+		reject(context.Program, context.Function.Path, context.Function.Source, input.Start, input.End, "AX102", "match requires a Result<T, E> value", "checker")
+		return false
+	}
+	let seen map[text] bool = make(map[text] bool)
+	var returned bool = true
+	for index := 1; index < len(node.Operands) && !context.Program.Failed; index ++ {
+		let arm BodyNode = node.Operands[index]
+		let branch text = arm.Token.Value
+		if (branch != "Ok" && branch != "Err") || seen[branch] {
+			reject(context.Program, context.Function.Path, context.Function.Source, arm.Token.Start, arm.Token.End, "AX102", "expected one Ok arm and one Err arm", "checker")
+			return false
+		}
+		seen[branch] = true
+		var payload text = types[0]
+		if branch == "Err" { payload = types[1] }
+		context.Scope ++
+		if arm.Names[0].Value != "_" { bind(context, arm.Names[0], payload, false) }
+		if !checkBlock(context, arm.Operands[0]) { returned = false }
+		trimBindings(context, context.Scope)
+		context.Scope --
+	}
+	if !seen["Ok"] || !seen["Err"] {
+		reject(context.Program, context.Function.Path, context.Function.Source, node.Token.Start, node.End, "AX102", "match must handle both Ok and Err", "checker")
+		return false
+	}
+	return returned
 }
 
 fn checkReturn(context SemanticContext, node BodyNode) -> bool {
@@ -2469,6 +2530,10 @@ fn checkLocalDeclaration(context SemanticContext, node BodyNode) -> bool {
 	}
 	if declared != "" { node.Declared.Canonical = declared }
 	if declared == "i64" { node.Declared.Spelling = "i64" }
+	if len(ResultTypeArguments(declared)) == 2 && (len(names) != 1 || len(node.Operands) != 1 || names[0].Value == "_") {
+		reject(context.Program, context.Function.Path, context.Function.Source, names[0].Start, node.End, "AX102", "Result local requires one named, initialized binding", "checker")
+		return false
+	}
 	if hasPrefix(declared, "enum:") {
 		node.Declared.Spelling = "i32"
 		node.EnumZero = len(node.Operands) == 0
@@ -2491,6 +2556,14 @@ fn checkLocalDeclaration(context SemanticContext, node BodyNode) -> bool {
 		var bindingType text = declared
 		if bindingType == "" && index < len(values) { bindingType = values[index].Type}
 		if bindingType == "" { bindingType = "any"}
+		if declared == "" && bindingType == "result-constructor" {
+			reject(context.Program, context.Function.Path, context.Function.Source, names[index].Start, node.End, "AX102", "Ok or Err needs a declared Result<T, E> type", "checker")
+			return false
+		}
+		if len(ResultTypeArguments(bindingType)) == 2 && names[index].Value == "_" {
+			reject(context.Program, context.Function.Path, context.Function.Source, names[index].Start, node.End, "AX102", "handle the Result with match and use Err(_) to discard the error", "checker")
+			return false
+		}
 		if declared == "" && bindingType == "wide-number" { checkIntegerLiteral(context, node.Operands[index], "int") }
 		if index < len(values) && declared != "" && ! checkAssignment(context, declared, node.Operands, index, values[index]) {
 			reject(context.Program, context.Function.Path, context.Function.Source, values[index].Start, values[index].End, "AX102", "cannot use " + values[index].Type + " as " + declared, "checker")
@@ -2554,7 +2627,13 @@ fn checkSimpleStatement(context SemanticContext, node BodyNode) {
 			reject(context.Program, context.Function.Path, context.Function.Source, first.Start, first.End, "AX102", "increment requires a numeric value", "checker")
 		}
 	} else {
-		checkExpressions(context, node.Operands)
+		let values[] ExpressionInfo = checkExpressions(context, node.Operands)
+		for index := 0; index < len(values); index ++ {
+			let value ExpressionInfo = values[index]
+			if len(ResultTypeArguments(value.Type)) == 2 || value.Type == "result-constructor" {
+				reject(context.Program, context.Function.Path, context.Function.Source, value.Start, value.End, "AX102", "handle the Result with match or propagate it with ?", "checker")
+			}
+		}
 	}
 }
 
@@ -2763,6 +2842,21 @@ fn backingLiteral(node BodyNode, backing text) -> (text, bool) {
 fn checkAssignment(context SemanticContext, wanted text, nodes[] BodyNode, index int, got ExpressionInfo) -> bool {
 	if index < len(nodes) {
 		let node BodyNode = nodes[index]
+		if got.Type == "result-constructor" {
+			let types[] text = ResultTypeArguments(wanted)
+			if len(types) != 2 { return false }
+			var constructor BodyNode = node
+			for constructor.Kind == "parentheses" { constructor = constructor.Operands[0] }
+			let payload BodyNode = constructor.Operands[1]
+			var expected text = types[0]
+			if constructor.Operands[0].Token.Value == "Err" { expected = types[1] }
+			if !checkAssignment(context, expected, []BodyNode{payload}, 0, payload.Checked) {
+				reject(context.Program, context.Function.Path, context.Function.Source, payload.Checked.Start, payload.End, "AX102", "Result payload must have type " + expected, "checker")
+				return false
+			}
+			constructor.ResultBranch = constructor.Operands[0].Token.Value
+			return true
+		}
 		if wanted == "i32" || wanted == "i64" || wanted == "int" || got.Type == "wide-number" {
 			if checkIntegerLiteral(context, node, wanted) { return true }
 		}
@@ -2886,6 +2980,16 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		context.PropagationAllowed = false
 		let inner ExpressionInfo = checkExpression(context, node.Operands[0])
 		context.PropagationAllowed = true
+		let result[] text = ResultTypeArguments(inner.Type)
+		if len(result) == 2 {
+			var enclosing[] text = []text{}
+			if len(context.Function.Results) == 1 { enclosing = ResultTypeArguments(context.Function.Results[0]) }
+			if len(enclosing) != 2 || enclosing[1] != result[1] {
+				reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102", "propagation requires the same Result error type as the enclosing function", "checker")
+			}
+			node.TypedPropagation = true
+			return ExpressionInfo{ Type : result[0], Start : inner.Start, End : node.End}
+		}
 		if ! hasPrefix(inner.Type, "tuple(") {
 			reject(context.Program, context.Function.Path, context.Function.Source, inner.Start, node.End, "AX102", "result propagation requires a (T, bool) result", "checker")
 			return ExpressionInfo{ Type : "any", Start : inner.Start, End : node.End}
@@ -2991,6 +3095,13 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	}
 	if node.Kind == "call" {
 		let named BodyNode = node.Operands[0]
+		if named.Kind == "name" && (named.Token.Value == "Ok" || named.Token.Value == "Err") &&
+			findBinding(context, named.Token.Value) < 0 && !localFunctionExists(context, named.Token.Value) {
+			if len(node.Operands) != 2 || len(named.TypeArguments) != 0 {
+				reject(context.Program, context.Function.Path, context.Function.Source, named.Token.Start, node.End, "AX102", "Ok or Err requires one payload and a contextual Result type", "checker")
+			} else { checkExpression(context, node.Operands[1]) }
+			return ExpressionInfo{Type: "result-constructor", Start: named.Token.Start, End: node.End}
+		}
 		if named.Kind == "name" && named.Token.Value == "splice" && (context.Template || findBinding(context, "splice") < 0) {
 			let matches[] FunctionInfo = functionMatches(context.Program, context.Unit, "splice")
 			if context.Template || len(matches) == 0 { return checkSplice(context, node)}
@@ -3479,6 +3590,10 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] Body
 		return ExpressionInfo{ Type : "any", Start : start, End : end}
 	}
 	if hasPrefix(callable.Type, "type:") {
+		if len(arguments) == 1 && hasPrefix(arguments[0].Type, "Result<") {
+			reject(context.Program, context.Function.Path, context.Function.Source, arguments[0].Start, arguments[0].End,
+				"AX102", "use match or ? to access a Result payload", "checker")
+		}
 		if hasPrefix(callable.Type, "type:enum:") || (context.Program.EnumCount > 0 && len(arguments) == 1 && hasPrefix(arguments[0].Type, "enum:")) {
 			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "invalid enum conversion", "checker")
 		}
@@ -3544,6 +3659,10 @@ fn lockedImportPolicy(program FrontProgram, unit UnitInfo, prefix text) -> int {
 }
 
 fn selectExpression(context SemanticContext, base ExpressionInfo, field text, start int, end int) -> ExpressionInfo{
+	if len(ResultTypeArguments(base.Type)) == 2 || base.Type == "result-constructor" {
+		reject(context.Program, context.Function.Path, context.Function.Source, base.Start, end, "AX102", "use match or ? to access a Result payload", "checker")
+		return ExpressionInfo{Type: "any", Start: base.Start, End: end}
+	}
 	let fieldType text = recordField(context.Program, context.Unit, base.Type, field)
 	if fieldType != "" { return ExpressionInfo{ Type : fieldType, Name : base.Name + "." + field, Start : base.Start, End : end, Assignable : true, Mutable : true}}
 	return resolveName(context, base.Name + "." + field, base.Start, end)
@@ -3552,6 +3671,10 @@ fn selectExpression(context SemanticContext, base ExpressionInfo, field text, st
 fn binaryExpression(context SemanticContext, left ExpressionInfo, operator FrontToken, right ExpressionInfo) -> ExpressionInfo{
 	let start int = left.Start
 	let end int = right.End
+	if hasPrefix(left.Type, "Result<") || hasPrefix(right.Type, "Result<") {
+		reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "use match or ? to access a Result payload", "checker")
+		return ExpressionInfo{Type: "any", Start: start, End: end}
+	}
 	if (left.Type == "i64" || right.Type == "i64") && left.Type != right.Type {
 		let shift bool = (operator.Value == "<<" || operator.Value == ">>") && left.Type == "i64" && numeric(right.Type)
 		if !shift && !(operator.Value == "+" && (left.Type == "text" || right.Type == "text")) {
@@ -3645,6 +3768,14 @@ fn i32ConstantOperation(context SemanticContext, operator FrontToken, expression
 		reject(context.Program, context.Function.Path, context.Function.Source, expression.Start, expression.End, "AX102", "constant overflows i32", "checker")
 	}
 	return value, true
+}
+
+fn localFunctionExists(context SemanticContext, name text) -> bool {
+	let matches[] FunctionInfo = functionMatches(context.Program, context.Unit, name)
+	for index := 0; index < len(matches); index ++ {
+		if sameFunctionNamespace(context.Program, context.Unit, matches[index]) { return true }
+	}
+	return false
 }
 
 fn functionMatches(program FrontProgram, unit UnitInfo, name text) -> [] FunctionInfo{
@@ -3768,6 +3899,15 @@ fn expandTypeValue(program FrontProgram, unit UnitInfo, value text, bindings map
 		base = value[:angle]
 		arguments = splitTypeArguments(value[angle+1:len(value)-1])
 	}
+	if base == "Result" && angle >= 0 {
+		if len(arguments) != 2 {
+			reject(program, unit.Path, unit.Source, start, end, "AX102", "Result expects a success type and an error type", "checker")
+			return value
+		}
+		let success text = expandTypeValue(program, unit, arguments[0], bindings, active, start, end)
+		let failure text = expandTypeValue(program, unit, arguments[1], bindings, active, start, end)
+		return "Result<" + resultPayloadType(program, unit, success, start, end) + "," + resultPayloadType(program, unit, failure, start, end) + ">"
+	}
 	let alias AliasInfo = visibleAlias(program, unit, base)
 	if alias.Name == "" {
 		if len(arguments) > 0 { reject(program, unit.Path, unit.Source, start, end, "AX102", "unknown generic type " + base, "checker") }
@@ -3795,6 +3935,21 @@ fn expandTypeValue(program FrontProgram, unit UnitInfo, value text, bindings map
 	let expanded text = expandTypeValue(program, aliasUnit, alias.Target, aliasBindings, active, start, end)
 	active[identity] = false
 	return expanded
+}
+
+fn resultPayloadType(program FrontProgram, unit UnitInfo, value text, start int, end int) -> text {
+	let key text = typeKey(program, unit, value)
+	if key != "" {
+		for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+			let candidate UnitInfo = program.Units[unitIndex]
+			if candidate.Module == prefixName(key) {
+				for index := 0; index < len(candidate.Records); index ++ {
+					if candidate.Records[index].Name == finalName(key) { return key }
+				}
+			}
+		}
+	}
+	return resolveEnumType(program, unit, value, start, end)
 }
 
 fn visibleAlias(program FrontProgram, unit UnitInfo, name text) -> AliasInfo {
@@ -3846,21 +4001,7 @@ fn topTypeAngle(value text) -> int {
 }
 
 fn splitTypeArguments(value text) -> []text {
-	var result[] text = []text{}
-	if value == "" { return result }
-	var start int = 0
-	var depth int = 0
-	for index := 0; index <= len(value); index ++ {
-		if index == len(value) || value[index] == ',' && depth == 0 {
-			result = append(result, value[start:index])
-			start = index + 1
-		} else if value[index] == '<' || value[index] == '(' || value[index] == '[' {
-			depth ++
-		} else if value[index] == '>' || value[index] == ')' || value[index] == ']' {
-			depth --
-		}
-	}
-	return result
+	return splitTypes(value)
 }
 
 fn recordExists(program FrontProgram, module text, name text) -> bool {
@@ -3920,6 +4061,7 @@ fn requireMutable(context SemanticContext, expression ExpressionInfo) {
 
 fn assignable(wanted text, got text) -> bool {
 	if wanted == got { return true}
+	if hasPrefix(wanted, "Result<") || hasPrefix(got, "Result<") || got == "result-constructor" { return false }
 	if hasPrefix(wanted, "enum:") || hasPrefix(got, "enum:") { return false}
 	if wanted == "interface" { return referenceType(got) }
 	if got == "interface" { return wanted == "any" }
@@ -4024,9 +4166,9 @@ fn splitTypes(value text) -> [] text {
 		if index == len(value) || value[index] == ',' && depth == 0 {
 			result = append(result, value[start : index])
 			start = index + 1
-		} else if value[index] == '(' || value[index] == '[' {
+		} else if value[index] == '(' || value[index] == '[' || value[index] == '<' {
 			depth ++
-		} else if value[index] == ')' || value[index] == ']' {
+		} else if value[index] == ')' || value[index] == ']' || value[index] == '>' && (index == 0 || value[index-1] != '-') {
 			depth --
 		}
 	}
@@ -4399,7 +4541,8 @@ fn checkScopeBody(program FrontProgram, function FunctionInfo, node BodyNode, sc
 			if !scopeFinding(program, scan, append(path, edge), edge, function.Source, "memory.allocate", "") { return false }
 		}
 	}
-	if node.Kind == "function" || node.Kind == "composite" {
+	if node.Kind == "function" || node.Kind == "composite" || len(node.ResultBranch) > 0 ||
+		node.Kind == "result-match" || node.TypedPropagation {
 		let edge ScopeEdge = ScopeEdge{Name: node.Kind, Path: function.Path, Start: node.Token.Start, End: node.End}
 		if !scopeFinding(program, scan, append(path, edge), edge, function.Source, "memory.allocate", "") { return false }
 	}

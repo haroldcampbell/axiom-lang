@@ -238,8 +238,8 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
         ",\"types\":" + nullableArray(state.Types) + "}"
     var schema text = "1"
     if raw.TextContains(contents, ",\"fixed\":") || raw.TextContains(contents, ",\"wide\":true") ||
-        raw.TextContains(contents, "\"name\":\"i64\"") ||
-        raw.TextContains(contents, "\"TextParseI64\"") ||
+        raw.TextContains(contents, "\"name\":\"i64\"") || raw.TextContains(contents, "{\"op\":\"result-") ||
+        raw.TextContains(contents, ",\"typedPropagation\":true") || raw.TextContains(contents, "\"TextParseI64\"") ||
         raw.TextContains(contents, ",\"fixedTargets\":") || raw.TextContains(contents, ",\"genericFixed\":") ||
         raw.TextContains(contents, "{\"op\":\"fixed-function\"") { schema = "2" }
     let payload text = "{\"schema\":" + schema + ",\"hostABI\":1,\"driver\":" + boolJSON(state.Driver) + contents
@@ -361,6 +361,15 @@ fn lowerStatement(node frontend.BodyNode) -> text {
         return "{\"op\":\"return\",\"exprs\":" + nullableArray(lowerExpressions(node.Operands)) + "}"
     }
     if node.Kind == "declare" { return lowerDeclaration(node) }
+    if node.Kind == "result-match" {
+        var arms []text = []text{}
+        for index := 1; index < len(node.Operands); index++ {
+            let arm frontend.BodyNode = node.Operands[index]
+            arms = append(arms, "{\"success\":" + boolJSON(arm.Token.Value == "Ok") +
+                ",\"name\":" + quoteName(arm.Names[0].Value) + ",\"body\":" + lowerBlock(arm.Operands[0]) + "}")
+        }
+        return "{\"op\":\"result-match\",\"expr\":" + lowerExpression(node.Operands[0]) + ",\"arms\":" + arrayJSON(arms) + "}"
+    }
     if node.Kind == "if" {
         var result text = "{\"op\":\"if\",\"expr\":" + lowerExpression(node.Operands[0]) + ",\"body\":" + lowerBlock(node.Operands[1])
         if len(node.Operands) == 3 {
@@ -419,7 +428,8 @@ fn lowerDeclaration(node frontend.BodyNode) -> text {
     var encoded text = "{\"op\":\"declare\""
     if len(node.Operands) > 0 {
         if len(node.Operands) == 1 && node.Operands[0].Kind == "propagate" {
-            encoded += ",\"exprs\":[" + lowerExpression(node.Operands[0].Operands[0]) + "],\"propagate\":true"
+            encoded += ",\"exprs\":[" + lowerExpression(node.Operands[0].Operands[0]) + "]"
+            if node.Operands[0].TypedPropagation { encoded += ",\"typedPropagation\":true" } else { encoded += ",\"propagate\":true" }
         } else {
             encoded += ",\"exprs\":" + nullableArray(lowerAssignmentExpressions(node.Operands, len(node.Names)))
         }
@@ -507,6 +517,10 @@ fn fixedOperation(value frontend.ExpressionInfo) -> text {
 
 fn lowerOperand(node frontend.BodyNode) -> text {
     if len(node.Checked.EnumTag) > 0 { return literal("INT", node.Checked.EnumTag) }
+    if len(node.ResultBranch) > 0 {
+        return "{\"op\":\"result-value\",\"success\":" + boolJSON(node.ResultBranch == "Ok") +
+            ",\"x\":" + lowerExpression(node.Operands[1]) + "}"
+    }
     let kind text = node.Kind
     if len(node.StaticName) > 0 { return lowerName(node.StaticName) }
     if kind == "quote" { return lowerQuoted(node.Operands[0]) }
