@@ -1,0 +1,93 @@
+module main
+use std.cli
+use std.fs
+use std.io
+use std.json
+
+fn hasKey(value json.Value, key []text) -> bool {
+    if value.Kind != json.Kind.Array || len(value.Values) != len(key) { return false }
+    for index := 0; index < len(key); index++ {
+        let member json.Value = value.Values[index]
+        if member.Kind != json.Kind.String || member.Scalar != key[index] { return false }
+    }
+    return true
+}
+
+fn validKey(value json.Value) -> bool {
+    if value.Kind != json.Kind.Array || len(value.Values) != 4 { return false }
+    for index := 0; index < 4; index++ {
+        if value.Values[index].Kind != json.Kind.String { return false }
+    }
+    return true
+}
+
+fn field(value json.Value, name text, kind json.Kind) -> json.Value {
+    let found, status = json.Field(value, name)
+    if status == json.Status.Ok && found.Kind == kind { return found }
+    return json.Value{Kind: json.Kind.Invalid}
+}
+
+fn apiStatus(report json.Value) -> json.Value {
+    let value, status = json.Field(report, "api")
+    if status == json.Status.Missing { return json.Value{Kind: json.Kind.Null} }
+    if status == json.Status.Ok && value.Kind == json.Kind.Null { return value }
+    return field(value, "status", json.Kind.String)
+}
+
+fn selection(report json.Value, item json.Value) -> json.Value {
+    let change json.Value = field(item, "change", json.Kind.String)
+    let body json.Value = field(field(item, "body", json.Kind.Object), "change", json.Kind.String)
+    let signature json.Value = field(item, "signatureChanged", json.Kind.Boolean)
+    let callers json.Value = field(item, "callers", json.Kind.Array)
+    let impact json.Value = field(item, "impact", json.Kind.String)
+    let api json.Value = apiStatus(report)
+    let values []json.Value = []json.Value{change, body, signature, callers, impact, api}
+    for index := 0; index < len(values); index++ {
+        if values[index].Kind == json.Kind.Invalid { return json.Value{Kind: json.Kind.Invalid} }
+    }
+    for index := 0; index < len(callers.Values); index++ {
+        if !validKey(callers.Values[index]) { return json.Value{Kind: json.Kind.Invalid} }
+    }
+    return json.Value{Kind: json.Kind.Object, Values: values,
+        Names: []text{"change", "body", "signatureChanged", "callers", "impact", "api"}}
+}
+
+fn failure(message text, status i32) -> i32 {
+    cli.Err("semantic-report: " + message + "\n")
+    cli.Exit(status)
+    return status
+}
+
+fn main() -> i32 {
+    let args []text = cli.Args()
+    if len(args) != 5 { return failure("expected REPORT PACKAGE MODULE KIND NAME", 2) }
+    let handle, opened = fs.Open(args[0], false)
+    if !opened { return failure("cannot open report", 3) }
+    let limits json.Limits = json.DefaultLimits()
+    let bytes, read = io.Read(handle, limits.InputBytes)
+    let closed bool = fs.Close(handle)
+    if !read || !closed { return failure("report exceeds the read budget or could not be read", 4) }
+    let report, parsed = json.Parse(text(bytes), limits)
+    if parsed == json.Status.Limit { return failure("report exceeds the JSON limits", 4) }
+    if parsed != json.Status.Ok { return failure("malformed JSON report", 5) }
+    let changes json.Value = field(report, "changes", json.Kind.Array)
+    if changes.Kind == json.Kind.Invalid { return failure("invalid report fields", 6) }
+    let key []text = args[1:]
+    for index := 0; index < len(changes.Values); index++ {
+        let item json.Value = changes.Values[index]
+        let after, status = json.Field(item, "after")
+        if status != json.Status.Ok || after.Kind != json.Kind.Null && !validKey(after) {
+            return failure("invalid declaration key", 6)
+        }
+        if hasKey(after, key) {
+            let selected json.Value = selection(report, item)
+            if selected.Kind == json.Kind.Invalid { return failure("invalid report fields", 6) }
+            let output, emitted = json.Emit(selected, limits)
+            if emitted != json.Status.Ok { return failure("could not emit review within JSON limits", 4) }
+            cli.Out(output + "\n")
+            cli.Exit(0)
+            return 0
+        }
+    }
+    return failure("no matching declaration", 7)
+}

@@ -1,0 +1,59 @@
+module m28JSON
+use std.json
+use std.test
+
+fn status(source text, limits json.Limits) -> json.Status {
+    let value, outcome = json.Parse(source, limits)
+    if outcome != json.Status.Ok { test.Assert(value.Kind == json.Kind.Invalid) }
+    return outcome
+}
+
+fn TestM28NumbersAndSelection() {
+    let limits json.Limits = json.DefaultLimits()
+    let root, parsed = json.Parse("{\"items\":[\"\",null,false,9007199254740993],\"empty\":{}}", limits)
+    test.Assert(parsed == json.Status.Ok)
+    let items, present = json.Field(root, "items")
+    test.Assert(present == json.Status.Ok && len(items.Values) == 4)
+    let number, found = json.Item(items, 3)
+    test.Assert(found == json.Status.Ok && number.Kind == json.Kind.Number && number.Scalar == "9007199254740993")
+    let nullValue, nullFound = json.Item(items, 1)
+    test.Assert(nullFound == json.Status.Ok && nullValue.Kind == json.Kind.Null)
+    let missing, missingStatus = json.Field(root, "absent")
+    test.Assert(missingStatus == json.Status.Missing)
+    let wrong, wrongStatus = json.Field(items, "absent")
+    test.Assert(wrongStatus == json.Status.WrongType)
+    test.Assert(status("{} []", limits) == json.Status.Syntax)
+}
+
+fn TestM28SyntaxAndBounds() {
+    let limits json.Limits = json.DefaultLimits()
+    let unicode, decoded = json.Parse("\"\\ud83d\\ude00\"", limits)
+    test.Assert(decoded == json.Status.Ok && unicode.Scalar == "😀")
+    test.Assert(status("\"\\ud800\"", limits) == json.Status.Syntax)
+    test.Assert(status("\"\n\"", limits) == json.Status.Syntax)
+    test.Assert(status(text([]byte{34, 255, 34}), limits) == json.Status.Encoding)
+    test.Assert(status("{\"a\":1,\"\\u0061\":2}", limits) == json.Status.Syntax)
+    test.Assert(status("01", limits) == json.Status.Syntax)
+    test.Assert(status("1.e2", limits) == json.Status.Syntax)
+    test.Assert(status("[[]]", json.Limits{InputBytes: 4, OutputBytes: 4, Depth: 2}) == json.Status.Ok)
+    test.Assert(status(" [[]]", json.Limits{InputBytes: 4, OutputBytes: 4, Depth: 2}) == json.Status.Limit)
+    test.Assert(status("[[]]", json.Limits{InputBytes: 4, OutputBytes: 4, Depth: 1}) == json.Status.Limit)
+    let value json.Value = json.Value{Kind: json.Kind.String, Scalar: "\n"}
+    let output, emitted = json.Emit(value, json.Limits{OutputBytes: 8})
+    test.Assert(emitted == json.Status.Ok && output == "\"\\u000a\"")
+    let empty, overflow = json.Emit(value, json.Limits{OutputBytes: 7})
+    test.Assert(overflow == json.Status.Limit && empty == "")
+}
+
+fn TestM28PublicEmission() {
+    let limits json.Limits = json.DefaultLimits()
+    let value json.Value = json.Value{Kind: json.Kind.Object, Names: []text{"z", "a"}, Values: []json.Value{
+        json.Value{Kind: json.Kind.String, Scalar: "café\"\\\n"},
+        json.Value{Kind: json.Kind.Array, Values: []json.Value{json.Value{Kind: json.Kind.Number, Scalar: "1e+9000"}, json.Value{Kind: json.Kind.Null}}}}}
+    let first, emitted = json.Emit(value, limits)
+    test.Assert(emitted == json.Status.Ok)
+    let parsed, decoded = json.Parse(first, limits)
+    test.Assert(decoded == json.Status.Ok)
+    let second, replay = json.Emit(parsed, limits)
+    test.Assert(replay == json.Status.Ok && first == second)
+}
