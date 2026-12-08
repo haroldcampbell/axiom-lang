@@ -10,6 +10,7 @@ const tooling = require("./tooling");
 
 const outputLimit = 4 * 1024 * 1024;
 const checks = new Map();
+let outputChannel;
 
 function config(document) {
   return vscode.workspace.getConfiguration("axiom", document.uri);
@@ -88,6 +89,7 @@ async function formatDocument(document, cancellation) {
     return [vscode.TextEdit.replace(new vscode.Range(document.positionAt(0), end), result.stdout)];
   } catch (error) {
     if (!cancellation.isCancellationRequested) {
+      outputChannel?.appendLine(`[${new Date().toISOString()}] ${error.stack || error.message}`);
       void vscode.window.showErrorMessage(`Axiom formatting failed: ${error.message}`);
     }
     return [];
@@ -250,6 +252,7 @@ async function checkDocument(document, collection, channel, automatic = false) {
 function activate(context) {
   const diagnostics = vscode.languages.createDiagnosticCollection("axiom");
   const channel = vscode.window.createOutputChannel("Axiom");
+  outputChannel = channel;
   context.subscriptions.push(diagnostics, channel);
   context.subscriptions.push(vscode.languages.registerDocumentFormattingEditProvider(
     { language: "axiom", scheme: "file" },
@@ -267,11 +270,13 @@ function activate(context) {
     if (document.languageId === "axiom" && document.isDirty) diagnostics.delete(document.uri);
   }));
   context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((document) => diagnostics.delete(document.uri)));
+  return { formatDocument, checkDocument };
 }
 
 function deactivate() {
   for (const item of checks.values()) item.controller.abort();
   checks.clear();
+  outputChannel = undefined;
 }
 
 module.exports = { activate, deactivate, _test: { findWorkspaceRoute, formatDocument } };
