@@ -54,11 +54,26 @@ function isSupportedWorkspaceManifest(manifest) {
     !Array.isArray(manifest.dependencies) && Object.keys(manifest.dependencies).length === 0;
 }
 
+function formatResponseCurrent(cancelled, expectedVersion, currentVersion) {
+  return !cancelled && expectedVersion === currentVersion;
+}
+
+function checkResponseCurrent({ aborted, dirty, generation, latestGeneration, fingerprint, currentFingerprint }) {
+  return !aborted && !dirty && generation === latestGeneration && fingerprint === currentFingerprint;
+}
+
+function toolingAllowed(isTrusted, scheme) {
+  return Boolean(isTrusted) && scheme === "file";
+}
+
 module.exports = {
+  checkResponseCurrent,
   diagnosticRecords,
+  formatResponseCurrent,
   isSupportedWorkspaceManifest,
   parseJSONRecords,
   resolveDiagnosticPath,
   utf8ByteOffsetToUTF16,
+  toolingAllowed,
   utf8Range
 };

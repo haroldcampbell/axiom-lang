@@ -28,8 +28,8 @@ function workingDirectory(document) {
   return workspaceFolder(document)?.uri.fsPath || path.dirname(document.uri.fsPath);
 }
 
-function trusted(operation) {
-  if (vscode.workspace.isTrusted) return true;
+function trusted(operation, scheme) {
+  if (tooling.toolingAllowed(vscode.workspace.isTrusted, scheme)) return true;
   void vscode.window.showWarningMessage(`Axiom ${operation} is disabled in Restricted Mode.`);
   return false;
 }
@@ -72,7 +72,7 @@ function run(exe, args, options, cancellation) {
 }
 
 async function formatDocument(document, cancellation) {
-  if (!trusted("formatting") || document.uri.scheme !== "file") return [];
+  if (!trusted("formatting", document.uri.scheme)) return [];
   const version = document.version;
   const source = document.getText();
   const suffix = crypto.randomBytes(8).toString("hex");
@@ -82,7 +82,7 @@ async function formatDocument(document, cancellation) {
     try { await handle.writeFile(source, "utf8"); } finally { await handle.close(); }
     const result = await run(executable(document), ["fmt", "--stdout", scratch],
       { cwd: workingDirectory(document) }, cancellation);
-    if (cancellation.isCancellationRequested || document.version !== version) return [];
+    if (!tooling.formatResponseCurrent(cancellation.isCancellationRequested, version, document.version)) return [];
     if (result.code !== 0) throw new Error(result.stderr.trim() || `formatter exited ${result.code}`);
     const end = document.positionAt(source.length);
     return [vscode.TextEdit.replace(new vscode.Range(document.positionAt(0), end), result.stdout)];
@@ -179,7 +179,7 @@ async function renderDiagnostics(records, route, document) {
 
 async function checkDocument(document, collection, channel, automatic = false) {
   if (document.languageId !== "axiom" || document.uri.scheme !== "file") return;
-  if (!trusted("checking")) return;
+  if (!trusted("checking", document.uri.scheme)) return;
   if (document.isDirty) {
     collection.delete(document.uri);
     if (!automatic) void vscode.window.showWarningMessage("Save the Axiom file before checking it.");
@@ -214,7 +214,14 @@ async function checkDocument(document, collection, channel, automatic = false) {
     const latest = checks.get(scope);
     const currentBytes = await fsp.readFile(document.uri.fsPath);
     const currentFingerprint = crypto.createHash("sha256").update(currentBytes).digest("hex");
-    if (controller.signal.aborted || latest?.generation !== generation || currentFingerprint !== fingerprint || document.isDirty) return;
+    if (!tooling.checkResponseCurrent({
+      aborted: controller.signal.aborted,
+      dirty: document.isDirty,
+      generation,
+      latestGeneration: latest?.generation,
+      fingerprint,
+      currentFingerprint
+    })) return;
     const records = tooling.diagnosticRecords(result.stdout, result.stderr, route.kind);
     if (result.code !== 0 && records.length === 0) {
       throw new Error(result.stderr.trim() || result.stdout.trim() || `toolchain exited ${result.code}`);
