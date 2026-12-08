@@ -17,6 +17,15 @@ fn TestM33TopLevelHelpAndUnknownCommand() {
     let unknown test.CommandResult = fixture_support.Run([]text{"not-a-command"}, 2)
     fixture_support.RequireText(unknown.Stderr, "unknown command not-a-command")
     fixture_support.RequireText(unknown.Stderr, "axiom --help")
+    let malformed test.CommandResult = fixture_support.Run([]text{"build", "-o"}, 2)
+    fixture_support.Require(malformed.Stdout == "", "invalid build wrote stdout")
+    fixture_support.RequireText(malformed.Stderr, "[-o OUTPUT] [INPUT]")
+    fixture_support.RequireText(malformed.Stderr, "Try 'axiom build --help'")
+    let invalidHelp test.CommandResult = fixture_support.Run([]text{"pkg", "nonexistent", "--help"}, 2)
+    fixture_support.Require(invalidHelp.Stdout == "", "unknown help route wrote stdout")
+    fixture_support.RequireText(invalidHelp.Stderr, "Try 'axiom pkg --help'")
+    let invalidNested test.CommandResult = fixture_support.Run([]text{"pkg", "manifest", "view", "nonexistent", "--help"}, 2)
+    fixture_support.RequireText(invalidNested.Stderr, "unknown help route")
 }
 
 fn TestM33CommandHelpAndRunArgumentForwarding() {
@@ -28,7 +37,11 @@ fn TestM33CommandHelpAndRunArgumentForwarding() {
     requireHelp([]text{"fmt", "--help"}, "fmt")
     requireHelp([]text{"inspect", "--help"}, "inspect")
     requireHelp([]text{"semantic", "diff", "--help"}, "semantic")
+    requireHelp([]text{"semantic", "identity", "--help"}, "semantic")
+    requireHelp([]text{"semantic", "freeze", "emit", "--help"}, "semantic")
+    requireHelp([]text{"semantic", "freeze", "check", "--help"}, "semantic")
     requireHelp([]text{"cost", "--help"}, "cost")
+    requireHelp([]text{"api", "emit", "--help"}, "api")
     requireHelp([]text{"api", "check", "--help"}, "api")
     requireHelp([]text{"pkg", "resolve", "--help"}, "pkg")
     requireHelp([]text{"pkg", "manifest", "view", "create", "--help"}, "pkg manifest")
@@ -56,6 +69,9 @@ fn TestM33InferredBuildOutputs() {
     fixture_support.Stage("m33/package/src/main.ax", "src/main.ax")
     fixture_support.Run([]text{"build"}, 0)
     fixture_support.Require(test.WorkspaceExists("out.axb"), "missing current-package out.axb")
+    test.Assert(raw.Remove("out.axb"))
+    fixture_support.Run([]text{"build", "."}, 0)
+    fixture_support.Require(test.WorkspaceExists("out.axb"), "missing inferred output for current-directory alias")
 
     fixture_support.Run([]text{"build", "-o", "chosen.axb", "source with spaces.ax"}, 0)
     fixture_support.Require(test.WorkspaceExists("chosen.axb"), "explicit output was not preserved")
@@ -77,4 +93,13 @@ fn TestM33OccupiedOutputsRemainUnchanged() {
     let deferred test.CommandResult = fixture_support.Run([]text{"build", "--replace", "-o", "occupied.axb", "direct.ax"}, 2)
     fixture_support.RequireText(deferred.Stderr, "usage: axiom build")
     fixture_support.Require(fixture_support.ReadFixtureText("occupied.axb") == "sentinel\n", "deferred replacement changed output")
+
+    let args []text = []text{"build", "-o", "race.axb", "direct.ax"}
+    let first, second = test.RunAxiomPair(test.Command{Args: args}, test.Command{Args: args})
+    test.Assert(first.Outcome == test.CommandOutcome.Exited && second.Outcome == test.CommandOutcome.Exited)
+    test.Assert((first.ExitStatus == 0 && second.ExitStatus == 2) ||
+        (first.ExitStatus == 2 && second.ExitStatus == 0))
+    fixture_support.RequireText(first.Stderr + second.Stderr, "output path is occupied: race.axb")
+    let winner test.CommandResult = fixture_support.Run([]text{"run", "race.axb"}, 0)
+    test.Assert(winner.Stdout == "42\n")
 }
