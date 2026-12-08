@@ -20,6 +20,11 @@ Dir.mktmpdir("axiom-build-paths-") do |directory|
     File.unlink(output)
   end
 
+  stdout, stderr, status = Open3.capture3(axiom, "build", alias_path, chdir: directory)
+  named_output = File.join(directory, "package with spaces.axb")
+  raise "named package alias used the wrong basename: #{stderr}" unless status.success? &&
+    stdout.empty? && File.file?(named_output) && !File.exist?(alias_path + ".axb")
+
   stdout, stderr, status = Open3.capture3(axiom, "build", ".", chdir: package)
   raise "build failed: #{stderr}" unless status.success? && stdout.empty?
   original = File.binread(output)
