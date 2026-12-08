@@ -234,8 +234,12 @@ fn artifactProgram(path int) -> int {
 	}
 	let hostABI int = native.LoadU16(native.PointerAdd(bytes, 10))
 	if hostABI != 1 {
-		native.GlobalStore(10, appendString(stringObject("unsupported Axiom host ABI "), valueDescription(boxedInteger(hostABI))))
-		return native.Null()
+		var supported bool = hostABI == 2
+		if supported { supported = version == 2 }
+		if !supported {
+			native.GlobalStore(10, appendString(stringObject("unsupported Axiom host ABI "), valueDescription(boxedInteger(hostABI))))
+			return native.Null()
+		}
 	}
 	if native.LoadU64(native.PointerAdd(bytes, 12)) != length - 52 { return rejectArtifact("invalid Axiom binary payload length")}
 	let payloadLength int = length - 52
@@ -252,7 +256,7 @@ fn artifactProgram(path int) -> int {
 	if program == native.Null() { return rejectArtifact("decode Axiom binary: invalid JSON")}
 	normalizeOperations(program)
 	if integerValue(stringField(program, "schema")) != version { return rejectArtifact("Axiom binary metadata does not match header")}
-	if integerValue(stringField(program, "hostABI")) != 1 { return rejectArtifact("Axiom binary metadata does not match header")}
+	if integerValue(stringField(program, "hostABI")) != hostABI { return rejectArtifact("Axiom binary metadata does not match header")}
 	let functions int = stringField(program, "functions")
 	let count int = arrayCount(functions)
 	if count < 1 { return rejectArtifact("invalid Axiom function count")}
@@ -1527,8 +1531,12 @@ fn publishArtifact(payload int, output int) -> int {
 	call3(symbol("memcpy"), bytes, "AXIOMABF", native.Untag(8))
 	var version int = 1
 	if call3(symbol("memcmp"), message0(payloadData, "bytes"), "{\"schema\":2,", native.Untag(12)) == native.Null() { version = 2 }
+	var hostABI int = 1
+	if version == 2 {
+		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":2,", native.Untag(12)) == native.Null() { hostABI = 2 }
+	}
 	native.StoreU16(native.PointerAdd(bytes, 8), version)
-	native.StoreU16(native.PointerAdd(bytes, 10), 1)
+	native.StoreU16(native.PointerAdd(bytes, 10), hostABI)
 	native.StoreU64(native.PointerAdd(bytes, 12), length)
 	call3(symbol("CC_SHA256"), message0(payloadData, "bytes"), native.Untag(length), native.PointerAdd(bytes, 20))
 	message1(header, "appendData:", payloadData)
@@ -3624,7 +3632,377 @@ fn hostJSON(context int, name int, arguments int) -> int {
 	return native.Null()
 }
 
+fn cResult(status int, value int, resource int) -> int {
+	let result int = recordValue("ffi.Result")
+	recordField(result, "Value", boxedInteger(value))
+	recordField(result, "Resource", resource)
+	recordField(result, "Outcome", boxedInteger(status))
+	return hostResult1(result)
+}
+
+fn cFailure(status int) -> int { return cResult(status, 0, nullObject()) }
+
+fn cObject(value int) -> bool { return objectIsClass(value, native.GlobalLoad(12)) }
+fn cString(value int) -> bool { return objectIsClass(value, native.GlobalLoad(3)) }
+fn cEqualString(left int, right int) -> bool {
+	if !cString(left) { return false }
+	if !cString(right) { return false }
+	return stringEqual(left, right)
+}
+
+fn cAbsolutePath(path int) -> bool {
+	if !cString(path) { return false }
+	let bytes int = stringBytes(path)
+	if bytes == native.Null() { return false }
+	if native.LoadU8(bytes) != 47 { return false }
+	if call1(symbol("strlen"), bytes) != message1(path, "lengthOfBytesUsingEncoding:", native.Untag(4)) { return false }
+	let normalized int = message0(path, "stringByStandardizingPath")
+	if stringEqual(normalized, path) { return true }
+	if native.Tag(message1(path, "hasPrefix:", stringObject("/private/"))) != 1 { return false }
+	return stringEqual(normalized, message1(path, "substringFromIndex:", native.Untag(8)))
+}
+
+fn cSystemLibrary(path int) -> bool {
+	if native.Tag(message1(path, "hasPrefix:", stringObject("/usr/lib/"))) == 1 { return true }
+	return native.Tag(message1(path, "hasPrefix:", stringObject("/System/Library/"))) == 1
+}
+
+fn cLoaderEnvironmentOK() -> bool {
+	if call1(symbol("getenv"), "DYLD_LIBRARY_PATH") != native.Null() { return false }
+	if call1(symbol("getenv"), "DYLD_FRAMEWORK_PATH") != native.Null() { return false }
+	if call1(symbol("getenv"), "DYLD_FALLBACK_LIBRARY_PATH") != native.Null() { return false }
+	if call1(symbol("getenv"), "DYLD_FALLBACK_FRAMEWORK_PATH") != native.Null() { return false }
+	if call1(symbol("getenv"), "DYLD_VERSIONED_LIBRARY_PATH") != native.Null() { return false }
+	if call1(symbol("getenv"), "DYLD_VERSIONED_FRAMEWORK_PATH") != native.Null() { return false }
+	if call1(symbol("getenv"), "DYLD_INSERT_LIBRARIES") != native.Null() { return false }
+	if call1(symbol("getenv"), "DYLD_ROOT_PATH") != native.Null() { return false }
+	if call1(symbol("getenv"), "DYLD_IMAGE_SUFFIX") != native.Null() { return false }
+	return call1(symbol("getenv"), "LD_LIBRARY_PATH") == native.Null()
+}
+
+fn cVersion(version int) -> int {
+	let major int = valueDescription(boxedInteger(version >> 16))
+	let minor int = valueDescription(boxedInteger(version >> 8 & 255))
+	let patch int = valueDescription(boxedInteger(version & 255))
+	return appendString(appendString(appendString(appendString(major, stringObject(".")), minor), stringObject(".")), patch)
+}
+
+fn cInspectImage(data int) -> int {
+	let length int = native.Tag(message0(data, "length"))
+	let bytes int = message0(data, "bytes")
+	if length < 32 { return native.Null() }
+	if native.LoadU16(bytes) != 64207 { return native.Null() }
+	if native.LoadU16(native.PointerAdd(bytes, 2)) != 65261 { return native.Null() }
+	if readTestWord(native.PointerAdd(bytes, 4)) != 16777228 { return native.Null() }
+	if readTestWord(native.PointerAdd(bytes, 12)) != 6 { return native.Null() }
+	let commands int = readTestWord(native.PointerAdd(bytes, 16))
+	let end int = 32 + readTestWord(native.PointerAdd(bytes, 20))
+	if end > length { return native.Null() }
+	if commands > 1024 { return native.Null() }
+	let metadata int = newDictionary()
+	let dependencies int = newArray()
+	var offset int = 32
+	for index := 0; index < commands; index ++ {
+		if offset + 8 > end { return native.Null() }
+		let command int = native.PointerAdd(bytes, offset)
+		let kind int = native.LoadU16(command)
+		let size int = readTestWord(native.PointerAdd(command, 4))
+		if size < 8 { return native.Null() }
+		if size > end - offset { return native.Null() }
+		if kind == 39 { return native.Null() }
+		var dylib bool = kind == 12
+		if kind == 13 { dylib = true }
+		if kind == 24 { dylib = true }
+		if kind == 31 { dylib = true }
+		if kind == 32 { dylib = true }
+		if kind == 35 { dylib = true }
+		if dylib {
+			if size < 24 { return native.Null() }
+			let nameOffset int = readTestWord(native.PointerAdd(command, 8))
+			if nameOffset < 24 { return native.Null() }
+			if nameOffset >= size { return native.Null() }
+			let pointer int = native.PointerAdd(command, nameOffset)
+			if call3(symbol("memchr"), pointer, native.Null(), native.Untag(size - nameOffset)) == native.Null() { return native.Null() }
+			let name int = stringObject(pointer)
+			if !cAbsolutePath(name) { return native.Null() }
+			if kind == 13 {
+				if nameField(metadata) != native.Null() { return native.Null() }
+				dictionarySet(metadata, stringObject("name"), name)
+				dictionarySet(metadata, stringObject("version"), cVersion(readTestWord(native.PointerAdd(command, 16))))
+			} else { arrayAdd(dependencies, name) }
+		}
+		offset += size
+	}
+	if offset != end { return native.Null() }
+	if nameField(metadata) == native.Null() { return native.Null() }
+	dictionarySet(metadata, stringObject("dependencies"), dependencies)
+	dictionarySet(metadata, stringObject("data"), data)
+	return metadata
+}
+
+fn cImageDigest(data int) -> int {
+	let digest int = message1(classNamed("NSMutableData"), "dataWithLength:", native.Untag(32))
+	call3(symbol("CC_SHA256"), message0(data, "bytes"), message0(data, "length"), message0(digest, "mutableBytes"))
+	return textToString(hexValue(bytesValue(digest)))
+}
+
+fn cPrepareImage(path int, checksum int, expectedName int, allowed int, seen int, order int) -> bool {
+	if !cAbsolutePath(path) { return false }
+	if !cString(checksum) { return false }
+	if native.Tag(message0(checksum, "length")) != 64 { return false }
+	let prior int = dictionaryGet(seen, path)
+	if prior != native.Null() { return boolValue(prior) }
+	if dictionaryCount(seen) >= 16 { return false }
+	dictionarySet(seen, path, boolean(false))
+	let data int = readFileData(textFromString(path), 16777216)
+	if data == native.Null() { return false }
+	if !stringEqual(cImageDigest(data), checksum) { return false }
+	let image int = cInspectImage(data)
+	if image == native.Null() { return false }
+	if expectedName != native.Null() {
+		if !stringEqual(nameField(image), expectedName) { return false }
+	}
+	let dependencies int = stringField(image, "dependencies")
+	for index := 0; index < arrayCount(dependencies); index ++ {
+		let name int = arrayAt(dependencies, index)
+		if !cSystemLibrary(name) {
+			if !cPrepareImage(name, dictionaryGet(allowed, name), name, allowed, seen, order) { return false }
+		}
+	}
+	arrayAdd(order, image)
+	dictionarySet(seen, path, boolean(true))
+	return true
+}
+
+fn cLoadImageSequence(root int, images int, opened int) -> int {
+	var current int = native.Null()
+	for index := 0; index < arrayCount(images); index ++ {
+		let image int = arrayAt(images, index)
+		let name int = nameField(image)
+		let path int = message1(root, "stringByAppendingPathComponent:", valueDescription(boxedInteger(index)))
+		if !writeDataExclusive(textFromString(path), stringField(image, "data"), 256) { return native.Null() }
+		// Lookup the install name before loading to detect unapproved preloads.
+		let prior int = call2(symbol("dlopen"), stringBytes(name), native.Untag(276))
+		if prior != native.Null() { call1(symbol("dlclose"), prior); return native.Null() }
+		current = call2(symbol("dlopen"), stringBytes(path), native.Untag(262))
+		if current == native.Null() { return native.Null() }
+		arrayAdd(opened, message1(classNamed("NSValue"), "valueWithPointer:", current))
+		let resolved int = call2(symbol("dlopen"), stringBytes(name), native.Untag(276))
+		if resolved != native.Null() { call1(symbol("dlclose"), resolved) }
+		if resolved != current { return native.Null() }
+	}
+	return current
+}
+
+fn cLoadImages(images int) -> int {
+	let template int = temporaryTemplate(textFromString(stringObject("axiom-c-image-")))
+	if template == native.Null() { return native.Null() }
+	let directory int = call1(symbol("mkdtemp"), template)
+	if directory == native.Null() { call1(symbol("free"), template); return native.Null() }
+	let opened int = newArray()
+	let current int = cLoadImageSequence(stringObject(directory), images, opened)
+	removeTestWorkspace(template)
+	if current == native.Null() {
+		for index := arrayCount(opened) - 1; index >= 0; index -- {
+			call1(symbol("dlclose"), message0(arrayAt(opened, index), "pointerValue"))
+		}
+	}
+	return current
+}
+
+fn cSymbolName(name int) -> bool {
+	if !cString(name) { return false }
+	let bytes int = stringBytes(name)
+	let length int = native.Tag(call1(symbol("strlen"), bytes))
+	if length < 1 { return false }
+	if length > 128 { return false }
+	if length != native.Tag(message1(name, "lengthOfBytesUsingEncoding:", native.Untag(4))) { return false }
+	for index := 0; index < length; index ++ {
+		let digitOrLetter int = native.LoadU8(native.PointerAdd(bytes, index))
+		var valid bool = digitOrLetter == 95
+		if digitOrLetter >= 65 {
+			if digitOrLetter <= 90 { valid = true }
+		}
+		if digitOrLetter >= 97 {
+			if digitOrLetter <= 122 { valid = true }
+		}
+		if index > 0 {
+			if digitOrLetter >= 48 {
+				if digitOrLetter <= 57 { valid = true }
+			}
+		}
+		if !valid { return false }
+	}
+	return true
+}
+
+fn cSignature(signature int) -> int {
+	if stringEqual(signature, stringObject("()->i32")) { return 1 }
+	if stringEqual(signature, stringObject("()->u32")) { return 2 }
+	if stringEqual(signature, stringObject("(i32)->i32")) { return 3 }
+	if stringEqual(signature, stringObject("(u32)->u32")) { return 4 }
+	if stringEqual(signature, stringObject("()->void")) { return 5 }
+	if stringEqual(signature, stringObject("(i32)->void")) { return 6 }
+	if stringEqual(signature, stringObject("(u32)->void")) { return 7 }
+	let fields int = message1(signature, "componentsSeparatedByString:", stringObject(":"))
+	let count int = arrayCount(fields)
+	if count < 2 { return 0 }
+	if native.Tag(message0(arrayAt(fields, 1), "length")) == 0 { return 0 }
+	if count == 2 {
+		if stringEqual(arrayAt(fields, 0), stringObject("(handle)->i32")) { return 9 }
+		if stringEqual(arrayAt(fields, 0), stringObject("(release)->void")) { return 10 }
+	}
+	if count == 3 {
+		if native.Tag(message0(arrayAt(fields, 2), "length")) > 0 {
+			if stringEqual(arrayAt(fields, 0), stringObject("()->owned")) { return 8 }
+		}
+	}
+	return 0
+}
+
+fn cInvoke(context int, arguments int) -> int {
+	if arrayCount(arguments) != 4 { return cFailure(0) }
+	if integerValue(stringField(stringField(context, "program"), "hostABI")) != 2 { return cFailure(0) }
+	if !requiredCapabilityValid(context, arrayAt(arguments, 0), stringObject("ffi.c")) { return cFailure(2) }
+	if !cLoaderEnvironmentOK() { return cFailure(2) }
+	let binding int = arrayAt(arguments, 1)
+	if !hasWrapperCode(binding, 2) { return cFailure(0) }
+	let library int = textToString(recordGet(binding, "Library"))
+	let version int = textToString(recordGet(binding, "ABI"))
+	let wanted int = textToString(recordGet(binding, "Symbol"))
+	let signature int = textToString(recordGet(binding, "Signature"))
+	if isNull(library) { return cFailure(0) }
+	if isNull(version) { return cFailure(0) }
+	if !cSymbolName(wanted) { return cFailure(0) }
+	if isNull(signature) { return cFailure(0) }
+	let mode int = cSignature(signature)
+	if mode == 0 { return cFailure(0) }
+	let values int = arrayAt(arguments, 2)
+	if !isSequence(values) { return cFailure(5) }
+	let items int = stringField(values, "items")
+	var count int = 0
+	if mode == 3 { count = 1 }
+	if mode == 4 { count = 1 }
+	if mode == 6 { count = 1 }
+	if mode == 7 { count = 1 }
+	if arrayCount(items) != count { return cFailure(5) }
+	var argument int = 0
+	if count == 1 {
+		let scalar int = arrayAt(items, 0)
+		if !objectIsClass(scalar, native.GlobalLoad(7)) { return cFailure(5) }
+		argument = valueInteger(scalar)
+		var width int = 32
+		if mode == 4 { width = 33 }
+		if mode == 7 { width = 33 }
+		if width == 33 {
+			if argument < 0 { return cFailure(5) }
+		}
+		if !integerFits(native.Untag(argument), width) { return cFailure(5) }
+	}
+	let config int = call1(symbol("getenv"), "AXIOM_FFI_POLICY")
+	if config == native.Null() { return cFailure(2) }
+	let configPath int = stringObject(config)
+	if !cAbsolutePath(configPath) { return cFailure(2) }
+	let data int = readFileData(textFromString(configPath), 65536)
+	if data == native.Null() { return cFailure(2) }
+	let policyText int = textFromData(data)
+	if jsonObjectHasDuplicate(policyText) { return cFailure(2) }
+	let policy int = jsonParse(policyText)
+	if !cObject(policy) { return cFailure(2) }
+	let libraries int = stringField(policy, "libraries")
+	if !cObject(libraries) { return cFailure(2) }
+	let approved int = dictionaryGet(libraries, library)
+	if !cObject(approved) { return cFailure(2) }
+	if !cEqualString(stringField(approved, "abi"), version) { return cFailure(3) }
+	let symbols int = stringField(approved, "symbols")
+	if !cObject(symbols) { return cFailure(2) }
+	if !cEqualString(dictionaryGet(symbols, wanted), signature) { return cFailure(2) }
+	let checksum int = stringField(approved, "sha256")
+	if !cString(checksum) { return cFailure(3) }
+	let resource int = arrayAt(arguments, 3)
+	if mode >= 9 {
+		if !hasWrapperCode(resource, 19) { return cFailure(9) }
+		if stringField(resource, "pointer") == native.Null() { return cFailure(8) }
+		let kind int = arrayAt(message1(signature, "componentsSeparatedByString:", stringObject(":")), 1)
+		if !stringEqual(stringField(resource, "kind"), kind) { return cFailure(9) }
+		if !stringEqual(stringField(resource, "sha256"), checksum) { return cFailure(9) }
+		if mode == 10 {
+			if !stringEqual(stringField(resource, "destructor"), wanted) { return cFailure(9) }
+		}
+	}
+	var destructor int = native.Null()
+	if mode == 8 {
+		let parts int = message1(signature, "componentsSeparatedByString:", stringObject(":"))
+		destructor = arrayAt(parts, 2)
+		if !cSymbolName(destructor) { return cFailure(0) }
+		let expected int = appendString(stringObject("(release)->void:"), arrayAt(parts, 1))
+		if !cEqualString(dictionaryGet(symbols, destructor), expected) { return cFailure(2) }
+	}
+	var cache int = stringField(context, "cLibraries")
+	if cache == native.Null() {
+		cache = newDictionary()
+		dictionarySet(context, stringObject("cLibraries"), cache)
+	}
+	var loaded int = dictionaryGet(cache, library)
+	if loaded == native.Null() {
+		let allowed int = stringField(approved, "dependencies")
+		if !cObject(allowed) { return cFailure(3) }
+		let images int = newArray()
+		if !cPrepareImage(stringField(approved, "path"), checksum, native.Null(), allowed, newDictionary(), images) { return cFailure(3) }
+		if !stringEqual(stringField(arrayAt(images, arrayCount(images) - 1), "version"), version) { return cFailure(3) }
+		let handle int = cLoadImages(images)
+		if handle == native.Null() { return cFailure(6) }
+		loaded = newDictionary()
+		dictionarySet(loaded, stringObject("identity"), approved)
+		dictionarySet(loaded, stringObject("handle"), message1(classNamed("NSValue"), "valueWithPointer:", handle))
+		dictionarySet(cache, library, loaded)
+	}
+	if native.Tag(message1(approved, "isEqual:", stringField(loaded, "identity"))) != 1 { return cFailure(3) }
+	let handle int = message0(stringField(loaded, "handle"), "pointerValue")
+	let function int = call2(symbol("dlsym"), handle, stringBytes(wanted))
+	if function == native.Null() { return cFailure(4) }
+	if mode == 8 {
+		if call2(symbol("dlsym"), handle, stringBytes(destructor)) == native.Null() { return cFailure(4) }
+		let pointer int = call0(function)
+		if pointer == native.Null() { return cFailure(7) }
+		let owned int = wrapperCode(19)
+		dictionarySet(owned, stringObject("pointer"), message1(classNamed("NSValue"), "valueWithPointer:", pointer))
+		dictionarySet(owned, stringObject("kind"), arrayAt(message1(signature, "componentsSeparatedByString:", stringObject(":")), 1))
+		dictionarySet(owned, stringObject("destructor"), destructor)
+		dictionarySet(owned, stringObject("sha256"), checksum)
+		return cResult(1, 0, owned)
+	}
+	if mode == 10 {
+		let slot int = call1(symbol("malloc"), native.Untag(8))
+		if slot == native.Null() { return cFailure(6) }
+		let pointer int = message0(stringField(resource, "pointer"), "pointerValue")
+		native.StoreU64(slot, native.Tag(pointer))
+		dictionaryRemove(resource, stringObject("pointer"))
+		call1(function, slot)
+		call1(symbol("free"), slot)
+		return cResult(1, 0, nullObject())
+	}
+	var returned int = native.Null()
+	if mode == 9 {
+		returned = call1(function, message0(stringField(resource, "pointer"), "pointerValue"))
+	} else if count == 1 { returned = call1(function, native.Untag(argument))
+	} else { returned = call0(function) }
+	if mode >= 5 {
+		if mode <= 7 { return cResult(1, 0, nullObject()) }
+	}
+	let shifted int = native.RawShiftLeft(returned, native.Untag(32))
+	var result int = native.Tag(native.RawShiftRight(shifted, native.Untag(32)))
+	if mode == 2 {
+		if result < 0 { result += 65536 * 65536 }
+	}
+	if mode == 4 {
+		if result < 0 { result += 65536 * 65536 }
+	}
+	return cResult(1, result, nullObject())
+}
+
 fn hostCall(context int, name int, arguments int) -> int {
+	if stringEqual(name, stringObject("raw.CInvoke")) { return cInvoke(context, arguments) }
 	if stringEqual(name, stringObject("raw.CheckI64Constant")) { return checkI64Constant(arguments) }
 	if native.Tag(message1(name, "hasPrefix:", appendString(stringObject("raw."), stringObject("JSON")))) == 1 {
 		let json int = hostJSON(context, name, arguments)

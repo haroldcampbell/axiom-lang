@@ -1,0 +1,55 @@
+module main
+use std.authority
+use std.cli
+use std.enums
+use std.ffi
+
+fn binding(symbol text, signature text) -> ffi.Binding {
+    return ffi.Binding{Library: "fixture", ABI: "1.0.0", Symbol: symbol, Signature: signature}
+}
+
+fn runScalar(grant authority.Capability, mode text) -> ffi.Status {
+    if mode == "missing" { return ffi.Invoke(grant, binding("never_exported", "()->u32"), []int{}).Outcome }
+    if mode == "undeclared" { return ffi.Invoke(grant, binding("use_count", "()->i32"), []int{}).Outcome }
+    if mode == "unsupported" { return ffi.Invoke(grant, binding("unsigned_max", "()->float"), []int{}).Outcome }
+    if mode == "range" { return ffi.Invoke(grant, binding("signed_identity", "(i32)->i32"), []int{2147483648}).Outcome }
+    return ffi.Invoke(grant, binding("unsigned_max", "()->u32"), []int{}).Outcome
+}
+
+fn main() -> i32 {
+    let grant, _ = authority.Request("ffi.c")
+    let mode text = cli.Args()[0]
+    if mode != "live" {
+        cli.Out("status " + enums.Value(runScalar(grant, mode)) + "\n")
+        cli.Exit(0)
+        return 0
+    }
+    let high = ffi.Invoke(grant, binding("unsigned_max", "()->u32"), []int{})
+    let signed = ffi.Invoke(grant, binding("signed_identity", "(i32)->i32"), []int{-2147483648})
+    let back = ffi.Invoke(grant, binding("unsigned_identity", "(u32)->u32"), []int{4294967295})
+    if high.Outcome != ffi.Status.Ok || high.Value != 4294967295 { return 1 }
+    if signed.Outcome != ffi.Status.Ok || signed.Value != -2147483648 { return 2 }
+    if back.Outcome != ffi.Status.Ok || back.Value != 4294967295 { return 3 }
+    let allocate = binding("acquire", "()->owned:Fixture:release")
+    let destroy = binding("release", "(release)->void:Fixture")
+    let view = binding("read_owned", "(handle)->i32:Fixture")
+    let first = ffi.Invoke(grant, allocate, []int{})
+    if first.Outcome != ffi.Status.Ok { return 4 }
+    let alias = first.Resource
+    let live = ffi.InvokeHandle(grant, view, alias)
+    if live.Outcome != ffi.Status.Ok || live.Value != 42 { return 5 }
+    let wrong = ffi.InvokeHandle(grant, binding("read_other", "(handle)->i32:Other"), alias)
+    if wrong.Outcome != ffi.Status.WrongHandleType { return 6 }
+    if ffi.InvokeHandle(grant, destroy, first.Resource).Outcome != ffi.Status.Ok { return 7 }
+    if ffi.InvokeHandle(grant, view, alias).Outcome != ffi.Status.StaleHandle { return 8 }
+    if ffi.InvokeHandle(grant, destroy, alias).Outcome != ffi.Status.StaleHandle { return 9 }
+    let second = ffi.Invoke(grant, allocate, []int{})
+    if second.Outcome != ffi.Status.Ok { return 10 }
+    if ffi.InvokeHandle(grant, view, first.Resource).Outcome != ffi.Status.StaleHandle { return 11 }
+    if ffi.InvokeHandle(grant, destroy, second.Resource).Outcome != ffi.Status.Ok { return 12 }
+    let failed = ffi.Invoke(grant, binding("acquire_null", "()->owned:Fixture:release"), []int{})
+    if failed.Outcome != ffi.Status.NullHandle { return 13 }
+    if ffi.Invoke(grant, binding("release_count", "()->i32"), []int{}).Value != 2 { return 14 }
+    if ffi.Invoke(grant, binding("use_count", "()->i32"), []int{}).Value != 1 { return 15 }
+    return 42
+}
