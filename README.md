@@ -12,6 +12,11 @@ compiler, assembler, linker or network access.
 For syntax highlighting in VS Code, see the
 [private extension installation instructions](editors/vscode/README.md).
 
+The checked-in M18 distribution is the bootstrap seed. The following
+example uses its basic build, test, and format commands. For features in
+the current source tree, use an installed toolchain built from that
+revision. See [Rebuild the complete toolchain](#rebuild-the-complete-toolchain).
+
 ```sh
 prefix=$(mktemp -d)
 ./scripts/install.sh "$prefix"
@@ -29,8 +34,8 @@ import `std.test`. Run `axiom test ./...` from your project to discover tests
 recursively. `axiom fmt .` writes canonical formatting across a project,
 and `axiom fmt --check .` lists files that need formatting.
 
-Run the fixture-driven toolchain suite with the installed release from the
-source checkout.
+Run the current fixture-driven toolchain suite from the source checkout
+with the installed runner, compiler, and toolchain from that revision.
 
 ```sh
 "$axiom" test --fixtures testdata test/toolchain
@@ -44,24 +49,24 @@ locked dependency aliases. Select all seven M15 tests with
 `--run TestM15`. Select `TestManifestPublicationRace` or
 `TestCompetingArtifactPublishers` to exercise concurrent publication.
 
-Portable programs and compiler/toolchain payloads use Axiom Binary Format
-version 1 and host ABI version 1. The runner verifies format, checksum, bounds
-and entry metadata before execution. The external native boundary is Darwin
-and the explicitly recorded dynamic libraries used by the primitive
-operations in `toolchain/host-abi.json`.
+The seed uses Axiom Binary Format (ABF) 1 and host ABI 1. The current runner
+accepts ABF 1 and 2. Checked integer operations and typed results use ABF 2
+when their lowered operations require it. C bridge artifacts require host
+ABI 2, and deadline artifacts require host ABI 3. A runner verifies the
+format, host ABI, checksum, bounds, and entry metadata before execution.
+[Current host ABI inventory](toolchain/host-abi.json).
 
 ## Rebuild the native runner
 
 ```sh
 native=$(mktemp -d)
-rmdir "$native"
-./scripts/rebuild-m62.sh "$native"
-cmp release/darwin-arm64/axiom "$native/axiom"
+./scripts/rebuild-m62.sh --native "$native"
 ```
 
-This builds the native backend and runner ABFs with the checked-in Axiom
-system, emits a successor runner, uses that runner to repeat the build, and
-requires byte-identical executables before rebuilding the portable payloads.
+This builds the native backend and runner ABFs, emits a successor runner,
+and uses it to repeat the build. It requires the two successor executables
+to match byte for byte. Set `AXIOM_RUNNER` and `AXIOM_BUILDER` to choose a
+qualified bootstrap installation.
 
 For a single native build, the backend can write an assembly listing to a
 fresh destination. Build the two ABFs with the same toolchain, then set
@@ -82,26 +87,28 @@ runs the focused native probes and compares listings with Mach-O.
 
 ## Rebuild the complete toolchain
 
-From the source checkout:
+From the source checkout, stage the distribution and install it into a
+fresh prefix. The rebuild includes the native runner, the compiler and
+toolchain payloads, and the standard library from the current source tree.
 
 ```sh
-t1=$(mktemp -d)
-t2=$(mktemp -d)
-rmdir "$t1" "$t2"
-./scripts/rebuild-m61.sh "$t1"
-AXIOM_RUNNER="$PWD/release/darwin-arm64/axiom" \
-AXIOM_BUILDER="$t1/compiler.axb" \
-  "$t1/scripts/rebuild-m61.sh" "$t2"
-diff -ru "$t1" "$t2"
+work=$(mktemp -d)
+./scripts/rebuild-m62.sh "$work/release/darwin-arm64"
+mkdir "$work/scripts"
+cp scripts/install.sh "$work/scripts/install.sh"
+prefix="$work/prefix"
+sh "$work/scripts/install.sh" "$prefix"
+axiom="$prefix/bin/axiom"
 ```
 
-From an installation:
+To rebuild just the portable payloads from an existing installation, pin
+its runner digest and use its compiler to build from the installed sources.
 
 ```sh
 rebuilt=$(mktemp -d)
-rmdir "$rebuilt"
 AXIOM_RUNNER="$prefix/bin/axiom" \
 AXIOM_BUILDER="$prefix/lib/axiom/compiler.axb" \
+AXIOM_EXPECTED_RUNNER_SHA256="$(shasum -a 256 "$prefix/bin/axiom" | cut -d' ' -f1)" \
   "$prefix/share/axiom/scripts/rebuild-m61.sh" "$rebuilt"
 ```
 
@@ -111,9 +118,20 @@ Axiom/data sources, standard-library sources, provenance and checksums.
 
 ## Verify and package
 
+The stock verifier compares the checked-in archive with a rebuild from its
+matching source tree. Replay the M18 verifier from the revision that shipped
+that distribution. Use the current source rebuild and fixture suite above
+to check a successor toolchain.
+
 ```sh
-"$axiom" verify release --evidence "$evidence"
-./scripts/package-m62.sh /tmp/axiom-m62-darwin-arm64.tar.gz
+stock=$(mktemp -d)
+mkdir "$stock/source"
+git archive e63f51f | tar -x -C "$stock/source"
+(
+    cd "$stock/source"
+    release/darwin-arm64/axiom verify release --evidence "$stock/evidence"
+    ./scripts/package-m62.sh "$stock/axiom-m62-darwin-arm64.tar.gz"
+)
 ```
 
 From the child checkout, give the release verifier a new or empty evidence
