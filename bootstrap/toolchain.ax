@@ -19,7 +19,16 @@ fn command(args[] text) -> int {
 		return 2
 	}
 	if len(args) == 1 && args[0] == "--help" { topHelp(true); return 0 }
-	if helpRequest(args) { commandHelp(args); return 0 }
+	if helpRequest(args) {
+		let route []text = args[:len(args)-1]
+		if !validHelpRoute(route) {
+			cli.Err("axiom: unknown help route " + common.Join(route, " ") +
+				"\nTry 'axiom " + route[0] + " --help'.\n")
+			return 2
+		}
+		commandHelp(route)
+		return 0
+	}
 	if args[0] == "init" { return init.Command(args[1 :])}
 	if args[0] == "fmt" { return format.Command(args[1 :])}
 	if args[0] == "test" { return testing.Command(args[1 :])}
@@ -64,28 +73,45 @@ fn helpRequest(args []text) -> bool {
 	return true
 }
 
+fn validHelpRoute(route []text) -> bool {
+	if len(route) == 1 { return true }
+	let child text = route[1]
+	if route[0] == "pkg" {
+		if child == "resolve" { return len(route) == 2 }
+		return child == "manifest" && manifest.HelpRoute(route[2:])
+	}
+	if route[0] == "semantic" {
+		if child == "diff" || child == "identity" { return len(route) == 2 }
+		return child == "freeze" && (len(route) == 2 ||
+			len(route) == 3 && (route[2] == "emit" || route[2] == "check"))
+	}
+	if route[0] == "api" { return len(route) == 2 && (child == "emit" || child == "check") }
+	if route[0] == "verify" { return len(route) == 2 && child == "release" }
+	return false
+}
+
 fn commandHelp(args []text) {
 	let name text = args[0]
 	if name == "build" {
-		cli.Out("Usage: axiom build [--watch] [--locked] [--offline] [--cache DIR] [--scope-policy FILE] [-o OUTPUT] [INPUT]\n\nWithout -o, file builds use FILE.axb, named packages use DIR.axb, and the current package uses out.axb. Publication never overwrites an occupied path. Watch mode requires -o and one local package.\nExit statuses: 0 success, 1 rejected source, 2 usage or operational failure; watch interruption is 130.\n")
+		cli.Out("Usage: " + package.BuildSynopsis() + "\n\nWithout -o, file builds use FILE.axb, named packages use DIR.axb, and the current package uses out.axb. Ordinary builds preserve occupied paths. Watch mode requires -o and one local package.\nExit statuses: 0 success, 1 rejected source, 2 usage or operational failure; watch interruption is 130.\n")
 	} else if name == "check" { cli.Out("Usage: axiom check FILE.ax\n\nChecks source without publishing an artifact.\nExit statuses: 0 success, 1 rejected source, 2 usage or operational failure.\n")
 	} else if name == "run" { cli.Out("Usage: axiom run ARTIFACT [-- ARGS...]\n\nArguments after --, including --help, are passed to the program.\nExit statuses: the program status, or 2 for a usage or operational failure.\n")
 	} else if name == "fmt" { cli.Out("Usage: axiom fmt [--check] PATH ...\n       axiom fmt --stdout FILE.ax\n\nExit statuses: 0 formatted, 1 changes needed with --check, 2 usage or operational failure.\n")
 	} else if name == "test" { cli.Out("Usage: axiom test [--fixtures ROOT] [--run PREFIX] [--json] [PATH]\n\nExit statuses: 0 all pass, 1 test failure, 2 usage or operational failure.\n")
 	} else if name == "inspect" { cli.Out("Usage: axiom inspect FILE [--format json|pretty|pretty-colored] [--show functions|modules|symbols [--detail detailed|simple]]\n       axiom inspect --workspace ROOT --format json|pretty|pretty-colored\n\nExit statuses: 0 complete, 1 source diagnostics, 2 usage or operational failure.\n")
 	} else if name == "pkg" {
-		if len(args) > 2 && args[1] == "manifest" { cli.Out("Usage: axiom pkg manifest show|validate|set|dependency|view|extension [OPTIONS]\n\nManifest subcommands accept --workspace ROOT; edits accept --dry-run and --format json.\nExit statuses: 0 success, 1 rejected edit, 2 usage or operational failure.\n")
+		if len(args) > 1 && args[1] == "manifest" { cli.Out("Usage: " + manifest.Help() + "Exit statuses: 0 success, 1 rejected edit, 2 usage or operational failure.\n")
 		} else { cli.Out("Usage: axiom pkg resolve [--repo DIR] [--cache DIR] ROOT\n       axiom pkg manifest SUBCOMMAND [OPTIONS]\n\nExit statuses: 0 success, 1 rejected package data, 2 usage or operational failure.\n") }
-	} else if name == "semantic" { cli.Out("Usage: axiom semantic identity|diff|freeze SUBCOMMAND [OPTIONS]\n\nUse identity for reviewed continuity, diff for change reports, and freeze emit|check for pinned declarations.\nExit statuses: 0 success, 1 semantic verdict, 2 usage or operational failure.\n")
-	} else if name == "api" { cli.Out("Usage: axiom api check --baseline FILE --digest SHA256 ROOT\n\nExit statuses: 0 compatible, 1 incompatible, 2 usage or operational failure.\n")
+	} else if name == "semantic" { cli.Out("Usage: axiom semantic identity --before REPORT --after REPORT --sidecar FILE\n       axiom semantic diff --before REPORT --after REPORT [--mapping REPORT] [--api-report REPORT]\n       axiom semantic freeze emit --snapshot REPORT --key KEY-JSON\n       axiom semantic freeze check --candidate REPORT --baseline FILE --digest SHA256 [--api-report REPORT]\n\nExit statuses: 0 success, 1 semantic verdict, 2 usage or operational failure.\n")
+	} else if name == "api" { cli.Out("Usage: axiom api emit --view VIEW [--cache DIR] ROOT\n       axiom api check --baseline FILE --digest SHA256 [--cache DIR] ROOT\n\nExit statuses: 0 success, 1 rejected candidate, 2 usage or operational failure.\n")
 	} else if name == "verify" { cli.Out("Usage: axiom verify release --evidence EMPTY_DIRECTORY\n\nExit statuses: 0 verified, 1 failed verification, 2 usage or operational failure.\n")
-	} else if name == "cost" { cli.Out("Usage: axiom cost FILE.ax [--function NAME] [--compare FILE]\n\nExit statuses: 0 report, 1 unavailable bound, 2 usage or operational failure.\n")
-	} else if name == "init" { cli.Out("Usage: axiom init --package PACKAGE ROOT\n\nExit statuses: 0 created, 2 usage or operational failure.\n") }
+	} else if name == "cost" { cli.Out("Usage: axiom cost FILE MODULE.FUNCTION [--size PARAMETER] [--depth N] [--before REPORT]\n\nExit statuses: 0 report, 1 unavailable bound, 2 usage or operational failure.\n")
+	} else if name == "init" { cli.Out("Usage: axiom init --package PACKAGE [--release RELEASE] ROOT\n\nExit statuses: 0 created, 2 usage or operational failure.\n") }
 }
 
 fn runCommand(args[] text) -> int {
 	if len(args) == 0 || args[0] == "" {
-		cli.Err("usage: axiom run ARTIFACT [-- ARGS...]\n")
+		cli.Err("usage: axiom run ARTIFACT [-- ARGS...]\nTry 'axiom run --help'.\n")
 		return 2
 	}
 	var start int = 1
