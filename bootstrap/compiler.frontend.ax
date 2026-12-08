@@ -75,6 +75,11 @@ type FunctionInfo struct {
 	ScopeStart int
 	ScopeEnd int
 	Complexity text
+	CostClass text
+	CostSize text
+	CostDepth int
+	DeadlineMillis int
+	DeadlineHandler text
 	RequiredScopes[] text
 	RequiredParameters[] text
 	RequirementStarts[] int
@@ -620,7 +625,7 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 	for value(cursor) != "eof" && ! cursor.Failed{
 		if value(cursor) == "@" {
 			var grouped[] FunctionInfo = []FunctionInfo{}
-			if cursor.Pos + 1 < len(tokens) && tokens[cursor.Pos + 1].Value == "requires" {
+			if cursor.Pos + 1 < len(tokens) && functionAnnotation(tokens[cursor.Pos + 1].Value) {
 				grouped = append(grouped, declarationRequiredFunction(cursor, clean, source, module))
 			} else {
 				grouped = declarationScopeGroup(cursor, clean, source, module)
@@ -988,11 +993,14 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 	expect(cursor, "{")
 	var functions[] FunctionInfo = []FunctionInfo{}
 	for value(cursor) != "}" && value(cursor) != "eof" && !cursor.Failed {
-		if value(cursor) != "fn" {
+		if value(cursor) != "fn" && value(cursor) != "@" {
 			fail(cursor, current(cursor).Start, current(cursor).End, "scope group expects function declarations")
 			return functions
 		}
-		let function FunctionInfo = declarationFunction(cursor, path, source, module)
+		var function FunctionInfo
+		if value(cursor) == "@" {
+			function = declarationRequiredFunction(cursor, path, source, module)
+		} else { function = declarationFunction(cursor, path, source, module) }
 		function.PermittedScopes = permitted
 		function.RejectedScopes = rejected
 		function.ScopeStart = groupStart
@@ -1008,16 +1016,29 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 	return functions
 }
 
+fn functionAnnotation(name text) -> bool {
+	return name == "requires" || name == "cost_bound" || name == "deadline"
+}
+
 fn declarationRequiredFunction(cursor Cursor, path text, source text, module text) -> FunctionInfo {
 	var scopes[] text = []text{}
 	var parameters[] text = []text{}
 	var starts[] int = []int{}
 	var ends[] int = []int{}
+	let contracts FunctionInfo = FunctionInfo{CostClass: "", CostSize: "", CostDepth: -1, DeadlineMillis: 0, DeadlineHandler: ""}
 	for value(cursor) == "@" && !cursor.Failed {
 		let start int = current(cursor).Start
 		advance(cursor)
 		let annotation FrontToken = current(cursor)
 		let name text = identifier(cursor)
+		if name == "cost_bound" {
+			readCostContract(cursor, contracts, annotation)
+			continue
+		}
+		if name == "deadline" {
+			readDeadlineContract(cursor, contracts, annotation)
+			continue
+		}
 		if name != "requires" {
 			fail(cursor, annotation.Start, annotation.End, "expected requires annotation")
 			return FunctionInfo{}
@@ -1057,7 +1078,80 @@ fn declarationRequiredFunction(cursor Cursor, path text, source text, module tex
 	function.RequiredParameters = parameters
 	function.RequirementStarts = starts
 	function.RequirementEnds = ends
+	function.CostClass = contracts.CostClass
+	function.CostSize = contracts.CostSize
+	function.CostDepth = contracts.CostDepth
+	function.DeadlineMillis = contracts.DeadlineMillis
+	function.DeadlineHandler = contracts.DeadlineHandler
 	return function
+}
+
+fn annotationInteger(cursor Cursor) -> int {
+	let token FrontToken = current(cursor)
+	if !decimalLiteral(token.Value) || !decimalMagnitudeFits(token.Value, "4611686018427387903") {
+		fail(cursor, token.Start, token.End, "expected a non-negative integer literal")
+		return 0
+	}
+	advance(cursor)
+	return decimal(token.Value)
+}
+
+fn readCostContract(cursor Cursor, function FunctionInfo, annotation FrontToken) -> bool {
+	if function.CostClass != "" { fail(cursor, annotation.Start, annotation.End, "duplicate cost_bound annotation"); return false }
+	expect(cursor, "(")
+	let classification FrontToken = current(cursor)
+	if classification.Class != "string" {
+		fail(cursor, classification.Start, classification.End, "cost_bound expects constant or linear")
+		return false
+	}
+	function.CostClass = DecodeLiteral(classification.Value)
+	advance(cursor)
+	for value(cursor) == "," && !cursor.Failed {
+		advance(cursor)
+		let argument FrontToken = current(cursor)
+		let name text = identifier(cursor)
+		expect(cursor, ":")
+		if name == "size" && function.CostSize == "" {
+			function.CostSize = identifier(cursor)
+		} else if name == "depth" && function.CostDepth == -1 {
+			function.CostDepth = annotationInteger(cursor)
+		} else { fail(cursor, argument.Start, argument.End, "unknown or duplicate cost_bound argument " + name) }
+	}
+	expect(cursor, ")")
+	if function.CostDepth < 0 ||
+		function.CostClass == "constant" && function.CostSize != "" ||
+		function.CostClass == "linear" && function.CostSize == "" ||
+		function.CostClass != "constant" && function.CostClass != "linear" {
+		fail(cursor, annotation.Start, previousEnd(cursor), "cost_bound requires a depth and a size parameter for a linear bound")
+	}
+	return !cursor.Failed
+}
+
+fn readDeadlineContract(cursor Cursor, function FunctionInfo, annotation FrontToken) -> bool {
+	if function.DeadlineMillis > 0 { fail(cursor, annotation.Start, annotation.End, "duplicate deadline annotation"); return false }
+	expect(cursor, "(")
+	expect(cursor, "milliseconds")
+	expect(cursor, ":")
+	function.DeadlineMillis = annotationInteger(cursor)
+	if function.DeadlineMillis == 0 { fail(cursor, annotation.Start, previousEnd(cursor), "deadline duration must be positive") }
+	if value(cursor) == "," {
+		advance(cursor)
+		expect(cursor, "handler")
+		expect(cursor, ":")
+		function.DeadlineHandler = identifier(cursor)
+	}
+	expect(cursor, ")")
+	return !cursor.Failed
+}
+
+fn HasExecutionContracts(program FrontProgram) -> bool {
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let functions[] FunctionInfo = program.Units[unitIndex].Functions
+		for index := 0; index < len(functions); index ++ {
+			if len(functions[index].CostClass) > 0 || functions[index].DeadlineMillis > 0 { return true }
+		}
+	}
+	return false
 }
 
 fn validScopeName(value text) -> bool {

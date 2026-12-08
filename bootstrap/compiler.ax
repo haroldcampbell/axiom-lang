@@ -2,6 +2,7 @@ module main
 // axiom:driver
 use compiler.backend
 use compiler.cache
+use compiler.contracts
 use compiler.diagnostics
 use compiler.driver
 use compiler.frontend
@@ -90,6 +91,8 @@ fn checkScopeReport(args[] text) -> int {
 	if prepared != 0 { return prepared }
 	let checked int = frontend.CheckSemantics(program, []bool{}, true)
 	if checked != 0 { return checked }
+	let contracted int = contracts.Verify(program)
+	if contracted != 0 { return contracted }
 	if !frontend.ScopeSelectorsValid(program, roots) { return 2 }
 	let status int = frontend.CheckScopes(program, allowed, policy != "", policy)
 	raw.CLIOut(frontend.ScopeReport(program, roots, allowed, policy != "", policy, program.FailureStage == "scope"))
@@ -173,8 +176,9 @@ fn compileWithInputsAndScopes(path text, output text, requireEntry bool, testing
         }
     }
 	let retainScopeBodies bool = scopeGate || frontend.HasScopeGroups(program)
-    status = frontend.CheckSemantics(program, reuse, requireEntry || testing || retainScopeBodies)
+    status = frontend.CheckSemantics(program, reuse, requireEntry || testing || retainScopeBodies || frontend.HasExecutionContracts(program))
     times.Check = profile.Elapsed(times) - program.BodyParseMillis
+    if status == 0 { status = contracts.Verify(program) }
 	if status == 0 { status = frontend.CheckScopes(program, allowed, scopeGate, policy) }
     if status == 0 { status = compileChecked(program, times, output, requireEntry, testing) }
     if status == 0 && len(reuse) > 0 { cache.Save(cachePlan) }
@@ -247,6 +251,10 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
         schema = "2"
         hostABI = "2"
     }
+    if raw.TextContains(contents, ",\"deadlineMillis\":") {
+        schema = "2"
+        hostABI = "3"
+    }
     let payload text = "{\"schema\":" + schema + ",\"hostABI\":" + hostABI + ",\"driver\":" + boolJSON(state.Driver) + contents
     times.Encode = profile.Elapsed(times)
     let status int = backend.Publish(payload, output)
@@ -272,7 +280,14 @@ fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool) {
         if requireEntry && unit.Entry && !state.Driver && name == "main" { name = "axiomEntry" }
 		var runtimeModule text = function.RuntimeModule
 		if runtimeModule == "" { runtimeModule = unit.Module }
-		state.Functions = append(state.Functions, encodeFunctionWithRequirements(name, runtimeModule, params, body, function.Protected, lowerRequirements(function)))
+		var encoded text = encodeFunctionWithRequirements(name, runtimeModule, params, body, function.Protected, lowerRequirements(function))
+		if function.DeadlineMillis > 0 {
+			var handler text = ""
+			if len(function.DeadlineHandler) > 0 { handler = function.DeadlineHandler }
+			encoded = encoded[:len(encoded)-1] + ",\"deadlineMillis\":" + raw.Decimal(function.DeadlineMillis) +
+				",\"deadlineHandler\":" + quoteName(handler) + "}"
+		}
+		state.Functions = append(state.Functions, encoded)
         if function.Name == "main" || state.Entry == "" {
             state.Entry = function.Name
             if unit.Module != "main" { state.Entry = unit.Module + "." + function.Name }

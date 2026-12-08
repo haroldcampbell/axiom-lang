@@ -235,6 +235,7 @@ fn artifactProgram(path int) -> int {
 	let hostABI int = native.LoadU16(native.PointerAdd(bytes, 10))
 	if hostABI != 1 {
 		var supported bool = hostABI == 2
+		if hostABI == 3 { supported = true }
 		if supported { supported = version == 2 }
 		if !supported {
 			native.GlobalStore(10, appendString(stringObject("unsupported Axiom host ABI "), valueDescription(boxedInteger(hostABI))))
@@ -564,6 +565,7 @@ fn runtimeContext(program int, cliArguments int) -> int {
 	return context
 }
 fn runtimeFail(context int, message int) -> int {
+	if stringField(context, "deadlineExpired") != native.Null() { return native.Null() }
 	dictionarySet(context, stringObject("error"), message)
 	return native.Null()
 }
@@ -1534,6 +1536,7 @@ fn publishArtifact(payload int, output int) -> int {
 	var hostABI int = 1
 	if version == 2 {
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":2,", native.Untag(12)) == native.Null() { hostABI = 2 }
+		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":3,", native.Untag(12)) == native.Null() { hostABI = 3 }
 	}
 	native.StoreU16(native.PointerAdd(bytes, 8), version)
 	native.StoreU16(native.PointerAdd(bytes, 10), hostABI)
@@ -3862,7 +3865,7 @@ fn cSignature(signature int) -> int {
 
 fn cInvoke(context int, arguments int) -> int {
 	if arrayCount(arguments) != 4 { return cFailure(0) }
-	if integerValue(stringField(stringField(context, "program"), "hostABI")) != 2 { return cFailure(0) }
+	if integerValue(stringField(stringField(context, "program"), "hostABI")) < 2 { return cFailure(0) }
 	if !requiredCapabilityValid(context, arrayAt(arguments, 0), stringObject("ffi.c")) { return cFailure(2) }
 	if !cLoaderEnvironmentOK() { return cFailure(2) }
 	let binding int = arrayAt(arguments, 1)
@@ -3992,16 +3995,20 @@ fn cInvoke(context int, arguments int) -> int {
 	}
 	let shifted int = native.RawShiftLeft(returned, native.Untag(32))
 	var result int = native.Tag(native.RawShiftRight(shifted, native.Untag(32)))
+	let unsignedOffset int = native.Tag(native.RawShiftLeft(native.Untag(1), native.Untag(32)))
 	if mode == 2 {
-		if result < 0 { result += 65536 * 65536 }
+		if result < 0 { result += unsignedOffset }
 	}
 	if mode == 4 {
-		if result < 0 { result += 65536 * 65536 }
+		if result < 0 { result += unsignedOffset }
 	}
 	return cResult(1, result, nullObject())
 }
 
 fn hostCall(context int, name int, arguments int) -> int {
+	if stringField(context, "deadline") != native.Null() {
+		return runtimeFail(context, stringObject("host call is unavailable inside a cooperative deadline"))
+	}
 	if stringEqual(name, stringObject("raw.CInvoke")) { return cInvoke(context, arguments) }
 	if stringEqual(name, stringObject("raw.CheckI64Constant")) { return checkI64Constant(arguments) }
 	if native.Tag(message1(name, "hasPrefix:", appendString(stringObject("raw."), stringObject("JSON")))) == 1 {
@@ -4052,11 +4059,11 @@ fn requiredCapabilityValid(context int, capability int, scope int) -> bool {
 	return stringEqual(observed, scope)
 }
 
-fn callFunctionInner(context int, function int, captured int, arguments int) -> int {
+fn functionEntryAllowed(context int, function int, arguments int) -> bool {
 	let depth int = integerValue(dictionaryGet(context, stringObject("depth")))
-	if depth >= 1024 { return runtimeFail(context, stringObject("call depth limit exceeded"))}
+	if depth >= 1024 { runtimeFail(context, stringObject("call depth limit exceeded")); return false }
 	let params int = stringField(function, "params")
-	if arrayCount(params) != arrayCount(arguments) { return runtimeFail(context, stringObject("argument count mismatch"))}
+	if arrayCount(params) != arrayCount(arguments) { runtimeFail(context, stringObject("argument count mismatch")); return false }
 	let requirements int = stringField(function, "requires")
 	if ! isNull(requirements) {
 		for index := 0; index < arrayCount(requirements); index ++ {
@@ -4067,10 +4074,58 @@ fn callFunctionInner(context int, function int, captured int, arguments int) -> 
 			if valid { valid = parameter < arrayCount(arguments) }
 			if valid { valid = requiredCapabilityValid(context, arrayAt(arguments, parameter), scope) }
 			if ! valid {
-				return runtimeFail(context, stringField(requirement, "message"))
+				runtimeFail(context, stringField(requirement, "message"))
+				return false
 			}
 		}
 	}
+	return true
+}
+
+fn deadlineClock(context int) -> int {
+	if stringField(context, "testExecutable") != native.Null() {
+		let selected int = call1(symbol("getenv"), "AXIOM_TEST_DEADLINE_STEP")
+		if selected != native.Null() {
+			let step int = native.Tag(message0(stringObject(selected), "longLongValue"))
+			if step > 0 {
+				if step <= 1000 {
+					let tick int = integerValue(stringField(context, "deadlineTick"))
+					dictionarySet(context, stringObject("deadlineTick"), boxedInteger(tick + step*1000000))
+					return tick
+				}
+			}
+		}
+	}
+	return native.Tag(call1(symbol("clock_gettime_nsec_np"), native.Untag(6)))
+}
+
+fn deadlineCheckpoint(context int) -> bool {
+	let active int = stringField(context, "deadline")
+	if active == native.Null() { return true }
+	if stringField(context, "deadlineExpired") != native.Null() { return false }
+	let elapsed int = (deadlineClock(context) - integerValue(stringField(active, "start"))) / 1000000
+	if elapsed < integerValue(stringField(active, "duration")) { return true }
+	dictionarySet(context, stringObject("deadlineExpired"), active)
+	return false
+}
+
+fn startDeadline(context int, previous int, duration int) -> int {
+	let now int = deadlineClock(context)
+	if previous != native.Null() {
+		let elapsed int = (now - integerValue(stringField(previous, "start"))) / 1000000
+		let remaining int = integerValue(stringField(previous, "duration")) - elapsed
+		if duration >= remaining { return native.Null() }
+	}
+	let active int = newDictionary()
+	dictionarySet(active, stringObject("start"), boxedInteger(now))
+	dictionarySet(active, stringObject("duration"), boxedInteger(duration))
+	dictionarySet(context, stringObject("deadline"), active)
+	return active
+}
+
+fn callFunctionInner(context int, function int, captured int, arguments int) -> int {
+	let depth int = integerValue(dictionaryGet(context, stringObject("depth")))
+	let params int = stringField(function, "params")
 	// The runtime context's parent slot is reserved here for the optional
 	// trace pointer. Its key is interned before any user execution.
 	let trace int = scopeTraceState(context)
@@ -4093,7 +4148,7 @@ fn callFunctionInner(context int, function int, captured int, arguments int) -> 
 	return newArray()
 }
 
-fn callFunction(context int, function int, captured int, arguments int) -> int {
+fn callFunctionManaged(context int, function int, captured int, arguments int) -> int {
 	let protectedDepth int = integerValue(dictionaryGet(context, stringObject("protectedDepth")))
 	if protectedDepth > 0 {
 		traceProtectedCounter(context, 80)
@@ -4119,6 +4174,46 @@ fn callFunction(context int, function int, captured int, arguments int) -> int {
 	drainAutoreleasePool(pool)
 	autoreleaseObject(result)
 	return result
+}
+
+fn callFunction(context int, function int, captured int, arguments int) -> int {
+	let previous int = stringField(context, "deadline")
+	let millis int = integerValue(stringField(function, "deadlineMillis"))
+	if previous == native.Null() {
+		if millis == 0 {
+			if !functionEntryAllowed(context, function, arguments) { return native.Null() }
+			return callFunctionManaged(context, function, captured, arguments)
+		}
+	}
+	if !deadlineCheckpoint(context) { return native.Null() }
+	if !functionEntryAllowed(context, function, arguments) { return native.Null() }
+	var owns int = native.Null()
+	if millis > 0 {
+		if integerValue(stringField(stringField(context, "program"), "hostABI")) != 3 {
+			return runtimeFail(context, stringObject("deadline requires Axiom host ABI 3"))
+		}
+		owns = startDeadline(context, previous, millis)
+	}
+	var result int = native.Null()
+	if deadlineCheckpoint(context) { result = callFunctionManaged(context, function, captured, arguments) }
+	if runtimeOK(context) {
+		if !deadlineCheckpoint(context) { result = native.Null() }
+	}
+	let expired int = stringField(context, "deadlineExpired")
+	if owns != native.Null() {
+		if previous == native.Null() { dictionaryRemove(context, stringObject("deadline"))
+		} else { dictionarySet(context, stringObject("deadline"), previous) }
+	}
+	if expired == native.Null() { return result }
+	if expired != owns { return native.Null() }
+	dictionaryRemove(context, stringObject("deadlineExpired"))
+	let handlerName int = stringField(function, "deadlineHandler")
+	if native.Tag(message0(handlerName, "length")) == 0 {
+		return runtimeFail(context, stringObject("DeadlineExceeded"))
+	}
+	let handler int = findRuntimeFunction(context, handlerName, stringField(function, "module"))
+	if handler == native.Null() { return runtimeFail(context, stringObject("missing deadline handler")) }
+	return callFunction(context, handler, nullObject(), newArray())
 }
 
 fn callValue(context int, callable int, arguments int, environment int, module int) -> int {
@@ -4504,7 +4599,9 @@ fn executeFor(context int, statement int, environment int, module int) -> int {
 		if initialFlow != native.Null() { return initialFlow}
 		if ! runtimeOK(context) { return native.Null()}
 	}
+	let timed bool = stringField(context, "deadline") != native.Null()
 	for runtimeOK(context) {
+		if timed { if !deadlineCheckpoint(context) { return native.Null() } }
 		let conditionExpression int = stringField(statement, "expr")
 		if ! isNull(conditionExpression) {
 			let condition int = evaluate(context, conditionExpression, scope, module)
@@ -4512,6 +4609,9 @@ fn executeFor(context int, statement int, environment int, module int) -> int {
 			if ! valueTruth(condition) { return native.Null()}
 		}
 		let flow int = executeStatements(context, bodyField(statement), scope, module)
+		if timed {
+			if stringField(context, "deadlineExpired") != native.Null() { return native.Null() }
+		}
 		if flow != native.Null() {
 			let kind int = flowKind(flow)
 			if stringEqual(kind, stringObject("return")) { return flow}
@@ -4541,7 +4641,9 @@ fn executeRange(context int, statement int, environment int, module int) -> int 
 		items = message1(items, "sortedArrayUsingSelector:", selector("compare:"))
 		count = arrayCount(items)
 	}
+	let timed bool = stringField(context, "deadline") != native.Null()
 	for index := 0; index < count; index ++ {
+		if timed { if !deadlineCheckpoint(context) { return native.Null() } }
 		let scope int = newEnvironment(environment)
 		var key int = boxedInteger(index)
 		var item int = native.Null()
@@ -4629,10 +4731,15 @@ fn executeStatement(context int, statement int, environment int, module int) -> 
 }
 
 fn executeStatementsInner(context int, statements int, environment int, module int) -> int {
+	let timed bool = stringField(context, "deadline") != native.Null()
 	for index := 0; index < arrayCount(statements); index ++ {
 		let flow int = executeStatement(context, arrayAt(statements, index), environment, module)
+		if timed {
+			if stringField(context, "deadlineExpired") != native.Null() { return native.Null() }
+		}
 		if flow != native.Null() {
 			if stringEqual(flowKind(flow), stringObject("goto")) {
+				if timed { if !deadlineCheckpoint(context) { return native.Null() } }
 				let target int = arrayAt(dictionaryGet(flow, stringObject("values")), 0)
 				var found int =-1
 				for candidate := 0; candidate < arrayCount(statements); candidate ++ {

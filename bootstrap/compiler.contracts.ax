@@ -1,0 +1,528 @@
+module compiler.contracts
+use compiler.diagnostics
+use compiler.driver
+use compiler.frontend
+
+// Coefficients count abstract operations in C + L*n + Q*n*n.
+type Bound struct {
+    C int
+    L int
+    Q int
+    Reason text
+    CallPath text
+    Site frontend.BodyNode
+}
+
+type Analysis struct {
+    Program frontend.FrontProgram
+    Active map[text]bool
+    Summaries[] text
+    Closure text
+}
+
+fn prefix(value text, start text) -> bool {
+    return len(value) >= len(start) && value[:len(start)] == start
+}
+
+fn scalar(type text) -> bool {
+    return type == "number" || type == "int" || type == "i32" || type == "i64" ||
+        type == "bool" || type == "byte" || type == "char" || prefix(type, "enum:")
+}
+
+fn intrinsic(node frontend.BodyNode, target frontend.BodyNode) -> bool {
+    if len(node.ResultBranch) > 0 || target.Checked.Type == "builtin:len" || node.IntegerConversion { return true }
+    return prefix(target.Checked.Type, "type:") && scalar(target.Checked.Type[5:])
+}
+
+fn unknown(node frontend.BodyNode, reason text) -> Bound {
+    return Bound{Reason: reason, Site: node}
+}
+
+fn name(function frontend.FunctionInfo) -> text { return function.Module + "." + function.Name }
+
+fn declaration(program frontend.FrontProgram, binding text) -> frontend.FunctionInfo {
+    for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+        let unit frontend.UnitInfo = program.Units[unitIndex]
+        for index := 0; index < len(unit.Functions); index++ {
+            let function frontend.FunctionInfo = unit.Functions[index]
+            if name(function) == binding { return function }
+        }
+    }
+    return frontend.FunctionInfo{}
+}
+
+fn measure(function frontend.FunctionInfo, size text) -> text {
+    if len(size) == 0 { return "" }
+    for index := 0; index < len(function.Params); index++ {
+        let parameter frontend.ParameterInfo = function.Params[index]
+        if parameter.Name == size && prefix(parameter.Type, "[]") { return raw.Decimal(parameter.Start) }
+    }
+    return ""
+}
+
+fn add(left Bound, right Bound, node frontend.BodyNode) -> Bound {
+    if len(left.Reason) > 0 { return left }
+    if len(right.Reason) > 0 { return right }
+    let limit int = 4611686018427387903
+    if left.C > limit-right.C || left.L > limit-right.L || left.Q > limit-right.Q {
+        return unknown(node, "cost coefficients exceed the supported integer range")
+    }
+    var dominant Bound = left
+    if right.Q > left.Q || right.Q >= left.Q && right.L > left.L { dominant = right }
+    return Bound{C: left.C+right.C, L: left.L+right.L, Q: left.Q+right.Q,
+        Site: dominant.Site, CallPath: dominant.CallPath}
+}
+
+fn upper(left Bound, right Bound) -> Bound {
+    if len(left.Reason) > 0 { return left }
+    if len(right.Reason) > 0 { return right }
+    var result Bound = Bound{C: left.C, L: left.L, Q: left.Q, Site: left.Site, CallPath: left.CallPath}
+    if right.Q > left.Q || right.Q >= left.Q && right.L > left.L {
+        result.Site = right.Site
+        result.CallPath = right.CallPath
+    }
+    if right.C > result.C { result.C = right.C }
+    if right.L > result.L { result.L = right.L }
+    if right.Q > result.Q { result.Q = right.Q }
+    return result
+}
+
+fn scale(bound Bound, iterations int, node frontend.BodyNode) -> Bound {
+    if len(bound.Reason) > 0 { return bound }
+    if iterations < 0 {
+        if bound.Q > 0 { return unknown(node, "loop work exceeds the quadratic cost model") }
+        return Bound{L: bound.C, Q: bound.L, Site: node, CallPath: bound.CallPath}
+    }
+    if iterations == 0 { return Bound{Site: node} }
+    let limit int = 4611686018427387903 / iterations
+    if bound.C > limit || bound.L > limit || bound.Q > limit {
+        return unknown(node, "cost coefficients exceed the supported integer range")
+    }
+    return Bound{C: bound.C*iterations, L: bound.L*iterations, Q: bound.Q*iterations,
+        Site: node, CallPath: bound.CallPath}
+}
+
+fn degree(bound Bound) -> int {
+    if len(bound.Reason) > 0 { return -1 }
+    if bound.Q > 0 { return 2 }
+    if bound.L > 0 { return 1 }
+    return 0
+}
+
+fn class(bound Bound) -> text {
+    let rank int = degree(bound)
+    if rank == 2 { return "quadratic" }
+    if rank == 1 { return "linear" }
+    if rank == 0 { return "constant" }
+    return "unknown"
+}
+
+fn modifies(node frontend.BodyNode, binding text) -> bool {
+    if node.Kind == "assign" {
+        let targets[] frontend.BodyNode = node.Operands[0].Operands
+        for index := 0; index < len(targets); index++ {
+            if targets[index].Checked.Binding == binding { return true }
+        }
+    }
+    if node.Kind == "incdec" || node.Kind == "unary" && node.Token.Value == "&" {
+        if node.Operands[0].Checked.Binding == binding { return true }
+    }
+    for index := 0; index < len(node.Operands); index++ {
+        if modifies(node.Operands[index], binding) { return true }
+    }
+    return false
+}
+
+fn loopCount(node frontend.BodyNode, sizeBinding text) -> (int, bool) {
+    let initial frontend.BodyNode = node.Operands[0]
+    let condition frontend.BodyNode = node.Operands[1]
+    let step frontend.BodyNode = node.Operands[2]
+    if initial.Kind != "assign" || initial.Token.Value != ":=" || step.Kind != "incdec" || step.Token.Value != "++" {
+        return 0, false
+    }
+    if len(initial.Operands[0].Operands) != 1 || len(initial.Operands[1].Operands) != 1 { return 0, false }
+    let counter frontend.BodyNode = initial.Operands[0].Operands[0]
+    var zero frontend.BodyNode = initial.Operands[1].Operands[0]
+    if zero.Kind == "call" && len(zero.Operands) == 2 && zero.Operands[0].Checked.Type == "type:int" {
+        zero = zero.Operands[1]
+    }
+    if counter.Kind != "name" || zero.Kind != "literal" || zero.Token.Value != "0" { return 0, false }
+    let counterBinding text = raw.Decimal(counter.Checked.Start)
+    if condition.Kind != "binary" || len(condition.Operators) != 1 || condition.Operators[0].Value != "<" {
+        return 0, false
+    }
+    if condition.Operands[0].Checked.Binding != counterBinding || step.Operands[0].Checked.Binding != counterBinding {
+        return 0, false
+    }
+    if modifies(node.Operands[3], counterBinding) { return 0, false }
+    let limit frontend.BodyNode = condition.Operands[1]
+    if limit.Kind == "literal" && limit.Token.Class == "number" {
+        let value, valid = raw.JSONInt(limit.Token.Value)
+        return value, valid && value >= 0
+    }
+    if limit.Kind == "call" && len(limit.Operands) == 2 && limit.Operands[0].Checked.Type == "builtin:len" {
+        if len(sizeBinding) > 0 && limit.Operands[1].Checked.Binding == sizeBinding { return -1, true }
+    }
+    return 0, false
+}
+
+fn analyzeNode(analysis Analysis, function frontend.FunctionInfo, node frontend.BodyNode, sizeBinding text, depth int) -> Bound {
+    let kind text = node.Kind
+    if kind == "call" { return analyzeCall(analysis, function, node, sizeBinding, depth) }
+    if kind == "for-clause" {
+        let count, known = loopCount(node, sizeBinding)
+        if !known { return unknown(node, "counted loop has no proved iteration bound") }
+        let condition Bound = analyzeNode(analysis, function, node.Operands[1], sizeBinding, depth)
+        let body Bound = analyzeNode(analysis, function, node.Operands[3], sizeBinding, depth)
+        let perIteration Bound = add(add(condition, body, node), Bound{C: 1, Site: node}, node)
+        return add(add(Bound{C: 4, Site: node}, condition, node), scale(perIteration, count, node), node)
+    }
+    if kind == "if" {
+        let condition Bound = analyzeNode(analysis, function, node.Operands[0], sizeBinding, depth)
+        let chosen Bound = analyzeNode(analysis, function, node.Operands[1], sizeBinding, depth)
+        var alternate Bound = Bound{Site: node}
+        if len(node.Operands) == 3 {
+            alternate = analyzeNode(analysis, function, node.Operands[2], sizeBinding, depth)
+        }
+        return add(condition, upper(chosen, alternate), node)
+    }
+    if kind == "result-match" {
+        let value Bound = analyzeNode(analysis, function, node.Operands[0], sizeBinding, depth)
+        var arms Bound = Bound{Site: node}
+        for index := 1; index < len(node.Operands); index++ {
+            arms = upper(arms, analyzeNode(analysis, function, node.Operands[index], sizeBinding, depth))
+        }
+        return add(add(Bound{C: 1, Site: node}, value, node), arms, node)
+    }
+    if kind == "binary" {
+        for index := 0; index < len(node.Operands); index++ {
+            if !scalar(node.Operands[index].Checked.Type) {
+                return unknown(node, "operator needs operands with a fixed scalar cost")
+            }
+        }
+    } else if kind == "index" {
+        if !prefix(node.Operands[0].Checked.Type, "[") { return unknown(node, "indexing requires a slice or array") }
+    } else if kind == "unary" {
+        if node.Token.Value == "&" || node.Token.Value == "*" { return unknown(node, "pointer aliasing is outside the cost model") }
+    } else if kind != "block" && kind != "return" && kind != "declare" && kind != "assign" &&
+        kind != "expression" && kind != "expressions" && kind != "literal" && kind != "name" &&
+        kind != "parentheses" && kind != "incdec" && kind != "branch" && kind != "propagate" && kind != "result-arm" {
+        return unknown(node, "cost of " + kind + " is outside the model")
+    }
+    var total Bound = Bound{C: 1 + len(node.Operators), Site: node}
+    for index := 0; index < len(node.Operands); index++ {
+        total = add(total, analyzeNode(analysis, function, node.Operands[index], sizeBinding, depth), node)
+        if len(total.Reason) > 0 { return total }
+    }
+    return total
+}
+
+fn analyzeCall(analysis Analysis, function frontend.FunctionInfo, node frontend.BodyNode, callerSize text, depth int) -> Bound {
+    let target frontend.BodyNode = node.Operands[0]
+    var result Bound = Bound{C: 1, Site: node}
+    for index := 1; index < len(node.Operands); index++ {
+        result = add(result, analyzeNode(analysis, function, node.Operands[index], callerSize, depth), node)
+        if len(result.Reason) > 0 { return result }
+    }
+    if intrinsic(node, target) { return result }
+    let callee frontend.FunctionInfo = declaration(analysis.Program, target.Checked.Binding)
+    if len(callee.Name) == 0 || target.Checked.Assignable {
+        return unknown(node, "unresolved or host call " + target.Checked.Name)
+    }
+    var calleeSize text = ""
+    for index := 0; index < len(callee.Params) && index + 1 < len(node.Operands); index++ {
+        let formal frontend.ParameterInfo = callee.Params[index]
+        if len(callerSize) > 0 && node.Operands[index+1].Checked.Binding == callerSize && prefix(formal.Type, "[]") {
+            if len(callee.CostSize) == 0 || callee.CostSize == formal.Name { calleeSize = formal.Name }
+        }
+    }
+    var body Bound
+    if analysis.Active[name(callee)] { return unknown(node, "recursive call to " + name(callee)) }
+    if depth == 0 {
+        body = summarizedCall(analysis, callee, calleeSize, node)
+    } else {
+        body = analyzeFunction(analysis, callee, calleeSize, depth-1, true)
+    }
+    if len(body.Reason) > 0 { return unknown(node, name(callee) + " -> " + body.Reason) }
+    var path text = name(callee)
+    if len(body.CallPath) > 0 { path += " -> " + body.CallPath }
+    body.CallPath = path
+    body.Site = node
+    return add(result, body, node)
+}
+
+fn analyzeFunction(analysis Analysis, function frontend.FunctionInfo, size text, depth int, includeHandler bool) -> Bound {
+    let binding text = measure(function, size)
+    if len(size) > 0 && len(binding) == 0 { return unknown(function.Body, "size must name a slice parameter") }
+    analysis.Active[name(function)] = true
+    var body Bound = analyzeNode(analysis, function, function.Body, binding, depth)
+    if includeHandler && function.DeadlineMillis > 0 && len(function.DeadlineHandler) > 0 && len(body.Reason) == 0 {
+        let handler frontend.FunctionInfo = declaration(analysis.Program, function.Module + "." + function.DeadlineHandler)
+        if depth == 0 { body = add(body, summarizedCall(analysis, handler, "", function.Body), function.Body)
+        } else if analysis.Active[name(handler)] { body = unknown(function.Body, "recursive deadline handler")
+        } else { body = add(body, analyzeFunction(analysis, handler, "", depth-1, true), function.Body) }
+    }
+    analysis.Active[name(function)] = false
+    return body
+}
+
+fn digest(source text) -> text { return raw.Hex(raw.SHA256([]byte(source))) }
+
+fn closureDigest(program frontend.FrontProgram) -> text {
+    var items[] text = []text{}
+    for index := 0; index < len(program.Units); index++ {
+        let unit frontend.UnitInfo = program.Units[index]
+        items = append(items, unit.Module + ":" + digest(unit.Source))
+    }
+    items = raw.SortText(items)
+    var fingerprint text = ""
+    for index := 0; index < len(items); index++ { fingerprint += items[index] + "\n" }
+    return digest(fingerprint)
+}
+
+fn field(fields[] text, key text) -> text {
+    for index := 0; index + 1 < len(fields); index += 2 {
+        if fields[index] == key { return fields[index+1] }
+    }
+    return ""
+}
+
+fn stringField(fields[] text, key text) -> text {
+    let value, ok = raw.JSONString(field(fields, key))
+    if ok { return value }
+    return ""
+}
+
+fn summary(analysis Analysis, function frontend.FunctionInfo, size text, site frontend.BodyNode) -> Bound {
+    for index := 0; index < len(analysis.Summaries); index++ {
+        let fields, parsed = raw.JSONObject(analysis.Summaries[index])
+        if !parsed || stringField(fields, "model") != "axiom-cost-1" || stringField(fields, "function") != name(function) ||
+            stringField(fields, "signature") != function.Signature || stringField(fields, "size") != size ||
+            stringField(fields, "sourceSHA256") != digest(function.Source) || stringField(fields, "closureSHA256") != analysis.Closure {
+            continue
+        }
+        let constant, constantOK = raw.JSONInt(field(fields, "constant"))
+        let linear, linearOK = raw.JSONInt(field(fields, "linear"))
+        let quadratic, quadraticOK = raw.JSONInt(field(fields, "quadratic"))
+        if constantOK && linearOK && quadraticOK && constant >= 0 && linear >= 0 && quadratic >= 0 {
+            if stringField(fields, "class") != "unknown" {
+                return Bound{C: constant, L: linear, Q: quadratic, Site: site}
+            }
+        }
+    }
+    return unknown(site, "missing or stale verified cost summary for " + name(function))
+}
+
+fn summarizedCall(analysis Analysis, function frontend.FunctionInfo, size text, site frontend.BodyNode) -> Bound {
+    var current frontend.FunctionInfo = function
+    var body Bound = summary(analysis, current, size, site)
+    let seen map[text]bool = make(map[text]bool)
+    seen[name(current)] = true
+    for len(body.Reason) == 0 && len(current.DeadlineHandler) > 0 {
+        current = declaration(analysis.Program, current.Module + "." + current.DeadlineHandler)
+        if seen[name(current)] || analysis.Active[name(current)] { return unknown(site, "recursive deadline handler") }
+        seen[name(current)] = true
+        body = add(body, summary(analysis, current, "", site), site)
+    }
+    return body
+}
+
+fn analysisFor(program frontend.FrontProgram) -> Analysis {
+    let result Analysis = Analysis{Program: program, Active: make(map[text]bool), Summaries: []text{}, Closure: ""}
+    let path text = raw.Getenv("AXIOM_COST_SUMMARY")
+    let expected text = raw.Getenv("AXIOM_COST_SUMMARY_SHA256")
+    if len(path) == 0 || len(expected) != 64 { return result }
+    let source, read = raw.ReadText(path, 1048576)
+    if !read || digest(source) != expected { return result }
+    let fields, parsed = raw.JSONObject(source)
+    if parsed {
+        result.Closure = closureDigest(program)
+        result.Summaries = []text{source}
+    } else {
+        let rows, valid = raw.JSONArray(source)
+        if valid { result.Closure = closureDigest(program); result.Summaries = rows }
+    }
+    return result
+}
+
+fn report(function frontend.FunctionInfo, node frontend.BodyNode, message text) -> int {
+    if node.End > node.Token.Start {
+        return diagnostics.Report(function.Path, function.Source, node.Token.Start, node.End, "AX102", message, "checker")
+    }
+    return diagnostics.Report(function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", message, "checker")
+}
+
+fn validateHandler(program frontend.FrontProgram, owner frontend.FunctionInfo) -> int {
+    if len(owner.DeadlineHandler) == 0 { return 0 }
+    let handler frontend.FunctionInfo = declaration(program, owner.Module + "." + owner.DeadlineHandler)
+    if len(handler.Name) == 0 || handler.Macro || len(handler.TypeParameters) != 0 ||
+        len(handler.Params) != 0 || handler.Signature != "fn()->(" + joinTypes(owner.Results) + ")" {
+        return report(owner, owner.Body, "deadline handler must have zero parameters and the same results")
+    }
+    let seen map[text]bool = make(map[text]bool)
+    seen[name(owner)] = true
+    var next frontend.FunctionInfo = handler
+    for len(next.Name) > 0 && len(next.DeadlineHandler) > 0 {
+        if seen[name(next)] { return report(owner, owner.Body, "deadline handler cycle through " + name(next)) }
+        seen[name(next)] = true
+        next = declaration(program, next.Module + "." + next.DeadlineHandler)
+    }
+    program.References = append(program.References, frontend.DirectReference{
+        CallerModule: owner.Module, CallerName: owner.Name, Path: owner.Path,
+        Start: owner.NameStart, End: owner.NameEnd, TargetModule: handler.Module, TargetName: handler.Name,
+    })
+    return 0
+}
+
+fn joinTypes(types[] text) -> text {
+    var result text = ""
+    for index := 0; index < len(types); index++ {
+        if index > 0 { result += "," }
+        result += types[index]
+    }
+    return result
+}
+
+fn checkTimedBody(program frontend.FrontProgram, owner frontend.FunctionInfo, function frontend.FunctionInfo,
+    node frontend.BodyNode, visited map[text]bool) -> int {
+    if node.Kind == "call" && len(node.ResultBranch) == 0 {
+        let target frontend.BodyNode = node.Operands[0]
+        if target.Kind == "function" || target.Checked.Assignable {
+            return report(function, node, "deadline cannot verify an indirect call from " + name(owner))
+        }
+        if !intrinsic(node, target) {
+            let callee frontend.FunctionInfo = declaration(program, target.Checked.Binding)
+            if len(callee.Name) == 0 {
+                return report(function, node, "deadline cannot verify cooperative execution of " + target.Checked.Name)
+            }
+            if !visited[name(callee)] {
+                visited[name(callee)] = true
+                if checkTimedBody(program, owner, callee, callee.Body, visited) != 0 { return 1 }
+                if len(callee.DeadlineHandler) > 0 {
+                    let handler frontend.FunctionInfo = declaration(program, callee.Module + "." + callee.DeadlineHandler)
+                    if !visited[name(handler)] {
+                        visited[name(handler)] = true
+                        if checkTimedBody(program, owner, handler, handler.Body, visited) != 0 { return 1 }
+                    }
+                }
+            }
+        }
+    }
+    for index := 0; index < len(node.Operands); index++ {
+        if checkTimedBody(program, owner, function, node.Operands[index], visited) != 0 { return 1 }
+    }
+    return 0
+}
+
+fn Verify(program frontend.FrontProgram) -> int {
+    if !frontend.HasExecutionContracts(program) { return 0 }
+    let analysis Analysis = analysisFor(program)
+    for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+        let functions[] frontend.FunctionInfo = program.Units[unitIndex].Functions
+        for index := 0; index < len(functions); index++ {
+            let function frontend.FunctionInfo = functions[index]
+            if function.DeadlineMillis > 0 && validateHandler(program, function) != 0 { return 1 }
+        }
+    }
+    for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
+        let functions[] frontend.FunctionInfo = program.Units[unitIndex].Functions
+        for index := 0; index < len(functions); index++ {
+            let function frontend.FunctionInfo = functions[index]
+            if len(function.CostClass) > 0 {
+                let bound Bound = analyzeFunction(analysis, function, function.CostSize, function.CostDepth, false)
+                if len(bound.Reason) > 0 { return report(function, bound.Site, "cost bound unknown: " + bound.Reason) }
+                var ceiling int = 0
+                if function.CostClass == "linear" { ceiling = 1 }
+                if degree(bound) > ceiling {
+                    var message text = class(bound) + " work exceeds the declared " + function.CostClass + " cost bound"
+                    if len(bound.CallPath) > 0 { message += " via " + bound.CallPath }
+                    return report(function, bound.Site, message)
+                }
+            }
+            if function.DeadlineMillis > 0 {
+                let visited map[text]bool = make(map[text]bool)
+                visited[name(function)] = true
+                if checkTimedBody(program, function, function, function.Body, visited) != 0 { return 1 }
+            }
+        }
+    }
+    return 0
+}
+
+fn Advisory(program frontend.FrontProgram, selector text, size text, depth int, before text) -> (text, int) {
+    let function frontend.FunctionInfo = declaration(program, selector)
+    if len(function.Name) == 0 {
+        return "", 2
+    }
+    let analysis Analysis = analysisFor(program)
+    let bound Bound = analyzeFunction(analysis, function, size, depth, false)
+    var regression text = ""
+    var priorDegree text = "null"
+    if len(before) > 0 {
+        let fields, valid = raw.JSONObject(before)
+        if !valid || stringField(fields, "model") != "axiom-cost-1" ||
+            stringField(fields, "function") != selector || stringField(fields, "size") != size ||
+            stringField(fields, "signature") != function.Signature { return "", 2 }
+        let previous, numeric = raw.JSONInt(field(fields, "degree"))
+        if !numeric || previous < -1 || previous > 2 { return "", 2 }
+        priorDegree = raw.Decimal(previous)
+        if previous >= 0 && degree(bound) < 0 { regression = "known-to-unknown"
+        } else if previous >= 0 && degree(bound) > previous { regression = "degree-increased" }
+    }
+    var reason text = ""
+    if len(bound.Reason) > 0 { reason = bound.Reason }
+    var callPath text = ""
+    if len(bound.CallPath) > 0 { callPath = bound.CallPath }
+    let payload text = "{\"model\":\"axiom-cost-1\",\"function\":" + raw.JSONQuote(selector) +
+        ",\"signature\":" + raw.JSONQuote(function.Signature) + ",\"size\":" + raw.JSONQuote(size) +
+        ",\"sourceSHA256\":" + raw.JSONQuote(digest(function.Source)) + ",\"closureSHA256\":" + raw.JSONQuote(closureDigest(program)) +
+        ",\"class\":" + raw.JSONQuote(class(bound)) + ",\"degree\":" + raw.Decimal(degree(bound)) +
+        ",\"constant\":" + raw.Decimal(bound.C) + ",\"linear\":" + raw.Decimal(bound.L) + ",\"quadratic\":" + raw.Decimal(bound.Q) +
+        ",\"path\":" + raw.JSONQuote(function.Path) + ",\"offset\":" + raw.Decimal(bound.Site.Token.Start) +
+        ",\"callPath\":" + raw.JSONQuote(callPath) + ",\"reason\":" + raw.JSONQuote(reason) +
+        ",\"previousDegree\":" + priorDegree + ",\"regression\":" + raw.JSONQuote(regression) + "}"
+    if len(function.CostClass) > 0 {
+        let strict Bound = analyzeFunction(analysis, function, function.CostSize, function.CostDepth, false)
+        var ceiling int = 0
+        if function.CostClass == "linear" { ceiling = 1 }
+        if degree(strict) < 0 || degree(strict) > ceiling { return payload, 1 }
+    }
+    return payload, 0
+}
+
+fn CostCommand(arguments []text) -> int {
+    if len(arguments) < 2 || len(arguments)%2 != 0 { return costUsage() }
+    var size text = ""
+    var depth int = 3
+    var before text = ""
+    for index := 2; index < len(arguments); index += 2 {
+        let option text = arguments[index]
+        let operand text = arguments[index+1]
+        if option == "--size" { size = operand
+        } else if option == "--depth" {
+            let value, valid = raw.JSONInt(operand)
+            if !valid || value < 0 { return costUsage() }
+            depth = value
+        } else if option == "--before" {
+            let contents, read = raw.ReadText(operand, 1048576)
+            if !read { raw.CLIErr("cost: cannot read comparison report\n"); return 2 }
+            before = contents
+        } else { return costUsage() }
+    }
+    let input text = raw.PathClean(arguments[0])
+    let source, read = driver.Read(input)
+    if !read { return 2 }
+    let program, prepared = frontend.Prepare(input, source, false, false, false)
+    if prepared != 0 { return prepared }
+    let status int = frontend.CheckSemantics(program, []bool{}, true)
+    if status != 0 { return status }
+    let payload, reported = Advisory(program, arguments[1], size, depth, before)
+    if reported == 2 { raw.CLIErr("cost: expected a declared function and a comparable report\n"); return 2 }
+    raw.CLIOut(payload + "\n")
+    return reported
+}
+
+fn costUsage() -> int {
+    raw.CLIErr("usage: axiom cost FILE MODULE.FUNCTION [--size PARAMETER] [--depth N] [--before REPORT]\n")
+    return 2
+}
