@@ -220,9 +220,17 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 	if testMode { interval = 10; cli.Err("watch: controlled test session\n") }
 	for running {
 		if next != attempted {
+			if !raw.WatchWait(0) {
+				result = 130
+				break
+			}
 			if raw.PathKind(candidate) != "missing" { raw.Remove(candidate) }
 			cli.Err("watch: building " + root + "\n")
 			let buildStatus int = watchCandidate(root, candidate, cache, mandatory, scopePolicy)
+			if !raw.WatchWait(0) {
+				result = 130
+				break
+			}
 			var after text = ""
 			after, observed, observation = watchFingerprint(root)
 			if !observed {
@@ -238,6 +246,12 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 					var candidateDigest text = ""
 					var candidateRead bool = false
 					candidateDigest, candidateRead = watchFileDigest(candidate)
+					let eligible bool = expected == "" && raw.PathKind(output) == "missing" ||
+						expected != "" && watchOwnsOutput(output, expected)
+					if !raw.WatchWait(0) {
+						result = 130
+						break
+					}
 					var published bool = false
 					if !candidateRead {
 						result = common.Operational("watch", "could not verify the completed candidate")
@@ -245,12 +259,12 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 					} else if expected != "" && raw.Getenv("AXIOM_WATCH_FAIL_PUBLISH") == "1" {
 						cli.Err("watch: injected publication failure; preserving the last artifact\n")
 					} else if expected == "" {
-						if raw.PathKind(output) == "missing" { published = raw.RenameExclusive(candidate, output) }
+						if eligible { published = raw.RenameExclusive(candidate, output) }
 						if !published {
 							result = common.Operational("watch", "could not publish the initial owned output")
 							running = false
 						}
-					} else if watchOwnsOutput(output, expected) {
+					} else if eligible {
 						published = raw.RenameReplace(candidate, output)
 						if !published {
 							result = common.Operational("watch", "atomic owned-output publication failed")
@@ -281,7 +295,6 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 			if testMode && polls >= 300 {
 				running = false
 			} else if !raw.WatchWait(interval) {
-				cli.Err("watch: interrupted; keeping " + output + "\n")
 				result = 130
 				running = false
 			} else {
@@ -292,7 +305,6 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 					running = false
 				} else if changed != next {
 					if !raw.WatchWait(interval) {
-						cli.Err("watch: interrupted; keeping " + output + "\n")
 						result = 130
 						running = false
 					} else {
@@ -307,6 +319,7 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 			}
 		}
 	}
+	if result == 130 { cli.Err("watch: interrupted; keeping " + output + "\n") }
 	raw.WatchEnd()
 	if !cleanupWatch(lock, marker, candidate, token) {
 		cli.Err("watch: ownership residue was not removed from " + lock + "\n")
