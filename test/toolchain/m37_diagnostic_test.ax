@@ -1,0 +1,61 @@
+module m37Diagnostic
+use std.test
+use fixture_support
+
+fn runWith(args []text, environment []text, expected i32) -> test.CommandResult {
+	let result test.CommandResult = test.RunAxiomWith(test.Command{Args: args, Environment: environment})
+	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+		"unexpected diagnostic command outcome\n" + result.Stderr)
+	return result
+}
+
+fn TestM37PointerPrefixHasFocusedDiagnosticWithoutGuessedCorrection() {
+	fixture_support.Stage("m37/pointer.ax", "pointer.ax")
+	let checked test.CommandResult = runWith([]text{"check", "pointer.ax"},
+		[]text{"AXIOM_DIAGNOSTIC_FORMAT=json-v1"}, 1)
+	fixture_support.RequireText(checked.Stderr, "\"code\":\"AX101\"")
+	fixture_support.RequireText(checked.Stderr, "\"kind\":\"parser.binding-name\"")
+	fixture_support.RequireText(checked.Stderr, "\"expectedToken\":\"identifier\"")
+	fixture_support.RequireText(checked.Stderr, "name before its type")
+	fixture_support.RequireText(checked.Stderr, "\"hints\":[]")
+	fixture_support.WriteText("sentinel.axb", "sentinel\n")
+	let built test.CommandResult = runWith([]text{"build", "-o", "sentinel.axb", "pointer.ax"},
+		[]text{"AXIOM_DIAGNOSTIC_FORMAT=json-v1"}, 1)
+	fixture_support.Require(built.Stderr == checked.Stderr, "check and build diagnostics differ")
+	fixture_support.Require(fixture_support.ReadFixtureText("sentinel.axb") == "sentinel\n", "rejected build changed artifact")
+}
+
+fn TestM37ConcreteNameBeforeTypeHintAndAmbiguousFallback() {
+	fixture_support.Stage("m37/concrete.ax", "concrete.ax")
+	let concrete test.CommandResult = runWith([]text{"check", "concrete.ax"},
+		[]text{"AXIOM_DIAGNOSTIC_FORMAT=json-v1"}, 1)
+	fixture_support.RequireText(concrete.Stderr, "\"kind\":\"parser.binding-name\"")
+	fixture_support.RequireText(concrete.Stderr, "write 'var values []i32 = ...'")
+	fixture_support.Stage("m37/ambiguous.ax", "ambiguous.ax")
+	let ambiguous test.CommandResult = runWith([]text{"check", "ambiguous.ax"},
+		[]text{"AXIOM_DIAGNOSTIC_FORMAT=json-v1"}, 1)
+	fixture_support.RequireText(ambiguous.Stderr, "\"kind\":\"source.error\"")
+	fixture_support.RequireText(ambiguous.Stderr, "\"message\":\"expected identifier\"")
+	fixture_support.RequireText(ambiguous.Stderr, "\"hints\":[]")
+	fixture_support.Stage("m37/corrected.ax", "corrected.ax")
+	fixture_support.Run([]text{"build", "-o", "corrected.axb", "corrected.ax"}, 0)
+	let ran test.CommandResult = fixture_support.Run([]text{"run", "corrected.axb"}, 0)
+	fixture_support.Require(ran.Stdout == "42\n", "corrected declaration changed behavior")
+}
+
+fn TestM37UnicodeCRLFSpansAndLegacyContracts() {
+	let source text = "module main\r\n\r\n// 😀\r\nfn main() -> i32 {\r\n\tvar []i32 values = []i32{1}\r\n\treturn 0\r\n}\r\n"
+	fixture_support.WriteText("unicode.ax", source)
+	let json test.CommandResult = runWith([]text{"check", "unicode.ax"},
+		[]text{"AXIOM_DIAGNOSTIC_FORMAT=json-v1"}, 1)
+	fixture_support.RequireText(json.Stderr, "\"primary\":{\"path\":\"unicode.ax\",\"start\":49,\"end\":55}")
+	let legacy test.CommandResult = runWith([]text{"check", "unicode.ax"},
+		[]text{"AXIOM_DIAGNOSTIC_FORMAT=json"}, 1)
+	fixture_support.Require(legacy.Stderr == "{\"path\":\"unicode.ax\",\"code\":\"AX101\",\"start\":49,\"end\":55}\n",
+		"legacy JSON contract changed: " + legacy.Stderr)
+	let compact test.CommandResult = fixture_support.Run([]text{"check", "unicode.ax"}, 1)
+	fixture_support.Require(compact.Stderr == "unicode.ax:5:6: AX101: Axiom declarations use name-before-type order; move 'values' before '[]i32'\n",
+		"compact diagnostic changed unexpectedly: " + compact.Stderr)
+	let rich test.CommandResult = runWith([]text{"check", "unicode.ax"}, []text{"AXIOM_DIAGNOSTIC_FORMAT=rich"}, 1)
+	fixture_support.RequireText(rich.Stderr, "write 'var values []i32 = ...'")
+}
