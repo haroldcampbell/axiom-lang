@@ -58,8 +58,12 @@ function formatResponseCurrent(cancelled, expectedVersion, currentVersion) {
   return !cancelled && expectedVersion === currentVersion;
 }
 
-function checkResponseCurrent({ aborted, dirty, generation, latestGeneration, fingerprint, currentFingerprint }) {
-  return !aborted && !dirty && generation === latestGeneration && fingerprint === currentFingerprint;
+function sameSnapshot(expected, observed) {
+  if (expected.size !== observed.size) return false;
+  for (const [file, digest] of expected) {
+    if (observed.get(file) !== digest) return false;
+  }
+  return true;
 }
 
 function toolingAllowed(isTrusted, scheme) {
@@ -67,7 +71,7 @@ function toolingAllowed(isTrusted, scheme) {
 }
 
 module.exports = {
-  checkResponseCurrent,
+  sameSnapshot,
   diagnosticRecords,
   formatResponseCurrent,
   isSupportedWorkspaceManifest,

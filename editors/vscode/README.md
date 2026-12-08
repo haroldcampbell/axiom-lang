@@ -15,7 +15,8 @@ manifested package uses `axiom inspect --workspace` only for the supported
 dependency-free local graph (`schema: 1`, `source: "src"`, and empty
 `dependencies`). Other dependency graphs are rejected instead of being
 partially checked. Newer checks supersede older responses, and byte ranges
-from the toolchain are converted to VS Code UTF-16 ranges.
+from the toolchain are converted to VS Code UTF-16 ranges. A workspace
+check skips diagnostic locations in files with unsaved edits.
 
 Toolchain commands are disabled in Restricted Mode. Syntax highlighting
 remains available. Set `axiom.executable` to a qualified executable path when
@@ -24,7 +25,7 @@ the extension should not use `axiom` from `PATH`; set
 
 ## Install privately
 
-If you already have `axiom-language-0.2.0.vsix`, go straight to installation.
+If you already have `axiom-language-0.2.1.vsix`, go straight to installation.
 To create the VSIX yourself, run this from the `axiom-lang` checkout with
 Node.js 22.12 or newer and npm. The first run may download the packaging tool.
 
@@ -34,11 +35,11 @@ npx --yes @vscode/vsce@4.1.1 package --allow-missing-repository
 ```
 
 In VS Code, run **Extensions: Install from VSIX...** from the Command Palette
-and select `axiom-language-0.2.0.vsix`. With the `code` command on your PATH,
+and select `axiom-language-0.2.1.vsix`. With the `code` command on your PATH,
 you can also install it from the directory containing the file.
 
 ```sh
-code --install-extension axiom-language-0.2.0.vsix
+code --install-extension axiom-language-0.2.1.vsix
 ```
 
 Open an `.ax` file and select Axiom as the language mode if VS Code has not

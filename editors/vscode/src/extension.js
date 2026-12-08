@@ -1,7 +1,6 @@
 "use strict";
 
 const childProcess = require("node:child_process");
-const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -10,6 +9,9 @@ const tooling = require("./tooling");
 
 const outputLimit = 4 * 1024 * 1024;
 const checks = new Map();
+const publishedScopes = new Map();
+const documentRequests = new WeakMap();
+let requestNumber = 0;
 let outputChannel;
 
 function config(document) {
@@ -36,6 +38,7 @@ function trusted(operation, scheme) {
 }
 
 function run(exe, args, options, cancellation) {
+  if (cancellation?.isCancellationRequested) return Promise.reject(new Error("toolchain invocation cancelled"));
   return new Promise((resolve, reject) => {
     const child = childProcess.spawn(exe, args, {
       cwd: options.cwd,
@@ -74,12 +77,15 @@ function run(exe, args, options, cancellation) {
 
 async function formatDocument(document, cancellation) {
   if (!trusted("formatting", document.uri.scheme)) return [];
+  if (cancellation.isCancellationRequested) return [];
   const version = document.version;
   const source = document.getText();
   const suffix = crypto.randomBytes(8).toString("hex");
   const scratch = path.join(path.dirname(document.uri.fsPath), `.axiom-format-${process.pid}-${suffix}.ax`);
+  let created = false;
   try {
     const handle = await fsp.open(scratch, "wx", 0o600);
+    created = true;
     try { await handle.writeFile(source, "utf8"); } finally { await handle.close(); }
     const result = await run(executable(document), ["fmt", "--stdout", scratch],
       { cwd: workingDirectory(document) }, cancellation);
@@ -94,7 +100,7 @@ async function formatDocument(document, cancellation) {
     }
     return [];
   } finally {
-    await fsp.rm(scratch, { force: true }).catch(() => undefined);
+    if (created) await fsp.rm(scratch, { force: true }).catch(() => undefined);
   }
 }
 
@@ -113,7 +119,7 @@ async function findWorkspaceRoute(document) {
       const sourceRoot = path.resolve(current, manifest.source);
       const file = path.resolve(document.uri.fsPath);
       if (file === sourceRoot || file.startsWith(`${sourceRoot}${path.sep}`)) {
-        return { kind: "workspace", root: current };
+        return { kind: "workspace", root: current, sourceRoot };
       }
     } catch (error) {
       if (error.code !== "ENOENT") {
@@ -127,6 +133,33 @@ async function findWorkspaceRoute(document) {
   return { kind: "file", root: boundary };
 }
 
+function digest(bytes) {
+  return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+async function savedSnapshot(route, document) {
+  const files = new Map();
+  if (route.kind === "file") {
+    const file = document.uri.fsPath;
+    files.set(file, digest(await fsp.readFile(file)));
+    return files;
+  }
+  const manifest = path.join(route.root, "axiom.json");
+  files.set(manifest, digest(await fsp.readFile(manifest)));
+  const directories = [route.sourceRoot];
+  while (directories.length) {
+    const directory = directories.pop();
+    for (const entry of await fsp.readdir(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) directories.push(file);
+      else if (entry.isFile() && entry.name.endsWith(".ax") && !entry.name.startsWith(".axiom-format-")) {
+        files.set(file, digest(await fsp.readFile(file)));
+      }
+    }
+  }
+  return files;
+}
+
 function severity(value) {
   if (value === "warning") return vscode.DiagnosticSeverity.Warning;
   if (value === "information" || value === "info") return vscode.DiagnosticSeverity.Information;
@@ -134,46 +167,53 @@ function severity(value) {
   return vscode.DiagnosticSeverity.Error;
 }
 
-async function renderDiagnostics(records, route, document) {
+async function diagnosticLocation(span, route, fallback, snapshot) {
+  const file = tooling.resolveDiagnosticPath(span.path, route.root, fallback);
+  const expected = snapshot.get(file);
+  if (!expected) return undefined;
+  const bytes = await fsp.readFile(file);
+  if (digest(bytes) !== expected) return undefined;
+  const target = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+  if (target.isDirty) return undefined;
+  const source = bytes.toString("utf8");
+  if (target.getText() !== source) return undefined;
+  const offsets = tooling.utf8Range(source, span);
+  const range = new vscode.Range(target.positionAt(offsets.start), target.positionAt(offsets.end));
+  return { document: target, version: target.version, range };
+}
+
+function locationCurrent(location) {
+  return !location.document.isDirty && location.document.version === location.version;
+}
+
+async function renderDiagnostics(records, route, document, snapshot) {
   const grouped = new Map();
   for (const record of records) {
     const span = record.primary || record.span;
     if (!span) continue;
-    const filePath = tooling.resolveDiagnosticPath(span.path, route.root, document.uri.fsPath);
-    let source;
-    try { source = await fsp.readFile(filePath, "utf8"); } catch { continue; }
-    const offsets = tooling.utf8Range(source, span);
-    const uri = vscode.Uri.file(filePath);
-    const target = await vscode.workspace.openTextDocument(uri);
+    const primary = await diagnosticLocation(span, route, document.uri.fsPath, snapshot);
+    if (!primary) continue;
+    const uri = primary.document.uri;
     const diagnostic = new vscode.Diagnostic(
-      new vscode.Range(target.positionAt(offsets.start), target.positionAt(offsets.end)),
+      primary.range,
       record.message || "Axiom source error",
       severity(record.severity)
     );
     diagnostic.code = record.code;
     diagnostic.source = "Axiom";
-    if (record.kind) diagnostic.tags = [];
     if (Array.isArray(record.hints) && record.hints.length) {
       diagnostic.message += `\n${record.hints.join("\n")}`;
     }
+    const relatedLocations = [];
     if (Array.isArray(record.related)) {
-      diagnostic.relatedInformation = [];
       for (const related of record.related) {
         if (!related.span) continue;
-        const relatedPath = tooling.resolveDiagnosticPath(related.span.path, route.root, filePath);
-        let relatedSource;
-        try { relatedSource = await fsp.readFile(relatedPath, "utf8"); } catch { continue; }
-        const relatedOffsets = tooling.utf8Range(relatedSource, related.span);
-        const relatedDocument = await vscode.workspace.openTextDocument(vscode.Uri.file(relatedPath));
-        diagnostic.relatedInformation.push(new vscode.DiagnosticRelatedInformation(
-          new vscode.Location(relatedDocument.uri, new vscode.Range(
-            relatedDocument.positionAt(relatedOffsets.start), relatedDocument.positionAt(relatedOffsets.end))),
-          related.message || "related location"
-        ));
+        const location = await diagnosticLocation(related.span, route, uri.fsPath, snapshot);
+        if (location) relatedLocations.push({ location, message: related.message || "related location" });
       }
     }
-    const values = grouped.get(uri.toString()) || { uri, diagnostics: [] };
-    values.diagnostics.push(diagnostic);
+    const values = grouped.get(uri.toString()) || { uri, entries: [] };
+    values.entries.push({ primary, diagnostic, relatedLocations });
     grouped.set(uri.toString(), values);
   }
   return grouped;
@@ -182,30 +222,37 @@ async function renderDiagnostics(records, route, document) {
 async function checkDocument(document, collection, channel, automatic = false) {
   if (document.languageId !== "axiom" || document.uri.scheme !== "file") return;
   if (!trusted("checking", document.uri.scheme)) return;
+  const request = ++requestNumber;
+  documentRequests.set(document, request);
+  const version = document.version;
   if (document.isDirty) {
     collection.delete(document.uri);
     if (!automatic) void vscode.window.showWarningMessage("Save the Axiom file before checking it.");
     return;
   }
   const route = await findWorkspaceRoute(document);
+  if (documentRequests.get(document) !== request || document.isClosed || document.isDirty || document.version !== version) return;
   if (route.kind === "unsupported") {
     collection.delete(document.uri);
     void vscode.window.showErrorMessage(`Axiom check failed: ${route.message}`);
     return;
   }
-  const scope = `${route.kind}:${route.root}`;
+  const scope = `${route.kind}:${route.kind === "file" ? document.uri.fsPath : route.root}`;
   const prior = checks.get(scope);
-  prior?.controller.abort();
+  if (prior?.request > request) return;
+  prior?.controller?.abort();
   const controller = new AbortController();
-  const generation = (prior?.generation || 0) + 1;
-  checks.set(scope, { controller, generation });
-  const bytes = await fsp.readFile(document.uri.fsPath);
-  const fingerprint = crypto.createHash("sha256").update(bytes).digest("hex");
+  const check = { controller, request };
+  checks.set(scope, check);
+  const current = () => checks.get(scope) === check && !controller.signal.aborted &&
+    documentRequests.get(document) === request && !document.isClosed && !document.isDirty && document.version === version;
   const args = route.kind === "workspace"
     ? ["inspect", "--workspace", route.root, "--format", "json"]
     : ["check", document.uri.fsPath];
   const env = route.kind === "file" ? { ...process.env, AXIOM_DIAGNOSTIC_FORMAT: "json-v1" } : process.env;
   try {
+    const snapshot = await savedSnapshot(route, document);
+    if (!current()) return;
     const result = await run(executable(document), args, { cwd: route.root, env }, {
       get isCancellationRequested() { return controller.signal.aborted; },
       onCancellationRequested(listener) {
@@ -213,39 +260,43 @@ async function checkDocument(document, collection, channel, automatic = false) {
         return { dispose() { controller.signal.removeEventListener("abort", listener); } };
       }
     });
-    const latest = checks.get(scope);
-    const currentBytes = await fsp.readFile(document.uri.fsPath);
-    const currentFingerprint = crypto.createHash("sha256").update(currentBytes).digest("hex");
-    if (!tooling.checkResponseCurrent({
-      aborted: controller.signal.aborted,
-      dirty: document.isDirty,
-      generation,
-      latestGeneration: latest?.generation,
-      fingerprint,
-      currentFingerprint
-    })) return;
+    if (!current()) return;
     const records = tooling.diagnosticRecords(result.stdout, result.stderr, route.kind);
     if (result.code !== 0 && records.length === 0) {
       throw new Error(result.stderr.trim() || result.stdout.trim() || `toolchain exited ${result.code}`);
     }
-    const grouped = await renderDiagnostics(records, route, document);
-    const publishedUris = [];
-    collection.forEach((uri) => publishedUris.push(uri));
-    for (const uri of publishedUris) {
-      const file = uri.fsPath;
-      if (route.kind === "file" ? file === document.uri.fsPath : file === route.root || file.startsWith(`${route.root}${path.sep}`)) {
+    const grouped = await renderDiagnostics(records, route, document, snapshot);
+    const observed = await savedSnapshot(route, document);
+    if (!current() || !tooling.sameSnapshot(snapshot, observed)) return;
+    collection.forEach((uri) => {
+      const key = uri.toString();
+      if (publishedScopes.get(key) === scope) {
         collection.delete(uri);
+        publishedScopes.delete(key);
+      }
+    });
+    for (const [key, { uri, entries }] of grouped) {
+      const diagnostics = [];
+      for (const { primary, diagnostic, relatedLocations } of entries) {
+        if (!locationCurrent(primary)) continue;
+        diagnostic.relatedInformation = relatedLocations.filter(({ location }) => locationCurrent(location))
+          .map(({ location, message }) => new vscode.DiagnosticRelatedInformation(
+            new vscode.Location(location.document.uri, location.range), message));
+        diagnostics.push(diagnostic);
+      }
+      if (diagnostics.length) {
+        collection.set(uri, diagnostics);
+        publishedScopes.set(key, scope);
       }
     }
-    for (const { uri, diagnostics } of grouped.values()) collection.set(uri, diagnostics);
   } catch (error) {
-    if (!controller.signal.aborted) {
+    if (current()) {
       channel.appendLine(`[${new Date().toISOString()}] ${error.stack || error.message}`);
       channel.show(true);
       void vscode.window.showErrorMessage(`Axiom check failed: ${error.message}`);
     }
   } finally {
-    if (checks.get(scope)?.generation === generation) checks.delete(scope);
+    if (checks.get(scope) === check) checks.set(scope, { request });
   }
 }
 
@@ -270,16 +321,26 @@ function activate(context) {
   context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(async (document) => {
     if (config(document).get("checkOnSave", true)) await checkDocument(document, diagnostics, channel, true);
   }));
+  function clear(document) {
+    diagnostics.delete(document.uri);
+    publishedScopes.delete(document.uri.toString());
+  }
   context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(({ document }) => {
-    if (document.languageId === "axiom" && document.isDirty) diagnostics.delete(document.uri);
+    if (document.languageId === "axiom" && document.isDirty) clear(document);
   }));
-  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((document) => diagnostics.delete(document.uri)));
+  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((document) => {
+    clear(document);
+    const scope = `file:${document.uri.fsPath}`;
+    checks.get(scope)?.controller?.abort();
+    checks.delete(scope);
+  }));
   return { formatDocument, checkDocument };
 }
 
 function deactivate() {
-  for (const item of checks.values()) item.controller.abort();
+  for (const item of checks.values()) item.controller?.abort();
   checks.clear();
+  publishedScopes.clear();
   outputChannel = undefined;
 }
 
