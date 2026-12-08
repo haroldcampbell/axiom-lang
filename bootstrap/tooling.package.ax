@@ -55,6 +55,7 @@ fn BuildCommand(args []text) -> int {
     var cache text = ""
     var locked bool = false
     var offline bool = false
+	var watch bool = false
 	var scopePolicy text = ""
     var index int = 0
     for index < len(args) {
@@ -67,6 +68,9 @@ fn BuildCommand(args []text) -> int {
         } else if args[index] == "--offline" {
             offline = true
             index++
+		} else if args[index] == "--watch" {
+			watch = true
+			index++
         } else if args[index] == "--cache" && index+1 < len(args) && cache == "" {
             cache = args[index+1]
             index += 2
@@ -80,12 +84,235 @@ fn BuildCommand(args []text) -> int {
             return buildUsage()
         }
     }
-    if output == "" || input == "" { return buildUsage() }
+    if input == "" { input = "." }
+    if watch && output == "" { return common.Operational("usage", "axiom build --watch requires -o OUTPUT") }
+    if output == "" {
+        output = inferredOutput(input)
+        if output == "" { return common.Operational("build", "cannot infer an output name; use -o OUTPUT") }
+    }
+	if watch {
+		if !raw.IsDir(input) { return common.Operational("watch", "the first release watches one local package directory") }
+		return watchPackage(input, output, cache, locked || offline, scopePolicy)
+	}
 	if !raw.IsDir(input) {
 		if scopePolicy != "" { return buildWithScopePolicy(input, output, scopePolicy) }
 		return build(input, output)
 	}
 	return buildLockedPackage(input, output, cache, locked || offline, scopePolicy)
+}
+
+fn inferredOutput(input text) -> text {
+    let clean text = raw.PathClean(input)
+    if raw.IsDir(clean) {
+        let relative, related = raw.PathRelative(".", clean)
+        if clean == "." || related && raw.PathClean(relative) == "." { return "out.axb" }
+        let directory text = common.PathBase(clean)
+        if directory == "" { return "" }
+        return directory + ".axb"
+    }
+    let file text = common.PathBase(clean)
+    if file == "" { return "" }
+    if common.HasSuffix(file, ".ax") { return file[:len(file)-3] + ".axb" }
+    return file + ".axb"
+}
+
+fn watchFileDigest(path text) -> (text, bool) {
+	var value []byte = []byte{}
+	var ok bool = false
+	value, ok = raw.ReadBytes(path, 16777216)
+	if !ok { return "", false }
+	return raw.Hex(raw.SHA256(value)), true
+}
+
+fn watchFingerprint(root text) -> (text, bool, text) {
+	let clean text = raw.PathClean(root)
+	var manifest []byte = []byte{}
+	var ok bool = false
+	manifest, ok = raw.ReadBytes(raw.PathJoin(clean, "axiom.json"), 1048576)
+	if !ok { return "", false, "cannot observe " + raw.PathJoin(clean, "axiom.json") }
+	var files []text = []text{}
+	files, ok = raw.ListTree(clean)
+	if !ok { return "", false, "package observation rejected a symlink or unreadable path" }
+	if len(files) > 4096 { return "", false, "package observation exceeds the 4096-entry scan limit" }
+	var input text = "axiom-watch-v1\naxiom.json\x00" + raw.Decimal(len(manifest)) + "\n" + text(manifest)
+	var total int = len(manifest)
+	for index := 0; index < len(files); index++ {
+		let relative text = files[index]
+		if !common.HasPrefix(relative, "src/") || !common.HasSuffix(relative, ".ax") ||
+			common.Index(relative, "/.axiom-format-") >= 0 { continue }
+		var source []byte = []byte{}
+		source, ok = raw.ReadBytes(raw.PathJoin(clean, relative), 1048576)
+		if !ok { return "", false, "cannot observe " + relative }
+		total += len(source)
+		if total > 16777216 { return "", false, "watched package exceeds the 16777216-byte scan limit" }
+		input += "\n" + relative + "\x00" + raw.Decimal(len(source)) + "\n" + text(source)
+	}
+	return common.DigestText(input), true, ""
+}
+
+fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolicy text) -> int {
+	var data PackageData = PackageData{}
+	var ok bool = false
+	var message text = ""
+	data, ok, message = readPackage(root)
+	if ok && len(data.Manifest.Dependencies) != 0 {
+		return common.Operational("watch", "the first release supports dependency-free local packages")
+	}
+	return buildLockedPackage(root, output, cache, mandatory, scopePolicy)
+}
+
+fn watchOwnsOutput(output text, expected text) -> bool {
+	if raw.PathKind(output) != "file" { return false }
+	var digest text = ""
+	var read bool = false
+	digest, read = watchFileDigest(output)
+	return read && digest == expected
+}
+
+fn cleanupWatch(lock text, marker text, candidate text, token text) -> bool {
+	var observed text = ""
+	var read bool = false
+	observed, read = raw.ReadText(marker, 1024)
+	if !read || observed != token { return false }
+	var files []text = []text{}
+	var listed bool = false
+	files, listed = raw.ListTree(lock)
+	if !listed { return false }
+	for index := 0; index < len(files); index++ {
+		if files[index] != "owner" && files[index] != "candidate.axb" { return false }
+	}
+	if raw.PathKind(candidate) != "missing" { raw.Remove(candidate) }
+	if !raw.Remove(marker) { return false }
+	return raw.Remove(lock)
+}
+
+fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, scopePolicy text) -> int {
+	let root text = raw.PathClean(rootValue)
+	let output text = raw.PathClean(outputValue)
+	var fingerprint text = ""
+	var observed bool = false
+	var observation text = ""
+	fingerprint, observed, observation = watchFingerprint(root)
+	if !observed { return common.Operational("watch", observation) }
+	let initialKind text = raw.PathKind(output)
+	if initialKind != "missing" { return common.Operational("watch", "output path is occupied by " + initialKind + ": " + output) }
+	let lock text = output + ".axiom-watch.lock"
+	if !raw.Mkdir(lock) { return common.Operational("watch", "another session owns " + output) }
+	let marker text = raw.PathJoin(lock, "owner")
+	let candidate text = raw.PathJoin(lock, "candidate.axb")
+	let token text = common.DigestText(output + "\n" + raw.Decimal(raw.MonotonicMillis())) + "\n"
+	if !raw.WriteExclusive(marker, token, 384) {
+		raw.Remove(lock)
+		return common.Operational("watch", "could not record output ownership")
+	}
+	if !raw.WatchBegin() {
+		cleanupWatch(lock, marker, candidate, token)
+		return common.Operational("watch", "could not establish interrupt handling")
+	}
+	var expected text = ""
+	var attempted text = ""
+	var next text = fingerprint
+	var result int = 0
+	var running bool = true
+	var polls int = 0
+	var interval int = 200
+	let testMode bool = raw.Getenv("AXIOM_WATCH_TEST_MODE") == "1"
+	if testMode { interval = 10; cli.Err("watch: controlled test session\n") }
+	for running {
+		if next != attempted {
+			if raw.PathKind(candidate) != "missing" { raw.Remove(candidate) }
+			cli.Err("watch: building " + root + "\n")
+			let buildStatus int = watchCandidate(root, candidate, cache, mandatory, scopePolicy)
+			var after text = ""
+			after, observed, observation = watchFingerprint(root)
+			if !observed {
+				result = common.Operational("watch", observation)
+				running = false
+			} else if after != next {
+				if raw.PathKind(candidate) != "missing" { raw.Remove(candidate) }
+				cli.Err("watch: discarded a superseded build\n")
+				next = after
+			} else {
+				attempted = next
+				if buildStatus == 0 {
+					var candidateDigest text = ""
+					var candidateRead bool = false
+					candidateDigest, candidateRead = watchFileDigest(candidate)
+					var published bool = false
+					if !candidateRead {
+						result = common.Operational("watch", "could not verify the completed candidate")
+						running = false
+					} else if expected != "" && raw.Getenv("AXIOM_WATCH_FAIL_PUBLISH") == "1" {
+						cli.Err("watch: injected publication failure; preserving the last artifact\n")
+					} else if expected == "" {
+						if raw.PathKind(output) == "missing" { published = raw.RenameExclusive(candidate, output) }
+						if !published {
+							result = common.Operational("watch", "could not publish the initial owned output")
+							running = false
+						}
+					} else if watchOwnsOutput(output, expected) {
+						published = raw.RenameReplace(candidate, output)
+						if !published {
+							result = common.Operational("watch", "atomic owned-output publication failed")
+							running = false
+						}
+					} else {
+						result = common.Operational("watch", "output ownership was lost: " + output)
+						running = false
+					}
+					if published {
+						expected = candidateDigest
+						cli.Err("watch: published " + output + "\n")
+					}
+				} else if buildStatus == 1 {
+					cli.Err("watch: source rejected; preserving the last artifact\n")
+				} else {
+					result = buildStatus
+					running = false
+				}
+			}
+		}
+		if running && expected != "" && !watchOwnsOutput(output, expected) {
+			result = common.Operational("watch", "output ownership was lost: " + output)
+			running = false
+		}
+		if running {
+			polls++
+			if testMode && polls >= 300 {
+				running = false
+			} else if !raw.WatchWait(interval) {
+				cli.Err("watch: interrupted; keeping " + output + "\n")
+				result = 130
+				running = false
+			} else {
+				var changed text = ""
+				changed, observed, observation = watchFingerprint(root)
+				if !observed {
+					result = common.Operational("watch", observation)
+					running = false
+				} else if changed != next {
+					if !raw.WatchWait(interval) {
+						cli.Err("watch: interrupted; keeping " + output + "\n")
+						result = 130
+						running = false
+					} else {
+						var stable text = ""
+						stable, observed, observation = watchFingerprint(root)
+						if !observed {
+							result = common.Operational("watch", observation)
+							running = false
+						} else { next = stable }
+					}
+				}
+			}
+		}
+	}
+	raw.WatchEnd()
+	if !cleanupWatch(lock, marker, candidate, token) {
+		cli.Err("watch: ownership residue was not removed from " + lock + "\n")
+		if result == 0 { result = 2 }
+	}
+	return result
 }
 
 fn ResolveCommand(args []text) -> int {

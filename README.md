@@ -9,7 +9,8 @@ compiler, assembler, linker or network access.
 
 ## Install and use
 
-For syntax highlighting in VS Code, see the
+For syntax highlighting, current-buffer formatting, and saved-source
+diagnostics in VS Code, see the
 [private extension installation instructions](editors/vscode/README.md).
 
 The checked-in M18 distribution is the bootstrap seed. The following
@@ -34,6 +35,19 @@ import `std.test`. Run `axiom test ./...` from your project to discover tests
 recursively. `axiom fmt .` writes canonical formatting across a project,
 and `axiom fmt --check .` lists files that need formatting.
 
+Run `axiom --help` or `axiom COMMAND --help` for installed usage. A build
+without `-o` writes `FILE.axb` for a source file, `DIR.axb` for a named
+package directory, or `out.axb` for the current package. Ordinary builds do
+not replace an occupied output. For a dependency-free local package, keep a
+session-owned last-good artifact with:
+
+```sh
+axiom build --watch -o app.axb .
+```
+
+The watch exits 130 on interruption, retains the last published artifact,
+and removes its ownership lock.
+
 Run the current fixture-driven toolchain suite from the source checkout
 with the installed runner, compiler, and toolchain from that revision.
 
@@ -52,7 +66,8 @@ locked dependency aliases. Select all seven M15 tests with
 The seed uses Axiom Binary Format (ABF) 1 and host ABI 1. The current runner
 accepts ABF 1 and 2. Checked integer operations and typed results use ABF 2
 when their lowered operations require it. C bridge artifacts require host
-ABI 2, and deadline artifacts require host ABI 3. A runner verifies the
+ABI 2, deadline artifacts require host ABI 3, and the built-in watch
+publication boundary requires host ABI 4. A runner verifies the
 format, host ABI, checksum, bounds, and entry metadata before execution.
 [Current host ABI inventory](toolchain/host-abi.json).
 

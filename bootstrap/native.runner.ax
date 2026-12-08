@@ -236,6 +236,7 @@ fn artifactProgram(path int) -> int {
 	if hostABI != 1 {
 		var supported bool = hostABI == 2
 		if hostABI == 3 { supported = true }
+		if hostABI == 4 { supported = true }
 		if supported { supported = version == 2 }
 		if !supported {
 			native.GlobalStore(10, appendString(stringObject("unsupported Axiom host ABI "), valueDescription(boxedInteger(hostABI))))
@@ -1498,6 +1499,84 @@ fn removePath(pathValue int) -> bool {
 	let result int = call1(symbol("unlink"), pathBytes(pathValue))
 	return native.Tag(result) == 0
 }
+fn pathKind(pathValue int) -> int {
+	let manager int = message0(classNamed("NSFileManager"), "defaultManager")
+	let attributes int = message2(manager, "attributesOfItemAtPath:error:", textToString(pathValue), native.Null())
+	if attributes == native.Null() { return textFromString(stringObject("missing")) }
+	let kind int = message0(attributes, "fileType")
+	if stringEqual(kind, stringObject("NSFileTypeRegular")) { return textFromString(stringObject("file")) }
+	if stringEqual(kind, stringObject("NSFileTypeDirectory")) { return textFromString(stringObject("directory")) }
+	if stringEqual(kind, stringObject("NSFileTypeSymbolicLink")) { return textFromString(stringObject("symlink")) }
+	return textFromString(stringObject("other"))
+}
+fn watchSignalSet() -> int {
+	let signals int = call2(symbol("calloc"), native.Untag(1), native.Untag(128))
+	if signals == native.Null() { return native.Null() }
+	if native.Tag(call1(symbol("sigemptyset"), signals)) != 0 {
+		call1(symbol("free"), signals)
+		return native.Null()
+	}
+	if native.Tag(call2(symbol("sigaddset"), signals, native.Untag(2))) != 0 {
+		call1(symbol("free"), signals)
+		return native.Null()
+	}
+	return signals
+}
+fn watchBegin() -> bool {
+	let signals int = watchSignalSet()
+	if signals == native.Null() { return false }
+	// A watch launched as an asynchronous shell job may inherit SIGINT as
+	// ignored. Restore the CLI disposition before blocking it so an explicit
+	// interrupt is observed by WatchWait just like a foreground Control-C.
+	call2(symbol("signal"), native.Untag(2), native.Null())
+	let status int = native.Tag(call3(symbol("pthread_sigmask"), native.Untag(1), signals, native.Null()))
+	call1(symbol("free"), signals)
+	return status == 0
+}
+fn watchWait(milliseconds int) -> bool {
+	var duration int = milliseconds
+	if duration < 1 { duration = 1 }
+	if duration > 1000 { duration = 1000 }
+	call1(symbol("usleep"), native.Untag(duration * 1000))
+	let signals int = watchSignalSet()
+	let pending int = call2(symbol("calloc"), native.Untag(1), native.Untag(128))
+	if signals == native.Null() {
+		if pending != native.Null() { call1(symbol("free"), pending) }
+		return false
+	}
+	if pending == native.Null() {
+		call1(symbol("free"), signals)
+		return false
+	}
+	var interrupted bool = false
+	if native.Tag(call1(symbol("sigpending"), pending)) == 0 {
+		interrupted = native.Tag(call2(symbol("sigismember"), pending, native.Untag(2))) == 1
+	}
+	if interrupted {
+		let observed int = call2(symbol("calloc"), native.Untag(1), native.Untag(4))
+		if observed != native.Null() { call2(symbol("sigwait"), signals, observed); call1(symbol("free"), observed) }
+	}
+	call1(symbol("free"), pending)
+	call1(symbol("free"), signals)
+	return !interrupted
+}
+fn watchEnd() {
+	let signals int = watchSignalSet()
+	if signals != native.Null() {
+		let pending int = call2(symbol("calloc"), native.Untag(1), native.Untag(128))
+		if pending != native.Null() {
+			if native.Tag(call1(symbol("sigpending"), pending)) == 0 {
+				if native.Tag(call2(symbol("sigismember"), pending, native.Untag(2))) == 1 {
+					let observed int = call2(symbol("calloc"), native.Untag(1), native.Untag(4))
+					if observed != native.Null() { call2(symbol("sigwait"), signals, observed); call1(symbol("free"), observed) }
+				}
+			}
+			call1(symbol("free"), pending)
+		}
+		call3(symbol("pthread_sigmask"), native.Untag(2), signals, native.Null())
+		call1(symbol("free"), signals)
+	}
+}
 fn writeDataExclusive(pathValue int, data int, mode int) -> bool {
 	let fdRaw int = call3(symbol("open"), pathBytes(pathValue), native.Untag(2561), native.Untag(mode))
 	let fd int = native.Tag(fdRaw)
@@ -1537,6 +1616,7 @@ fn publishArtifact(payload int, output int) -> int {
 	if version == 2 {
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":2,", native.Untag(12)) == native.Null() { hostABI = 2 }
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":3,", native.Untag(12)) == native.Null() { hostABI = 3 }
+		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":4,", native.Untag(12)) == native.Null() { hostABI = 4 }
 	}
 	native.StoreU16(native.PointerAdd(bytes, 8), version)
 	native.StoreU16(native.PointerAdd(bytes, 10), hostABI)
@@ -3529,6 +3609,18 @@ fn hostFilesystem(context int, name int, arguments int) -> int {
 	if stringEqual(name, stringObject("raw.PathDir")) {
 		return hostResult1(textFromString(message0(textToString(arrayAt(arguments, 0)), "stringByDeletingLastPathComponent")))
 	}
+	if stringEqual(name, stringObject("raw.PathKind")) { return hostResult1(pathKind(arrayAt(arguments, 0))) }
+	if stringEqual(name, stringObject("raw.RenameExclusive")) {
+		let status int = native.Tag(call3(symbol("renamex_np"), pathBytes(arrayAt(arguments, 0)), pathBytes(arrayAt(arguments, 1)), native.Untag(4)))
+		return hostResult1(boolean(status == 0))
+	}
+	if stringEqual(name, stringObject("raw.RenameReplace")) {
+		let status int = native.Tag(call2(symbol("rename"), pathBytes(arrayAt(arguments, 0)), pathBytes(arrayAt(arguments, 1))))
+		return hostResult1(boolean(status == 0))
+	}
+	if stringEqual(name, stringObject("raw.WatchBegin")) { return hostResult1(boolean(watchBegin())) }
+	if stringEqual(name, stringObject("raw.WatchWait")) { return hostResult1(boolean(watchWait(valueInteger(arrayAt(arguments, 0))))) }
+	if stringEqual(name, stringObject("raw.WatchEnd")) { watchEnd(); return hostResult1(nullObject()) }
 	if stringEqual(name, stringObject("raw.IsAbs")) {
 		return hostResult1(boolean(native.Tag(message0(textToString(arrayAt(arguments, 0)), "isAbsolutePath")) == 1))
 	}
@@ -5302,13 +5394,19 @@ fn main() -> i32 {
 	}
 	if native.ArgCount() >= 3 {
 		if cstringEqual(native.Arg(1), "run") {
-			var start int = 3
-			if native.ArgCount() > 3 {
-				if cstringEqual(native.Arg(3), "--") { start = 4}
+			var invokeArtifact bool = true
+			if native.ArgCount() == 3 {
+				if cstringEqual(native.Arg(2), "--help") { invokeArtifact = false }
 			}
-			let status int = runArtifact(stringObject(native.Arg(2)), start, false)
-			drainAutoreleasePool(processPool)
-			return status
+			if invokeArtifact {
+				var start int = 3
+				if native.ArgCount() > 3 {
+					if cstringEqual(native.Arg(3), "--") { start = 4}
+				}
+				let status int = runArtifact(stringObject(native.Arg(2)), start, false)
+				drainAutoreleasePool(processPool)
+				return status
+			}
 		}
 	}
 	if native.ArgCount() >= 2 {
@@ -5332,7 +5430,7 @@ fn main() -> i32 {
 		drainAutoreleasePool(processPool)
 		return 2
 	}
-	writeCString(2, "usage: axiom run ARTIFACT [-- ARGS...]\n")
+	writeCString(2, "Usage: axiom COMMAND [ARGS...]\n\nCommands:\n  init       create a package\n  build      check and build a source file or package\n  check      check a source file without publishing\n  run        run a portable artifact\n  test       discover and run tests\n  fmt        format Axiom source\n  inspect    inspect source or a package workspace\n  semantic   compare semantic snapshots\n  cost       inspect checked work bounds\n  api        check a package API view\n  pkg        resolve packages or inspect manifests\n  verify     verify an installed release\n\nRun 'axiom COMMAND --help' for command usage.\n")
 	drainAutoreleasePool(processPool)
 	return 2
 }
