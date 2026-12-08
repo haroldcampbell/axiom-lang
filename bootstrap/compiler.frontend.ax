@@ -2082,6 +2082,7 @@ fn readStatement(parser BodyParser) -> BodyNode{
 	}
 	if token.Value == "let" || token.Value == "var" {
 		advance(cursor)
+		diagnoseBindingName(parser, token.Value)
 		var names[] FrontToken = [] FrontToken{ current(cursor)}
 		identifier(cursor)
 		for value(cursor) == "," {
@@ -2121,6 +2122,37 @@ fn readStatement(parser BodyParser) -> BodyNode{
 	}
 	if token.Value == "{" { return readBody(parser)}
 	return readSimpleStatement(parser)
+}
+
+fn diagnoseBindingName(parser BodyParser, keyword text) {
+	let cursor Cursor = parser.Cursor
+	if !cursor.Failed && current(cursor).Class != "identifier" {
+		let first FrontToken = current(cursor)
+		if first.Value == "*" && cursor.Pos+1 < len(cursor.Tokens) && cursor.Tokens[cursor.Pos+1].Class == "identifier" {
+			let message text = "Axiom declarations put the binding name before its type; expected a name before the pointer type prefix"
+			fail(cursor, first.Start, first.End, message)
+			if !parser.Program.Failed {
+				parser.Program.FailureKind = "parser.binding-name"
+				parser.Program.FailureDetail = diagnostics.Detail{Kind: "parser.binding-name", ExpectedToken: "identifier"}
+			}
+		} else if first.Value == "[" || first.Value == "map" || first.Value == "fn" {
+			let probe Cursor = Cursor{Tokens: cursor.Tokens, Pos: cursor.Pos, MaximumNesting: cursor.MaximumNesting}
+			let declared TypeSyntax = parseTypeSyntax(probe)
+			if !probe.Failed && current(probe).Class == "identifier" {
+				let name FrontToken = current(probe)
+				advance(probe)
+				if value(probe) == "=" || value(probe) == ";" || value(probe) == "}" {
+					let message text = "Axiom declarations use name-before-type order; move '" + name.Value + "' before '" + declared.Canonical + "'"
+					let hint text = "write '" + keyword + " " + name.Value + " " + declared.Canonical + " = ...'"
+					fail(cursor, first.Start, name.Start, message)
+					if !parser.Program.Failed {
+						parser.Program.FailureKind = "parser.binding-name"
+						parser.Program.FailureDetail = diagnostics.Detail{Kind: "parser.binding-name", ExpectedToken: "identifier", Hint: hint}
+					}
+				}
+			}
+		}
+	}
 }
 
 fn readResultMatch(parser BodyParser, token FrontToken) -> BodyNode {
