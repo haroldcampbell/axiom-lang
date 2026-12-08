@@ -3,12 +3,27 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 const vscode = require("vscode");
 
 async function open(uri) {
   const document = await vscode.workspace.openTextDocument(uri);
   await vscode.window.showTextDocument(document);
   return document;
+}
+
+async function waitFor(predicate, message) {
+  const deadline = Date.now() + 10_000;
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, message);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+}
+
+async function replaceBuffer(document, source) {
+  const editor = await vscode.window.showTextDocument(document);
+  const range = new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length));
+  assert.equal(await editor.edit((edit) => edit.replace(range, source)), true);
 }
 
 async function run() {
@@ -22,13 +37,15 @@ async function run() {
   fs.mkdirSync(directRoot, { recursive: true });
   fs.mkdirSync(path.join(packageRoot, "src"), { recursive: true });
 
-  const formatPath = path.join(directRoot, "format.ax");
+  const formatPath = path.join(packageRoot, "src", "main.ax");
   const concretePath = path.join(directRoot, "concrete.ax");
   const workspacePath = path.join(packageRoot, "src", "quote.ax");
-  const compact = "module main\nfn main()->i32{return 42}\n";
-  fs.writeFileSync(formatPath, compact);
+  const saved = "module main\n\nuse quote\n\nfn main() -> i32 {\n    return quote.Quote(40)\n}\n";
+  const compact = "module main\nuse quote\nfn main()->i32{return quote.Quote(41)}\n";
+  const directSource = "module main\r\n\r\n// 😀\r\nfn main() -> i32 {\r\n\tvar []i32 values = []i32{1}\r\n\treturn 0\r\n}\r\n";
+  fs.writeFileSync(formatPath, saved);
   fs.writeFileSync(concretePath,
-    "module main\n\nfn main() -> i32 {\n\tvar []i32 values = []i32{1}\n\treturn 0\n}\n");
+    directSource);
   fs.writeFileSync(path.join(packageRoot, "axiom.json"), JSON.stringify({
     schema: 1,
     package: "example.axiom/editor",
@@ -37,20 +54,40 @@ async function run() {
     dependencies: {},
     apiViews: { "1": ["quote.Quote"] }
   }, null, 2));
-  fs.writeFileSync(path.join(packageRoot, "src", "main.ax"),
-    "module main\n\nuse quote\n\nfn main() -> i32 {\n    return quote.Quote(40)\n}\n");
-  fs.writeFileSync(workspacePath,
-    "module quote\n\nfn Quote(amount i32) -> i32 {\n    return Missing(seed())\n}\n\nfn seed() -> i32 {\n    return 2\n}\n");
+  const brokenQuote = "module quote\n\nfn Quote(amount i32) -> i32 {\n    return Missing(seed())\n}\n\nfn seed() -> i32 {\n    return 2\n}\n";
+  const fixedQuote = brokenQuote.replace("Missing(seed())", "amount + seed()");
+  fs.writeFileSync(workspacePath, fixedQuote);
 
   const extension = vscode.extensions.getExtension("axiom-language.axiom-language");
   assert.ok(extension, "installed extension was not discovered");
-  assert.equal(extension.packageJSON.version, "0.2.0");
+  assert.equal(extension.packageJSON.version, "0.2.1");
   assert.equal(extension.packageJSON.capabilities.untrustedWorkspaces.supported, "limited");
   assert.ok(extension.packageJSON.contributes.grammars.some((item) => item.language === "axiom"));
   const extensionAPI = await extension.activate();
+  const restricted = process.env.AXIOM_TEST_RESTRICTED === "1";
+  const controlDir = process.env.AXIOM_TEST_PROBE_DIR;
+  const control = (name) => path.join(controlDir, name);
+  const noScratch = () => assert.ok(fs.readdirSync(path.dirname(formatPath))
+    .every((name) => !name.startsWith(".axiom-format-")), "formatter left scratch source behind");
+
+  assert.equal(vscode.workspace.isTrusted, !restricted);
+  if (restricted) {
+    const document = await open(vscode.Uri.file(formatPath));
+    assert.equal(document.languageId, "axiom");
+    const edits = await vscode.commands.executeCommand(
+      "vscode.executeFormatDocumentProvider", document.uri, { tabSize: 4, insertSpaces: true });
+    assert.equal(edits?.length ?? 0, 0);
+    await vscode.commands.executeCommand("axiom.checkSource");
+    assert.equal(vscode.languages.getDiagnostics(document.uri).length, 0);
+    assert.equal(fs.existsSync(control("launches")), false, "Restricted Mode spawned the toolchain");
+    noScratch();
+    console.log("P016 Restricted Mode acceptance passed");
+    return;
+  }
 
   const configuration = vscode.workspace.getConfiguration("axiom", folder.uri);
-  await configuration.update("executable", executable, vscode.ConfigurationTarget.Workspace);
+  const probe = process.env.AXIOM_TEST_PROBE;
+  await configuration.update("executable", probe, vscode.ConfigurationTarget.Workspace);
   await configuration.update("checkOnSave", false, vscode.ConfigurationTarget.Workspace);
 
   const languages = await vscode.languages.getLanguages();
@@ -59,12 +96,15 @@ async function run() {
   const formatDocument = await open(vscode.Uri.file(formatPath));
   assert.equal(formatDocument.languageId, "axiom");
   assert.equal(vscode.workspace.isTrusted, true, "acceptance workspace is unexpectedly restricted");
-  assert.equal(vscode.workspace.getConfiguration("axiom", formatDocument.uri).get("executable"), executable);
+  assert.equal(vscode.workspace.getConfiguration("axiom", formatDocument.uri).get("executable"), probe);
   const beforeDisk = fs.readFileSync(formatPath, "utf8");
-  const cancellation = { isCancellationRequested: false,
-    onCancellationRequested() { return { dispose() {} }; } };
-  const directEdits = await extensionAPI.formatDocument(formatDocument, cancellation);
-  assert.equal(directEdits.length, 1, "formatter implementation returned no edit");
+  await replaceBuffer(formatDocument, compact);
+  assert.equal(formatDocument.isDirty, true);
+  const stockPath = path.join(path.dirname(formatPath), ".stock-format.ax");
+  fs.writeFileSync(stockPath, compact);
+  const stock = spawnSync(executable, ["fmt", "--stdout", stockPath], { cwd: root, encoding: "utf8" });
+  fs.unlinkSync(stockPath);
+  assert.equal(stock.status, 0, stock.stderr);
   const providerEdits = await vscode.commands.executeCommand(
     "vscode.executeFormatDocumentProvider", formatDocument.uri, { tabSize: 4, insertSpaces: true });
   assert.ok(Array.isArray(providerEdits) && providerEdits.length > 0,
@@ -73,8 +113,29 @@ async function run() {
   workspaceEdit.set(formatDocument.uri, providerEdits);
   assert.equal(await vscode.workspace.applyEdit(workspaceEdit), true, "Format Document edit was not applied");
   assert.notEqual(formatDocument.getText(), compact, "Format Document did not change the buffer");
+  assert.equal(formatDocument.getText(), stock.stdout);
   assert.equal(fs.readFileSync(formatPath, "utf8"), beforeDisk, "Format Document saved the file");
   assert.equal(formatDocument.isDirty, true, "formatted buffer should remain unsaved");
+  noScratch();
+
+  for (const tag of ["cancel-format", "stale-format"]) {
+    await replaceBuffer(formatDocument, compact);
+    fs.writeFileSync(control("hold"), tag);
+    const cancellation = new vscode.CancellationTokenSource();
+    const pending = extensionAPI.formatDocument(formatDocument, cancellation.token);
+    await waitFor(() => fs.existsSync(control(`${tag}.ready`)), `${tag} never reached the running formatter`);
+    if (tag === "cancel-format") {
+      cancellation.cancel();
+      await waitFor(() => fs.existsSync(control(`${tag}.cancelled`)), "formatter did not receive SIGTERM");
+    } else {
+      await replaceBuffer(formatDocument, compact.replace("41", "42"));
+      fs.writeFileSync(control(`${tag}.release`), "");
+    }
+    assert.deepEqual(await pending, [], `${tag} returned a stale edit`);
+    noScratch();
+    cancellation.dispose();
+  }
+
   await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
 
   const concreteDocument = await open(vscode.Uri.file(concretePath));
@@ -84,21 +145,83 @@ async function run() {
   assert.equal(diagnostics[0].code, "AX101");
   assert.match(diagnostics[0].message, /write 'var values \[\]i32 = \.\.\.'/u);
   assert.equal(concreteDocument.getText(diagnostics[0].range), "[]i32 ");
+  assert.equal(diagnostics[0].range.start.line, 4);
   const editor = vscode.window.activeTextEditor;
   await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "// unsaved\n"));
   await vscode.commands.executeCommand("axiom.checkSource");
   diagnostics = vscode.languages.getDiagnostics(concreteDocument.uri);
   assert.equal(diagnostics.length, 0, "unsaved source retained stale diagnostics");
-  await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
+  await replaceBuffer(concreteDocument, directSource.replace("var []i32 values", "var values []i32"));
+  assert.equal(await concreteDocument.save(), true);
+  await vscode.commands.executeCommand("axiom.checkSource");
+  assert.equal(vscode.languages.getDiagnostics(concreteDocument.uri).length, 0);
 
   const workspaceDocument = await open(vscode.Uri.file(workspacePath));
+  await replaceBuffer(workspaceDocument, brokenQuote);
+  assert.equal(await workspaceDocument.save(), true);
   await vscode.commands.executeCommand("axiom.checkSource");
   diagnostics = vscode.languages.getDiagnostics(workspaceDocument.uri);
   assert.equal(diagnostics.length, 1, "workspace inspection did not publish one diagnostic");
   assert.equal(diagnostics[0].code, "AX102");
   assert.equal(workspaceDocument.getText(diagnostics[0].range), "Missing");
 
-  console.log("P016 extension-host acceptance passed: format, direct diagnostics, hint, unsaved clearing, workspace diagnostics, highlighting contribution");
+  await replaceBuffer(workspaceDocument, fixedQuote);
+  const main = await open(vscode.Uri.file(formatPath));
+  await vscode.commands.executeCommand("axiom.checkSource");
+  assert.equal(vscode.languages.getDiagnostics(workspaceDocument.uri).length, 0,
+    "saved-source diagnostic republished into dirty sibling");
+
+  fs.writeFileSync(control("hold"), "stale-check");
+  const older = vscode.commands.executeCommand("axiom.checkSource");
+  await waitFor(() => fs.existsSync(control("stale-check.ready")), "old workspace check never ran");
+  assert.equal(await workspaceDocument.save(), true);
+  await vscode.window.showTextDocument(main);
+  await vscode.commands.executeCommand("axiom.checkSource");
+  await waitFor(() => fs.existsSync(control("stale-check.cancelled")), "new check did not cancel old check");
+  fs.writeFileSync(control("stale-check.release"), "");
+  await older;
+  assert.equal(vscode.languages.getDiagnostics(workspaceDocument.uri).length, 0,
+    "superseded workspace diagnostic replaced the current result");
+  assert.deepEqual(fs.readdirSync(packageRoot).sort(), ["axiom.json", "src"]);
+
+  const peer = vscode.workspace.workspaceFolders?.[1];
+  assert.ok(peer, "acceptance requires a second workspace folder");
+  const peerFile = path.join(peer.uri.fsPath, "other.ax");
+  fs.writeFileSync(peerFile, directSource);
+  const peerDocument = await open(vscode.Uri.file(peerFile));
+  await vscode.commands.executeCommand("axiom.checkSource");
+  assert.equal(vscode.languages.getDiagnostics(peerDocument.uri).length, 1);
+  await vscode.window.showTextDocument(main);
+  await vscode.commands.executeCommand("axiom.checkSource");
+  assert.equal(vscode.languages.getDiagnostics(peerDocument.uri).length, 1,
+    "package check cleared another workspace folder's diagnostics");
+
+  const manifestPath = path.join(packageRoot, "axiom.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const launchLog = fs.readFileSync(control("launches"), "utf8");
+  fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, dependencies: { unsupported: {} } }));
+  await vscode.commands.executeCommand("axiom.checkSource");
+  assert.equal(fs.readFileSync(control("launches"), "utf8"), launchLog, "unsupported graph spawned the toolchain");
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
+  await configuration.update("checkOnSave", true, vscode.ConfigurationTarget.Workspace);
+  await replaceBuffer(peerDocument, directSource.replace("var []i32 values", "var values []i32"));
+  assert.equal(await peerDocument.save(), true);
+  await waitFor(() => fs.readFileSync(control("launches"), "utf8").length > launchLog.length,
+    "saved source did not trigger the checker");
+  await replaceBuffer(peerDocument, directSource);
+  assert.equal(await peerDocument.save(), true);
+  await waitFor(() => vscode.languages.getDiagnostics(peerDocument.uri).length === 1,
+    "check on save did not publish the new diagnostic");
+
+  await configuration.update("executable", path.join(controlDir, "missing-axiom"), vscode.ConfigurationTarget.Workspace);
+  await replaceBuffer(main, compact);
+  const failedEdits = await vscode.commands.executeCommand(
+    "vscode.executeFormatDocumentProvider", main.uri, { tabSize: 4, insertSpaces: true });
+  assert.equal(failedEdits?.length ?? 0, 0, "missing toolchain returned formatting edits");
+  assert.equal(main.getText(), compact);
+  noScratch();
+  console.log("P016 trusted VSIX acceptance passed: dirty package formatting, cancellation, stale responses, Unicode/CRLF, M37 hint, workspace isolation, check on save and dirty sibling");
 }
 
 module.exports = { run };

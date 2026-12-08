@@ -39,16 +39,17 @@ test("resolves workspace-relative and direct diagnostic paths", () => {
   assert.equal(tooling.resolveDiagnosticPath("", "/tmp/example", "/tmp/fallback.ax"), "/tmp/fallback.ax");
 });
 
-test("rejects stale formatter and checker responses", () => {
+test("rejects cancelled and stale formatter responses", () => {
   assert.equal(tooling.formatResponseCurrent(false, 7, 7), true);
   assert.equal(tooling.formatResponseCurrent(false, 7, 8), false);
   assert.equal(tooling.formatResponseCurrent(true, 7, 7), false);
-  const current = { aborted: false, dirty: false, generation: 3, latestGeneration: 3,
-    fingerprint: "saved", currentFingerprint: "saved" };
-  assert.equal(tooling.checkResponseCurrent(current), true);
-  assert.equal(tooling.checkResponseCurrent({ ...current, latestGeneration: 4 }), false);
-  assert.equal(tooling.checkResponseCurrent({ ...current, currentFingerprint: "edited" }), false);
-  assert.equal(tooling.checkResponseCurrent({ ...current, dirty: true }), false);
+});
+
+test("compares saved workspace snapshots by membership and content", () => {
+  const original = new Map([["axiom.json", "manifest"], ["src/main.ax", "main"], ["src/sibling.ax", "sibling"]]);
+  assert.equal(tooling.sameSnapshot(original, new Map(original)), true);
+  assert.equal(tooling.sameSnapshot(original, new Map(original).set("src/sibling.ax", "new")), false);
+  assert.equal(tooling.sameSnapshot(original, new Map(original).set("src/new.ax", "new")), false);
 });
 
 test("allows tool execution only for trusted file resources", () => {
