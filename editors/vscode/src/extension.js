@@ -255,8 +255,12 @@ function activate(context) {
   outputChannel = channel;
   context.subscriptions.push(diagnostics, channel);
   context.subscriptions.push(vscode.languages.registerDocumentFormattingEditProvider(
-    { language: "axiom", scheme: "file" },
-    { provideDocumentFormattingEdits: formatDocument }
+    "axiom",
+    {
+      async provideDocumentFormattingEdits(document, _options, cancellation) {
+        return formatDocument(document, cancellation);
+      }
+    }
   ));
   context.subscriptions.push(vscode.commands.registerCommand("axiom.checkSource", async () => {
     const document = vscode.window.activeTextEditor?.document;

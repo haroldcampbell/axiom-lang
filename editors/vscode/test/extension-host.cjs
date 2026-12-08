@@ -65,8 +65,12 @@ async function run() {
     onCancellationRequested() { return { dispose() {} }; } };
   const directEdits = await extensionAPI.formatDocument(formatDocument, cancellation);
   assert.equal(directEdits.length, 1, "formatter implementation returned no edit");
+  const providerEdits = await vscode.commands.executeCommand(
+    "vscode.executeFormatDocumentProvider", formatDocument.uri, { tabSize: 4, insertSpaces: true });
+  assert.ok(Array.isArray(providerEdits) && providerEdits.length > 0,
+    "Format Document provider returned no edit");
   const workspaceEdit = new vscode.WorkspaceEdit();
-  workspaceEdit.set(formatDocument.uri, directEdits);
+  workspaceEdit.set(formatDocument.uri, providerEdits);
   assert.equal(await vscode.workspace.applyEdit(workspaceEdit), true, "Format Document edit was not applied");
   assert.notEqual(formatDocument.getText(), compact, "Format Document did not change the buffer");
   assert.equal(fs.readFileSync(formatPath, "utf8"), beforeDisk, "Format Document saved the file");
