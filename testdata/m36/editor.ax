@@ -1,0 +1,43 @@
+module main
+use std.cli
+
+fn wait(milliseconds int) {
+	for elapsed := 0; elapsed < milliseconds; elapsed += 10 { raw.WatchWait(10) }
+}
+
+fn write(path text, source text) {
+	if !raw.AtomicWrite(path, []byte(source)) { cli.Err("editor: cannot write " + path + "\n"); cli.Exit(2) }
+}
+
+fn waitForOutput(path text) {
+	for attempt := 0; attempt < 200 && !raw.Exists(path); attempt++ { raw.WatchWait(10) }
+	if !raw.Exists(path) { cli.Err("editor: timed out waiting for " + path + "\n"); cli.Exit(2) }
+}
+
+fn main() -> i32 {
+	let args []text = cli.Args()
+	if !raw.WatchBegin() { return 2 }
+	waitForOutput("watched.axb")
+	if len(args) > 0 && args[0] == "disqualify" {
+		raw.Remove("watched.axb")
+		write("watched.axb", "external writer\n")
+		wait(100)
+		raw.WatchEnd()
+		return 0
+	}
+	write("watch/src/main.ax", "module main\n\nfn main() -> i32 { return }\n")
+	wait(750)
+	write("watch/src/main.ax", "module main\n\nfn main() -> i32 { return 43 }\n")
+	write("watch/src/main.ax", "module main\n\nfn main() -> i32 { return 44 }\n")
+	write("watch/src/extra.ax", "module extra\n\nfn Value() -> i32 { return 1 }\n")
+	raw.Remove("watch/src/extra.ax")
+	write("watch/src/main.ax", "module main\n\nfn main() -> i32 { return 42 }\n")
+	var manifest text = ""
+	var read bool = false
+	manifest, read = raw.ReadText("watch/axiom.json", 1048576)
+	if !read { cli.Err("editor: cannot read manifest\n"); raw.WatchEnd(); return 2 }
+	write("watch/axiom.json", manifest + "\n")
+	wait(350)
+	raw.WatchEnd()
+	return 0
+}
