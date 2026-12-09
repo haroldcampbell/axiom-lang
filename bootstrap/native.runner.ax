@@ -1478,7 +1478,7 @@ fn readFileData(pathValue int, limit int) -> int {
 }
 fn embeddedStandardData(moduleValue int) -> int {
 	let leaf int = appendString(textToString(moduleValue), stringObject(".ax"))
-	let executable int = stringObject(native.Arg(0))
+	let executable int = executableForLookup()
 	let directory int = message0(executable, "stringByDeletingLastPathComponent")
 	let localRoot int = message1(message1(directory, "stringByAppendingPathComponent:", stringObject("src")), "stringByAppendingPathComponent:", stringObject("stdlib"))
 	let local int = message1(localRoot, "stringByAppendingPathComponent:", leaf)
@@ -5358,8 +5358,15 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 	return 0
 }
 
-fn sidecarPath(name text) -> int {
+fn executableForLookup() -> int {
 	let executable int = stringObject(native.Arg(0))
+	let directory int = message0(executable, "stringByDeletingLastPathComponent")
+	if native.Tag(message0(directory, "length")) == 0 { return runningExecutable() }
+	return executable
+}
+
+fn sidecarPath(name text) -> int {
+	let executable int = executableForLookup()
 	let directory int = message0(executable, "stringByDeletingLastPathComponent")
 	let local int = message1(directory, "stringByAppendingPathComponent:", stringObject(name))
 	if native.Tag(message1(message0(classNamed("NSFileManager"), "defaultManager"), "fileExistsAtPath:", local)) == 1 { return local}
@@ -5368,6 +5375,79 @@ fn sidecarPath(name text) -> int {
 	let installed int = message1(library, "stringByAppendingPathComponent:", stringObject(name))
 	if native.Tag(message1(message0(classNamed("NSFileManager"), "defaultManager"), "fileExistsAtPath:", installed)) == 1 { return installed}
 	return native.Null()
+}
+
+fn releaseID(executable int) -> int {
+	let bin int = message0(executable, "stringByDeletingLastPathComponent")
+	let prefix int = message0(bin, "stringByDeletingLastPathComponent")
+	let path int = message1(prefix, "stringByAppendingPathComponent:", stringObject("share/axiom/RELEASE-ID"))
+	let data int = readFileData(textFromString(path), 128)
+	if data == native.Null() { return native.Null() }
+	let length int = native.Tag(message0(data, "length"))
+	if length == 0 { return native.Null() }
+	let bytes int = message0(data, "bytes")
+	for index := 0; index < length; index++ {
+		let value int = native.LoadU8(native.PointerAdd(bytes, index))
+		if !releaseIDCharacter(value, index) { return native.Null() }
+	}
+	return textToString(textFromData(data))
+}
+
+fn releaseIDCharacter(value int, index int) -> bool {
+	if value >= 48 { if value <= 57 { return true } }
+	if value >= 97 { if value <= 122 { return true } }
+	if index == 0 { return false }
+	if value == 45 { return true }
+	if value == 46 { return true }
+	return value == 95
+}
+
+fn printVersion() -> i32 {
+	let executable int = runningExecutable()
+	let runner int = readFileData(textFromString(executable), 16777216)
+	if runner == native.Null() {
+		writeCString(2, "axiom: cannot read the running executable\n")
+		return 2
+	}
+	let runnerDigest int = cImageDigest(runner)
+	let compilerPath int = sidecarPath("compiler.axb")
+	let toolchainPath int = sidecarPath("toolchain.axb")
+	if compilerPath == native.Null() {
+		if toolchainPath == native.Null() {
+			writeCString(1, "axiom (darwin/arm64) runner sha256:")
+			writeCString(1, stringBytes(runnerDigest))
+			writeCString(1, "\n")
+			return 0
+		}
+		writeCString(2, "axiom: compiler sidecar unavailable\n")
+		return 2
+	}
+	if toolchainPath == native.Null() {
+		writeCString(2, "axiom: toolchain sidecar unavailable\n")
+		return 2
+	}
+	let compiler int = readFileData(textFromString(compilerPath), 16777216)
+	let toolchain int = readFileData(textFromString(toolchainPath), 16777216)
+	if compiler == native.Null() {
+		writeCString(2, "axiom: cannot read the compiler sidecar\n")
+		return 2
+	}
+	if toolchain == native.Null() {
+		writeCString(2, "axiom: cannot read the toolchain sidecar\n")
+		return 2
+	}
+	let digests int = appendString(appendString(runnerDigest, cImageDigest(compiler)), cImageDigest(toolchain))
+	let build int = cImageDigest(textData(textFromString(digests)))
+	let id int = releaseID(executable)
+	writeCString(1, "axiom")
+	if id != native.Null() {
+		writeCString(1, " ")
+		writeCString(1, stringBytes(id))
+	}
+	writeCString(1, " (darwin/arm64) build sha256:")
+	writeCString(1, stringBytes(build))
+	writeCString(1, "\n")
+	return 0
 }
 
 fn runReleaseArtifact(payload int) -> int {
@@ -5388,6 +5468,11 @@ fn main() -> i32 {
 	if initializeFoundation() == 0 { return 2}
 	let processPool int = newAutoreleasePool()
 	if native.ArgCount() == 2 {
+		if cstringEqual(native.Arg(1), "--version") {
+			let status i32 = printVersion()
+			drainAutoreleasePool(processPool)
+			return status
+		}
 		if cstringEqual(native.Arg(1), "--native-self-test") {
 			drainAutoreleasePool(processPool)
 			return 42
@@ -5443,7 +5528,7 @@ fn main() -> i32 {
 		drainAutoreleasePool(processPool)
 		return 2
 	}
-	writeCString(2, "Usage: axiom COMMAND [ARGS...]\n\nCommands:\n  init       create a package\n  build      check and build a source file or package\n  check      check a source file without publishing\n  run        run a portable artifact\n  test       discover and run tests\n  fmt        format Axiom source\n  inspect    inspect source or a package workspace\n  semantic   compare semantic snapshots\n  cost       inspect checked work bounds\n  api        check a package API view\n  pkg        resolve packages or inspect manifests\n  verify     verify an installed release\n\nRun 'axiom COMMAND --help' for command usage.\n")
+	writeCString(2, "Usage: axiom COMMAND [ARGS...]\n\nCommands:\n  init       create a package\n  build      check and build a source file or package\n  check      check a source file without publishing\n  run        run a portable artifact\n  test       discover and run tests\n  fmt        format Axiom source\n  inspect    inspect source or a package workspace\n  semantic   compare semantic snapshots\n  cost       inspect checked work bounds\n  api        check a package API view\n  pkg        resolve packages or inspect manifests\n  verify     verify an installed release\n\nRun 'axiom COMMAND --help' for command usage or 'axiom --version' for build identity.\n")
 	drainAutoreleasePool(processPool)
 	return 2
 }

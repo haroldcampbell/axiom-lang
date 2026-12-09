@@ -13,15 +13,17 @@ For syntax highlighting, current-buffer formatting, and saved-source
 diagnostics in VS Code, see the
 [private extension installation instructions](editors/vscode/README.md).
 
-The checked-in M18 distribution is the bootstrap seed. The following
-example uses its basic build, test, and format commands. For features in
-the current source tree, use an installed toolchain built from that
-revision. See [Rebuild the complete toolchain](#rebuild-the-complete-toolchain).
+Use `release/current/bin/axiom` for the latest activated local release.
+The directory contains the runner and its matching compiler, toolchain, and
+standard library. If it is absent, [rebuild and qualify the toolchain](#rebuild-the-complete-toolchain)
+and [retain the result](#retain-and-switch-local-releases). The checked-in
+`release/darwin-arm64` distribution supplies the M18 bootstrap seed.
+Refresh it only when the existing seed can no longer bootstrap supported
+sources or when adopting a separately qualified new baseline.
 
 ```sh
-prefix=$(mktemp -d)
-./scripts/install.sh "$prefix"
-axiom=$prefix/bin/axiom
+axiom="$PWD/release/current/bin/axiom"
+"$axiom" --version
 "$axiom" init --package example.com/hello /tmp/hello
 "$axiom" build -o /tmp/hello.axb /tmp/hello
 "$axiom" run /tmp/hello.axb
@@ -109,10 +111,8 @@ toolchain payloads, and the standard library from the current source tree.
 ```sh
 work=$(mktemp -d)
 ./scripts/rebuild-m62.sh "$work/release/darwin-arm64"
-mkdir "$work/scripts"
-cp scripts/install.sh "$work/scripts/install.sh"
 prefix="$work/prefix"
-sh "$work/scripts/install.sh" "$prefix"
+AXIOM_RELEASE_DIR="$work/release/darwin-arm64" sh scripts/install.sh "$prefix"
 axiom="$prefix/bin/axiom"
 ```
 
@@ -130,6 +130,48 @@ AXIOM_EXPECTED_RUNNER_SHA256="$(shasum -a 256 "$prefix/bin/axiom" | cut -d' ' -f
 Each rebuilt tree contains the compiler and toolchain payloads, all declared
 Axiom/data sources, standard-library sources, provenance and checksums.
 `toolchain/active-sources.txt` is the complete input closure.
+
+## Retain and switch local releases
+
+After a major milestone or batch passes qualification, save its staged
+distribution under a new ID and activate it. Run from the source checkout:
+
+```sh
+id=batch-5-d4650ca
+sh scripts/local-release.sh retain "$id" "$work/release/darwin-arm64"
+sh scripts/local-release.sh activate "$id"
+./release/current/bin/axiom --help
+```
+
+Use the ID and staging directory of the batch you qualified. Pass an
+accepted private VSIX as the optional last argument to `retain` to store it
+under the version's `share/axiom/editors/` directory. The helper verifies
+the distribution checksums and runs a native self-test and a build/run
+smoke check before retaining the install. Activation verifies the retained
+files and smoke-tests the runner before switching `current`.
+
+List installed versions with `ls release/versions`. To run an earlier
+release directly, use `release/versions/<id>/bin/axiom`. To switch the
+default back, run `sh scripts/local-release.sh activate <id>`.
+Run `./release/current/bin/axiom --version` for the active release ID and
+build fingerprint. The fingerprint identifies the exact runner, compiler
+and toolchain bytes. Standalone runners report their own digest.
+
+For a short command with a version-enabled runner, add the active
+installation to `PATH` from `axiom-lang`:
+
+```sh
+export PATH="$PWD/release/current/bin:$PATH"
+axiom --version
+```
+
+The M18 seed and earlier retained releases predate `--version`.
+`readlink release/current` shows the selected ID for a retained release.
+Invoke those older runners by their explicit versioned path.
+
+Git ignores the versioned installations and the `current` link. They
+live in this checkout, so keep a copy outside it if you need to preserve
+them across machines or after removing the checkout.
 
 ## Verify and package
 
