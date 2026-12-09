@@ -6,9 +6,13 @@ if [ "$#" -ne 1 ]; then
   exit 2
 fi
 mkdir -p "$1/bin"
-prefix=$(cd "$1" && pwd)
-cd "$(dirname "$0")/.."
-release=$PWD/release/darwin-arm64
+prefix=$(CDPATH= cd -- "$1" && pwd -P)
+release=
+if [ -n "${AXIOM_RELEASE_DIR:-}" ]; then
+  release=$(CDPATH= cd -- "$AXIOM_RELEASE_DIR" && pwd -P)
+fi
+CDPATH= cd -- "$(dirname "$0")/.."
+release=${release:-$PWD/release/darwin-arm64}
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   echo 'install: the M6 prebuilt distribution supports darwin/arm64' >&2
   exit 2
