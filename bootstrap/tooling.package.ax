@@ -1,5 +1,6 @@
 module package
 use stdlib.collections
+use stdlib.fs
 use stdlib.path
 use stdlib.text
 use compiler.frontend
@@ -145,9 +146,9 @@ fn watchFingerprint(root text) -> (text, bool, text) {
 		let relative text = files[index]
 		if !text.HasPrefix(relative, "src/") || !text.HasSuffix(relative, ".ax") ||
 			text.Index(relative, "/.axiom-format-") >= 0 { continue }
-		var source []byte = []byte{}
-		source, ok = raw.ReadBytes(raw.PathJoin(clean, relative), 1048576)
-		if !ok { return "", false, "cannot observe " + relative }
+		let source, status = fs.ReadBytes(raw.PathJoin(clean, relative), 1048576)
+		if status == fs.ReadStatus.Missing { return "", false, "" }
+		if status != fs.ReadStatus.Ok { return "", false, "cannot observe " + relative }
 		total += len(source)
 		if total > 16777216 { return "", false, "watched package exceeds the 16777216-byte scan limit" }
 		input += "\n" + relative + "\x00" + raw.Decimal(len(source)) + "\n" + text(source)
@@ -197,8 +198,13 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 	var fingerprint text = ""
 	var observed bool = false
 	var observation text = ""
-	fingerprint, observed, observation = watchFingerprint(root)
-	if !observed { return common.Operational("watch", observation) }
+	for attempt := 0; attempt < 3 && !observed && observation == ""; attempt++ {
+		fingerprint, observed, observation = watchFingerprint(root)
+	}
+	if !observed {
+		if observation == "" { observation = "source membership changed during startup observation" }
+		return common.Operational("watch", observation)
+	}
 	let initialKind text = raw.PathKind(output)
 	if initialKind != "missing" { return common.Operational("watch", "output path is occupied by " + initialKind + ": " + output) }
 	let lock text = output + ".axiom-watch.lock"
@@ -239,8 +245,14 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 			var after text = ""
 			after, observed, observation = watchFingerprint(root)
 			if !observed {
-				result = common.Operational("watch", observation)
-				running = false
+				if observation != "" {
+					result = common.Operational("watch", observation)
+					running = false
+				} else {
+					if raw.PathKind(candidate) != "missing" { raw.Remove(candidate) }
+					cli.Err("watch: discarded a superseded build\n")
+					next = attempted
+				}
 			} else if after != next {
 				if raw.PathKind(candidate) != "missing" { raw.Remove(candidate) }
 				cli.Err("watch: discarded a superseded build\n")
@@ -306,8 +318,10 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 				var changed text = ""
 				changed, observed, observation = watchFingerprint(root)
 				if !observed {
-					result = common.Operational("watch", observation)
-					running = false
+					if observation != "" {
+						result = common.Operational("watch", observation)
+						running = false
+					}
 				} else if changed != next {
 					if !raw.WatchWait(interval) {
 						result = 130
@@ -316,8 +330,10 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 						var stable text = ""
 						stable, observed, observation = watchFingerprint(root)
 						if !observed {
-							result = common.Operational("watch", observation)
-							running = false
+							if observation != "" {
+								result = common.Operational("watch", observation)
+								running = false
+							}
 						} else { next = stable }
 					}
 				}
