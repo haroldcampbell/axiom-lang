@@ -1,0 +1,95 @@
+module m35Interpolation
+use std.test
+use fixture_support
+
+fn command(args[] text, environment[] text, expected i32) -> test.CommandResult{
+	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: args, Environment: environment})
+	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+	args[0] + ": unexpected outcome\nstdout: " + result.Stdout + "\nstderr: " + result.Stderr)
+	return result
+}
+
+fn buildAndRun(name text, expected text) {
+	fixture_support.Run([] text { "build", "-o", name + ".axb", "m35/" + name + ".ax"}, 0)
+	let result test.CommandResult = fixture_support.Run([] text { "run", name + ".axb"}, 0)
+	fixture_support.Require(result.Stdout == expected && result.Stderr == "", name + ": output mismatch")
+}
+
+fn sameBytes(actual text, expected[] byte) -> bool {
+	let bytes[] byte = [] byte(actual)
+	if len(bytes) != len(expected) { return false}
+	for index := 0; index < len(bytes); index ++ {
+		if bytes[index] != expected[index]{ return false}
+	}
+	return true
+}
+
+fn TestM35Cases3501And3502LiteralSyntax() {
+	fixture_support.Stage("m35", "m35")
+	buildAndRun("3501-literals", "${name}|${name}|no placeholders|bare $|${name}|\\Axiom\n")
+	buildAndRun("3502-nesting", "sum=42 record=7 quote=} raw=} nested=[inner=40] comment=42\n")
+}
+
+fn TestM35Case3503DiagnosticByteSpans() {
+	fixture_support.Stage("m35", "m35")
+	let names[] text = [] text { "3503-empty", "3503-trailing", "3503-missing-brace", "3503-line-break", "3503-invalid-escape", "3503-missing-quote"}
+	let spans[] text = [] text { "\"start\":64,\"end\":66", "\"start\":71,\"end\":72", "\"start\":69,\"end\":70", "\"start\":66,\"end\":67", "\"start\":66,\"end\":68", "\"start\":70,\"end\":71"}
+	let rich[] text = [] text { "AXIOM_DIAGNOSTIC_FORMAT=json-v1"}
+	for index := 0; index < len(names); index ++ {
+		let path text = "m35/" + names[index] + ".ax"
+		let checked test.CommandResult = command([] text { "check", path}, rich, 1)
+		let built test.CommandResult = command([] text { "build", "-o", names[index] + ".axb", path}, rich, 1)
+		fixture_support.Require(checked.Stderr == built.Stderr, names[index] + ": check/build diagnostics differ")
+		fixture_support.RequireText(checked.Stderr, spans[index])
+	}
+	fixture_support.WriteText("missing-quote.ax", "module main\nfn main() -> i32 { let value text = $\"unterminated")
+	let missingQuote test.CommandResult = command([] text { "check", "missing-quote.ax"}, rich, 1)
+	fixture_support.RequireText(missingQuote.Stderr, "unterminated interpolated literal")
+	var nested text = "module main\nfn main() -> i32 { let value text = $\"${"
+	for index := 0; index < 257; index ++ { nested += "{"}
+	nested += "0"
+	for index := 0; index < 257; index ++ { nested += "}"}
+	nested += "}\"; return 0 }\n"
+	fixture_support.WriteText("nesting.ax", nested)
+	let rejected test.CommandResult = command([] text { "check", "nesting.ax"}, rich, 1)
+	fixture_support.RequireText(rejected.Stderr, "nesting limit exceeds 256")
+}
+
+fn TestM35Cases3504And3505Values() {
+	fixture_support.Stage("m35", "m35")
+	buildAndRun("3504-p002-message", "views/post.html:3: expected closing slot (retry=false)\n")
+	fixture_support.Run([] text { "build", "-o", "3505-values.axb", "m35/3505-values.ax"}, 0)
+	let values test.CommandResult = fixture_support.Run([] text { "run", "3505-values.axb"}, 0)
+	let prefix[] byte = [] byte("-2147483648|2147483647|-2147483648|2147483647|0|-7|true|false|")
+	let suffix[] byte = [] byte("|9223372036854775807")
+	var expected[] byte = append(prefix, 255)
+	for index := 0; index < len(suffix); index ++ { expected = append(expected, suffix[index])}
+	fixture_support.Require(sameBytes(values.Stdout, expected), "3505 values did not preserve exact bytes")
+	let invalid[] text = [] text { "3505-record", "3505-zero-result", "3505-multi-result", "3505-propagate"}
+	for index := 0; index < len(invalid); index ++ {
+		let result test.CommandResult = fixture_support.Run([] text { "check", "m35/" + invalid[index] + ".ax"}, 1)
+		fixture_support.Require(result.Stderr != "", invalid[index] + ": missing diagnostic")
+	}
+}
+
+fn TestM35Case3506EvaluationOrderFailureAndEffects() {
+	fixture_support.Stage("m35", "m35")
+	buildAndRun("3506-order", "abcvalues=1,2,3\n")
+	fixture_support.Run([] text { "build", "-o", "failure.axb", "m35/3506-failure.ax"}, 0)
+	let failed test.CommandResult = fixture_support.Run([] text { "run", "failure.axb"}, 2)
+	fixture_support.Require(failed.Stdout == "ab" && raw.TextContains(failed.Stderr, "division by zero"), "failure order changed")
+	let effect test.CommandResult = fixture_support.Run([] text { "check", "m35/3506-effect.ax"}, 1)
+	fixture_support.RequireText(effect.Stderr, "filesystem")
+	fixture_support.RequireText(effect.Stderr, "Read")
+}
+
+fn TestM35Case3507FormatterAndConcatEquivalence() {
+	fixture_support.Stage("m35", "m35")
+	fixture_support.Run([] text { "fmt", "m35/3507-format.ax"}, 0)
+	let once text = fixture_support.ReadFixtureText("m35/3507-format.ax")
+	fixture_support.Run([] text { "fmt", "m35/3507-format.ax"}, 0)
+	let twice text = fixture_support.ReadFixtureText("m35/3507-format.ax")
+	fixture_support.Require(once == twice, "interpolation formatting is not idempotent")
+	buildAndRun("3507-format", "123a=1 b=2 escaped=${literal} c=3\n")
+	buildAndRun("3507-concat", "123a=1 b=2 escaped=${literal} c=3\n")
+}
