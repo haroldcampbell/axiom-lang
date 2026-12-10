@@ -184,7 +184,8 @@ fn compileWithInputsAndScopes(path text, output text, requireEntry bool, testing
 		}
 	}
 	let retainScopeBodies bool = scopeGate || frontend.HasScopeGroups(program)
-	status = frontend.CheckSemantics(program, reuse, requireEntry || testing || retainScopeBodies || frontend.HasExecutionContracts(program))
+	status = frontend.CheckSemantics(program, reuse, requireEntry || testing || retainScopeBodies ||
+		frontend.HasExecutionContracts(program) || contracts.MayUseExceptions(program))
 	times.Check = profile.Elapsed(times) - program.BodyParseMillis
 	if status == 0 { status = contracts.Verify(program)}
 	if status == 0 { status = frontend.CheckScopes(program, allowed, scopeGate, policy)}
@@ -283,6 +284,11 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
 	if raw.TextContains(contents, "\"name\":\"ProcessExecControlled\"") || raw.TextContains(contents, "\"name\":\"RandomBytes\"") {
 		schema = "2"
 		hostABI = "7"
+	}
+	if raw.TextContains(contents, "{\"op\":\"try\"") || raw.TextContains(contents, "{\"op\":\"throw\"") ||
+		raw.TextContains(contents, "{\"op\":\"defer\"") {
+		schema = "2"
+		hostABI = "8"
 	}
 	let payload text = "{\"schema\":" + schema + ",\"hostABI\":" + hostABI + ",\"driver\":" + boolJSON(state.Driver) + contents
 	times.Encode = profile.Elapsed(times)
@@ -410,6 +416,19 @@ fn lowerStatement(node frontend.BodyNode) -> text {
 		return "{\"op\":\"return\",\"exprs\":" + nullableArray(lowerExpressions(node.Operands)) + "}"
 	}
 	if node.Kind == "declare" { return lowerDeclaration(node)}
+	if node.Kind == "try" { return lowerTry(node) }
+	if node.Kind == "throw" {
+		if len(node.Operands) == 0 { return "{\"op\":\"throw\"}" }
+		let payload frontend.BodyNode = node.Operands[0]
+		return "{\"op\":\"throw\",\"expr\":" + lowerExpression(payload) +
+			",\"type\":" + quoteName(node.ExpandedName) + ",\"file\":" + quote(node.StaticName) +
+			",\"start\":" + raw.Decimal(payload.Checked.Start) + ",\"end\":" + raw.Decimal(payload.Checked.End) + "}"
+	}
+	if node.Kind == "defer" {
+		let call frontend.BodyNode = node.Operands[0]
+		return "{\"op\":\"defer\",\"x\":" + lowerExpression(call.Operands[0]) +
+			",\"args\":" + nullableArray(lowerExpressions(call.Operands[1:])) + "}"
+	}
 	if node.Kind == "result-match" {
 		var arms[] text = [] text {}
 		for index := 1; index < len(node.Operands); index ++ {
@@ -463,6 +482,24 @@ fn lowerStatement(node frontend.BodyNode) -> text {
 		return "{\"op\":\"incdec\",\"token\":" + quoteName(node.Token.Value) + ",\"expr\":" + lowerExpression(node.Operands[0]) + fixedOperation(node.Operands[0].Checked) + "}"
 	}
 	return "{\"op\":\"expr\",\"expr\":" + lowerExpression(node.Operands[0]) + "}"
+}
+
+fn lowerTry(node frontend.BodyNode) -> text {
+	var catches []text = []text{}
+	var cleanup text = "null"
+	for index := 1; index < len(node.Operands); index++ {
+		let arm frontend.BodyNode = node.Operands[index]
+		if arm.Kind == "finally" {
+			cleanup = lowerBlock(arm.Operands[0])
+		} else {
+			var identity text = ""
+			if arm.Names[0].Value != "_" { identity = arm.ExpandedName }
+			catches = append(catches, "{\"type\":" + quoteName(identity) +
+				",\"name\":" + quoteName(arm.Names[0].Value) + ",\"body\":" + lowerBlock(arm.Operands[0]) + "}")
+		}
+	}
+	return "{\"op\":\"try\",\"body\":" + lowerBlock(node.Operands[0]) +
+		",\"catches\":" + nullableArray(catches) + ",\"finally\":" + cleanup + "}"
 }
 
 fn lowerDeclaration(node frontend.BodyNode) -> text {

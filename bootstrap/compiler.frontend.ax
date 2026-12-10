@@ -203,6 +203,8 @@ type FrontProgram struct {
 	EnumCount int
 	MacroCount int
 	MacroWork int
+	HasExceptionSyntax bool
+	ExceptionDiagnostics map[text]bool
 	ActiveMacros map[text] bool
 	Expansions[] MacroExpansion
 	References[] DirectReference
@@ -338,6 +340,9 @@ type SemanticContext struct {
 	TemplateParameters[] ParameterInfo
 	IntegerTypes map[text] bool
 	PropagationAllowed bool
+	CatchDepth int
+	FinallyDepth int
+	FinallyLoops int
 }
 
 type BodyParser struct {
@@ -453,7 +458,12 @@ fn prepare(program FrontProgram, path text, source text, requireEntry bool, test
 // writing the ordinary compiler diagnostic. Semantic tooling renders that
 // diagnostic inside its versioned report instead.
 fn PrepareSnapshot(path text, source text) -> (FrontProgram, int) {
+	return PreparePackageSnapshot(path, source, []PackagePolicy{})
+}
+
+fn PreparePackageSnapshot(path text, source text, policies []PackagePolicy) -> (FrontProgram, int) {
 	let program FrontProgram = newProgram()
+	program.PackagePolicies = policies
 	Load(program, raw.PathClean(path), source, false, true)
 	if program.Failed{ return program, 1}
 	let declarationStatus int = checkDeclarationsWith(program, false, false, true)
@@ -1800,7 +1810,7 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 		let unit UnitInfo = program.Units[unitIndex]
 		for index := 0; index < len(unit.Aliases); index ++ {
 			let declared AliasInfo = unit.Aliases[index]
-			let key text = declared.Module + "." + declared.Name
+			let key text = nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
 			if declarations[key]{
 				reject(program, declared.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
 				return declarationFailure(program, quiet)
@@ -1822,14 +1832,15 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 		let unit UnitInfo = program.Units[unitIndex]
 		for index := 0; index < len(unit.Enums); index ++ {
 			let declared EnumInfo = unit.Enums[index]
-			let key text = enumIdentity(declared.Module, declared.Name)
+			let nominal text = nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
+			let key text = "enum:" + nominal
 			if program.EnumNames[key]{
 				reject(program, unit.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
 				return declarationFailure(program, quiet)
 			}
 			program.Enums[key] = declared
 			program.EnumNames[key] = true
-			declarations[declared.Module + "." + declared.Name] = true
+			declarations[nominal] = true
 			program.EnumCount ++
 		}
 	}
@@ -1837,13 +1848,14 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 		let unit UnitInfo = program.Units[unitIndex]
 		for recordIndex := 0; recordIndex < len(unit.Records); recordIndex ++ {
 			let record RecordInfo = unit.Records[recordIndex]
-			let key text = record.Module + "." + record.Name
+			let key text = nominalTypeKey(program, record.Path, record.Module, record.Name)
 			if declarations[key]{
 				reject(program, record.Path, unit.Source, record.NameStart, record.NameEnd, "AX102", "duplicate declaration " + record.Name, "resolver")
 				return declarationFailure(program, quiet)
 			}
 			declarations[key] = true
 			program.Records[key] = true
+			program.Records[record.Module + "." + record.Name] = true
 			program.Records["." + finalName(record.Module) + "." + record.Name] = true
 			program.RecordDecls[key] = record
 			for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex ++ {
@@ -1947,7 +1959,19 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 	return 0
 }
 
-fn enumIdentity(module text, name text) -> text { return "enum:" + module + "." + name}
+fn nominalTypeKey(program FrontProgram, path text, module text, name text) -> text {
+	let index int = packagePolicyForPath(program, path)
+	if duplicatePackageRelease(program, index) { return exceptionPackageKey(program, path, module + "." + name) }
+	return module + "." + name
+}
+
+fn exceptionPackageKey(program FrontProgram, path text, name text) -> text {
+	if contains(name, "@") { return name }
+	let index int = packagePolicyForPath(program, path)
+	if index < 0 { return name }
+	let policy PackagePolicy = program.PackagePolicies[index]
+	return policy.Package + "@" + policy.Release + ":" + name
+}
 
 fn enumLookup(program FrontProgram, unit UnitInfo, name text) -> EnumInfo{
 	if program.EnumCount == 0 { return EnumInfo{ Name: ""}}
@@ -1955,15 +1979,19 @@ fn enumLookup(program FrontProgram, unit UnitInfo, name text) -> EnumInfo{
 }
 
 fn typeKey(program FrontProgram, unit UnitInfo, name text) -> text {
-	if ! contains(name, ".") { return unit.Module + "." + name}
+	if contains(name, "@") { return name }
+	if ! contains(name, ".") { return nominalTypeKey(program, unit.Path, unit.Module, name) }
 	let prefix text = prefixName(name)
 	let member text = finalName(name)
-	if prefix == unit.Module{ return name}
+	if prefix == unit.Module{ return nominalTypeKey(program, unit.Path, unit.Module, member) }
 	for index := 0; index < len(unit.Imports); index ++ {
 		let imported ImportInfo = unit.Imports[index]
 		if prefix == imported.Alias || prefix == imported.Name{
 			let target int = program.UnitByPath[imported.Path] - 1
-			if target >= 0 { return program.Units[target].Module + "." + member}
+			if target >= 0 {
+				let resolved UnitInfo = program.Units[target]
+				return nominalTypeKey(program, resolved.Path, resolved.Module, member)
+			}
 		}
 	}
 	return ""
@@ -1983,7 +2011,7 @@ fn resolveEnumType(program FrontProgram, unit UnitInfo, name text, start int, en
 	if ! packageDeclarationVisible(program, unit.Path, declared.Path, declared.Module + "." + declared.Name) {
 		rejectPackageView(program, unit, declared.Path, declared.Module + "." + declared.Name, start, end)
 	}
-	return enumIdentity(declared.Module, declared.Name)
+	return "enum:" + nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
 }
 
 fn rejectCursor(program FrontProgram, path text, source text, cursor Cursor, stage text) {
@@ -2208,6 +2236,26 @@ fn readBody(parser BodyParser) -> BodyNode{
 fn readStatement(parser BodyParser) -> BodyNode{
 	let cursor Cursor = parser.Cursor
 	let token FrontToken = current(cursor)
+	if token.Value == "try" && tryStatementAhead(cursor) {
+		parser.Program.HasExceptionSyntax = true
+		return readTryStatement(parser, token)
+	}
+	if token.Value == "throw" && exceptionArgumentAhead(cursor, parser.Unit.Source, true) {
+		parser.Program.HasExceptionSyntax = true
+		advance(cursor)
+		var values []BodyNode = []BodyNode{}
+		if value(cursor) != ";" && value(cursor) != "}" && value(cursor) != "eof" &&
+			!contains(parser.Unit.Source[token.End:current(cursor).Start], "\n") {
+			values = readExpressions(parser)
+		}
+		return BodyNode{Kind: "throw", Token: token, End: previousEnd(cursor), Operands: values}
+	}
+	if token.Value == "defer" && exceptionArgumentAhead(cursor, parser.Unit.Source, false) {
+		parser.Program.HasExceptionSyntax = true
+		advance(cursor)
+		let call BodyNode = readExpression(parser, 1)
+		return BodyNode{Kind: "defer", Token: token, End: call.End, Operands: []BodyNode{call}}
+	}
 	if token.Value == "return" {
 		advance(cursor)
 		var expressions[] BodyNode = [] BodyNode{}
@@ -2260,6 +2308,62 @@ fn readStatement(parser BodyParser) -> BodyNode{
 	}
 	if token.Value == "{" { return readBody(parser)}
 	return readSimpleStatement(parser)
+}
+
+fn exceptionArgumentAhead(cursor Cursor, source text, bare bool) -> bool {
+	if cursor.Pos + 1 >= len(cursor.Tokens) { return false }
+	let next FrontToken = cursor.Tokens[cursor.Pos + 1]
+	if bare && (next.Value == ";" || next.Value == "}") { return true }
+	if next.Start == current(cursor).End { return false }
+	if contains(source[current(cursor).End:next.Start], "\n") { return bare }
+	return next.Class == "identifier" || next.Class == "number" || next.Class == "string" ||
+		next.Class == "char" || next.Value == "fn" ||
+		next.Value == "[" || next.Value == "-" || next.Value == "!"
+}
+
+fn tryStatementAhead(cursor Cursor) -> bool {
+	if cursor.Pos + 1 >= len(cursor.Tokens) || cursor.Tokens[cursor.Pos + 1].Value != "{" { return false }
+	let probe Cursor = Cursor{Tokens: cursor.Tokens, Pos: cursor.Pos + 1, MaximumNesting: cursor.MaximumNesting}
+	skipBlock(probe)
+	for value(probe) == ";" { advance(probe) }
+	if probe.Pos + 1 >= len(probe.Tokens) { return false }
+	let following FrontToken = probe.Tokens[probe.Pos + 1]
+	return (value(probe) == "catch" && following.Class == "identifier") ||
+		(value(probe) == "finally" && following.Value == "{")
+}
+
+fn readTryStatement(parser BodyParser, token FrontToken) -> BodyNode {
+	let cursor Cursor = parser.Cursor
+	advance(cursor)
+	var parts []BodyNode = []BodyNode{readBody(parser)}
+	skipExceptionSeparators(cursor)
+	for !cursor.Failed && value(cursor) == "catch" {
+		let arm FrontToken = current(cursor)
+		advance(cursor)
+		let binding FrontToken = current(cursor)
+		identifier(cursor)
+		var declared TypeSyntax = TypeSyntax{Kind: "", Canonical: ""}
+		if binding.Value != "_" { declared = parseTypeSyntax(cursor) }
+		let body BodyNode = readBody(parser)
+		parts = append(parts, BodyNode{Kind: "catch", Token: arm, End: body.End,
+			Names: []FrontToken{binding}, Declared: declared, Operands: []BodyNode{body}})
+		skipExceptionSeparators(cursor)
+	}
+	if value(cursor) == "finally" && !cursor.Failed {
+		let cleanup FrontToken = current(cursor)
+		advance(cursor)
+		let body BodyNode = readBody(parser)
+		parts = append(parts, BodyNode{Kind: "finally", Token: cleanup, End: body.End, Operands: []BodyNode{body}})
+	}
+	if len(parts) < 2 { fail(cursor, token.Start, token.End, "try requires catch or finally") }
+	return BodyNode{Kind: "try", Token: token, End: previousEnd(cursor), Operands: parts}
+}
+
+fn skipExceptionSeparators(cursor Cursor) {
+	if value(cursor) == ";" && cursor.Pos + 1 < len(cursor.Tokens) {
+		let next text = cursor.Tokens[cursor.Pos + 1].Value
+		if next == "catch" || next == "finally" { advance(cursor) }
+	}
 }
 
 fn diagnoseBindingName(parser BodyParser, keyword text) {
@@ -2712,7 +2816,8 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, qui
 					let parameter TypeParameterInfo = function.TypeParameters[parameterIndex]
 					if parameter.Constraint == "Integer" { integerTypes[parameter.Name] = true}
 				}
-				let context SemanticContext = SemanticContext{ Program: program, Unit: unit, Function: function, Bindings: [] BindingInfo{}, Scope: 0, Lambda: 0, SyntaxLimit: syntaxLimit, QuoteDepth: 0, IntegerTypes: integerTypes}
+				let context SemanticContext = SemanticContext{ Program: program, Unit: unit, Function: function, Bindings: [] BindingInfo{}, Scope: 0, Lambda: 0, SyntaxLimit: syntaxLimit, QuoteDepth: 0, IntegerTypes: integerTypes,
+					CatchDepth: 0, FinallyDepth: 0, FinallyLoops: 0}
 				addParameters(context, function.Params, 0)
 				let returned bool = checkBlock(context, body)
 				if ! program.Failed && ! cursor.Failed && len(function.Results) > 0 && ! returned {
@@ -2775,7 +2880,20 @@ fn checkBlock(context SemanticContext, block BodyNode) -> bool {
 }
 
 fn checkStatement(context SemanticContext, node BodyNode) -> bool {
+	if node.Kind == "try" { return checkTryStatement(context, node) }
+	if node.Kind == "throw" {
+		return checkThrow(context, node)
+	}
+	if node.Kind == "defer" {
+		let call BodyNode = node.Operands[0]
+		let checked ExpressionInfo = checkExpression(context, call)
+		if call.Kind != "call" || checked.Type != "void" {
+			exceptionDiagnostic(context, node, "defer requires a call with no results")
+		}
+		return false
+	}
 	if node.Kind == "return" {
+		if context.FinallyDepth > 0 { exceptionDiagnostic(context, node, "finally cannot return") }
 		return checkReturn(context, node)
 	}
 	if node.Kind == "declare" {
@@ -2790,12 +2908,91 @@ fn checkStatement(context SemanticContext, node BodyNode) -> bool {
 		return returned && alternateReturned
 	}
 	if node.Kind == "for" || node.Kind == "for-condition" || node.Kind == "for-clause" {
+		if context.FinallyDepth > 0 { context.FinallyLoops++ }
 		checkLoop(context, node)
+		if context.FinallyDepth > 0 { context.FinallyLoops-- }
 		return false
+	}
+	if node.Kind == "branch" && context.FinallyDepth > 0 && context.FinallyLoops == 0 {
+		exceptionDiagnostic(context, node, "finally cannot transfer control to an outer loop")
 	}
 	if node.Kind == "block" { return checkBlock(context, node)}
 	if node.Kind != "branch" { checkSimpleStatement(context, node)}
 	return false
+}
+
+fn exceptionDiagnostic(context SemanticContext, node BodyNode, message text) {
+	reject(context.Program, context.Function.Path, context.Function.Source,
+		node.Token.Start, node.End, "AX102", message, "checker")
+}
+
+fn exceptionType(context SemanticContext, spelling text, start int, end int) -> text {
+	let expanded text = expandDeclaredType(context.Program, context.Unit, spelling, context.Function.TypeParameters, start, end)
+	var enumTag text = expanded
+	if !hasPrefix(expanded, "enum:") { enumTag = resolveEnumType(context.Program, context.Unit, expanded, start, end) }
+	if hasPrefix(enumTag, "enum:") {
+		let declared EnumInfo = enumByIdentity(context.Program, enumTag)
+		return exceptionPackageKey(context.Program, declared.Path, enumTag[5:])
+	}
+	let key text = typeKey(context.Program, context.Unit, expanded)
+	if key != "" && context.Program.Records[key] {
+		return exceptionPackageKey(context.Program, context.Program.RecordDecls[key].Path, key)
+	}
+	return ""
+}
+
+fn checkThrow(context SemanticContext, node BodyNode) -> bool {
+	if len(node.Operands) == 0 {
+		if context.CatchDepth == 0 { exceptionDiagnostic(context, node, "rethrow requires an active catch") }
+		return true
+	}
+	if len(node.Operands) != 1 { exceptionDiagnostic(context, node, "throw requires a named record or enum"); return true }
+	let payload ExpressionInfo = checkExpression(context, node.Operands[0])
+	let identity text = exceptionType(context, payload.Type, payload.Start, payload.End)
+	if identity == "" { exceptionDiagnostic(context, node, "throw requires a named record or enum"); return true }
+	node.ExpandedName = identity
+	node.StaticName = reportPath(context.Program, context.Function.Path)
+	return true
+}
+
+fn checkTryStatement(context SemanticContext, node BodyNode) -> bool {
+	var returns bool = checkBlock(context, node.Operands[0])
+	let seen map[text]bool = make(map[text]bool)
+	var wildcard bool = false
+	for i := 1; i < len(node.Operands) && !context.Program.Failed; i++ {
+		let arm BodyNode = node.Operands[i]
+		if arm.Kind == "finally" {
+			let previous int = context.FinallyLoops
+			context.FinallyLoops = 0
+			context.FinallyDepth++
+			checkBlock(context, arm.Operands[0])
+			context.FinallyDepth--
+			context.FinallyLoops = previous
+			continue
+		}
+		if wildcard { exceptionDiagnostic(context, arm, "catch wildcard must be last"); return false }
+		let binding FrontToken = arm.Names[0]
+		context.Scope++
+		if binding.Value == "_" {
+			wildcard = true
+		} else {
+			let spelling text = expandDeclaredType(context.Program, context.Unit, arm.Declared.Canonical,
+				context.Function.TypeParameters, binding.Start, arm.End)
+			let identity text = exceptionType(context, spelling, binding.Start, arm.End)
+			if identity == "" { exceptionDiagnostic(context, arm, "catch requires a named record or enum"); return false }
+			if seen[identity] { exceptionDiagnostic(context, arm, "duplicate catch type " + identity); return false }
+			seen[identity] = true
+			arm.ExpandedName = identity
+			bind(context, binding, resolveEnumType(context.Program, context.Unit, spelling, binding.Start, arm.End), false)
+		}
+		context.CatchDepth++
+		let handled bool = checkBlock(context, arm.Operands[0])
+		context.CatchDepth--
+		trimBindings(context, context.Scope)
+		context.Scope--
+		returns = returns && handled
+	}
+	return returns
 }
 
 fn ResultTypeArguments(value text) -> [] text {
@@ -3078,7 +3275,7 @@ fn checkTemplate(program FrontProgram, unit UnitInfo, declared FunctionInfo, dep
 	}
 	let context SemanticContext = SemanticContext{ Program: program, Unit: unit, Function: declared, Bindings: [] BindingInfo{},
 		Scope: 0, Lambda: 0, SyntaxLimit: len(declared.Source) + 1, Template: true, MacroDepth: depth, QuoteDepth: 0,
-		TemplateParameters: declared.Params, IntegerTypes: make(map[text] bool)}
+		TemplateParameters: declared.Params, IntegerTypes: make(map[text] bool), CatchDepth: 0, FinallyDepth: 0, FinallyLoops: 0}
 	let node BodyNode = quoted.Operands[0]
 	let identity text = declared.Module + "." + declared.Name
 	program.ActiveMacros[identity] = true
@@ -3685,6 +3882,12 @@ fn checkFunctionLiteral(context SemanticContext, node BodyNode) -> ExpressionInf
 		node.Results[index] = expandDeclaredType(context.Program, context.Unit, node.Results[index], context.Function.TypeParameters, node.Token.Start, node.End)
 	}
 	let saved FunctionInfo = context.Function
+	let catchDepth int = context.CatchDepth
+	let finallyDepth int = context.FinallyDepth
+	let finallyLoops int = context.FinallyLoops
+	context.CatchDepth = 0
+	context.FinallyDepth = 0
+	context.FinallyLoops = 0
 	context.Function = FunctionInfo{ Path: saved.Path, Source: saved.Source, Results: node.Results}
 	context.Lambda ++
 	addParameters(context, node.Params, context.Scope + 1)
@@ -3694,6 +3897,9 @@ fn checkFunctionLiteral(context SemanticContext, node BodyNode) -> ExpressionInf
 	}
 	context.Lambda --
 	context.Function = saved
+	context.CatchDepth = catchDepth
+	context.FinallyDepth = finallyDepth
+	context.FinallyLoops = finallyLoops
 	return ExpressionInfo{ Type: functionType(paramTypes, node.Results), Start: node.Token.Start, End: node.End}
 }
 
@@ -4305,11 +4511,11 @@ fn resultPayloadType(program FrontProgram, unit UnitInfo, value text, start int,
 
 fn visibleAlias(program FrontProgram, unit UnitInfo, name text) -> AliasInfo{
 	if ! contains(name, ".") {
-		let localKey text = unit.Module + "." + name
+		let localKey text = nominalTypeKey(program, unit.Path, unit.Module, name)
 		if program.AliasNames[localKey]{ return program.Aliases[localKey]}
 		for index := 0; index < len(unit.Imports); index ++ {
 			let imported UnitInfo = unitForPath(program, unit.Imports[index].Path)
-			let candidateKey text = imported.Module + "." + name
+			let candidateKey text = nominalTypeKey(program, imported.Path, imported.Module, name)
 			if program.AliasNames[candidateKey]{ return program.Aliases[candidateKey]}
 		}
 		return AliasInfo{ Name: ""}
@@ -4317,7 +4523,7 @@ fn visibleAlias(program FrontProgram, unit UnitInfo, name text) -> AliasInfo{
 	let prefix text = prefixName(name)
 	let leaf text = finalName(name)
 	if prefix == unit.Module{
-		let localKey text = unit.Module + "." + leaf
+		let localKey text = nominalTypeKey(program, unit.Path, unit.Module, leaf)
 		if program.AliasNames[localKey]{ return program.Aliases[localKey]}
 		return AliasInfo{ Name: ""}
 	}
@@ -4325,7 +4531,7 @@ fn visibleAlias(program FrontProgram, unit UnitInfo, name text) -> AliasInfo{
 		let imported ImportInfo = unit.Imports[index]
 		if matchesImportPrefix(imported, prefix) {
 			let importedUnit UnitInfo = unitForPath(program, imported.Path)
-			let importedKey text = importedUnit.Module + "." + leaf
+			let importedKey text = nominalTypeKey(program, importedUnit.Path, importedUnit.Module, leaf)
 			if program.AliasNames[importedKey]{ return program.Aliases[importedKey]}
 			return AliasInfo{ Name: ""}
 		}
@@ -4813,7 +5019,11 @@ fn checkComplexityRoot(program FrontProgram, function FunctionInfo) -> bool {
 fn checkScopeRoot(program FrontProgram, root FunctionInfo, rule ScopeRule) -> bool {
 	let scan ScopeScan = ScopeScan{ Root: qualifiedFunction(root), Rule: rule, Visited: make(map[text] bool)}
 	let edge ScopeEdge = ScopeEdge{ Name: scan.Root, Path: root.Path, Start: root.NameStart, End: root.NameEnd}
-	return checkScopeFunction(program, root, scan, [] ScopeEdge{}, edge, root.Source)
+	if !checkScopeFunction(program, root, scan, [] ScopeEdge{}, edge, root.Source) { return false }
+	if program.HasExceptionSyntax && program.ExceptionDiagnostics[root.Path + "\x00" + root.Name] {
+		return scopeFinding(program, scan, [] ScopeEdge{}, edge, root.Source, "diagnostics.emit", "")
+	}
+	return true
 }
 
 fn scopeStep(scan ScopeScan, depth int) -> bool {
@@ -4905,7 +5115,8 @@ fn checkScopeBody(program FrontProgram, function FunctionInfo, node BodyNode, sc
 		}
 	}
 	if node.Kind == "function" || node.Kind == "composite" || len(node.ResultBranch) > 0 ||
-	node.Kind == "result-match" || node.TypedPropagation{
+	node.Kind == "result-match" || node.TypedPropagation || node.Kind == "defer" ||
+	(node.Kind == "throw" && len(node.Operands) > 0) {
 		let edge ScopeEdge = ScopeEdge{ Name: node.Kind, Path: function.Path, Start: node.Token.Start, End: node.End}
 		if ! scopeFinding(program, scan, append(path, edge), edge, function.Source, "memory.allocate", "") { return false}
 	}

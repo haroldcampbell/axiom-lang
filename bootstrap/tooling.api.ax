@@ -1,6 +1,7 @@
 module api
 use stdlib.collections
 use stdlib.text
+use compiler.contracts
 use compiler.frontend
 use tooling.common
 use tooling.json
@@ -12,6 +13,7 @@ type Symbol struct {
     Kind text
     Name text
     Signature text
+    ExceptionSummary text
 }
 
 type Baseline struct {
@@ -105,6 +107,7 @@ fn check(root text, baselinePath text, digest text) -> int {
     } else {
         candidate, ok, message = symbolsFor(packageData, exports)
         if !ok { return reject(message) }
+        annotateExceptions(packageData, candidate)
         changes = compareSymbols(baseline.Symbols, candidate, baseline.View)
     }
     var candidateViews []text = package.ViewNames(packageData.Manifest)
@@ -132,6 +135,7 @@ fn interfaceJSON(packageData package.PackageData, view text) -> (text, bool, tex
     var message text = ""
     symbols, ok, message = symbolsFor(packageData, exports)
     if !ok { return "", false, message }
+    annotateExceptions(packageData, symbols)
     var encoded []text = []text{}
     for index := 0; index < len(symbols); index++ { encoded = append(encoded, renderSymbol(symbols[index])) }
     let source text = "{\"package\":" + json.Quote(packageData.Manifest.Package) + ",\"payloadDigest\":" + json.Quote(packageData.Digest) + ",\"release\":" + json.Quote(packageData.Manifest.Release) + ",\"schema\":1,\"symbols\":" + renderRawArray(encoded) + ",\"view\":" + json.Quote(view) + "}"
@@ -144,6 +148,44 @@ fn interfaceJSON(packageData package.PackageData, view text) -> (text, bool, tex
 fn ValidateExports(packageData package.PackageData, exports []text) -> (bool, text) {
     let symbols, ok, message = symbolsFor(packageData, exports)
     return ok, message
+}
+
+fn annotateExceptions(packageData package.PackageData, symbols []Symbol) {
+    let root text = raw.PathJoin(packageData.Root, packageData.Manifest.Source)
+    let files, listed = raw.ListTree(root)
+    if listed {
+        var enabled bool = false
+        for index := 0; index < len(files); index++ {
+            if !text.HasSuffix(files[index], ".ax") { continue }
+            let source, read = raw.ReadText(raw.PathJoin(root, files[index]), 1048576)
+            if read && (text.Contains(source, "throw") || text.Contains(source, "finally") || text.Contains(source, "defer")) {
+                enabled = true
+            }
+        }
+        if enabled {
+            for index := 0; index < len(files); index++ {
+                if !text.HasSuffix(files[index], ".ax") { continue }
+                let path text = raw.PathJoin(root, files[index])
+                let source, read = raw.ReadText(path, 1048576)
+                if !read { continue }
+                let moduleName text = declaredModule(source)
+                if moduleName == "" { continue }
+                let policy frontend.PackagePolicy = frontend.PackagePolicy{SourceRoot: root,
+                    Package: packageData.Manifest.Package, Release: packageData.Manifest.Release, Files: files}
+                let program, status = frontend.PreparePackageSnapshot(path, source, []frontend.PackagePolicy{policy})
+                for item := 0; item < len(symbols); item++ {
+                    if symbols[item].Kind != "function" || symbols[item].Module != moduleName ||
+                        len(symbols[item].ExceptionSummary) > 0 { continue }
+                    if status == 0 {
+                        symbols[item].ExceptionSummary = contracts.ExceptionJSONFor(program, moduleName + "." + symbols[item].Name)
+                    }
+                    if len(symbols[item].ExceptionSummary) == 0 && raw.TextContains(source, "fn " + symbols[item].Name + "(") {
+                        symbols[item].ExceptionSummary = "{\"types\":[],\"unknown\":true}"
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, bool, text) {
@@ -357,7 +399,18 @@ fn parseBaseline(source text) -> (Baseline, bool) {
         var canonical text = ""
         canonical, ok = json.Canonical(signature)
         if !ok { return Baseline{}, false }
-        symbols = append(symbols, Symbol{Package: id[0], Module: id[1], Kind: kind, Name: id[3], Signature: text.Trim(canonical)})
+        let summary, attested = json.Field(symbolFields, "exceptions")
+        var evidence text = ""
+        if attested {
+            let data, valid = json.Object(summary)
+            let types, hasTypes = json.Field(data, "types")
+            let unseen, hasUnknown = json.Field(data, "unknown")
+            let rows, known = json.StringArray(types)
+            if !valid || !hasTypes || !hasUnknown || !known || (unseen != "true" && unseen != "false") { return Baseline{}, false }
+            evidence = "{\"types\":" + json.RenderStringArray(rows) + ",\"unknown\":" + unseen + "}"
+        }
+        symbols = append(symbols, Symbol{Package: id[0], Module: id[1], Kind: kind, Name: id[3],
+            Signature: text.Trim(canonical), ExceptionSummary: evidence})
     }
     return Baseline{Package: packageName, Release: release, View: view, PayloadDigest: payloadDigest, Symbols: symbols}, true
 }
@@ -389,9 +442,30 @@ fn compareSymbols(before []Symbol, after []Symbol, view text) -> []text {
             if text.Trim(leftCanonical) != text.Trim(rightCanonical) {
                 changes = append(changes, renderChange(view, "signature-changed", before[left], before[left].Signature, after[right].Signature))
             }
+            if worsenedExceptions(before[left].ExceptionSummary, after[right].ExceptionSummary) {
+                changes = append(changes, renderChange(view, "escaping-exceptions-changed", after[right],
+                    before[left].ExceptionSummary, after[right].ExceptionSummary))
+            }
         }
     }
     return changes
+}
+
+fn worsenedExceptions(before text, after text) -> bool {
+    if len(after) == 0 { return len(before) > 0 }
+    let oldFields, oldKnown = json.Object(before)
+    let fields, known = json.Object(after)
+    let oldUnknown, hasOld = json.Field(oldFields, "unknown")
+    let unseen, hasUnknown = json.Field(fields, "unknown")
+    if unseen == "true" && (hasOld && oldUnknown == "false" || !oldKnown) { return true }
+    let oldTypes, oldPresent = json.Field(oldFields, "types")
+    let types, present = json.Field(fields, "types")
+    let previous, previousValid = json.StringArray(oldTypes)
+    let current, currentValid = json.StringArray(types)
+    for index := 0; index < len(current); index++ {
+        if !collections.ContainsText(previous, current[index]) { return true }
+    }
+    return false
 }
 
 fn renderChange(view text, change text, symbol Symbol, before text, after text) -> text {
@@ -402,7 +476,9 @@ fn renderChange(view text, change text, symbol Symbol, before text, after text) 
 }
 
 fn renderSymbol(symbol Symbol) -> text {
-    return "{\"effects\":\"untracked\",\"id\":[" + json.Quote(symbol.Package) + "," + json.Quote(symbol.Module) + "," + json.Quote(symbol.Kind) + "," + json.Quote(symbol.Name) + "],\"kind\":" + json.Quote(symbol.Kind) + ",\"signature\":" + symbol.Signature + "}"
+    var evidence text = ""
+    if len(symbol.ExceptionSummary) > 0 { evidence = ",\"exceptions\":" + symbol.ExceptionSummary }
+    return "{\"effects\":\"untracked\",\"id\":[" + json.Quote(symbol.Package) + "," + json.Quote(symbol.Module) + "," + json.Quote(symbol.Kind) + "," + json.Quote(symbol.Name) + "],\"kind\":" + json.Quote(symbol.Kind) + ",\"signature\":" + symbol.Signature + evidence + "}"
 }
 
 fn renderRawArray(values []text) -> text {

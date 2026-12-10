@@ -108,6 +108,9 @@ fn initializeFoundation() -> int {
 	registerOperation(operations, "result-value", 26)
 	registerOperation(operations, "result-match", 27)
 	registerOperation(operations, "fixed-function", 28)
+	registerOperation(operations, "try", 29)
+	registerOperation(operations, "throw", 30)
+	registerOperation(operations, "defer", 31)
 	registerOperation(operations, "==", 101)
 	registerOperation(operations, "!=", 102)
 	registerOperation(operations, "&&", 103)
@@ -240,6 +243,7 @@ fn artifactProgram(path int) -> int {
 		if hostABI == 5 { supported = true }
 		if hostABI == 6 { supported = true }
 		if hostABI == 7 { supported = true }
+		if hostABI == 8 { supported = true }
 		if supported { supported = version == 2 }
 		if !supported {
 			native.GlobalStore(10, appendString(stringObject("unsupported Axiom host ABI "), valueDescription(boxedInteger(hostABI))))
@@ -573,8 +577,99 @@ fn runtimeFail(context int, message int) -> int {
 	dictionarySet(context, stringObject("error"), message)
 	return native.Null()
 }
-fn runtimeError(context int) -> int { return dictionaryGet(context, stringObject("error"))}
-fn runtimeOK(context int) -> bool { return isNull(runtimeError(context))}
+fn runtimeFailure(context int) -> int {
+	let failure int = dictionaryGet(context, stringObject("error"))
+	if failure == nullObject() { return native.Null() }
+	return failure
+}
+fn runtimeError(context int) -> int {
+	let failure int = runtimeFailure(context)
+	if hasWrapperCode(failure, 19) { return exceptionDescription(failure) }
+	return failure
+}
+fn runtimeOK(context int) -> bool { return isNull(runtimeFailure(context)) }
+
+fn rejectForeignException(context int, boundary text) {
+	let failure int = runtimeFailure(context)
+	if hasWrapperCode(failure, 19) {
+		let prefix int = appendString(stringObject(boundary), stringObject(": exception escaped callback: "))
+		runtimeFail(context, appendString(prefix, exceptionDescription(failure)))
+	}
+}
+
+fn exceptionLocation(failure int) -> int {
+	let file int = stringField(failure, "file")
+	let start int = valueDescription(stringField(failure, "start"))
+	let end int = valueDescription(stringField(failure, "end"))
+	let location int = appendString(appendString(file, stringObject(":")), start)
+	return appendString(appendString(location, stringObject("-")), end)
+}
+
+fn exceptionDescription(failure int) -> int {
+	let kind int = stringField(failure, "type")
+	var result int = appendString(appendString(stringObject("uncaught exception "), kind), stringObject(" at "))
+	result = appendString(result, exceptionLocation(failure))
+	let frames int = stringField(failure, "frames")
+	for index := 0; index < arrayCount(frames); index++ {
+		result = appendString(appendString(result, stringObject("\n  in ")), arrayAt(frames, index))
+	}
+	let secondary int = stringField(failure, "secondary")
+	for index := 0; index < arrayCount(secondary); index++ {
+		let item int = arrayAt(secondary, index)
+		result = appendString(appendString(result, stringObject("\n  secondary exception ")), stringField(item, "type"))
+		result = appendString(appendString(result, stringObject(" at ")), exceptionLocation(item))
+	}
+	if boolValue(stringField(failure, "truncated")) {
+		result = appendString(result, stringObject("\n  exception metadata truncated"))
+	}
+	return result
+}
+
+fn recordSecondary(primary int, secondary int) {
+	appendSecondary(primary, secondary)
+	let nested int = stringField(secondary, "secondary")
+	for index := 0; index < arrayCount(nested); index++ {
+		appendSecondary(primary, arrayAt(nested, index))
+	}
+	if boolValue(stringField(secondary, "truncated")) {
+		dictionarySet(primary, stringObject("truncated"), boolean(true))
+	}
+}
+
+fn appendSecondary(primary int, secondary int) {
+	let failures int = stringField(primary, "secondary")
+	if arrayCount(failures) < 4 {
+		let item int = newDictionary()
+		dictionarySet(item, stringObject("type"), stringField(secondary, "type"))
+		dictionarySet(item, stringObject("file"), stringField(secondary, "file"))
+		dictionarySet(item, stringObject("start"), stringField(secondary, "start"))
+		dictionarySet(item, stringObject("end"), stringField(secondary, "end"))
+		arrayAdd(failures, item)
+	} else {
+		dictionarySet(primary, stringObject("truncated"), boolean(true))
+	}
+}
+
+fn recordDeadlineFailure(deadline int, failure int) {
+	if stringField(deadline, "secondary") == native.Null() {
+		dictionarySet(deadline, stringObject("secondary"), newArray())
+	}
+	recordSecondary(deadline, failure)
+}
+
+fn deadlineDescription(deadline int) -> int {
+	var result int = stringObject("DeadlineExceeded")
+	let secondary int = stringField(deadline, "secondary")
+	for index := 0; index < arrayCount(secondary); index++ {
+		let failure int = arrayAt(secondary, index)
+		result = appendString(appendString(result, stringObject("\n  secondary exception ")), stringField(failure, "type"))
+		result = appendString(appendString(result, stringObject(" at ")), exceptionLocation(failure))
+	}
+	if boolValue(stringField(deadline, "truncated")) {
+		result = appendString(result, stringObject("\n  exception metadata truncated"))
+	}
+	return result
+}
 
 fn makeFlow(kind text, values int) -> int {
 	let result int = wrapperCode(11)
@@ -1623,6 +1718,7 @@ fn publishArtifact(payload int, output int) -> int {
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":5,", native.Untag(12)) == native.Null() { hostABI = 5 }
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":6,", native.Untag(12)) == native.Null() { hostABI = 6 }
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":7,", native.Untag(12)) == native.Null() { hostABI = 7 }
+		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":8,", native.Untag(12)) == native.Null() { hostABI = 8 }
 	}
 	native.StoreU16(native.PointerAdd(bytes, 8), version)
 	native.StoreU16(native.PointerAdd(bytes, 10), hostABI)
@@ -2085,6 +2181,7 @@ fn probeProcessCancellation(state int) -> int {
 	let context int = stringField(state, "context")
 	let probe int = stringField(state, "probe")
 	let values int = callValue(context, probe, newArray(), native.Null(), stringObject("main"))
+	rejectForeignException(context, "process cancellation")
 	if values == native.Null() { return 7 }
 	if valueTruth(arrayAt(values, 0)) { return 8 }
 	return 0
@@ -2957,6 +3054,7 @@ fn httpClient(context int, client int, callback int, maximum int) -> int {
 	let callbackArguments int = newArray()
 	arrayAdd(callbackArguments, request)
 	let values int = callValue(context, callback, callbackArguments, nullObject(), stringObject("main"))
+	rejectForeignException(context, "HTTP transport")
 	var status int = 500
 	var responseBody int = bytesValue(message2(classNamed("NSMutableData"), "dataWithBytes:length:", "{\"error\":\"handler\"}", native.Untag(19)))
 	if values != native.Null() {
@@ -4600,8 +4698,13 @@ fn deadlineCheckpoint(context int) -> bool {
 	let active int = stringField(context, "deadline")
 	if active == native.Null() { return true }
 	if stringField(context, "deadlineExpired") != native.Null() { return false }
+	if stringField(context, "cleanupExpiry") != native.Null() { return true }
 	let elapsed int = (deadlineClock(context) - integerValue(stringField(active, "start"))) / 1000000
 	if elapsed < integerValue(stringField(active, "duration")) { return true }
+	if integerValue(stringField(context, "cleanupDepth")) > 0 {
+		dictionarySet(context, stringObject("cleanupExpiry"), active)
+		return true
+	}
 	dictionarySet(context, stringObject("deadlineExpired"), active)
 	return false
 }
@@ -4630,12 +4733,39 @@ fn callFunctionInner(context int, function int, captured int, arguments int) -> 
 	dictionarySet(context, stringObject("depth"), boxedInteger(depth + 1))
 	let environment int = newEnvironment(captured)
 	for index := 0; index < arrayCount(params); index ++ { environmentDefine(environment, arrayAt(params, index), arrayAt(arguments, index))}
-	let flow int = executeStatements(context, bodyField(function), environment, stringField(function, "module"))
+	var flow int = native.Null()
+	if integerValue(stringField(stringField(context, "program"), "hostABI")) >= 8 {
+		let previous int = stringField(context, "defers")
+		retainObject(previous)
+		dictionaryRemove(context, stringObject("defers"))
+		flow = executeStatements(context, bodyField(function), environment, stringField(function, "module"))
+		runDefers(context)
+		if previous != native.Null() { dictionarySet(context, stringObject("defers"), previous)
+		} else { dictionaryRemove(context, stringObject("defers")) }
+		autoreleaseObject(previous)
+		if !runtimeOK(context) { flow = native.Null() }
+		if stringField(context, "deadlineExpired") != native.Null() { flow = native.Null() }
+	} else {
+		flow = executeStatements(context, bodyField(function), environment, stringField(function, "module"))
+	}
 	dictionarySet(context, stringObject("depth"), boxedInteger(depth))
 	if flow == native.Null() {
 		let success bool = runtimeOK(context)
 		if trace != native.Null() { traceLeave(trace, function, depth, flow, success) }
 		if success { return newArray()}
+		let failure int = runtimeFailure(context)
+		if hasWrapperCode(failure, 19) {
+			let frames int = stringField(failure, "frames")
+			if arrayCount(frames) < 32 {
+				let frame int = appendString(stringField(function, "module"), stringObject("."))
+				var name int = stringField(function, "name")
+				if stringEqual(name, stringObject("axiomEntry")) { name = stringObject("main") }
+				arrayAdd(frames, appendString(frame, name))
+			} else {
+				dictionarySet(failure, stringObject("truncated"), boolean(true))
+			}
+			return native.Null()
+		}
 		let detail int = appendString(appendString(stringField(function, "name"), stringObject(": ")), runtimeError(context))
 		dictionarySet(context, stringObject("error"), detail)
 		return native.Null()
@@ -4693,20 +4823,30 @@ fn callFunction(context int, function int, captured int, arguments int) -> int {
 	}
 	var result int = native.Null()
 	if deadlineCheckpoint(context) { result = callFunctionManaged(context, function, captured, arguments) }
-	if runtimeOK(context) {
-		if !deadlineCheckpoint(context) { result = native.Null() }
-	}
-	let expired int = stringField(context, "deadlineExpired")
+	var checkExpiry bool = runtimeOK(context)
+	if !checkExpiry { checkExpiry = hasWrapperCode(runtimeFailure(context), 19) }
+	if checkExpiry { if !deadlineCheckpoint(context) { result = native.Null() } }
+	var expired int = stringField(context, "deadlineExpired")
 	if owns != native.Null() {
+		if expired == native.Null() {
+			if stringField(context, "cleanupExpiry") == owns {
+				expired = owns
+				dictionaryRemove(context, stringObject("cleanupExpiry"))
+			}
+		}
 		if previous == native.Null() { dictionaryRemove(context, stringObject("deadline"))
 		} else { dictionarySet(context, stringObject("deadline"), previous) }
 	}
 	if expired == native.Null() { return result }
 	if expired != owns { return native.Null() }
 	dictionaryRemove(context, stringObject("deadlineExpired"))
+	if hasWrapperCode(runtimeFailure(context), 19) {
+		recordDeadlineFailure(owns, runtimeFailure(context))
+		dictionaryRemove(context, stringObject("error"))
+	}
 	let handlerName int = stringField(function, "deadlineHandler")
 	if native.Tag(message0(handlerName, "length")) == 0 {
-		return runtimeFail(context, stringObject("DeadlineExceeded"))
+		return runtimeFail(context, deadlineDescription(owns))
 	}
 	let handler int = findRuntimeFunction(context, handlerName, stringField(function, "module"))
 	if handler == native.Null() { return runtimeFail(context, stringObject("missing deadline handler")) }
@@ -5169,9 +5309,154 @@ fn executeRange(context int, statement int, environment int, module int) -> int 
 	return native.Null()
 }
 
+fn executeThrow(context int, statement int, environment int, module int) -> int {
+	let expression int = stringField(statement, "expr")
+	var failure int = native.Null()
+	if expression == native.Null() {
+		failure = environmentGet(environment, stringObject("$axiom-caught"))
+		if isNull(failure) { return runtimeFail(context, stringObject("no active exception to rethrow")) }
+	} else {
+		let payload int = evaluate(context, expression, environment, module)
+		if payload == native.Null() { return native.Null() }
+		failure = wrapperCode(19)
+		dictionarySet(failure, stringObject("payload"), payload)
+		dictionarySet(failure, stringObject("type"), stringField(statement, "type"))
+		dictionarySet(failure, stringObject("file"), stringField(statement, "file"))
+		dictionarySet(failure, stringObject("start"), stringField(statement, "start"))
+		dictionarySet(failure, stringObject("end"), stringField(statement, "end"))
+		dictionarySet(failure, stringObject("frames"), newArray())
+		dictionarySet(failure, stringObject("secondary"), newArray())
+	}
+	dictionarySet(context, stringObject("error"), failure)
+	return native.Null()
+}
+
+fn beginCleanup(context int) {
+	let depth int = integerValue(stringField(context, "cleanupDepth"))
+	let expired int = stringField(context, "deadlineExpired")
+	if expired != native.Null() {
+		dictionarySet(context, stringObject("cleanupExpiry"), expired)
+		dictionaryRemove(context, stringObject("deadlineExpired"))
+	}
+	dictionarySet(context, stringObject("cleanupDepth"), boxedInteger(depth + 1))
+}
+
+fn endCleanup(context int, previous int) -> int {
+	deadlineCheckpoint(context)
+	let depth int = integerValue(stringField(context, "cleanupDepth")) - 1
+	dictionarySet(context, stringObject("cleanupDepth"), boxedInteger(depth))
+	let failure int = runtimeFailure(context)
+	let expired int = stringField(context, "cleanupExpiry")
+	if expired != native.Null() {
+		if hasWrapperCode(previous, 19) { recordDeadlineFailure(expired, previous) }
+		if hasWrapperCode(failure, 19) {
+			if failure != previous { recordDeadlineFailure(expired, failure) }
+			dictionaryRemove(context, stringObject("error"))
+		}
+		if depth == 0 {
+			dictionarySet(context, stringObject("deadlineExpired"), expired)
+			dictionaryRemove(context, stringObject("cleanupExpiry"))
+		}
+		return native.Null()
+	}
+	if previous == native.Null() { return native.Null() }
+	if failure != native.Null() {
+		if !hasWrapperCode(failure, 19) { return native.Null() }
+		if failure != previous { recordSecondary(previous, failure) }
+	}
+	dictionarySet(context, stringObject("error"), previous)
+	return native.Null()
+}
+
+fn executeCatch(context int, catches int, environment int, module int, failure int) -> int {
+	let kind int = stringField(failure, "type")
+	for index := 0; index < arrayCount(catches); index++ {
+		let arm int = arrayAt(catches, index)
+		let tag int = stringField(arm, "type")
+		let wildcard bool = stringEqual(tag, stringObject(""))
+		var matches bool = wildcard
+		if !matches { matches = stringEqual(tag, kind) }
+		if matches {
+			let scope int = newEnvironment(environment)
+			environmentDefine(scope, stringObject("$axiom-caught"), failure)
+			if !wildcard { environmentDefine(scope, nameField(arm), stringField(failure, "payload")) }
+			dictionaryRemove(context, stringObject("error"))
+			return executeStatements(context, bodyField(arm), scope, module)
+		}
+	}
+	return native.Null()
+}
+
+fn executeTry(context int, statement int, environment int, module int) -> int {
+	var flow int = executeStatements(context, bodyField(statement), newEnvironment(environment), module)
+	let failure int = runtimeFailure(context)
+	if failure != native.Null() {
+		if !hasWrapperCode(failure, 19) { return native.Null() }
+		if deadlineCheckpoint(context) {
+			flow = executeCatch(context, stringField(statement, "catches"), environment, module, failure)
+		}
+	}
+	let cleanup int = stringField(statement, "finally")
+	if !isNull(cleanup) {
+		let previous int = runtimeFailure(context)
+		if previous != native.Null() {
+			if !hasWrapperCode(previous, 19) { return native.Null() }
+		}
+		retainObject(previous)
+		dictionaryRemove(context, stringObject("error"))
+		beginCleanup(context)
+		executeStatements(context, cleanup, newEnvironment(environment), module)
+		endCleanup(context, previous)
+		autoreleaseObject(previous)
+	}
+	if !runtimeOK(context) { return native.Null() }
+	if stringField(context, "deadlineExpired") != native.Null() { return native.Null() }
+	return flow
+}
+
+fn registerDefer(context int, statement int, environment int, module int) -> int {
+	let callable int = evaluate(context, xField(statement), environment, module)
+	if callable == native.Null() { return native.Null() }
+	let arguments int = evaluateList(context, stringField(statement, "args"), environment, module)
+	if arguments == native.Null() { return native.Null() }
+	let registration int = newDictionary()
+	dictionarySet(registration, stringObject("callable"), callable)
+	dictionarySet(registration, stringObject("arguments"), arguments)
+	dictionarySet(registration, stringObject("module"), module)
+	var stack int = stringField(context, "defers")
+	if stack == native.Null() {
+		stack = newArray()
+		dictionarySet(context, stringObject("defers"), stack)
+	}
+	arrayAdd(stack, registration)
+	return native.Null()
+}
+
+fn runDefers(context int) -> int {
+	let stack int = stringField(context, "defers")
+	for index := arrayCount(stack); index > 0; index-- {
+		let previous int = runtimeFailure(context)
+		if previous != native.Null() {
+			if !hasWrapperCode(previous, 19) { return native.Null() }
+		}
+		let registration int = arrayAt(stack, index - 1)
+		retainObject(previous)
+		dictionaryRemove(context, stringObject("error"))
+		beginCleanup(context)
+		callValue(context, stringField(registration, "callable"), stringField(registration, "arguments"),
+			nullObject(), stringField(registration, "module"))
+		endCleanup(context, previous)
+		autoreleaseObject(previous)
+	}
+	return native.Null()
+}
+
 fn executeStatement(context int, statement int, environment int, module int) -> int {
 	let operationName int = operationField(statement)
 	let operation int = operationCode(operationName)
+	if operation == 29 { return executeTry(context, statement, environment, module) }
+	if operation == 30 { return executeThrow(context, statement, environment, module) }
+	if operation == 31 { return registerDefer(context, statement, environment, module) }
 	if operation == 27 {
 		let result int = evaluate(context, stringField(statement, "expr"), environment, module)
 		if result == native.Null() { return native.Null() }

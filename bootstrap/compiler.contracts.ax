@@ -194,6 +194,16 @@ fn analyzeNode(analysis Analysis, function frontend.FunctionInfo, node frontend.
         }
         return add(add(Bound{C: 1, Site: node}, value, node), arms, node)
     }
+    if kind == "composite" && node.Declared.Kind == "named" {
+        var work Bound = Bound{C: 1, Site: node}
+        let elements []frontend.BodyNode = node.Operands[1].Operands
+        for index := 0; index < len(elements); index++ {
+            var value frontend.BodyNode = elements[index]
+            if value.Kind == "keyed" { value = value.Operands[1] }
+            work = add(add(work, Bound{C: 1, Site: node}, node), analyzeNode(analysis, function, value, sizeBinding, depth), node)
+        }
+        return work
+    }
     if kind == "binary" {
         for index := 0; index < len(node.Operands); index++ {
             if !scalar(node.Operands[index].Checked.Type) {
@@ -206,10 +216,15 @@ fn analyzeNode(analysis Analysis, function frontend.FunctionInfo, node frontend.
         if node.Token.Value == "&" || node.Token.Value == "*" { return unknown(node, "pointer aliasing is outside the cost model") }
     } else if kind != "block" && kind != "return" && kind != "declare" && kind != "assign" &&
         kind != "expression" && kind != "expressions" && kind != "literal" && kind != "name" &&
-        kind != "parentheses" && kind != "incdec" && kind != "branch" && kind != "propagate" && kind != "result-arm" {
+        kind != "parentheses" && kind != "incdec" && kind != "branch" && kind != "propagate" &&
+        kind != "result-arm" && kind != "try" && kind != "catch" && kind != "finally" &&
+        kind != "throw" && kind != "defer" {
         return unknown(node, "cost of " + kind + " is outside the model")
     }
-    var total Bound = Bound{C: 1 + len(node.Operators), Site: node}
+    var cost int = 1 + len(node.Operators)
+    if kind == "throw" { cost += 36 }
+    if kind == "defer" { cost += 3 }
+    var total Bound = Bound{C: cost, Site: node}
     for index := 0; index < len(node.Operands); index++ {
         total = add(total, analyzeNode(analysis, function, node.Operands[index], sizeBinding, depth), node)
         if len(total.Reason) > 0 { return total }
@@ -385,6 +400,17 @@ fn joinTypes(types[] text) -> text {
 
 fn checkTimedBody(program frontend.FrontProgram, owner frontend.FunctionInfo, function frontend.FunctionInfo,
     node frontend.BodyNode, visited map[text]bool) -> int {
+    if node.Kind == "finally" || node.Kind == "defer" {
+        let cleanup Bound = analyzeNode(analysisFor(program), function, node.Operands[0], "", 12)
+        if degree(cleanup) != 0 {
+            return report(function, node, "deadline cannot prove a finite cleanup bound: " + cleanup.Reason)
+        }
+    }
+    if prefix(node.Kind, "for") && containsDefer(node) {
+        var bounded bool = false
+        if node.Kind == "for-clause" { let count, known = loopCount(node, ""); bounded = known && count >= 0 }
+        if !bounded { return report(function, node, "deadline cannot bound defer registrations in this loop") }
+    }
     if node.Kind == "call" && len(node.ResultBranch) == 0 {
         let target frontend.BodyNode = node.Operands[0]
         if target.Kind == "function" || target.Checked.Assignable {
@@ -414,7 +440,234 @@ fn checkTimedBody(program frontend.FrontProgram, owner frontend.FunctionInfo, fu
     return 0
 }
 
+fn containsDefer(node frontend.BodyNode) -> bool {
+    if node.Kind == "defer" { return true }
+    if node.Kind == "function" { return false }
+    for index := 0; index < len(node.Operands); index++ {
+        if containsDefer(node.Operands[index]) { return true }
+    }
+    return false
+}
+
+type ExceptionScan struct {
+    Program frontend.FrontProgram
+    Active map[text]bool
+    Callbacks map[text][]text
+    Remaining int
+    Depth int
+}
+
+fn MayUseExceptions(program frontend.FrontProgram) -> bool {
+    for index := 0; index < len(program.Units); index++ {
+        let source text = program.Units[index].Source
+        if raw.TextContains(source, "throw") || raw.TextContains(source, "finally") ||
+            raw.TextContains(source, "defer") { return true }
+    }
+    return false
+}
+
+fn exceptionUnion(left []text, right []text) -> []text {
+    var combined []text = left
+    for index := 0; index < len(right); index++ {
+        var seen bool = false
+        for existing := 0; existing < len(combined); existing++ {
+            if combined[existing] == right[index] { seen = true }
+        }
+        if !seen { combined = append(combined, right[index]) }
+    }
+    return combined
+}
+
+fn callbackExceptions(scan ExceptionScan, target frontend.BodyNode, arguments []frontend.BodyNode) -> []text {
+    if target.Kind == "parentheses" { return callbackExceptions(scan, target.Operands[0], arguments) }
+    if target.Kind == "function" { return exceptionPaths(scan, target.Operands[0], []text{}) }
+    if target.Checked.Assignable {
+        let known, present = scan.Callbacks[target.Checked.Binding]
+        if present && !target.Checked.Mutable { return known }
+        return []text{"?"}
+    }
+    var callee frontend.FunctionInfo
+    if len(target.Checked.RuntimeBinding) > 0 && target.Checked.RuntimeBinding != target.Checked.Binding {
+        for index := 0; index < len(scan.Program.Units); index++ {
+            let unit frontend.UnitInfo = scan.Program.Units[index]
+            for item := 0; item < len(unit.Functions); item++ {
+                let candidate frontend.FunctionInfo = unit.Functions[item]
+                if candidate.RuntimeModule + "." + candidate.Name == target.Checked.RuntimeBinding { callee = candidate }
+            }
+        }
+    } else {
+        callee = declaration(scan.Program, target.Checked.Binding)
+    }
+    if callee.Name == "" || callee.Body.Kind == "" { return []text{"?"} }
+    let key text = callee.Path + "\x00" + callee.Name
+    if scan.Active[key] || scan.Depth >= 32 { return []text{"?"} }
+    scan.Active[key] = true
+    scan.Depth++
+    let caller map[text][]text = scan.Callbacks
+    let bound map[text][]text = make(map[text][]text)
+    for index := 0; index < len(arguments) && index < len(callee.Params); index++ {
+        let parameter frontend.ParameterInfo = callee.Params[index]
+        if prefix(parameter.Type, "fn(") {
+            bound[raw.Decimal(parameter.Start)] = callbackExceptions(scan, arguments[index], []frontend.BodyNode{})
+        }
+    }
+    scan.Callbacks = bound
+    let paths []text = exceptionPaths(scan, callee.Body, []text{})
+    scan.Callbacks = caller
+    scan.Depth--
+    scan.Active[key] = false
+    return paths
+}
+
+fn exceptionPaths(scan ExceptionScan, node frontend.BodyNode, caught []text) -> []text {
+    scan.Remaining--
+    if scan.Remaining < 0 { return []text{"?"} }
+    if node.Kind == "function" { return []text{} }
+    if node.Kind == "try" {
+        var pending []text = exceptionPaths(scan, node.Operands[0], caught)
+        var escapes []text = []text{}
+        for index := 1; index < len(node.Operands); index++ {
+            let arm frontend.BodyNode = node.Operands[index]
+            if arm.Kind == "finally" {
+                escapes = exceptionUnion(escapes, exceptionPaths(scan, arm.Operands[0], caught))
+            } else {
+                var remaining []text = []text{}
+                var matched []text = []text{}
+                for item := 0; item < len(pending); item++ {
+                    let kind text = pending[item]
+                    if arm.Names[0].Value == "_" || arm.ExpandedName == kind {
+                        matched = append(matched, kind)
+                    } else {
+                        remaining = append(remaining, kind)
+                        if kind == "?" { matched = append(matched, arm.ExpandedName) }
+                    }
+                }
+                if len(matched) > 0 {
+                    escapes = exceptionUnion(escapes, exceptionPaths(scan, arm.Operands[0], matched))
+                }
+                pending = remaining
+            }
+        }
+        return exceptionUnion(escapes, pending)
+    }
+    var result []text = []text{}
+    if node.Kind == "throw" {
+        if len(node.Operands) == 0 { return caught }
+        result = append(result, node.ExpandedName)
+    }
+    if node.Kind == "call" {
+        let target frontend.BodyNode = node.Operands[0]
+        if target.Kind != "type" && !intrinsic(node, target) &&
+            !prefix(target.Checked.Binding, "raw.") && !prefix(target.Checked.Name, "raw.") &&
+            !prefix(target.Checked.Type, "builtin:") && !prefix(target.Checked.Type, "type:") && len(node.EnumHelper) == 0 {
+            result = exceptionUnion(result, callbackExceptions(scan, target, node.Operands[1:]))
+        }
+    }
+    for index := 0; index < len(node.Operands); index++ {
+        result = exceptionUnion(result, exceptionPaths(scan, node.Operands[index], caught))
+        if scan.Remaining < 0 { return result }
+    }
+    return result
+}
+
+fn exceptionScan(program frontend.FrontProgram) -> ExceptionScan {
+    return ExceptionScan{Program: program, Active: make(map[text]bool), Callbacks: make(map[text][]text), Remaining: 4096}
+}
+
+fn Exceptions(program frontend.FrontProgram, function frontend.FunctionInfo) -> ([]text, bool) {
+    if function.Body.Kind == "" { return []text{}, true }
+    let paths []text = raw.SortText(exceptionPaths(exceptionScan(program), function.Body, []text{}))
+    var types []text = []text{}
+    var unresolved bool = false
+    for index := 0; index < len(paths); index++ {
+        if paths[index] == "?" { unresolved = true } else { types = append(types, paths[index]) }
+    }
+    return types, unresolved
+}
+
+fn ExceptionJSON(program frontend.FrontProgram, function frontend.FunctionInfo) -> text {
+    let types, unresolved = Exceptions(program, function)
+    var values []text = []text{}
+    for index := 0; index < len(types); index++ { values = append(values, raw.JSONQuote(types[index])) }
+    var status text = "false"
+    if unresolved { status = "true" }
+    return "{\"types\":[" + joinTypes(values) + "],\"unknown\":" + status + "}"
+}
+
+fn ExceptionJSONFor(program frontend.FrontProgram, selector text) -> text {
+    let function frontend.FunctionInfo = declaration(program, selector)
+    if function.Name == "" { return "" }
+    return ExceptionJSON(program, function)
+}
+
+fn ExceptionInventory(program frontend.FrontProgram) -> text {
+    var records []text = []text{}
+    for index := 0; index < len(program.Units); index++ {
+        let unit frontend.UnitInfo = program.Units[index]
+        if !unit.Entry { continue }
+        for item := 0; item < len(unit.Functions); item++ {
+            let function frontend.FunctionInfo = unit.Functions[item]
+            if !function.Macro {
+                records = append(records, "{\"function\":" + raw.JSONQuote(name(function)) +
+                    ",\"summary\":" + ExceptionJSON(program, function) + "}")
+            }
+        }
+        return "{\"schema\":1,\"sourceSHA256\":" + raw.JSONQuote(digest(unit.Source)) +
+            ",\"closureSHA256\":" + raw.JSONQuote(closureDigest(program)) +
+            ",\"exceptions\":[" + joinTypes(records) + "]}"
+    }
+    return "{\"schema\":1,\"exceptions\":[]}"
+}
+
+fn checkExceptionBoundary(program frontend.FrontProgram, function frontend.FunctionInfo, node frontend.BodyNode) -> int {
+    if node.Kind == "call" {
+        let binding text = node.Operands[0].Checked.Binding
+        var callback int = 0
+        if binding == "http.Serve" { callback = 3 }
+        if binding == "process.RunControlled" { callback = 4 }
+        if callback > 0 && len(node.Operands) > callback {
+            let operand frontend.BodyNode = node.Operands[callback]
+            let paths []text = callbackExceptions(exceptionScan(program), operand, []frontend.BodyNode{})
+            if len(paths) > 0 {
+                return diagnostics.Report(function.Path, function.Source, operand.Token.Start, operand.End,
+                    "AX102", "callback may let an exception escape " + binding + "; catch and translate it inside the callback", "checker")
+            }
+        }
+    }
+    for index := 0; index < len(node.Operands); index++ {
+        if checkExceptionBoundary(program, function, node.Operands[index]) != 0 { return 1 }
+    }
+    return 0
+}
+
+fn VerifyExceptionBoundaries(program frontend.FrontProgram) -> int {
+    for index := 0; index < len(program.Units); index++ {
+        let unit frontend.UnitInfo = program.Units[index]
+        if prefix(unit.Path, "std.") { continue }
+        if !raw.TextContains(unit.Source, "RunControlled") && !raw.TextContains(unit.Source, "Serve") { continue }
+        for item := 0; item < len(unit.Functions); item++ {
+            let function frontend.FunctionInfo = unit.Functions[item]
+            if checkExceptionBoundary(program, function, function.Body) != 0 { return 1 }
+        }
+    }
+    return 0
+}
+
 fn Verify(program frontend.FrontProgram) -> int {
+    if program.HasExceptionSyntax {
+        if VerifyExceptionBoundaries(program) != 0 { return 1 }
+        program.ExceptionDiagnostics = make(map[text]bool)
+        for index := 0; index < len(program.Units); index++ {
+            let unit frontend.UnitInfo = program.Units[index]
+            for item := 0; item < len(unit.Functions); item++ {
+                let function frontend.FunctionInfo = unit.Functions[item]
+                if function.Name == "main" || len(function.PermittedScopes) > 0 || len(function.RejectedScopes) > 0 {
+                    let types, unresolved = Exceptions(program, function)
+                    if len(types) > 0 { program.ExceptionDiagnostics[function.Path + "\x00" + function.Name] = true }
+                }
+            }
+        }
+    }
     if !frontend.HasExecutionContracts(program) { return 0 }
     let analysis Analysis = analysisFor(program)
     for unitIndex := 0; unitIndex < len(program.Units); unitIndex++ {
