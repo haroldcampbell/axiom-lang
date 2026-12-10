@@ -238,6 +238,7 @@ fn artifactProgram(path int) -> int {
 		if hostABI == 3 { supported = true }
 		if hostABI == 4 { supported = true }
 		if hostABI == 5 { supported = true }
+		if hostABI == 6 { supported = true }
 		if supported { supported = version == 2 }
 		if !supported {
 			native.GlobalStore(10, appendString(stringObject("unsupported Axiom host ABI "), valueDescription(boxedInteger(hostABI))))
@@ -1619,6 +1620,7 @@ fn publishArtifact(payload int, output int) -> int {
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":3,", native.Untag(12)) == native.Null() { hostABI = 3 }
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":4,", native.Untag(12)) == native.Null() { hostABI = 4 }
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":5,", native.Untag(12)) == native.Null() { hostABI = 5 }
+		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":6,", native.Untag(12)) == native.Null() { hostABI = 6 }
 	}
 	native.StoreU16(native.PointerAdd(bytes, 8), version)
 	native.StoreU16(native.PointerAdd(bytes, 10), hostABI)
@@ -3533,23 +3535,318 @@ fn relativePathComponents(base int, target int) -> int {
 	return textFromString(result)
 }
 
+fn fsErrno(code int) -> int {
+	if code == 2 { return 2 }
+	if code == 20 { return 3 }
+	if code == 21 { return 3 }
+	if code == 62 { return 3 }
+	if code == 1 { return 4 }
+	if code == 13 { return 4 }
+	if code == 17 { return 8 }
+	return 5
+}
+
+fn fsOpenDescriptor(pathValue int, flags int) -> int {
+	let path int = testCString(pathValue)
+	if path == native.Null() { return -1 }
+	let descriptor int = native.Tag(call2(symbol("open"), path, native.Untag(flags)))
+	let error int = testErrno()
+	call1(symbol("free"), path)
+	if descriptor < 0 { return 0 - fsErrno(error) }
+	return descriptor
+}
+
+fn fsDescriptorMode(descriptor int) -> int {
+	// Darwin arm64 struct stat has a 16-bit st_mode at byte 4.
+	let stat int = call2(symbol("calloc"), native.Untag(1), native.Untag(144))
+	if stat == native.Null() { return -5 }
+	let checked int = native.Tag(call2(symbol("fstat"), native.Untag(descriptor), stat))
+	let error int = testErrno()
+	let mode int = native.LoadU16(native.PointerAdd(stat, 4))
+	call1(symbol("free"), stat)
+	if checked != 0 { return 0 - fsErrno(error) }
+	return mode
+}
+
+fn fsMetadata(pathValue int) -> int {
+	let result int = newArray()
+	let path int = testCString(pathValue)
+	let stat int = call2(symbol("calloc"), native.Untag(1), native.Untag(144))
+	var mode int = 0
+	var size int = 0
+	var executable bool = false
+	var status int = 0
+	if path == native.Null() { status = 1
+	} else if stat == native.Null() { status = 5
+	} else if native.Tag(call2(symbol("lstat"), path, stat)) != 0 { status = fsErrno(testErrno())
+	} else {
+		mode = native.LoadU16(native.PointerAdd(stat, 4))
+		size = native.LoadU64(native.PointerAdd(stat, 96))
+		if mode & 61440 != 40960 {
+			executable = native.Tag(call2(symbol("access"), path, native.Untag(1))) == 0
+		}
+	}
+	call1(symbol("free"), stat)
+	call1(symbol("free"), path)
+	arrayAdd(result, boxedInteger(mode))
+	arrayAdd(result, boxedInteger(size))
+	arrayAdd(result, boolean(executable))
+	arrayAdd(result, boxedInteger(status))
+	return result
+}
+
+fn fsReadResult(data int, status int) -> int {
+	var payload int = data
+	if payload == native.Null() { payload = message0(classNamed("NSMutableData"), "data") }
+	return hostResult2(bytesValue(payload), boxedInteger(status))
+}
+
+fn fsReadOrHash(path int, limit int, digest bool) -> int {
+	var ceiling int = 1048576
+	if digest { ceiling = 16777216 }
+	if limit < 0 { return fsReadResult(native.Null(), 1) }
+	if limit > ceiling { return fsReadResult(native.Null(), 1) }
+	// O_NOFOLLOW | O_NONBLOCK. Verify the kind on the opened descriptor.
+	let descriptor int = fsOpenDescriptor(path, 260)
+	if descriptor < 0 {
+		let observed int = fsMetadata(path)
+		if valueInteger(arrayAt(observed, 3)) == 0 {
+			if valueInteger(arrayAt(observed, 0)) & 61440 != 32768 {
+				return fsReadResult(native.Null(), 3)
+			}
+		}
+		return fsReadResult(native.Null(), 0 - descriptor)
+	}
+	let mode int = fsDescriptorMode(descriptor)
+	if mode < 0 {
+		closeTestFD(descriptor)
+		return fsReadResult(native.Null(), 0 - mode)
+	}
+	if mode & 61440 != 32768 {
+		closeTestFD(descriptor)
+		return fsReadResult(native.Null(), 3)
+	}
+	if mode & 292 == 0 {
+		closeTestFD(descriptor)
+		return fsReadResult(native.Null(), 4)
+	}
+	let buffer int = call1(symbol("malloc"), native.Untag(65536))
+	let data int = message0(classNamed("NSMutableData"), "data")
+	var digestContext int = native.Null()
+	if digest { digestContext = call2(symbol("calloc"), native.Untag(1), native.Untag(128)) }
+	var status int = 0
+	if buffer == native.Null() { status = 5 }
+	if data == native.Null() { status = 5 }
+	if digest {
+		if digestContext == native.Null() { status = 5
+		} else if native.Tag(call1(symbol("CC_SHA256_Init"), digestContext)) != 1 { status = 5 }
+	}
+	var count int = 0
+	var reading bool = status == 0
+	for reading {
+		var request int = limit + 1 - count
+		if request > 65536 { request = 65536 }
+		let observed int = native.Tag(call3(symbol("read"), native.Untag(descriptor), buffer, native.Untag(request)))
+		if observed == 0 { reading = false
+		} else if observed < 0 {
+			let error int = testErrno()
+			if error != 4 { status = fsErrno(error); reading = false }
+		} else if observed > limit - count {
+			status = 7
+			reading = false
+		} else {
+			count += observed
+			if digest {
+				if native.Tag(call3(symbol("CC_SHA256_Update"), digestContext, buffer, native.Untag(observed))) != 1 {
+					status = 5
+					reading = false
+				}
+			} else {
+				message2(data, "appendBytes:length:", buffer, native.Untag(observed))
+			}
+		}
+	}
+	if status == 0 {
+		if digest {
+			if native.Tag(call2(symbol("CC_SHA256_Final"), buffer, digestContext)) != 1 { status = 5
+			} else { message2(data, "appendBytes:length:", buffer, native.Untag(32)) }
+		}
+	}
+	call1(symbol("free"), digestContext)
+	call1(symbol("free"), buffer)
+	if native.Tag(closeTestFD(descriptor)) != 0 {
+		if status == 0 { status = 5 }
+	}
+	if status != 0 { return fsReadResult(native.Null(), status) }
+	return fsReadResult(data, 0)
+}
+
+fn fsWriteAll(descriptor int, data int, count int) -> int {
+	let bytes int = message0(data, "bytes")
+	var total int = 0
+	for total < count {
+		let written int = native.Tag(call3(symbol("write"), native.Untag(descriptor), native.PointerAdd(bytes, total), native.Untag(count - total)))
+		if written < 0 {
+			if testErrno() != 4 { return total }
+		} else if written == 0 { return total
+		} else { total += written }
+	}
+	return total
+}
+
+fn fsAppend(path int, value int) -> int {
+	let data int = bytesFromValue(value)
+	if data == native.Null() { return hostResult2(boxedInteger(0), boxedInteger(1)) }
+	let count int = native.Tag(message0(data, "length"))
+	if count > 1048576 { return hostResult2(boxedInteger(0), boxedInteger(7)) }
+	// O_WRONLY | O_NONBLOCK | O_APPEND | O_NOFOLLOW.
+	let descriptor int = fsOpenDescriptor(path, 269)
+	if descriptor < 0 { return hostResult2(boxedInteger(0), boxedInteger(0 - descriptor)) }
+	let mode int = fsDescriptorMode(descriptor)
+	var total int = 0
+	var status int = 0
+	if mode < 0 { status = 0 - mode
+	} else if mode & 61440 != 32768 { status = 3
+	} else {
+		total = fsWriteAll(descriptor, data, count)
+		if total != count { status = 5 }
+	}
+	if native.Tag(closeTestFD(descriptor)) != 0 {
+		if status == 0 { status = 5 }
+	}
+	return hostResult2(boxedInteger(total), boxedInteger(status))
+}
+
+fn fsPublish(pathValue int, value int, replacing bool) -> int {
+	let data int = bytesFromValue(value)
+	if data == native.Null() { return 1 }
+	let count int = native.Tag(message0(data, "length"))
+	if count > 1048576 { return 7 }
+	let path int = testCString(pathValue)
+	if path == native.Null() { return 1 }
+	let temp int = testCString(textAppend(pathValue, textFromString(stringObject(".axiom-stage.XXXXXX"))))
+	if temp == native.Null() { call1(symbol("free"), path); return 5 }
+	let descriptor int = native.Tag(call1(symbol("mkstemp"), temp))
+	var status int = 0
+	if descriptor < 0 {
+		status = fsErrno(testErrno())
+	} else {
+		if fsWriteAll(descriptor, data, count) != count { status = 5 }
+		if native.Tag(closeTestFD(descriptor)) != 0 {
+			if status == 0 { status = 5 }
+		}
+		if status == 0 {
+			var result int = 0
+			if replacing { result = native.Tag(call2(symbol("rename"), temp, path))
+			} else { result = native.Tag(call3(symbol("renamex_np"), temp, path, native.Untag(4))) }
+			if result != 0 { status = fsErrno(testErrno()) }
+		}
+		if status != 0 { call1(symbol("unlink"), temp) }
+	}
+	call1(symbol("free"), temp)
+	call1(symbol("free"), path)
+	return status
+}
+
+fn fsPathOperation(pathValue int, operation int, permissions int) -> int {
+	if operation == 1 {
+		if permissions < 0 { return hostResult1(boxedInteger(1)) }
+		if permissions > 511 { return hostResult1(boxedInteger(1)) }
+		let descriptor int = fsOpenDescriptor(pathValue, 260)
+		if descriptor < 0 { return hostResult1(boxedInteger(0 - descriptor)) }
+		let mode int = fsDescriptorMode(descriptor)
+		var status int = 0
+		if mode < 0 { status = 0 - mode
+		} else {
+			let kind int = mode & 61440
+			if kind != 32768 {
+				if kind != 16384 { status = 3 }
+			}
+			if status == 0 {
+				if native.Tag(call2(symbol("fchmod"), native.Untag(descriptor), native.Untag(permissions))) != 0 {
+					status = fsErrno(testErrno())
+				}
+			}
+		}
+		closeTestFD(descriptor)
+		return hostResult1(boxedInteger(status))
+	}
+	let path int = testCString(pathValue)
+	if operation == 2 {
+		if path == native.Null() { return hostResult2(textFromString(stringObject("")), boxedInteger(1)) }
+		let physical int = call2(symbol("realpath"), path, native.Null())
+		let error int = testErrno()
+		call1(symbol("free"), path)
+		if physical == native.Null() { return hostResult2(textFromString(stringObject("")), boxedInteger(fsErrno(error))) }
+		let result int = textFromCString(physical)
+		call1(symbol("free"), physical)
+		return hostResult2(result, boxedInteger(0))
+	}
+	if path == native.Null() { return hostResult1(boxedInteger(1)) }
+	var status int = 0
+	if native.Tag(call1(symbol("unlink"), path)) != 0 {
+		let first int = testErrno()
+		var directory bool = first == 1
+		if first == 21 { directory = true }
+		if directory {
+			if native.Tag(call1(symbol("rmdir"), path)) != 0 { status = fsErrno(testErrno()) }
+		} else { status = fsErrno(first) }
+	}
+	call1(symbol("free"), path)
+	return hostResult1(boxedInteger(status))
+}
+
+fn fsListBounded(pathValue int, limit int) -> int {
+	let empty int = collectionValue("slice", newArray(), namedType("text"))
+	if limit < 0 { return hostResult2(empty, boxedInteger(1)) }
+	if limit > 4096 { return hostResult2(empty, boxedInteger(1)) }
+	let meta int = fsMetadata(pathValue)
+	let status int = valueInteger(arrayAt(meta, 3))
+	if status != 0 { return hostResult2(empty, boxedInteger(status)) }
+	if valueInteger(arrayAt(meta, 0)) & 61440 != 16384 { return hostResult2(empty, boxedInteger(3)) }
+	let root int = textToString(pathValue)
+	let manager int = message0(classNamed("NSFileManager"), "defaultManager")
+	if native.Tag(call2(symbol("access"), stringBytes(root), native.Untag(5))) != 0 {
+		return hostResult2(empty, boxedInteger(fsErrno(testErrno())))
+	}
+	let enumerator int = message1(manager, "enumeratorAtPath:", root)
+	if enumerator == native.Null() { return hostResult2(empty, boxedInteger(5)) }
+	let files int = newArray()
+	var count int = 0
+	var entry int = message0(enumerator, "nextObject")
+	for entry != native.Null() {
+		if count == limit { return hostResult2(empty, boxedInteger(7)) }
+		count++
+		let full int = message1(root, "stringByAppendingPathComponent:", entry)
+		let info int = fsMetadata(textFromString(full))
+		let failure int = valueInteger(arrayAt(info, 3))
+		if failure != 0 { return hostResult2(empty, boxedInteger(failure)) }
+		let kind int = valueInteger(arrayAt(info, 0)) & 61440
+		if kind == 32768 { arrayAdd(files, textFromString(entry))
+		} else if kind != 16384 { return hostResult2(empty, boxedInteger(3))
+		} else if native.Tag(call2(symbol("access"), stringBytes(full), native.Untag(5))) != 0 {
+			return hostResult2(empty, boxedInteger(fsErrno(testErrno())))
+		}
+		entry = message0(enumerator, "nextObject")
+	}
+	return hostResult2(sortTextValues(collectionValue("slice", files, namedType("text"))), boxedInteger(0))
+}
+
 fn hostFilesystem(context int, name int, arguments int) -> int {
 	if stringEqual(name, stringObject("raw.ReadBoundedFile")) {
-		let empty int = bytesValue(message0(classNamed("NSMutableData"), "data"))
-		let limit int = valueInteger(arrayAt(arguments, 1))
-		if limit < 0 { return hostResult2(empty, boxedInteger(1)) }
-		if limit > 1048576 { return hostResult2(empty, boxedInteger(1)) }
-		let kind int = pathKind(arrayAt(arguments, 0))
-		if textEqual(kind, textFromString(stringObject("missing"))) { return hostResult2(empty, boxedInteger(2)) }
-		if !textEqual(kind, textFromString(stringObject("file"))) { return hostResult2(empty, boxedInteger(3)) }
-		let attributes int = message2(message0(classNamed("NSFileManager"), "defaultManager"), "attributesOfItemAtPath:error:", textToString(arrayAt(arguments, 0)), native.Null())
-		if attributes == native.Null() { return hostResult2(empty, boxedInteger(5)) }
-		let permissions int = integerValue(dictionaryGet(attributes, stringObject("NSFilePosixPermissions"))) & 511
-		if permissions & 292 == 0 { return hostResult2(empty, boxedInteger(4)) }
-		if integerValue(dictionaryGet(attributes, stringObject("NSFileSize"))) > limit { return hostResult2(empty, boxedInteger(7)) }
-		let data int = readFileData(arrayAt(arguments, 0), limit)
-		if data == native.Null() { return hostResult2(empty, boxedInteger(5)) }
-		return hostResult2(bytesValue(message0(data, "mutableCopy")), boxedInteger(0))
+		return fsReadOrHash(arrayAt(arguments, 0), valueInteger(arrayAt(arguments, 1)), false)
+	}
+	if stringEqual(name, stringObject("raw.FileSHA256")) {
+		return fsReadOrHash(arrayAt(arguments, 0), valueInteger(arrayAt(arguments, 1)), true)
+	}
+	if stringEqual(name, stringObject("raw.FileMetadata")) { return fsMetadata(arrayAt(arguments, 0)) }
+	if stringEqual(name, stringObject("raw.FileModeSet")) { return fsPathOperation(arrayAt(arguments, 0), 1, valueInteger(arrayAt(arguments, 1))) }
+	if stringEqual(name, stringObject("raw.PhysicalPath")) { return fsPathOperation(arrayAt(arguments, 0), 2, 0) }
+	if stringEqual(name, stringObject("raw.RemoveEntry")) { return fsPathOperation(arrayAt(arguments, 0), 3, 0) }
+	if stringEqual(name, stringObject("raw.ListTreeBounded")) { return fsListBounded(arrayAt(arguments, 0), valueInteger(arrayAt(arguments, 1))) }
+	if stringEqual(name, stringObject("raw.AppendBytes")) { return fsAppend(arrayAt(arguments, 0), arrayAt(arguments, 1)) }
+	if stringEqual(name, stringObject("raw.PublishFile")) {
+		return hostResult1(boxedInteger(fsPublish(arrayAt(arguments, 0), arrayAt(arguments, 1), valueTruth(arrayAt(arguments, 2)))))
 	}
 	if stringEqual(name, stringObject("raw.FSOpen")) {
 		let path int = arrayAt(arguments, 0)

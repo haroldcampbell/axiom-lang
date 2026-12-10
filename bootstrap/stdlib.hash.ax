@@ -1,0 +1,74 @@
+module hash
+use std.fs
+
+type Digest struct {
+    Bytes []byte
+}
+
+type Input256 struct {
+    Buffer []byte
+    Written int
+    Failed bool
+}
+
+fn Sum256(value []byte) -> (Digest, bool) {
+    if len(value) > 1048576 { return Digest{Bytes: []byte{}}, false }
+    return Digest{Bytes: raw.SHA256(value)}, true
+}
+
+fn Start256(limit int) -> (Input256, bool) {
+    if limit < 0 || limit > 1048576 {
+        return Input256{Buffer: []byte{}, Written: 0, Failed: true}, false
+    }
+    return Input256{Buffer: make([]byte, limit), Written: 0, Failed: false}, true
+}
+
+fn Update256(input Input256, chunk []byte) -> bool {
+    if input.Failed { return false }
+    if len(chunk) > len(input.Buffer) - input.Written {
+        input.Failed = true
+        return false
+    }
+    for i := 0; i < len(chunk); i++ { input.Buffer[input.Written + i] = chunk[i] }
+    input.Written += len(chunk)
+    return true
+}
+
+fn Finish256(input Input256) -> (Digest, bool) {
+    if input.Failed { return Digest{Bytes: []byte{}}, false }
+    return Sum256(input.Buffer[:input.Written])
+}
+
+fn SHA256Chunks(chunks [][]byte, limit int) -> (Digest, bool) {
+    if limit < 0 || limit > 1048576 { return Digest{Bytes: []byte{}}, false }
+    var length int = 0
+    for i := 0; i < len(chunks); i++ {
+        if len(chunks[i]) > limit - length { return Digest{Bytes: []byte{}}, false }
+        length += len(chunks[i])
+    }
+    let input, started = Start256(length)
+    if !started { return Digest{Bytes: []byte{}}, false }
+    for i := 0; i < len(chunks); i++ {
+        if !Update256(input, chunks[i]) { return Digest{Bytes: []byte{}}, false }
+    }
+    return Finish256(input)
+}
+
+fn SHA256File(path text, limit int) -> (Digest, fs.ReadStatus) {
+    var digest []byte = []byte{}
+    var status int = 0
+    digest, status = raw.FileSHA256(path, limit)
+    if status == 0 { return Digest{Bytes: digest}, fs.ReadStatus.Ok }
+    let empty Digest = Digest{Bytes: []byte{}}
+    if status == 1 { return empty, fs.ReadStatus.InvalidLimit }
+    if status == 2 { return empty, fs.ReadStatus.Missing }
+    if status == 3 { return empty, fs.ReadStatus.NotRegular }
+    if status == 4 { return empty, fs.ReadStatus.Denied }
+    if status == 7 { return empty, fs.ReadStatus.SizeLimit }
+    return empty, fs.ReadStatus.IOFailure
+}
+
+fn LowerHex(digest Digest) -> (text, bool) {
+    if len(digest.Bytes) != 32 { return "", false }
+    return raw.Hex(digest.Bytes), true
+}
