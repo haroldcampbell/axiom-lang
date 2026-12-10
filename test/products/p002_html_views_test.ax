@@ -1,0 +1,120 @@
+module p002HtmlViews
+use std.fs
+use std.test
+use std.text
+
+fn require(condition bool, message text) {
+    if !condition { raw.TestFail(message) }
+}
+
+fn stage() {
+    require(test.StageFixture("products/html-views", "views"), "stage renderer and examples")
+}
+
+fn build() {
+    let result test.CommandResult = test.RunAxiom([]text{"build", "-o", "views.axb", "views"})
+    require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 0, result.Stderr)
+}
+
+fn sample(name text) -> text {
+    return "views/examples/" + name
+}
+
+fn template(name text, source text) {
+    require(raw.AtomicWrite(sample("templates/" + name + ".html"), []byte(source)), name)
+}
+
+fn check(name text) -> test.CommandResult {
+    return test.RunAxiom([]text{"run", "views.axb", "--", "check", sample("templates"), name})
+}
+
+fn preview(name text, data text) -> test.CommandResult {
+    return test.RunAxiom([]text{"run", "views.axb", "--", "preview", sample("templates"), name, sample(data)})
+}
+
+fn success(result test.CommandResult, expected text) {
+    require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 0 &&
+        result.Stderr == "" && result.Stdout == expected, result.Stdout + result.Stderr)
+}
+
+fn rejected(result test.CommandResult, message text) {
+    require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 1 &&
+        result.Stdout == "" && text.Contains(result.Stderr, message), result.Stdout + result.Stderr)
+}
+
+fn TestP002InstalledCheckAndPreview() {
+    stage()
+    build()
+    let expected, status = fs.ReadText(sample("expected.html"), 65536)
+    require(status == fs.ReadStatus.Ok, "read golden page")
+    success(check("index"), "")
+    success(preview("index", "posts.json"), expected)
+    rejected(preview("index", "invalid-posts.json"),
+        "missing-field partials/post.html:36..49: summary [index.html -> layouts/site.html -> index.html -> partials/post.html]")
+
+    require(raw.AtomicWrite(sample("model.json"), []byte("{\"empty\":\"\",\"no\":false,\"none\":null,\"items\":[],\"child\":{}}")), "write model")
+    template("present", "<p>{{ empty }}</p>{% if no %}{{ missing }}{% else %}ready{% endif %}{% for item in items %}{{ missing }}{% endfor %}")
+    success(preview("present", "model.json"), "<p></p>ready")
+    template("wrong-kind", "é{{ none }}")
+    rejected(preview("wrong-kind", "model.json"), "wrong-type wrong-kind.html:2..12: expected text at none")
+    template("condition", "{% if empty %}unexpected{% endif %}")
+    rejected(preview("condition", "model.json"), "wrong-type condition.html:0..14: expected Boolean at empty")
+    template("outer", "<p>earlier</p>{% include \"inner\" with child %}")
+    template("inner", "{{ empty }}")
+    rejected(preview("outer", "model.json"), "missing-field inner.html:0..11: empty [outer.html -> inner.html]")
+
+    require(raw.AtomicWrite(sample("unsupported.json"), []byte("{\"value\":1}")), "write unsupported JSON")
+    rejected(preview("index", "unsupported.json"), "invalid-data")
+    require(raw.AtomicWrite(sample("unsupported.json"), []byte("{")), "write malformed JSON")
+    rejected(preview("index", "unsupported.json"), "invalid-data")
+    let noFile test.CommandResult = preview("index", "missing.json")
+    require(noFile.ExitStatus == 2 && noFile.Stdout == "" && text.Contains(noFile.Stderr, "io "), noFile.Stderr)
+
+    template("shared", "{% include \"plain\" with child %}{% include \"plain\" with child %}")
+    template("plain", "<p>part</p>")
+    success(check("shared"), "")
+    success(preview("shared", "model.json"), "<p>part</p><p>part</p>")
+    template("cycle", "{% if no %}{% include \"cycle\" with child %}{% endif %}")
+    rejected(check("cycle"), "cycle cycle.html:11..43: cycle [cycle.html -> cycle.html]")
+    template("missing", "{% if no %}{% include \"unavailable\" with child %}{% endif %}")
+    rejected(check("missing"), "missing-template missing.html:")
+    template("escape", "{% include \"../outside\" with child %}")
+    rejected(check("escape"), "invalid-path escape.html:0..")
+    template("page", "{% extends \"layouts/site\" %}{% fill unknown %}x{% endfill %}")
+    rejected(check("page"), "unknown-slot page.html:28..")
+    template("page", "{% extends \"layouts/site\" %}{% fill body %}x{% endfill %}{% fill body %}y{% endfill %}")
+    rejected(check("page"), "duplicate-fill page.html:")
+    template("page", "{% extends \"layouts/site\" %}")
+    rejected(check("page"), "missing-fill layouts/site.html:")
+    template("layouts/site", "<main>{% slot body %}{% slot body %}</main>")
+    rejected(check("page"), "duplicate-slot layouts/site.html:")
+
+    let badContexts []text = []text{"<a href=\"{{ title }}\">x</a>", "<p onmouseover=\"{{ title }}\">x</p>",
+        "<{{ title }}>", "<div {{ title }}>x</div>", "<!-- {{ title }} -->", "<script>{{ title }}</script>",
+        "<style>{{ title }}</style>", "<textarea>{{ title }}</textarea>", "<p title={{ title }}>x</p>"}
+    for i := 0; i < len(badContexts); i++ {
+        template("bad-context", badContexts[i])
+        let start, found = text.IndexFrom(badContexts[i], "{{", 0)
+        require(found == text.IndexStatus.Found, "bad context fixture")
+        rejected(check("bad-context"), "context bad-context.html:" + raw.Decimal(start) + ".." + raw.Decimal(start + 11))
+    }
+    template("bad-context", "<main>{% if no %}<div>{% else %}</div>{% endif %}</main>")
+    rejected(check("bad-context"), "context bad-context.html:")
+    template("bad-loop", "<main>{% for item in items %}</main><main>{% endfor %}</main>")
+    rejected(check("bad-loop"), "context bad-loop.html:")
+    template("bad-partial", "{% include \"open\" with child %}")
+    template("open", "<div>")
+    rejected(check("bad-partial"), "context open.html:5..5")
+    template("open", "<html><head></head><body>whole document</body></html>")
+    rejected(check("bad-partial"), "document markup in a fragment")
+    template("bad-encoding", "\xff")
+    rejected(check("bad-encoding"), "encoding")
+}
+
+fn TestP002PreparedGraphAndSharedLimits() {
+    stage()
+    require(raw.Remove("views/src/main.ax"), "remove command entry from scratch package")
+    require(test.StageFixture("test/products/fixtures/p002-limits.ax", "views/src/main.ax"), "stage limit probe")
+    build()
+    success(test.RunAxiom([]text{"run", "views.axb"}), "limits and prepared bytes verified\n")
+}

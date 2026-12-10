@@ -1,0 +1,83 @@
+module main
+use std.cli
+use std.json
+use views
+
+fn write(name text, value text) -> bool {
+    return raw.AtomicWrite("templates/" + name + ".html", []byte(value))
+}
+
+fn limitError(err views.RenderError, detail text) -> bool {
+    if err.Kind == "limit" && err.Detail == detail { return true }
+    cli.Err(err.Kind + ": " + err.Detail + "\n")
+    return false
+}
+
+fn templates() -> bool {
+    let page text = "{% include \"post\" with post %}{% include \"post\" with post %}"
+    if !write("index", page) || !write("post", "<em>ok</em>") { return false }
+    let limits views.Limits = views.DefaultLimits()
+    limits.FileBytes = len(page)
+    limits.Files = 2
+    limits.Depth = 2
+    limits.InputBytes = len(page) + len("<em>ok</em>")
+    let graph, prepared = views.Prepare("templates", "index", limits)
+    if prepared.Kind != "" { cli.Err(prepared.Kind + ": " + prepared.Detail + "\n"); return false }
+    if !write("post", "<strong>updated</strong>") { return false }
+    let input, parsed = json.Parse("{\"post\":{}}", json.DefaultLimits())
+    let html, rendered = views.Render(graph, input)
+    if parsed != json.Status.Ok || rendered.Kind != "" || html != "<em>ok</em><em>ok</em>" {
+        cli.Err("prepared bytes changed: " + html + "\n")
+        return false
+    }
+    if !write("post", "<em>ok</em>") { return false }
+    limits.InputBytes--
+    let aggregateGraph, aggregate = views.Prepare("templates", "index", limits)
+    limits.InputBytes++
+    limits.Files--
+    let fileGraph, files = views.Prepare("templates", "index", limits)
+    limits.Files++
+    limits.Depth--
+    let depthGraph, depth = views.Prepare("templates", "index", limits)
+    limits.Depth++
+    limits.FileBytes--
+    let byteGraph, bytes = views.Prepare("templates", "index", limits)
+    return limitError(aggregate, "aggregate template bytes") &&
+        limitError(files, "template file count") && limitError(depth, "graph depth") &&
+        limitError(bytes, "template file bytes")
+}
+
+fn budgets() -> bool {
+    if !write("escape", "{{ value }}") || !write("loop", "{% for item in items %}{% endfor %}") { return false }
+    let model, parsed = json.Parse("{\"value\":\"&\",\"items\":[true,true,true]}", json.DefaultLimits())
+    if parsed != json.Status.Ok { return false }
+    let limits views.Limits = views.DefaultLimits()
+    limits.OutputBytes = 5
+    let exactOutputGraph, exactOutputPrepared = views.Prepare("templates", "escape", limits)
+    let exactOutput, exactOutputError = views.Render(exactOutputGraph, model)
+    limits.OutputBytes--
+    let shortOutputGraph, shortOutputPrepared = views.Prepare("templates", "escape", limits)
+    let shortOutput, shortOutputError = views.Render(shortOutputGraph, model)
+    limits.Steps = 4
+    let exactStepsGraph, exactStepsPrepared = views.Prepare("templates", "loop", limits)
+    let exactSteps, exactStepsError = views.Render(exactStepsGraph, model)
+    limits.Steps--
+    let shortStepsGraph, shortStepsPrepared = views.Prepare("templates", "loop", limits)
+    let shortSteps, shortStepsError = views.Render(shortStepsGraph, model)
+    return exactOutputPrepared.Kind == "" && shortOutputPrepared.Kind == "" &&
+        exactStepsPrepared.Kind == "" && shortStepsPrepared.Kind == "" &&
+        exactOutputError.Kind == "" && exactOutput == "&amp;" &&
+        shortOutput == "" && limitError(shortOutputError, "output bytes") &&
+        exactStepsError.Kind == "" && exactSteps == "" &&
+        shortSteps == "" && limitError(shortStepsError, "render steps")
+}
+
+fn main() -> i32 {
+    if raw.Mkdir("templates") && templates() && budgets() {
+        cli.Out("limits and prepared bytes verified\n")
+        cli.Exit(0)
+        return 0
+    }
+    cli.Exit(1)
+    return 1
+}
