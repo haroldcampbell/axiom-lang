@@ -1,0 +1,135 @@
+module m31SystemsLibrary
+use std.fs
+use std.hash
+use std.path
+use std.test
+use std.text
+use fixture_support
+
+type TemporaryObservation struct {
+    Directory text
+}
+
+fn TestM31Case3101TextOperations() {
+    let invalid text = text([]byte{' ', 255, 'A', '\r'})
+    test.Assert(text.HasPrefix(invalid, " ") && text.HasSuffix(invalid, "\r"))
+    test.Assert(text.HasPrefix("", "") && text.HasSuffix("", "") && !text.HasPrefix("a", "ab"))
+    test.Assert(text.Index(invalid, text([]byte{255, 'A'})) == 1)
+    test.Assert(text.Index("", "") == 0 && text.Index("ab", "ba") == -1)
+    let index, found = text.IndexFrom("ababababac", "ababac", 0)
+    test.Assert(index == 4 && found == text.IndexStatus.Found)
+    test.Assert(text.Trim(invalid) == text([]byte{255, 'A'}))
+    test.Assert(text.TrimLeft("\t a \n") == "a \n" && text.TrimRight("\t a \n") == "\t a")
+    test.Assert(text.Trim(" \r\t\n") == "" && text.Trim(" x ") == " x ")
+
+    let parts, split = text.Split("--a----", "--", 4)
+    test.Assert(split == text.EditStatus.Ok && len(parts) == 4)
+    test.Assert(parts[0] == "" && parts[1] == "a" && parts[2] == "" && parts[3] == "")
+    let none, tooMany = text.Split("--a----", "--", 3)
+    test.Assert(tooMany == text.EditStatus.LimitExceeded && len(none) == 0)
+    let empty, invalidSplit = text.Split("x", "", 5)
+    test.Assert(invalidSplit == text.EditStatus.Invalid && len(empty) == 0)
+    let joined, joinStatus = text.Join(parts, "--", 7)
+    let short, shortJoin = text.Join(parts, "--", 6)
+    test.Assert(joinStatus == text.JoinStatus.Ok && joined == "--a----")
+    test.Assert(shortJoin == text.JoinStatus.LimitExceeded && short == "")
+    let replaced, replacedStatus = text.Replace("aaaaa", "aa", "x", 3)
+    let excess, exceeds = text.Replace("aaaaa", "aa", "x", 2)
+    test.Assert(replacedStatus == text.EditStatus.Ok && replaced == "xxa")
+    test.Assert(exceeds == text.EditStatus.LimitExceeded && excess == "")
+    let lowered, low = text.LowerASCII(invalid)
+    let uppered, high = text.UpperASCII("aZé")
+    test.Assert(low && lowered == text([]byte{' ', 255, 'a', '\r'}) && high && uppered == "AZé")
+    test.Assert(text.FormatI32(-2147483648) == "-2147483648")
+    test.Assert(text.FormatInt(2147483648) == "2147483648")
+}
+
+fn stagedOperations(root text) -> bool {
+    let child text = path.Join(root, "folder with spaces")
+    let original text = path.Join(child, "input")
+    let hidden text = path.Join(root, ".hidden")
+    test.Assert(fs.MakeDirectories(child) == fs.Status.Ok && fs.MakeDirectories(child) == fs.Status.Ok)
+    test.Assert(fs.Publish(original, []byte{0, 255}, false) == fs.Status.Ok)
+    test.Assert(fs.Publish(hidden, []byte("hidden"), false) == fs.Status.Ok)
+    test.Assert(fs.SetMode(original, 448) == fs.Status.Ok)
+    let info, found = fs.Metadata(original)
+    fixture_support.Require(found == fs.Status.Ok && info.Kind == fs.Kind.Regular &&
+        info.Size == 2 && info.Mode == 448 && info.Executable, "wrong file metadata")
+    let physical, resolved = fs.ResolvePath(original)
+    test.Assert(resolved == fs.Status.Ok && text.HasSuffix(physical, "/folder with spaces/input"))
+    let listing, listed = fs.ListTree(root, 3)
+    test.Assert(listed == fs.Status.Ok && len(listing) == 2)
+    test.Assert(listing[0] == ".hidden" && listing[1] == "folder with spaces/input")
+    let none, limited = fs.ListTree(root, 2)
+    test.Assert(limited == fs.Status.LimitExceeded && len(none) == 0)
+
+    let appended, appendStatus = fs.Append(original, []byte{'A'})
+    test.Assert(appended == 1 && appendStatus == fs.Status.Ok)
+    test.Assert(fs.Copy(original, path.Join(root, "oversized"), 2) == fs.Status.LimitExceeded)
+    test.Assert(fs.Publish(original, []byte("refused"), false) == fs.Status.Occupied)
+    let after, read = fs.ReadBytes(original, 3)
+    test.Assert(read == fs.ReadStatus.Ok && len(after) == 3 && after[0] == 0 && after[1] == 255 && after[2] == 'A')
+    let absent, missing = fs.Metadata(path.Join(root, "oversized"))
+    test.Assert(missing == fs.Status.Missing)
+    let copied text = path.Join(root, "copied")
+    test.Assert(fs.Copy(original, copied, 3) == fs.Status.Ok)
+    test.Assert(fs.Rename(copied, original) == fs.Status.Occupied)
+    test.Assert(fs.Publish(copied, []byte("updated"), true) == fs.Status.Ok)
+    let modified, observed = fs.ReadText(copied, 7)
+    test.Assert(observed == fs.ReadStatus.Ok && modified == "updated")
+    let moved text = path.Join(root, "moved")
+    test.Assert(fs.Rename(copied, moved) == fs.Status.Ok)
+    test.Assert(fs.Remove(moved) == fs.Status.Ok && fs.Remove(moved) == fs.Status.Missing)
+    test.Assert(fs.Remove(child) != fs.Status.Ok)
+    return true
+}
+
+fn TestM31Case3103StagingAndPublication() {
+    let status fs.Status = fs.WithTempDir(stagedOperations)
+    test.Assert(status == fs.Status.Ok)
+    let observed TemporaryObservation = TemporaryObservation{Directory: ""}
+    let failed fs.Status = fs.WithTempDir(fn(root text) -> bool {
+        observed.Directory = root
+        return fs.Publish(path.Join(root, "pending"), []byte("partial"), false) != fs.Status.Ok
+    })
+    let info, absent = fs.Metadata(observed.Directory)
+    test.Assert(failed == fs.Status.CallbackFailed && absent == fs.Status.Missing)
+}
+
+fn TestM31Case3104Hashing() {
+    let expected text = "a90a10503fbfc95789ff38a1bb5039cb71869ab9c0eb1cb51c4a9099f2933c6b"
+    let bytes []byte = []byte{0, 255, 'A'}
+    let rawDigest, hashed = hash.Sum256(bytes)
+    let rawHex, encoded = hash.LowerHex(rawDigest)
+    test.Assert(hashed && encoded && rawHex == expected)
+    let chunks [][]byte = [][]byte{[]byte{0}, []byte{}, []byte{255, 'A'}}
+    let chunkDigest, chunked = hash.SHA256Chunks(chunks, 3)
+    let chunkHex, chunkEncoded = hash.LowerHex(chunkDigest)
+    test.Assert(chunked && chunkEncoded && chunkHex == expected)
+    let empty, limited = hash.SHA256Chunks(chunks, 2)
+    test.Assert(!limited && len(empty.Bytes) == 0)
+    test.Assert(fs.Publish("digest-input", bytes, false) == fs.Status.Ok)
+    let fileDigest, streamed = hash.SHA256File("digest-input", 3)
+    let fileHex, fileEncoded = hash.LowerHex(fileDigest)
+    test.Assert(streamed == fs.ReadStatus.Ok && fileEncoded && fileHex == expected)
+    let failed, high = hash.SHA256File("digest-input", 2)
+    test.Assert(high == fs.ReadStatus.SizeLimit && len(failed.Bytes) == 0)
+    let stream, opened = hash.Start256(3)
+    let first []byte = []byte{0, 255}
+    test.Assert(opened && hash.Update256(stream, first))
+    first[0] = 17
+    test.Assert(hash.Update256(stream, []byte{'A'}))
+    let finished, complete = hash.Finish256(stream)
+    let finishedHex, goodHex = hash.LowerHex(finished)
+    test.Assert(complete && goodHex && finishedHex == expected)
+    test.Assert(!hash.Update256(stream, []byte{0}))
+    let refused, valid = hash.Finish256(stream)
+    test.Assert(!valid && len(refused.Bytes) == 0)
+    let large []byte = make([]byte, 131073)
+    test.Assert(fs.Publish("large-digest-input", large, false) == fs.Status.Ok)
+    let largeDigest, largeStatus = hash.SHA256File("large-digest-input", 131073)
+    let largeHex, gotLargeHex = hash.LowerHex(largeDigest)
+    let oneShot, gotOneShot = hash.Sum256(large)
+    let oneShotHex, gotOneShotHex = hash.LowerHex(oneShot)
+    test.Assert(largeStatus == fs.ReadStatus.Ok && gotLargeHex && gotOneShot && gotOneShotHex && largeHex == oneShotHex)
+}
