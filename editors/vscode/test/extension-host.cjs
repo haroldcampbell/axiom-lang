@@ -26,6 +26,69 @@ async function replaceBuffer(document, source) {
   assert.equal(await editor.edit((edit) => edit.replace(range, source)), true);
 }
 
+async function completion(document, offset, trigger = ".") {
+  return vscode.commands.executeCommand("vscode.executeCompletionItemProvider",
+    document.uri, document.positionAt(offset), trigger);
+}
+
+async function signature(document, trigger = "(") {
+  const source = document.getText();
+  return vscode.commands.executeCommand("vscode.executeSignatureHelpProvider",
+    document.uri, document.positionAt(source.lastIndexOf("\r\n}")), trigger);
+}
+
+async function verifyStandardLibraryHelp(root, config, executable) {
+  const sourcePath = path.join(root, "editor-help.ax");
+  const saved = "module main\r\nfn main() -> i32 { return 0 }\r\n";
+  fs.writeFileSync(sourcePath, saved);
+  const document = await open(vscode.Uri.file(sourcePath));
+  await config.update("executable", executable, vscode.ConfigurationTarget.Workspace);
+  const header = "module main\r\nuse std.fs\r\nuse std.cli\r\nfn main() -> i32 {\r\n";
+  const show = (body) => replaceBuffer(document, header + body + "\r\n}\r\n");
+  await show('\tcli.Out("😀"); fs.');
+  assert.equal(document.isDirty, true);
+  let items = await completion(document, document.getText().indexOf("fs.") + 3);
+  for (const label of ["Close", "Open", "ReadBytes", "ReadStatus", "ReadText"]) {
+    assert.ok(items.items.some((item) => item.label === label), label + " completion is missing");
+  }
+  const openItem = items.items.find((item) => item.label === "Open");
+  assert.equal(openItem.detail, "fs.Open(path text, write bool) -> (int, bool)");
+
+  await show('\tcli.Out("😀"); fs.OpTail');
+  items = await completion(document, document.getText().indexOf("Tail"), undefined);
+  const item = items.items.find((entry) => entry.label === "Open");
+  const range = item.range instanceof vscode.Range ? item.range : item.range.replacing;
+  assert.equal(document.getText(range), "OpTail");
+  const edit = new vscode.WorkspaceEdit();
+  edit.replace(document.uri, range, String(item.insertText ?? item.label));
+  assert.equal(await vscode.workspace.applyEdit(edit), true);
+  assert.match(document.getText(), /fs\.Open\r\n/);
+
+  await show("\tfs.Open(");
+  let help = await signature(document);
+  assert.equal(help.signatures[0].label, "fs.Open(path text, write bool) -> (int, bool)");
+  assert.equal(help.activeParameter, 0);
+  await show('\tfs.Open(choose("a,b", getName()), ');
+  help = await signature(document, ",");
+  assert.equal(help.activeParameter, 1);
+  assert.match(String(help.signatures[0].parameters[1].documentation), /truncate/);
+  const [start, end] = help.signatures[0].parameters[1].label;
+  assert.equal(help.signatures[0].label.slice(start, end), "write bool");
+
+  await show("\tcli.");
+  items = await completion(document, document.getText().indexOf("cli.") + 4);
+  assert.ok(items.items.some((entry) => entry.label === "Out"));
+  await show("\t// fs.");
+  items = await completion(document, document.getText().indexOf("fs.") + 3);
+  assert.equal(items?.items.some((entry) => entry.label === "Open") ?? false, false);
+  await replaceBuffer(document, document.getText().replace("use std.fs\r\n", "").replace("// fs.", "fs."));
+  items = await completion(document, document.getText().indexOf("fs.") + 3);
+  assert.equal(items?.items.some((entry) => entry.label === "Open") ?? false, false);
+  assert.equal(fs.readFileSync(sourcePath, "utf8"), saved);
+  await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
+  console.log("P016 standard-library completion and signature help passed");
+}
+
 async function run() {
   const executable = process.env.AXIOM_PINNED_EXECUTABLE;
   assert.ok(executable && path.isAbsolute(executable), "AXIOM_PINNED_EXECUTABLE must be absolute");
@@ -60,7 +123,7 @@ async function run() {
 
   const extension = vscode.extensions.getExtension("axiom-language.axiom-language");
   assert.ok(extension, "installed extension was not discovered");
-  assert.equal(extension.packageJSON.version, "0.2.1");
+  assert.equal(extension.packageJSON.version, "0.2.2");
   assert.equal(extension.packageJSON.capabilities.untrustedWorkspaces.supported, "limited");
   assert.ok(extension.packageJSON.contributes.grammars.some((item) => item.language === "axiom"));
   const extensionAPI = await extension.activate();
@@ -79,6 +142,11 @@ async function run() {
     assert.equal(edits?.length ?? 0, 0);
     await vscode.commands.executeCommand("axiom.checkSource");
     assert.equal(vscode.languages.getDiagnostics(document.uri).length, 0);
+    await replaceBuffer(document, "module main\r\nuse std.fs\r\nfn main() -> i32 {\r\n\tfs.\r\n}\r\n");
+    const completionResult = await completion(document, document.getText().indexOf("fs.") + 3);
+    assert.equal(completionResult?.items.some((item) => item.label === "Open") ?? false, false);
+    await replaceBuffer(document, document.getText().replace("fs.", "fs.Open("));
+    assert.equal((await signature(document))?.signatures.length ?? 0, 0);
     assert.equal(fs.existsSync(control("launches")), false, "Restricted Mode spawned the toolchain");
     noScratch();
     console.log("P016 Restricted Mode acceptance passed");
@@ -87,8 +155,9 @@ async function run() {
 
   const configuration = vscode.workspace.getConfiguration("axiom", folder.uri);
   const probe = process.env.AXIOM_TEST_PROBE;
-  await configuration.update("executable", probe, vscode.ConfigurationTarget.Workspace);
   await configuration.update("checkOnSave", false, vscode.ConfigurationTarget.Workspace);
+  await verifyStandardLibraryHelp(directRoot, configuration, executable);
+  await configuration.update("executable", probe, vscode.ConfigurationTarget.Workspace);
 
   const languages = await vscode.languages.getLanguages();
   assert.ok(languages.includes("axiom"), "Axiom language contribution is missing");
