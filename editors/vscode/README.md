@@ -2,8 +2,8 @@
 
 The private Axiom extension provides syntax highlighting, **Format Document**
 for the current editor buffer, and saved-source diagnostics in the Problems
-panel. It runs with VS Code 1.85 or newer. Highlighting works without the
-toolchain; formatting and checking use the configured `axiom` executable.
+panel. It runs with VS Code 1.85 or newer. Formatting, checking, and
+standard-library editor help use the configured Axiom installation.
 
 Formatting snapshots the current buffer to a private sibling file, invokes
 `axiom fmt --stdout`, and applies the result only if the document has not
@@ -18,14 +18,24 @@ partially checked. Newer checks supersede older responses, and byte ranges
 from the toolchain are converted to VS Code UTF-16 ranges. A workspace
 check skips diagnostic locations in files with unsaved edits.
 
-Toolchain commands are disabled in Restricted Mode. Syntax highlighting
-remains available. Set `axiom.executable` to a qualified executable path when
-the extension should not use `axiom` from `PATH`; set
+With `use std.fs` in the editor, type `fs.` to see its public functions and
+types. Type `fs.Open(` for parameter hints. As you move to the second
+argument, the hint explains when the file is opened for reading or created
+or truncated for writing. **Trigger Suggest** and **Trigger Parameter Hints**
+request the same features manually.
+
+Editor help reads the standard-library sources beside the configured
+toolchain. It supports source-backed standard modules in trusted local
+files, including unsaved edits. In Restricted Mode, syntax highlighting
+remains available.
+
+Set `axiom.executable` to a qualified executable path when
+the extension should use an installation outside `PATH`. Set
 `axiom.checkOnSave` to `false` to keep checking command-only.
 
 ## Install privately
 
-If you already have `axiom-language-0.2.1.vsix`, go straight to installation.
+If you already have `axiom-language-0.2.2.vsix`, go straight to installation.
 To create the VSIX yourself, run this from the `axiom-lang` checkout with
 Node.js 22.12 or newer and npm. The first run may download the packaging tool.
 
@@ -35,11 +45,11 @@ npx --yes @vscode/vsce@4.1.1 package --allow-missing-repository
 ```
 
 In VS Code, run **Extensions: Install from VSIX...** from the Command Palette
-and select `axiom-language-0.2.1.vsix`. With the `code` command on your PATH,
+and select `axiom-language-0.2.2.vsix`. With the `code` command on your PATH,
 you can also install it from the directory containing the file.
 
 ```sh
-code --install-extension axiom-language-0.2.1.vsix
+code --install-extension axiom-language-0.2.2.vsix
 ```
 
 Open an `.ax` file and select Axiom as the language mode if VS Code has not

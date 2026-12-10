@@ -6,6 +6,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const vscode = require("vscode");
 const tooling = require("./tooling");
+const stdlibHelp = require("./stdlib-help");
 
 const outputLimit = 4 * 1024 * 1024;
 const checks = new Map();
@@ -102,6 +103,70 @@ async function formatDocument(document, cancellation) {
   } finally {
     if (created) await fsp.rm(scratch, { force: true }).catch(() => undefined);
   }
+}
+
+function registerStandardLibraryHelp(context) {
+  const libraryMembers = stdlibHelp.createLibraryIndex();
+  const selector = { language: "axiom", scheme: "file" };
+  const allowed = (document, cancellation) =>
+    tooling.toolingAllowed(vscode.workspace.isTrusted, document.uri.scheme) &&
+    !cancellation.isCancellationRequested &&
+    !document.isClosed;
+
+  async function query(document, position, cancellation, findContext) {
+    if (!allowed(document, cancellation)) return undefined;
+    const version = document.version;
+    const current = findContext(document.getText(), document.offsetAt(position));
+    if (!current) return undefined;
+    const command = executable(document);
+    const members = await libraryMembers(command, workingDirectory(document), current.module);
+    if (!allowed(document, cancellation) || document.version !== version || executable(document) !== command) {
+      return undefined;
+    }
+    return { current, members };
+  }
+
+  context.subscriptions.push(vscode.languages.registerCompletionItemProvider(selector, {
+    async provideCompletionItems(document, position, cancellation) {
+      const result = await query(document, position, cancellation, stdlibHelp.completionContext);
+      if (!result) return undefined;
+      const { current, members } = result;
+      const range = new vscode.Range(document.positionAt(current.start), document.positionAt(current.end));
+      return members.map((member) => {
+        const kind = member.kind === "function" ? vscode.CompletionItemKind.Function :
+          member.kind === "enum" ? vscode.CompletionItemKind.Enum : vscode.CompletionItemKind.Struct;
+        const item = new vscode.CompletionItem(member.name, kind);
+        item.range = range;
+        if (member.label) item.detail = current.module + "." + member.label;
+        if (current.module === "fs") item.documentation = stdlibHelp.filesystemDocs[member.name]?.summary;
+        return item;
+      });
+    }
+  }, "."));
+
+  context.subscriptions.push(vscode.languages.registerSignatureHelpProvider(selector, {
+    async provideSignatureHelp(document, position, cancellation) {
+      const result = await query(document, position, cancellation, stdlibHelp.signatureContext);
+      if (!result) return undefined;
+      const { current, members } = result;
+      const member = members.find((item) => item.kind === "function" && item.name === current.name);
+      if (!member) return undefined;
+      const docs = current.module === "fs" ? stdlibHelp.filesystemDocs[member.name] : undefined;
+      const signature = new vscode.SignatureInformation(current.module + "." + member.label, docs?.summary);
+      let start = current.module.length + 1 + member.parameterStart;
+      signature.parameters = member.parameters.map((parameter) => {
+        const end = start + parameter.label.length;
+        const info = new vscode.ParameterInformation([start, end], docs?.[parameter.name]);
+        start = end + 2;
+        return info;
+      });
+      const help = new vscode.SignatureHelp();
+      help.signatures = [signature];
+      help.activeSignature = 0;
+      help.activeParameter = Math.max(0, Math.min(current.argument, member.parameters.length - 1));
+      return help;
+    }
+  }, "(", ",", ")"));
 }
 
 async function findWorkspaceRoute(document) {
@@ -305,6 +370,7 @@ function activate(context) {
   const channel = vscode.window.createOutputChannel("Axiom");
   outputChannel = channel;
   context.subscriptions.push(diagnostics, channel);
+  registerStandardLibraryHelp(context);
   context.subscriptions.push(vscode.languages.registerDocumentFormattingEditProvider(
     "axiom",
     {
