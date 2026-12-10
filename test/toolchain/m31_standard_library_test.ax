@@ -1,0 +1,104 @@
+module m31StandardLibrary
+use std.collections
+use std.fs
+use std.test
+use std.text
+use fixture_support
+
+fn same(value[] byte, expected[] byte) -> bool {
+	if len(value) != len(expected) { return false}
+	for index := 0; index < len(value); index ++ {
+		if value[index] != expected[index]{ return false}
+	}
+	return true
+}
+
+fn TestM31Case3108ExactResizeAndGrowCompatibility() {
+	let original[] byte = [] byte { 7, 9, 11}
+	let two, twoOK = collections.Resize(original, 2)
+	let three, threeOK = collections.Resize(original, 3)
+	let five, fiveOK = collections.Resize(original, 5)
+	test.Assert(twoOK && threeOK && fiveOK)
+	test.Assert(same(two, [] byte { 7, 9}) && same(three, original) && same(five, [] byte { 7, 9, 11, 0, 0}))
+	two[0] = 99
+	three[1] = 98
+	five[2] = 97
+	test.Assert(same(original, [] byte { 7, 9, 11}))
+	let empty, emptyOK = collections.Resize(nil, 0)
+	let zeroed, zeroedOK = collections.Resize(nil, 3)
+	test.Assert(emptyOK && len(empty) == 0 && zeroedOK && same(zeroed, [] byte { 0, 0, 0}))
+	let negative, negativeOK = collections.Resize(original,-1)
+	let oversized, oversizedOK = collections.Resize(original, 1048577)
+	test.Assert(!negativeOK && ! oversizedOK && len(negative) == 0 && len(oversized) == 0)
+	let maximum, maximumOK = collections.Resize(nil, 1048576)
+	test.Assert(maximumOK && len(maximum) == 1048576 && maximum[0] == 0 && maximum[1048575] == 0)
+	let grown, growOK = collections.Grow(original, 5)
+	let shrunk, shrinkOK = collections.Grow(original, 2)
+	test.Assert(growOK && same(grown, [] byte { 7, 9, 11, 0, 0}) && ! shrinkOK && len(shrunk) == 0)
+}
+
+fn TestM31Case3113ByteDelimiterScanning() {
+	let source text = "é{{title}}{% slot body %}"
+	let expression, expressionStatus = text.IndexFrom(source, "{{", 0)
+	let slot, slotStatus = text.IndexFrom(source, "{%", expression + 2)
+	test.Assert(expression == 2 && expressionStatus == text.IndexStatus.Found)
+	test.Assert(slot == 11 && slotStatus == text.IndexStatus.Found)
+	let missing, missingStatus = text.IndexFrom(source, "}}}", 0)
+	let invalidLow, lowStatus = text.IndexFrom(source, "{{",-1)
+	let invalidHigh, highStatus = text.IndexFrom(source, "{{", len(source) + 1)
+	let invalidEmpty, emptyStatus = text.IndexFrom(source, "", 0)
+	test.Assert(missing == - 1 && missingStatus == text.IndexStatus.NotFound)
+	test.Assert(invalidLow == - 1 && lowStatus == text.IndexStatus.Invalid)
+	test.Assert(invalidHigh == - 1 && highStatus == text.IndexStatus.Invalid)
+	test.Assert(invalidEmpty == - 1 && emptyStatus == text.IndexStatus.Invalid)
+	let malformed text = text([] byte { 255, 'x', '{', '{'})
+	let afterInvalid, malformedStatus = text.IndexFrom(malformed, "{{", 0)
+	test.Assert(afterInvalid == 2 && malformedStatus == text.IndexStatus.Found)
+}
+
+fn TestM31Case3114BoundedAssembly() {
+	let parts[] text = [] text { "<p>", "A &amp; B", "</p>"}
+	let complete, status = text.JoinBounded(parts, 16)
+	test.Assert(status == text.JoinStatus.Ok && complete == "<p>A &amp; B</p>")
+	let withEmpty, emptyStatus = text.JoinBounded([] text { "", "ok", ""}, 2)
+	test.Assert(emptyStatus == text.JoinStatus.Ok && withEmpty == "ok")
+	let rejected, rejectedStatus = text.JoinBounded(parts, 15)
+	test.Assert(rejectedStatus == text.JoinStatus.LimitExceeded && rejected == "")
+	let invalid, invalidStatus = text.JoinBounded(parts,-1)
+	let ceiling, ceilingStatus = text.JoinBounded(parts, 1048577)
+	test.Assert(invalidStatus == text.JoinStatus.InvalidLimit && ceilingStatus == text.JoinStatus.InvalidLimit)
+	test.Assert(invalid == "" && ceiling == "")
+}
+
+fn TestM31Case3115BoundedFileReads() {
+	fixture_support.WriteText("empty.html", "")
+	fixture_support.WriteText("template with spaces.html", "hello")
+	fixture_support.WriteText("oversized.html", "123456")
+	fixture_support.WriteText("invalid.html", "\xff")
+	fixture_support.WriteText("denied.html", "secret")
+	fixture_support.Require(raw.Mkdir("partials"), "could not create partials directory")
+
+	let empty, emptyStatus = fs.ReadText("empty.html", 0)
+	let exact, exactStatus = fs.ReadText("template with spaces.html", 5)
+	let bytes, bytesStatus = fs.ReadBytes("invalid.html", 1)
+	fixture_support.Require(emptyStatus == fs.ReadStatus.Ok && empty == "", "empty bounded read failed")
+	fixture_support.Require(exactStatus == fs.ReadStatus.Ok && exact == "hello", "exact bounded read failed")
+	fixture_support.Require(bytesStatus == fs.ReadStatus.Ok && same(bytes, [] byte { 255}), "byte bounded read failed")
+
+	let tooLarge, tooLargeStatus = fs.ReadText("oversized.html", 5)
+	let invalid, invalidStatus = fs.ReadText("invalid.html", 1)
+	let missing, missingStatus = fs.ReadText("missing.html", 5)
+	let directory, directoryStatus = fs.ReadText("partials", 5)
+	let badLimit, badLimitStatus = fs.ReadText("empty.html", 1048577)
+	fixture_support.Require(tooLargeStatus == fs.ReadStatus.SizeLimit && tooLarge == "", "size status failed")
+	fixture_support.Require(invalidStatus == fs.ReadStatus.InvalidUTF8 && invalid == "", "UTF-8 status failed")
+	fixture_support.Require(missingStatus == fs.ReadStatus.Missing && missing == "", "missing status failed")
+	fixture_support.Require(directoryStatus == fs.ReadStatus.NotRegular && directory == "", "directory status failed")
+	fixture_support.Require(badLimitStatus == fs.ReadStatus.InvalidLimit && badLimit == "", "limit status failed")
+
+	fixture_support.Require(test.SetWorkspaceMode("denied.html", 0), "could not deny input")
+	let denied, deniedStatus = fs.ReadText("denied.html", 6)
+	fixture_support.Require(deniedStatus == fs.ReadStatus.Denied && denied == "", "denied status failed")
+	let handle, opened = fs.Open("template with spaces.html", false)
+	fixture_support.Require(opened && fs.Close(handle), "bounded read retained or damaged file access")
+}
