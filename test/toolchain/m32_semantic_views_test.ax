@@ -1,0 +1,120 @@
+module m32SemanticViews
+use std.test
+use std.text
+use fixture_support
+use semantic_fixture
+
+fn invoke(before text, after text, extra []text, expected i32) -> test.CommandResult {
+    var args []text = []text{"semantic", "diff", "--before", before + ".json", "--after", after + ".json"}
+    for i := 0; i < len(extra); i++ { args = append(args, extra[i]) }
+    return fixture_support.Run(args, expected)
+}
+
+fn pick(name text, format text) -> []text {
+    return []text{"--format", format, "--declaration", "example.axiom/quote", "quote", "function", name}
+}
+
+fn assertOnce(value text, fragment text) {
+    let first, status = text.IndexFrom(value, fragment, 0)
+    fixture_support.Require(status == text.IndexStatus.Found, "expected " + fragment)
+    let next, more = text.IndexFrom(value, fragment, first + len(fragment))
+    fixture_support.Require(more == text.IndexStatus.NotFound, "duplicate " + fragment)
+}
+
+fn TestM32JSONCompatibilityAndPrettySelection() {
+    semantic_fixture.StageBase("base")
+    semantic_fixture.Snapshot("base", 0)
+    semantic_fixture.StageChanges("reviewed comment")
+    let body text = semantic_fixture.Snapshot("body", 0)
+    let digest text = semantic_fixture.BaseAPI()
+    semantic_fixture.CheckAPI("body", digest, 0)
+    let default test.CommandResult = invoke("base", "body", []text{"--api-report", "body-api.json"}, 0)
+    let explicit test.CommandResult = invoke("base", "body", []text{"--api-report", "body-api.json", "--format", "json"}, 0)
+    fixture_support.Require(default.Stdout == explicit.Stdout &&
+        semantic_fixture.Digest(default.Stdout) == "95a53c8dfa9cabbdb6edd7e427830bc6e5133a873e36435cc41e6222e9b78220", "compact JSON changed")
+    let selected test.CommandResult = invoke("base", "body", pick("Quote", "json"), 0)
+    assertOnce(selected.Stdout, "\"signatureChanged\":false")
+    fixture_support.RequireText(selected.Stdout, "\"api\":null")
+    fixture_support.RequireText(selected.Stdout, "\"fingerprintProfiles\"")
+    let pretty test.CommandResult = invoke("base", "body", []text{"--api-report", "body-api.json", "--format", "pretty",
+        "--declaration", "example.axiom/quote", "quote", "function", "Quote"}, 0)
+    assertOnce(pretty.Stdout, "Signature changed: false")
+    fixture_support.RequireText(pretty.Stdout, "Body: changed")
+    fixture_support.RequireText(pretty.Stdout, "Direct callers: [[\"example.axiom/quote\",\"main\",\"function\",\"main\"]]")
+    fixture_support.RequireText(pretty.Stdout, "Impact: complete")
+    fixture_support.RequireText(pretty.Stdout, "API verdict: compatible")
+    fixture_support.RequireText(pretty.Stdout, "Checked: [\"presence\",\"kind\",\"source-signature\"]")
+    fixture_support.WriteText("unknown.json", semantic_fixture.Replace(body,
+        "\"directReferences\":\"complete\"", "\"directReferences\":\"unavailable\""))
+    let unknown test.CommandResult = invoke("base", "unknown", pick("Quote", "pretty"), 0)
+    fixture_support.RequireText(unknown.Stdout, "Impact: unknown")
+    fixture_support.RequireText(unknown.Stdout, "API verdict: unavailable")
+    let same test.CommandResult = invoke("base", "base", []text{"--format", "pretty"}, 0)
+    fixture_support.RequireText(same.Stdout, "No declaration changes.")
+    semantic_fixture.Snapshot("signature", 0)
+    semantic_fixture.CheckAPI("signature", digest, 1)
+    let incompatible test.CommandResult = invoke("base", "signature",
+        []text{"--format", "pretty", "--api-report", "signature-api.json"}, 0)
+    fixture_support.RequireText(incompatible.Stdout, "API verdict: incompatible")
+    fixture_support.RequireText(incompatible.Stdout, "Signature changed: true")
+}
+
+fn TestM32ExactDeclarationKeysAndFailures() {
+    semantic_fixture.StageBase("base")
+    let base text = semantic_fixture.Snapshot("base", 0)
+    semantic_fixture.Rename("rename")
+    let renamed text = semantic_fixture.Snapshot("rename", 0)
+    let prior text = semantic_fixture.PriorID("quote", "Quote")
+    let sidecar text = semantic_fixture.Sidecar(base, renamed, prior,
+        semantic_fixture.Operation("rename", "quote", "Estimate", "reviewed-rename"))
+    fixture_support.WriteText("mapping.json", semantic_fixture.Identity("base.json", "rename.json", sidecar, 0))
+    let removed test.CommandResult = invoke("base", "rename", pick("Quote", "json"), 0)
+    fixture_support.RequireText(removed.Stdout, "\"change\":\"removed\"")
+    let added test.CommandResult = invoke("base", "rename", pick("Estimate", "json"), 0)
+    fixture_support.RequireText(added.Stdout, "\"change\":\"added\"")
+    let before test.CommandResult = invoke("base", "rename", append(append(pick("Quote", "json"), "--mapping"), "mapping.json"), 0)
+    let after test.CommandResult = invoke("base", "rename", append(append(pick("Estimate", "json"), "--mapping"), "mapping.json"), 0)
+    fixture_support.Require(before.Stdout == after.Stdout, "rename keys select distinct rows")
+    fixture_support.RequireText(before.Stdout, "\"continuity\":\"renamed\"")
+    let absent test.CommandResult = invoke("base", "rename", pick("quote", "json"), 1)
+    fixture_support.Require(absent.Stdout == "", "missing entry emitted output")
+    fixture_support.RequireText(absent.Stderr, "no change entry")
+    let invalid test.CommandResult = invoke("base", "rename", []text{"--format", "yaml"}, 2)
+    fixture_support.Require(invalid.Stdout == "", "invalid option emitted output")
+    let incomplete test.CommandResult = invoke("base", "rename", []text{"--declaration", "example.axiom/quote"}, 2)
+    fixture_support.Require(incomplete.Stdout == "", "incomplete option emitted output")
+    fixture_support.WriteText("bad.json", "{")
+    fixture_support.Require(invoke("base", "bad", []text{"--format", "pretty"}, 2).Stdout == "", "bad input emitted output")
+}
+
+fn snapshotID(snapshot text) -> text {
+    let pairs, parsed = raw.JSONObject(snapshot)
+    fixture_support.Require(parsed, "parse baseline snapshot")
+    for i := 0; i + 1 < len(pairs); i += 2 {
+        if pairs[i] == "snapshotId" { return pairs[i + 1] }
+    }
+    raw.TestFail("baseline snapshot ID absent")
+    return ""
+}
+
+fn TestM32AmbiguityAndOutputLimit() {
+    semantic_fixture.StageBase("base")
+    let snapshot text = semantic_fixture.Snapshot("base", 0)
+    let id text = snapshotID(snapshot)
+    fixture_support.WriteText("duplicate-map.json", "{\"beforeSnapshotId\":" + id +
+        ",\"afterSnapshotId\":" + id + ",\"mappings\":[{\"outcome\":\"renamed\"," +
+        "\"source\":[\"example.axiom/quote\",\"quote\",\"function\",\"seed\"]," +
+        "\"target\":[\"example.axiom/quote\",\"quote\",\"function\",\"Quote\"]}],\"conflicts\":[]}")
+    let ambiguous test.CommandResult = invoke("base", "base",
+        append(append(pick("Quote", "json"), "--mapping"), "duplicate-map.json"), 2)
+    fixture_support.Require(ambiguous.Stdout == "", "ambiguous view emitted output")
+    fixture_support.RequireText(ambiguous.Stderr, "ambiguous declaration")
+
+    var long text = "x"
+    for i := 0; i < 20; i++ { long += long }
+    fixture_support.WriteText("wide-api.json", "{\"checked\":[\"" + long[:1048544] + "\"]}")
+    let wide test.CommandResult = invoke("base", "base",
+        []text{"--format", "pretty", "--api-report", "wide-api.json"}, 2)
+    fixture_support.Require(wide.Stdout == "", "oversized pretty view emitted output")
+    fixture_support.RequireText(wide.Stderr, "output exceeds 1048576 bytes")
+}
