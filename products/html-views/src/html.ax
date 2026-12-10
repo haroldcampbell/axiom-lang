@@ -1,0 +1,253 @@
+module views
+use std.text
+
+fn nameEnd(source text, start int) -> int {
+    var at int = start
+    for at < len(source) && (letter(source[at]) || digit(source[at]) || source[at] == '-' ||
+        source[at] == '_' || source[at] == ':') {
+        at++
+    }
+    return at
+}
+
+fn listed(values text, value text) -> bool {
+    return text.Contains(values, "|" + value + "|")
+}
+
+fn normalElement(name text) -> bool {
+    return listed("|html|head|body|main|article|section|header|footer|nav|aside|div|p|h1|h2|h3|h4|h5|h6|ul|ol|li|dl|dt|dd|span|a|em|strong|b|i|small|code|pre|blockquote|figure|figcaption|", name)
+}
+
+fn voidElement(name text) -> bool {
+    return listed("|br|hr|img|meta|link|", name)
+}
+
+fn phrasing(name text) -> bool {
+    return listed("|a|span|em|strong|b|i|small|code|br|img|", name)
+}
+
+fn isPhrasingContainer(name text) -> bool {
+    return listed("|p|h1|h2|h3|h4|h5|h6|pre|span|em|strong|b|i|small|code|", name)
+}
+
+fn validNesting(elements []text, name text) -> bool {
+    var parent text = ""
+    if len(elements) > 0 { parent = elements[len(elements) - 1] }
+    if name == "html" { return parent == "" }
+    if name == "head" || name == "body" { return parent == "html" }
+    if parent == "html" { return false }
+    if name == "meta" || name == "link" { return parent == "head" }
+    if parent == "head" { return false }
+    if parent == "ul" || parent == "ol" { return name == "li" }
+    if parent == "dl" { return name == "dt" || name == "dd" }
+    // Fragments can have a list item at the root. When composed, the
+    // caller supplies the surrounding list.
+    if name == "li" || name == "dt" || name == "dd" { return parent == "" }
+    for i := 0; i < len(elements); i++ {
+        if (isPhrasingContainer(elements[i]) && !phrasing(name)) ||
+            (elements[i] == "a" && name == "a") {
+            return false
+        }
+    }
+    return true
+}
+
+fn compositionAllowed(elements []text) -> bool {
+    for i := 0; i < len(elements); i++ {
+        let name text = elements[i]
+        if isPhrasingContainer(name) || listed("|a|head|li|dt|dd|", name) { return false }
+    }
+    return true
+}
+
+fn valueAllowed(elements []text) -> bool {
+    if len(elements) == 0 { return true }
+    return !listed("|html|head|", elements[len(elements) - 1])
+}
+
+fn markupError(parser Parser, start int, detail text) {
+    var end int = parser.At
+    if end <= start { end = start + 1 }
+    fail(parser, "context", start, end, detail)
+}
+
+fn unsupportedToken(parser Parser, detail text) {
+    let start int = parser.At
+    var closing text = "}}"
+    if starts(parser.Source, start, "{%") { closing = "%}" }
+    let ignored, end = readToken(parser, closing)
+    fail(parser, "context", start, end, detail)
+}
+
+fn tokenAt(source text, at int) -> bool {
+    return starts(source, at, "{{") || starts(source, at, "{%")
+}
+
+fn readComment(parser Parser) -> bool {
+    let start int = parser.At
+    parser.At += 4
+    for parser.At < len(parser.Source) {
+        if starts(parser.Source, parser.At, "-->") {
+            parser.At += 3
+            return true
+        }
+        if tokenAt(parser.Source, parser.At) {
+            unsupportedToken(parser, "template token in an HTML comment")
+            return false
+        }
+        if starts(parser.Source, parser.At, "--") || parser.Source[parser.At] == '<' {
+            markupError(parser, start, "ambiguous HTML comment")
+            return false
+        }
+        parser.At++
+    }
+    markupError(parser, start, "unclosed HTML comment")
+    return false
+}
+
+fn readAttributes(parser Parser, name text, start int) -> []Node {
+    var nodes []Node = []Node{}
+    var literalStart int = start
+    let source text = parser.Source
+    var seen map[text]bool = make(map[text]bool)
+    for parser.At < len(source) && parser.Error.Kind == "" {
+        let spaced int = skipSpace(source, parser.At)
+        let separated bool = spaced > parser.At
+        parser.At = spaced
+        if parser.At == len(source) { break }
+        if source[parser.At] == '>' || (voidElement(name) && starts(source, parser.At, "/>")) {
+            if source[parser.At] == '/' { parser.At++ }
+            parser.At++
+            return append(nodes, literal(parser, literalStart, parser.At))
+        }
+        if tokenAt(source, parser.At) {
+            unsupportedToken(parser, "template token in an attribute name")
+            break
+        }
+        let first int = parser.At
+        parser.At = nameEnd(source, first)
+        if parser.At == first || !separated {
+            markupError(parser, first, "expected an attribute name")
+            break
+        }
+        let attribute text = lower(source[first:parser.At])
+        if seen[attribute] {
+            markupError(parser, first, "duplicate attribute")
+            break
+        }
+        seen[attribute] = true
+        let equals int = skipSpace(source, parser.At)
+        if equals == len(source) || source[equals] != '=' { continue }
+        parser.At = skipSpace(source, equals + 1)
+        if parser.At == len(source) { break }
+        if tokenAt(source, parser.At) {
+            unsupportedToken(parser, "template token in an unquoted attribute")
+            break
+        }
+        let quote byte = source[parser.At]
+        if quote != '"' && quote != '\'' {
+            // Scan the invalid unquoted value to locate any template token.
+            for parser.At < len(source) && !space(source[parser.At]) && source[parser.At] != '>' {
+                if tokenAt(source, parser.At) {
+                    unsupportedToken(parser, "template token in an unquoted attribute")
+                    break
+                }
+                parser.At++
+            }
+            markupError(parser, first, "attribute values must be quoted")
+            break
+        }
+        parser.At++
+        for parser.At < len(source) && source[parser.At] != quote && parser.Error.Kind == "" {
+            if tokenAt(source, parser.At) {
+                if !starts(source, parser.At, "{{") || !(attribute == "title" || attribute == "aria-label") ||
+                    !normalElement(name) && !listed("|br|hr|img|", name) || name == "head" || name == "html" {
+                    unsupportedToken(parser, "template token in an unsupported attribute")
+                    break
+                }
+                nodes = append(nodes, literal(parser, literalStart, parser.At))
+                nodes = append(nodes, readValue(parser, quote))
+                literalStart = parser.At
+            } else {
+                parser.At++
+            }
+        }
+        if parser.At == len(source) { break }
+        parser.At++
+    }
+    markupError(parser, start, "unclosed HTML tag")
+    return nodes
+}
+
+fn readMarkup(parser Parser, floor int) -> []Node {
+    let source text = parser.Source
+    let start int = parser.At
+    if starts(source, start, "<!--") {
+        readComment(parser)
+        return []Node{literal(parser, start, parser.At)}
+    }
+    if starts(source, start, "<!doctype html>") && len(parser.Elements) == 0 {
+        parser.At += len("<!doctype html>")
+        return []Node{literal(parser, start, parser.At)}
+    }
+    parser.At++
+    let closing bool = starts(source, parser.At, "/")
+    if closing { parser.At++ }
+    let first int = parser.At
+    parser.At = nameEnd(source, first)
+    let name text = lower(source[first:parser.At])
+    if tokenAt(source, parser.At) {
+        unsupportedToken(parser, "template token in an HTML tag name")
+        return []Node{}
+    }
+    if !normalElement(name) && !voidElement(name) {
+        // The rejected raw-text element is never admitted. Report a
+        // template token within it at that token when there is one.
+        if listed("|script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext|", name) && !closing {
+            let end, status = text.IndexFrom(lower(source), "</" + name, parser.At)
+            var stop int = len(source)
+            if status == text.IndexStatus.Found { stop = end }
+            for parser.At < stop {
+                if tokenAt(source, parser.At) {
+                    unsupportedToken(parser, "template token in unsupported HTML content")
+                    return []Node{}
+                }
+                parser.At++
+            }
+        }
+        markupError(parser, start, "unsupported HTML element " + name)
+        return []Node{}
+    }
+    if closing {
+        let count int = len(parser.Elements)
+        parser.At = skipSpace(source, parser.At)
+        if count <= floor || parser.Elements[count - 1] != name ||
+            parser.At == len(source) || source[parser.At] != '>' {
+            markupError(parser, start, "unexpected closing HTML tag " + name)
+            return []Node{}
+        }
+        parser.Elements = parser.Elements[:count - 1]
+        parser.At++
+        return []Node{literal(parser, start, parser.At)}
+    }
+    if !validNesting(parser.Elements, name) {
+        markupError(parser, start, "HTML element requires a different parent context")
+        return []Node{}
+    }
+    if !voidElement(name) {
+        if len(parser.Elements) == 32 {
+            fail(parser, "limit", start, parser.At, "HTML depth")
+            return []Node{}
+        }
+        parser.Elements = append(parser.Elements, name)
+    }
+    return readAttributes(parser, name, start)
+}
+
+fn lower(value text) -> text {
+    let data []byte = []byte(value)
+    for i := 0; i < len(data); i++ {
+        if data[i] >= 'A' && data[i] <= 'Z' { data[i] = data[i] + 32 }
+    }
+    return text(data)
+}
