@@ -2,6 +2,7 @@ module semantic
 use compiler.driver
 use compiler.frontend
 use stdlib.cli
+use stdlib.text
 use tooling.common
 use tooling.json
 use tooling.package
@@ -285,6 +286,8 @@ fn DiffCommand(args[] text) -> int {
 	var afterPath text = ""
 	var mappingPath text = ""
 	var apiPath text = ""
+	var format text = ""
+	var selection text = ""
 	var index int = 0
 	for index < len(args) {
 		if args[index] == "--before" && index + 1 < len(args) && beforePath == "" {
@@ -299,6 +302,20 @@ fn DiffCommand(args[] text) -> int {
 		} else if args[index] == "--api-report" && index + 1 < len(args) && apiPath == "" {
 			apiPath = args[index + 1]
 			index += 2
+		} else if args[index] == "--format" && index + 1 < len(args) && format == "" {
+			format = args[index + 1]
+			if format != "json" && format != "pretty" { return diffUsage() }
+			index += 2
+		} else if args[index] == "--declaration" && index + 4 < len(args) && selection == "" {
+			let keys []text = args[index + 1:index + 5]
+			for keyIndex := 0; keyIndex < len(keys); keyIndex++ {
+				if keys[keyIndex] == "" || keys[keyIndex][0] == '-' { return diffUsage() }
+			}
+			selection = json.RenderStringArray(keys)
+			let key, valid = parseSemanticKey(selection)
+			if !valid { return diffUsage() }
+			selection = key.Raw
+			index += 5
 		} else {
 			return diffUsage()
 		}
@@ -326,15 +343,32 @@ fn DiffCommand(args[] text) -> int {
 		apiReport, ok = json.Canonical(apiSource)
 		if ! ok { return common.Operational("semantic diff", "invalid API report")}
 	}
-	var output text = diffReport(before, after, continuity, apiReport)
+	var changes []text = diffChanges(before, after, continuity)
+	if selection != "" {
+		let selected, count = selectDiff(changes, selection)
+		if count == 0 {
+			cli.Err("semantic diff: no change entry for " + common.Trim(selection) + "\n")
+			return 1
+		}
+		if count > 1 { return common.Operational("semantic diff", "ambiguous declaration " + common.Trim(selection)) }
+		changes = []text{selected}
+	}
+	if format == "pretty" {
+		let output, status = prettyDiff(before, after, changes, apiReport, selection != "")
+		if status != text.JoinStatus.Ok { return common.Operational("semantic diff", "output exceeds 1048576 bytes") }
+		cli.Out(output)
+		return 0
+	}
+	var output text = diffReport(before, after, changes, apiReport)
 	output, ok = json.Canonical(output)
 	if ! ok { return common.Operational("semantic diff", "could not render report")}
+	if selection != "" && len(output) > 1048576 { return common.Operational("semantic diff", "output exceeds 1048576 bytes") }
 	cli.Out(output)
 	return 0
 }
 
 fn diffUsage() -> int {
-	cli.Err("usage: axiom semantic diff --before REPORT --after REPORT [--mapping REPORT] [--api-report REPORT]\n")
+	cli.Err("usage: axiom semantic diff --before REPORT --after REPORT [--mapping REPORT] [--api-report REPORT] [--format json|pretty] [--declaration PACKAGE NAMESPACE KIND NAME]\n")
 	return 2
 }
 
@@ -408,7 +442,7 @@ fn readContinuity(path text, beforeID text, afterID text) -> (ContinuityReport, 
 	return ContinuityReport{ Accepted : accepted, Conflicted : conflicted}, true, ""
 }
 
-fn diffReport(before SnapshotReport, after SnapshotReport, continuity ContinuityReport, apiReport text) -> text {
+fn diffChanges(before SnapshotReport, after SnapshotReport, continuity ContinuityReport) -> []text {
 	var changes[] text = [] text {}
 	var matched map[text] bool = make(map[text] bool)
 	for index := 0; index < len(before.Evidence); index ++ {
@@ -440,11 +474,88 @@ fn diffReport(before SnapshotReport, after SnapshotReport, continuity Continuity
 		let record text = "{\"after\":" + right.Key.Raw + ",\"before\":null,\"change\":\"added\",\"uncertainty\":" + json.Quote(uncertainty) + "}"
 		changes = append(changes, "null\x00" + right.Key.Raw + "@semantic-payload@" + record)
 	}
-	changes = sortPayloads(changes)
+	return sortPayloads(changes)
+}
+
+fn diffReport(before SnapshotReport, after SnapshotReport, changes []text, apiReport text) -> text {
 	return "{\"afterSnapshotId\":" + json.Quote(after.ID) + ",\"api\":" + apiReport +
 	",\"beforeSnapshotId\":" + json.Quote(before.ID) + ",\"changes\":" + renderPayloads(changes) +
 	",\"fingerprintProfiles\":[\"axiom-token-v1\",\"axiom-checked-body-v1\"],\"package\":" +
 	json.Quote(after.Package) + ",\"schema\":1,\"selectedFingerprint\":\"axiom-checked-body-v1\"}"
+}
+
+fn selectDiff(changes []text, key text) -> (text, int) {
+	var selected text = ""
+	var count int = 0
+	for i := 0; i < len(changes); i++ {
+		let fields, valid = json.Object(payload(changes[i]))
+		let before, hasBefore = json.Field(fields, "before")
+		let after, hasAfter = json.Field(fields, "after")
+		if valid && ((hasBefore && sameDiffKey(before, key)) || (hasAfter && sameDiffKey(after, key))) {
+			selected = changes[i]
+			count++
+			if count > 1 { break }
+		}
+	}
+	return selected, count
+}
+
+fn sameDiffKey(fragment text, key text) -> bool {
+	if fragment == "null" { return false }
+	let canonical, valid = json.Canonical(fragment)
+	return valid && canonical == key
+}
+
+fn diffValue(fields []text, name text) -> text {
+	let value, found = json.Field(fields, name)
+	if !found || value == "null" { return "unavailable" }
+	let decoded, stringValue = json.String(value)
+	if stringValue { return decoded }
+	return value
+}
+
+fn prettyChange(fields []text) -> text {
+	let change text = diffValue(fields, "change")
+	let bodySource, hasBody = json.Field(fields, "body")
+	let body, read = json.Object(bodySource)
+	return "\n" + change + "\n" +
+		"  Before: " + diffValue(fields, "before") + "\n" +
+		"  After: " + diffValue(fields, "after") + "\n" +
+		"  Continuity: " + diffValue(fields, "continuity") + "\n" +
+		"  Signature changed: " + diffValue(fields, "signatureChanged") + "\n" +
+		"  Body: " + diffValue(body, "change") + "\n" +
+		"  Direct callers: " + diffValue(fields, "callers") + "\n" +
+		"  Impact: " + diffValue(fields, "impact") + "\n" +
+		"  Uncertainty: " + diffValue(fields, "uncertainty") + "\n"
+}
+
+fn prettyDiff(before SnapshotReport, after SnapshotReport, changes []text, apiReport text, selected bool) -> (text, text.JoinStatus) {
+	let heading text = "Semantic diff for " + json.Quote(after.Package) + "\n" +
+		"Before snapshot: " + json.Quote(before.ID) + "\n" +
+		"After snapshot: " + json.Quote(after.ID) + "\n"
+	var parts []text = []text{heading}
+	var used int = len(heading)
+	for i := 0; i < len(changes); i++ {
+		let row, read = json.Object(payload(changes[i]))
+		if read && (selected || diffValue(row, "change") != "unchanged") {
+			let line text = prettyChange(row)
+			if len(line) > 1048576 - used { return "", text.JoinStatus.LimitExceeded }
+			used += len(line)
+			parts = append(parts, line)
+		}
+	}
+	if len(parts) == 1 { parts = append(parts, "\nNo declaration changes.\n") }
+	var verdict text = "\nAPI verdict: unavailable\n"
+	if apiReport != "null" {
+		let fields, read = json.Object(apiReport)
+		if read {
+			verdict = "\nAPI verdict: " + diffValue(fields, "status") + "\n" +
+				"  View: " + diffValue(fields, "view") + "\n" +
+				"  Checked: " + diffValue(fields, "checked") + "\n" +
+				"  Unchecked: " + diffValue(fields, "unchecked") + "\n"
+		}
+	}
+	return text.JoinBounded(append(parts, verdict), 1048576)
 }
 
 fn diffDeclaration(before SnapshotReport, after SnapshotReport, left DeclarationEvidence, right DeclarationEvidence, continuity text) -> text {
