@@ -1,0 +1,69 @@
+module pattern
+
+type Status enum {
+    Match
+    NoMatch
+    Invalid
+    LimitExceeded
+}
+
+type Part struct {
+    Kind int
+    Value byte
+}
+
+fn tokenize(glob text) -> ([]Part, bool) {
+    var parts []Part = []Part{}
+    for i := 0; i < len(glob); i++ {
+        let value byte = glob[i]
+        if value == '*' {
+            parts = append(parts, Part{Kind: 1, Value: 0})
+        } else if value == '?' {
+            parts = append(parts, Part{Kind: 2, Value: 0})
+        } else if value == '\\' {
+            i++
+            if i == len(glob) { return []Part{}, false }
+            parts = append(parts, Part{Kind: 0, Value: glob[i]})
+        } else {
+            parts = append(parts, Part{Kind: 0, Value: value})
+        }
+    }
+    return parts, true
+}
+
+fn Match(glob text, value text, maxSteps int) -> Status {
+    if maxSteps < 0 || maxSteps > 1048576 { return Status.Invalid }
+    if len(glob) > 1024 || len(value) > 1048576 { return Status.LimitExceeded }
+    let parts, valid = tokenize(glob)
+    if !valid { return Status.Invalid }
+    var step int = 0
+    var patternAt int = 0
+    var valueAt int = 0
+    var star int = -1
+    var consumed int = 0
+    for valueAt < len(value) {
+        if step == maxSteps { return Status.LimitExceeded }
+        step++
+        if patternAt < len(parts) && parts[patternAt].Kind == 1 {
+            star = patternAt
+            consumed = valueAt
+            patternAt++
+        } else if patternAt < len(parts) && (parts[patternAt].Kind == 2 || parts[patternAt].Value == value[valueAt]) {
+            patternAt++
+            valueAt++
+        } else if star >= 0 {
+            consumed++
+            valueAt = consumed
+            patternAt = star + 1
+        } else {
+            return Status.NoMatch
+        }
+    }
+    for patternAt < len(parts) {
+        if step == maxSteps { return Status.LimitExceeded }
+        step++
+        if parts[patternAt].Kind != 1 { return Status.NoMatch }
+        patternAt++
+    }
+    return Status.Match
+}

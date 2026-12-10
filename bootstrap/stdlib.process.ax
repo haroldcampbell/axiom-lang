@@ -16,6 +16,7 @@ type Outcome enum {
     TimedOut
     OutputLimit
     CleanupFailed
+    Cancelled
 }
 
 type Request struct {
@@ -41,10 +42,24 @@ type Result struct {
 
 fn Run(capability authority.Capability, request Request) -> Result {
     if !authority.Check(capability, "process.exec") {
-        return Result{Outcome: Outcome.Denied, HasExitCode: false, ExitCode: 0, Signal: 0,
-            Stdout: []byte{}, Stderr: []byte{}}
+        return processResult([]byte{}, []byte{}, 0, 1)
     }
     let stdout, stderr, status, outcome = raw.ProcessExec(request, capability.Token)
+    return processResult(stdout, stderr, status, outcome)
+}
+
+fn RunControlled(capability authority.Capability, request Request, stdin []byte, cancel fn() -> bool) -> Result {
+    if !authority.Check(capability, "process.exec") {
+        return processResult([]byte{}, []byte{}, 0, 1)
+    }
+    if len(stdin) > 1048576 { return processResult([]byte{}, []byte{}, 0, 0) }
+    var input []byte = stdin
+    if len(input) == 0 { input = []byte{} }
+    let stdout, stderr, status, outcome = raw.ProcessExecControlled(request, capability.Token, input, cancel)
+    return processResult(stdout, stderr, status, outcome)
+}
+
+fn processResult(stdout []byte, stderr []byte, status int, outcome int) -> Result {
     let answer Result = Result{Outcome: Outcome.Invalid, HasExitCode: false, ExitCode: 0, Signal: 0,
         Stdout: stdout, Stderr: stderr}
     if outcome == 1 { answer.Outcome = Outcome.Denied }
@@ -54,5 +69,6 @@ fn Run(capability authority.Capability, request Request) -> Result {
     if outcome == 5 { answer.Outcome = Outcome.TimedOut }
     if outcome == 6 { answer.Outcome = Outcome.OutputLimit }
     if outcome == 7 { answer.Outcome = Outcome.CleanupFailed }
+    if outcome == 8 { answer.Outcome = Outcome.Cancelled }
     return answer
 }
