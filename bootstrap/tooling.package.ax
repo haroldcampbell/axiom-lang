@@ -1,4 +1,7 @@
 module package
+use stdlib.collections
+use stdlib.path
+use stdlib.text
 use compiler.frontend
 use tooling.common
 use tooling.json
@@ -108,13 +111,13 @@ fn inferredOutput(input text) -> text {
         let relative, related = raw.PathRelative("/", clean)
         let current, currentRelated = raw.PathRelative("/", ".")
         if related && currentRelated && relative == current { return "out.axb" }
-        let directory text = common.PathBase(relative)
+        let directory text = path.Base(relative)
         if directory == "" { return "" }
         return directory + ".axb"
     }
-    let file text = common.PathBase(clean)
+    let file text = path.Base(clean)
     if file == "" { return "" }
-    if common.HasSuffix(file, ".ax") { return file[:len(file)-3] + ".axb" }
+    if text.HasSuffix(file, ".ax") { return file[:len(file)-3] + ".axb" }
     return file + ".axb"
 }
 
@@ -140,8 +143,8 @@ fn watchFingerprint(root text) -> (text, bool, text) {
 	var total int = len(manifest)
 	for index := 0; index < len(files); index++ {
 		let relative text = files[index]
-		if !common.HasPrefix(relative, "src/") || !common.HasSuffix(relative, ".ax") ||
-			common.Index(relative, "/.axiom-format-") >= 0 { continue }
+		if !text.HasPrefix(relative, "src/") || !text.HasSuffix(relative, ".ax") ||
+			text.Index(relative, "/.axiom-format-") >= 0 { continue }
 		var source []byte = []byte{}
 		source, ok = raw.ReadBytes(raw.PathJoin(clean, relative), 1048576)
 		if !ok { return "", false, "cannot observe " + relative }
@@ -509,7 +512,7 @@ fn buildLockedPackage(root text, output text, requestedCache text, mandatory boo
 
 fn stagedSourceRoot(sourceRoot text, index int) -> text {
     if index == 0 { return sourceRoot }
-    return raw.PathJoin(raw.PathDir(sourceRoot), "package-" + common.Decimal(index))
+    return raw.PathJoin(raw.PathDir(sourceRoot), "package-" + text.FormatInt(index))
 }
 
 fn packagePolicies(sourceRoot text, packages[] PackageData, records[] LockedRecord) -> [] frontend.PackagePolicy {
@@ -563,13 +566,13 @@ fn readPackage(root text) -> (PackageData, bool, text) {
     files, ok = raw.ListTree(sourceRoot)
     if !ok { return PackageData{}, false, "symlink or unreadable source rejected: " + sourceRoot }
     var digestInput text = "AXIOM-PACKAGE-1\n"
-    digestInput += "axiom.json\x00" + common.Decimal(len(source)) + "\n" + source
+    digestInput += "axiom.json\x00" + text.FormatInt(len(source)) + "\n" + source
     for index := 0; index < len(files); index++ {
         let path text = manifest.Source + "/" + files[index]
         var body text = ""
         body, ok = raw.ReadText(raw.PathJoin(sourceRoot, files[index]), 1048576)
         if !ok { return PackageData{}, false, path + ": unavailable" }
-        digestInput += path + "\x00" + common.Decimal(len(body)) + "\n" + body
+        digestInput += path + "\x00" + text.FormatInt(len(body)) + "\n" + body
     }
     return PackageData{Root: root, Manifest: manifest, Digest: common.DigestText(digestInput), Files: files}, true, ""
 }
@@ -581,14 +584,14 @@ fn ParseManifest(source text) -> (Manifest, bool, text) {
     if !ok { return Manifest{}, false, "duplicate JSON field or invalid manifest JSON" }
     let known []text = []text{"schema", "package", "release", "source", "dependencies", "apiViews"}
     for index := 0; index+1 < len(fields); index += 2 {
-        if !common.Contains(known, fields[index]) && !common.HasPrefix(fields[index], "x-") { return Manifest{}, false, "unknown manifest field " + fields[index] }
+        if !collections.ContainsText(known, fields[index]) && !text.HasPrefix(fields[index], "x-") { return Manifest{}, false, "unknown manifest field " + fields[index] }
     }
     var rawValue text = ""
     var present bool = false
     var schema int = 0
     rawValue, present = json.Field(fields, "schema")
     if present { schema, ok = json.Int(rawValue) }
-    if !present || !ok || schema != 1 || common.Trim(rawValue) != "1" { return Manifest{}, false, "manifest schema must be 1" }
+    if !present || !ok || schema != 1 || text.Trim(rawValue) != "1" { return Manifest{}, false, "manifest schema must be 1" }
     var packageName text = ""
     rawValue, present = json.Field(fields, "package")
     if present { packageName, ok = json.String(rawValue) }
@@ -619,7 +622,7 @@ fn ParseManifest(source text) -> (Manifest, bool, text) {
         requestFields, ok = json.Object(requestRaw)
         if !ok { return Manifest{}, false, "invalid dependency " + alias }
         for fieldIndex := 0; fieldIndex+1 < len(requestFields); fieldIndex += 2 {
-            if requestFields[fieldIndex] != "package" && requestFields[fieldIndex] != "release" && requestFields[fieldIndex] != "api" && !common.HasPrefix(requestFields[fieldIndex], "x-") {
+            if requestFields[fieldIndex] != "package" && requestFields[fieldIndex] != "release" && requestFields[fieldIndex] != "api" && !text.HasPrefix(requestFields[fieldIndex], "x-") {
                 return Manifest{}, false, "unknown dependency field " + requestFields[fieldIndex] + " in " + alias
             }
         }
@@ -776,8 +779,8 @@ fn renderLock(root Manifest, records []LockedRecord, packages []PackageData, sna
     var edgeJSON text = "["
     for index := 0; index < len(edges); index++ {
         if index > 0 { edgeJSON += "," }
-        let first int = common.Index(edges[index], "\x00")
-        let secondRelative int = common.Index(edges[index][first+1:], "\x00")
+        let first int = text.Index(edges[index], "\x00")
+        let secondRelative int = text.Index(edges[index][first+1:], "\x00")
         let second int = first + 1 + secondRelative
         edgeJSON += "{\"alias\":" + json.Quote(edges[index][first+1:second]) + ",\"from\":" + json.Quote(edges[index][0:first]) + ",\"to\":" + json.Quote(edges[index][second+1:]) + "}"
     }
@@ -800,7 +803,7 @@ fn seedPackage(cache text, packageData PackageData) -> bool {
     files, ok = raw.ListTree(packageData.Root)
     if !ok { return false }
     for index := 0; index < len(files); index++ {
-        if files[index] != "axiom.json" && !common.HasPrefix(files[index], "src/") { continue }
+        if files[index] != "axiom.json" && !text.HasPrefix(files[index], "src/") { continue }
         let sourcePath text = raw.PathJoin(packageData.Root, files[index])
         let destinationPath text = raw.PathJoin(destination, files[index])
         var value []byte = []byte{}
@@ -818,7 +821,7 @@ fn copySources(packageData PackageData, destination text) -> bool {
     let files []text = packageData.Files
     var ok bool = false
     for index := 0; index < len(files); index++ {
-        if !common.HasSuffix(files[index], ".ax") { continue }
+        if !text.HasSuffix(files[index], ".ax") { continue }
         let destinationPath text = raw.PathJoin(destination, files[index])
         var value []byte = []byte{}
         value, ok = raw.ReadBytes(raw.PathJoin(sourceRoot, files[index]), 1048576)
@@ -833,7 +836,7 @@ fn sortLockedRecords(records []LockedRecord) -> []LockedRecord {
     keys = raw.SortText(keys)
     var sorted []LockedRecord = []LockedRecord{}
     for keyIndex := 0; keyIndex < len(keys); keyIndex++ {
-		let separator int = common.Index(keys[keyIndex], "\x00")
+		let separator int = text.Index(keys[keyIndex], "\x00")
 		let recordIndex int = lockedRecordIndex(records, keys[keyIndex][:separator], keys[keyIndex][separator+1:])
         sorted = append(sorted, records[recordIndex])
     }
@@ -883,10 +886,10 @@ fn dependencyLabel(dependency Dependency, via text) -> text {
 }
 
 fn validPackageID(value text) -> bool {
-    if value == "" || common.Index(value, "/") <= 0 || value[0] == '.' || value[0] == '-' || value[len(value)-1] == '.' || value[len(value)-1] == '-' || value[len(value)-1] == '/' { return false }
+    if value == "" || text.Index(value, "/") <= 0 || value[0] == '.' || value[0] == '-' || value[len(value)-1] == '.' || value[len(value)-1] == '-' || value[len(value)-1] == '/' { return false }
     for index := 0; index < len(value); index++ {
         let current byte = value[index]
-        if !common.IsLower(current) && !common.IsDigit(current) && current != '.' && current != '-' && current != '/' { return false }
+        if !text.IsASCIILower(current) && !text.IsASCIIDigit(current) && current != '.' && current != '-' && current != '/' { return false }
         if index > 0 && (current == '.' || current == '-' || current == '/') && (value[index-1] == '.' || value[index-1] == '-' || value[index-1] == '/') { return false }
     }
     return true
@@ -898,7 +901,7 @@ fn validRelease(value text) -> bool {
     for index := 0; index <= len(value); index++ {
         if index == len(value) || value[index] == '.' {
             if index == start || index-start > 1 && value[start] == '0' { return false }
-            for digitIndex := start; digitIndex < index; digitIndex++ { if !common.IsDigit(value[digitIndex]) { return false } }
+            for digitIndex := start; digitIndex < index; digitIndex++ { if !text.IsASCIIDigit(value[digitIndex]) { return false } }
             parts++
             start = index+1
         }
@@ -908,21 +911,21 @@ fn validRelease(value text) -> bool {
 
 fn validView(value text) -> bool {
     if value == "" || value[0] == '0' { return false }
-    for index := 0; index < len(value); index++ { if !common.IsDigit(value[index]) { return false } }
+    for index := 0; index < len(value); index++ { if !text.IsASCIIDigit(value[index]) { return false } }
     return true
 }
 
 fn validDigest(value text) -> bool {
     if len(value) != 64 { return false }
     for index := 0; index < len(value); index++ {
-        if !common.IsDigit(value[index]) && !(value[index] >= 'a' && value[index] <= 'f') { return false }
+        if !text.IsASCIIDigit(value[index]) && !(value[index] >= 'a' && value[index] <= 'f') { return false }
     }
     return true
 }
 
 fn validExport(value text) -> bool {
-    let dot int = common.LastIndexByte(value, '.')
-    if dot <= 0 || dot+1 >= len(value) || !common.IsUpper(value[dot+1]) { return false }
+    let dot int = text.LastIndexByte(value, '.')
+    if dot <= 0 || dot+1 >= len(value) || !text.IsASCIIUpper(value[dot+1]) { return false }
     var start int = 0
     for index := 0; index <= len(value); index++ {
         if index == len(value) || value[index] == '.' {

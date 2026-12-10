@@ -1,4 +1,6 @@
 module api
+use stdlib.collections
+use stdlib.text
 use compiler.frontend
 use tooling.common
 use tooling.json
@@ -154,7 +156,7 @@ fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, boo
     var modules []text = []text{}
     var paths []text = []text{}
     for index := 0; index < len(files); index++ {
-        if !common.HasSuffix(files[index], ".ax") { continue }
+        if !text.HasSuffix(files[index], ".ax") { continue }
         var source text = ""
         source, ok = raw.ReadText(raw.PathJoin(sourceRoot, files[index]), 1048576)
         if !ok { return []Symbol{}, false, files[index] + ": unavailable" }
@@ -167,7 +169,7 @@ fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, boo
     var symbols []Symbol = []Symbol{}
     for exportIndex := 0; exportIndex < len(exports); exportIndex++ {
         let full text = exports[exportIndex]
-        let dot int = common.LastIndexByte(full, '.')
+        let dot int = text.LastIndexByte(full, '.')
         let moduleName text = full[0:dot]
         let name text = full[dot+1:]
         var found bool = false
@@ -214,7 +216,7 @@ fn declarationSymbol(packageName text, moduleName text, name text, source text, 
         return Symbol{Package: packageName, Module: moduleName, Kind: "function", Name: name, Signature: signature}, true, ""
     }
     let typeNeedle text = "type " + name + " struct"
-    let typeAt int = common.Index(source, typeNeedle)
+    let typeAt int = text.Index(source, typeNeedle)
     if typeAt < 0 {
         var declared frontend.EnumInfo
         var message text = ""
@@ -238,16 +240,16 @@ fn declarationSymbol(packageName text, moduleName text, name text, source text, 
     var lineStart int = 0
     for cursor := 0; cursor <= len(body); cursor++ {
         if cursor == len(body) || body[cursor] == '\n' || body[cursor] == ';' {
-            let line text = common.Trim(body[lineStart:cursor])
+            let line text = text.Trim(body[lineStart:cursor])
             lineStart = cursor+1
             if line == "" { continue }
             let split int = firstSpace(line)
             if split <= 0 { return Symbol{}, false, "unsupported record field" }
-            let fieldName text = common.Trim(line[0:split])
+            let fieldName text = text.Trim(line[0:split])
             var fieldType text = ""
             var ok bool = false
             var message text = ""
-            fieldType, ok, message = signatureType(common.Trim(line[split:]), moduleName, packageName, visible)
+            fieldType, ok, message = signatureType(text.Trim(line[split:]), moduleName, packageName, visible)
             if !ok { return Symbol{}, false, message }
             fields = append(fields, "{\"name\":" + json.Quote(fieldName) + ",\"type\":" + json.Quote(fieldType) + "}")
         }
@@ -266,7 +268,7 @@ fn apiRequirements(function frontend.FunctionInfo) -> text {
 }
 
 fn signatureType(source text, moduleName text, packageName text, visible []text) -> (text, bool, text) {
-    let value text = common.Trim(source)
+    let value text = text.Trim(source)
 	if value == "authority.Capability" { return "std.authority.Capability", true, "" }
     if value == "i32" { return "I32", true, "" }
     if value == "i64" { return "I64", true, "" }
@@ -284,14 +286,14 @@ fn signatureType(source text, moduleName text, packageName text, visible []text)
         if !failureOK { return "", false, failureError }
         return "Result<" + success + "," + failure + ">", true, ""
     }
-    if common.HasPrefix(value, "*") {
+    if text.HasPrefix(value, "*") {
         var nested text = ""
         var ok bool = false
         var message text = ""
         nested, ok, message = signatureType(value[1:], moduleName, packageName, visible)
         return "*" + nested, ok, message
     }
-    if common.HasPrefix(value, "[]") {
+    if text.HasPrefix(value, "[]") {
         var nested text = ""
         var ok bool = false
         var message text = ""
@@ -299,8 +301,8 @@ fn signatureType(source text, moduleName text, packageName text, visible []text)
         return "[]" + nested, ok, message
     }
     var full text = moduleName + "." + value
-    if common.Contains(visible, value) { full = value }
-    if common.Contains(visible, full) { return packageName + ":" + full, true, "" }
+    if collections.ContainsText(visible, value) { full = value }
+    if collections.ContainsText(visible, full) { return packageName + ":" + full, true, "" }
     return "", false, "type " + full + " hidden from the view"
 }
 
@@ -355,7 +357,7 @@ fn parseBaseline(source text) -> (Baseline, bool) {
         var canonical text = ""
         canonical, ok = json.Canonical(signature)
         if !ok { return Baseline{}, false }
-        symbols = append(symbols, Symbol{Package: id[0], Module: id[1], Kind: kind, Name: id[3], Signature: common.Trim(canonical)})
+        symbols = append(symbols, Symbol{Package: id[0], Module: id[1], Kind: kind, Name: id[3], Signature: text.Trim(canonical)})
     }
     return Baseline{Package: packageName, Release: release, View: view, PayloadDigest: payloadDigest, Symbols: symbols}, true
 }
@@ -365,7 +367,7 @@ fn compareSymbols(before []Symbol, after []Symbol, view text) -> []text {
     for index := 0; index < len(before); index++ { keys = append(keys, before[index].Module + "." + before[index].Name) }
     for index := 0; index < len(after); index++ {
         let key text = after[index].Module + "." + after[index].Name
-        if !common.Contains(keys, key) { keys = append(keys, key) }
+        if !collections.ContainsText(keys, key) { keys = append(keys, key) }
     }
     keys = raw.SortText(keys)
     var changes []text = []text{}
@@ -384,7 +386,7 @@ fn compareSymbols(before []Symbol, after []Symbol, view text) -> []text {
             var ok bool = false
             leftCanonical, ok = json.Canonical(before[left].Signature)
             rightCanonical, ok = json.Canonical(after[right].Signature)
-            if common.Trim(leftCanonical) != common.Trim(rightCanonical) {
+            if text.Trim(leftCanonical) != text.Trim(rightCanonical) {
                 changes = append(changes, renderChange(view, "signature-changed", before[left], before[left].Signature, after[right].Signature))
             }
         }
@@ -425,14 +427,14 @@ fn closing(source text, start int, opening byte, closingByte byte) -> int {
 }
 
 fn firstSpace(value text) -> int {
-    for index := 0; index < len(value); index++ { if common.IsSpace(value[index]) { return index } }
+    for index := 0; index < len(value); index++ { if text.IsASCIISpace(value[index]) { return index } }
     return -1
 }
 
 fn declaredModule(source text) -> text {
-    if !common.HasPrefix(source, "module ") { return "" }
+    if !text.HasPrefix(source, "module ") { return "" }
     var end int = 7
-    for end < len(source) && !common.IsSpace(source[end]) { end++ }
+    for end < len(source) && !text.IsASCIISpace(source[end]) { end++ }
     return source[7:end]
 }
 
@@ -450,14 +452,14 @@ fn compatibilityStatus(changes []text) -> text {
 
 fn validView(value text) -> bool {
     if value == "" || value[0] == '0' { return false }
-    for index := 0; index < len(value); index++ { if !common.IsDigit(value[index]) { return false } }
+    for index := 0; index < len(value); index++ { if !text.IsASCIIDigit(value[index]) { return false } }
     return true
 }
 
 fn validDigest(value text) -> bool {
     if len(value) != 64 { return false }
     for index := 0; index < len(value); index++ {
-        if !common.IsDigit(value[index]) && !(value[index] >= 'a' && value[index] <= 'f') { return false }
+        if !text.IsASCIIDigit(value[index]) && !(value[index] >= 'a' && value[index] <= 'f') { return false }
     }
     return true
 }
