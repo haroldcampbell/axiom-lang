@@ -1,0 +1,48 @@
+module main
+use std.authority
+use std.cli
+use std.process
+
+type Cancellation struct {
+    Polls int
+}
+
+fn never() -> bool { return false }
+
+fn run(grant authority.Capability, directory text) -> bool {
+    let input []byte = []byte{'o', 0, 255, 'k'}
+    let echo process.Request = process.Request{Executable: "/bin/cat", Directory: directory,
+        Args: []text{}, Environment: []text{}, TimeoutMS: 1000, Stdout: process.StreamMode.Capture,
+        Stderr: process.StreamMode.Capture, StdoutBytes: 4, StderrBytes: 0}
+    let echoed process.Result = process.RunControlled(grant, echo, input, fn() -> bool { return false })
+    if echoed.Outcome != process.Outcome.Exited || echoed.ExitCode != 0 ||
+        len(echoed.Stdout) != 4 || echoed.Stdout[0] != 'o' || echoed.Stdout[1] != 0 ||
+        echoed.Stdout[2] != 255 || echoed.Stdout[3] != 'k' { cli.Err("child stdin mismatch\n"); return false }
+    let tooLarge process.Result = process.RunControlled(grant, echo, make([]byte, 1048577), never)
+    if tooLarge.Outcome != process.Outcome.Invalid { cli.Err("invalid stdin limit\n"); return false }
+    let delay process.Request = process.Request{Executable: "/bin/sleep", Directory: directory,
+        Args: []text{"10"}, Environment: []text{}, TimeoutMS: 1000,
+        Stdout: process.StreamMode.Discard, Stderr: process.StreamMode.Discard, StdoutBytes: 0, StderrBytes: 0}
+    let control Cancellation = Cancellation{Polls: 0}
+    let result process.Result = process.RunControlled(grant, delay, []byte{}, fn() -> bool {
+        control.Polls++
+        return control.Polls == 2
+    })
+    if result.Outcome != process.Outcome.Cancelled || result.HasExitCode || control.Polls != 2 {
+        cli.Err("caller cancellation mismatch\n")
+        return false
+    }
+    return true
+}
+
+fn main() -> i32 {
+    let grant, allowed = authority.Request("process.exec")
+    if !allowed { cli.Exit(2); return 2 }
+    if len(cli.Args()) == 1 && run(grant, cli.Args()[0]) {
+        cli.Out("stdin and cancellation verified\n")
+        cli.Exit(0)
+        return 0
+    }
+    cli.Exit(1)
+    return 1
+}
