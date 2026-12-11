@@ -1,6 +1,7 @@
 module compiler.frontend
 use compiler.diagnostics
 use compiler.driver
+use compiler.intrinsics
 
 type FrontToken struct {
 	Kind text
@@ -3710,6 +3711,9 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		}
 		var callable ExpressionInfo = checkExpression(context, node.Operands[0])
 		let arguments[] ExpressionInfo = checkExpressions(context, node.Operands[1:])
+		if !checkNamedCall(context, named, callable) {
+			return ExpressionInfo{Type: "any", Start: callable.Start, End: node.End}
+		}
 		callable = specializeGenericCallable(context, callable, named.TypeArguments, arguments)
 		node.Operands[0].Checked.IntegerBindings = callable.IntegerBindings
 		if contains(callable.Binding, ".") && ! callable.Assignable{
@@ -3728,14 +3732,6 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 					})
 				}
 			}
-		}
-		if callable.Type == "any" && callable.Name != "" && callable.Name[0] >= 'A' && callable.Name[0] <= 'Z' &&
-		! contains(callable.Name, ".") && ! callable.Assignable{
-			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End,
-			"AX102", "unresolved call " + callable.Name, "checker")
-		}
-		if len(context.Program.PackagePolicies) > 0 && callable.Type == "any" && ! callable.Assignable{
-			rejectMissingDependencyCall(context, callable)
 		}
 		if hasPrefix(callable.Type, "enum-helper:") { return checkEnumHelper(context, node, callable.Type[12:], arguments)}
 		if len(arguments) == 1 && hasPrefix(callable.Type, "type:") {
@@ -4244,25 +4240,72 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] Body
 	return ExpressionInfo{ Type: "any", Start: start, End: end}
 }
 
-fn rejectMissingDependencyCall(context SemanticContext, callable ExpressionInfo) {
+fn checkNamedCall(context SemanticContext, callee BodyNode, callable ExpressionInfo) -> bool {
+	if context.Program.Failed { return false }
+	if callee.Kind == "parentheses" {
+		let inner BodyNode = callee.Operands[0]
+		return checkNamedCall(context, inner, inner.Checked)
+	}
+	let name text = qualifiedBodyName(callee)
+	if name == "" { return true }
+	let first FrontToken = firstNameToken(callee)
+	if findBinding(context, first.Value) >= 0 { return true }
+	if first.Value == "true" || first.Value == "false" || first.Value == "nil" { return true }
+	let unresolved bool = callable.Type == "any" && !callable.Assignable
+	if !contains(name, ".") {
+		if !unresolved || intrinsics.KnownCall(name) { return true }
+		return rejectCall(context, first.Start, first.End, "unresolved call " + name)
+	}
 	let program FrontProgram = context.Program
 	let unit UnitInfo = context.Unit
-	let name text = callable.Name
-	if ! program.Failed && contains(name, ".") && findBinding(context, firstName(name)) < 0 {
-		let target int = lockedImportPolicy(program, unit, prefixName(name))
-		if target >= 0 {
-			let policy PackagePolicy = program.PackagePolicies[target]
-			reject(program, unit.Path, unit.Source, callable.Start, callable.End, "AX102",
-			"unresolved dependency call " + name + " in " + policy.Package + "@" + policy.Release + " view " + policy.API, "checker")
-		}
+	let prefix text = prefixName(name)
+	if prefix == "raw" || prefix == "native" {
+		if !unresolved || intrinsics.KnownCall(name) { return true }
+		return rejectCall(context, first.Start, callee.End, "unresolved qualified call " + name)
 	}
+	if !availableCallQualifier(program, unit, prefix) {
+		return rejectCall(context, first.Start, first.End, "unresolved call qualifier " + first.Value)
+	}
+	if !unresolved {
+		if len(callable.RuntimeBinding) > 0 && (callable.RuntimeBinding != name || prefix == "main") {
+			callee.StaticName = callable.RuntimeBinding
+			if hasPrefix(callee.StaticName, "main.") { callee.StaticName = callee.StaticName[5:] }
+		}
+		return true
+	}
+	let target int = lockedImportPolicy(program, unit, prefix)
+	if target >= 0 {
+		let policy PackagePolicy = program.PackagePolicies[target]
+		return rejectCall(context, first.Start, callee.End, "unresolved dependency call " + name +
+			" in " + policy.Package + "@" + policy.Release + " view " + policy.API)
+	}
+	return rejectCall(context, first.Start, callee.End, "unresolved qualified call " + name)
+}
+
+fn rejectCall(context SemanticContext, start int, end int, message text) -> bool {
+	reject(context.Program, context.Unit.Path, context.Unit.Source, start, end, "AX102", message, "checker")
+	return false
+}
+
+fn availableCallQualifier(program FrontProgram, unit UnitInfo, prefix text) -> bool {
+	if prefix == unit.Module { return true }
+	for index := 0; index < len(unit.Imports); index++ {
+		if resolvesImportQualifier(program, unit.Imports[index], prefix) { return true }
+	}
+	return false
+}
+
+fn resolvesImportQualifier(program FrontProgram, imported ImportInfo, prefix text) -> bool {
+	if prefix == imported.Name || prefix == imported.Alias { return true }
+	let target int = program.UnitByPath[imported.Path] - 1
+	return target >= 0 && program.Units[target].Module == prefix
 }
 
 fn lockedImportPolicy(program FrontProgram, unit UnitInfo, prefix text) -> int {
 	let caller int = packagePolicyForPath(program, unit.Path)
 	for index := 0; index < len(unit.Imports); index ++ {
 		let imported ImportInfo = unit.Imports[index]
-		if imported.PackageModule == "" || ! matchesImportPrefix(imported, prefix) { continue}
+		if imported.PackageModule == "" || !resolvesImportQualifier(program, imported, prefix) { continue }
 		let target int = packagePolicyForPath(program, imported.Path)
 		if target >= 0 && target != caller { return target}
 	}
@@ -4417,12 +4460,12 @@ fn matchesImportPrefix(imported ImportInfo, prefix text) -> bool {
 }
 
 fn functionCandidateVisible(program FrontProgram, unit UnitInfo, function FunctionInfo, local bool, qualifiedName bool, prefix text) -> bool {
-	if local && (len(program.PackagePolicies) == 0 || ! qualifiedName || prefix == unit.Module) { return true}
+	if local && (!qualifiedName || prefix == unit.Module) { return true }
 	for importIndex := 0; importIndex < len(unit.Imports); importIndex ++ {
 		let imported ImportInfo = unit.Imports[importIndex]
 		let sibling bool = imported.PackageModule != "" && imported.PackageModule == function.Module &&
 		raw.PathDir(imported.Path) == raw.PathDir(function.Path)
-		if(imported.Path == function.Path || sibling) && (!qualifiedName || matchesImportPrefix(imported, prefix)) { return true}
+		if(imported.Path == function.Path || sibling) && (!qualifiedName || resolvesImportQualifier(program, imported, prefix)) { return true }
 	}
 	return false
 }
