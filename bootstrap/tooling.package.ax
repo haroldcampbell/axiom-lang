@@ -98,28 +98,38 @@ fn BuildCommand(args []text) -> int {
 		if !raw.IsDir(input) { return common.Operational("watch", "the first release watches one local package directory") }
 		return watchPackage(input, output, cache, locked || offline, scopePolicy)
 	}
+	let options frontend.BuildOptions = frontend.BuildOptions{Managed: managedOutput(output)}
 	if !raw.IsDir(input) {
-		if scopePolicy != "" { return buildWithScopePolicy(input, output, scopePolicy) }
-		return build(input, output)
+		return buildWithOptions(input, output, []frontend.PackagePolicy{}, scopePolicy, options)
 	}
-	return buildLockedPackage(input, output, cache, locked || offline, scopePolicy)
+	return buildLockedPackageWithOptions(input, output, cache, locked || offline, scopePolicy, options)
+}
+
+fn managedOutput(output text) -> bool {
+    let clean text = raw.PathClean(output)
+    if !text.HasSuffix(path.Base(clean), ".axb") { return false }
+    let parent text = raw.PathDir(clean)
+    if parent == "build" { return true }
+    if !raw.IsAbs(parent) { return false }
+    let current, resolved = raw.PhysicalPath(".")
+    return resolved == 0 && parent == raw.PathJoin(current, "build")
 }
 
 fn inferredOutput(input text) -> text {
     let clean text = raw.PathClean(input)
     if raw.IsDir(clean) {
-        if clean == "." { return "out.axb" }
+        if clean == "." { return "build/out.axb" }
         let relative, related = raw.PathRelative("/", clean)
         let current, currentRelated = raw.PathRelative("/", ".")
-        if related && currentRelated && relative == current { return "out.axb" }
+        if related && currentRelated && relative == current { return "build/out.axb" }
         let directory text = path.Base(relative)
         if directory == "" { return "" }
-        return directory + ".axb"
+        return "build/" + directory + ".axb"
     }
     let file text = path.Base(clean)
     if file == "" { return "" }
-    if text.HasSuffix(file, ".ax") { return file[:len(file)-3] + ".axb" }
-    return file + ".axb"
+    if text.HasSuffix(file, ".ax") { return "build/" + file[:len(file)-3] + ".axb" }
+    return "build/" + file + ".axb"
 }
 
 fn watchFileDigest(path text) -> (text, bool) {
@@ -452,6 +462,10 @@ fn resolve(root text, repository text, requestedCache text) -> int {
 }
 
 fn buildLockedPackage(root text, output text, requestedCache text, mandatory bool, scopePolicy text) -> int {
+    return buildLockedPackageWithOptions(root, output, requestedCache, mandatory, scopePolicy, frontend.BuildOptions{Managed: false})
+}
+
+fn buildLockedPackageWithOptions(root text, output text, requestedCache text, mandatory bool, scopePolicy text, options frontend.BuildOptions) -> int {
     var cache text = requestedCache
     var rootPackage PackageData = PackageData{}
     var ok bool = false
@@ -516,12 +530,7 @@ fn buildLockedPackage(root text, output text, requestedCache text, mandatory boo
         cli.Err(root + ":1:1: AX104: expected src/main.ax with an executable main declaration\n")
         return 1
     }
-	var status int = 0
-	if scopePolicy != "" {
-		status = buildPackageWithPoliciesAndScope(entry, output, policies, scopePolicy)
-	} else {
-		status = buildPackageWithPolicy(entry, output, policies)
-	}
+	let status int = buildWithOptions(entry, output, policies, scopePolicy, options)
     raw.RemoveAll(work)
     return status
 }

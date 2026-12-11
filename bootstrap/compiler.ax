@@ -52,6 +52,17 @@ fn buildPackageWithPoliciesAndScope(path text, output text, policies[] frontend.
 	return compileWithScopePolicy(path, output, true, false, false, policies, policyPath)
 }
 
+fn buildWithOptions(path text, output text, policies []frontend.PackagePolicy, policy text, options frontend.BuildOptions) -> int {
+	var allowed []text = []text{}
+	if policy != "" {
+		let scopes, ok, message = readScopePolicy(policy)
+		if !ok { raw.CLIErr("scope-policy: " + policy + ": " + message + "\n"); return 1 }
+		allowed = scopes
+	}
+	return compileConfigured(path, output, true, false, len(policies) == 0, policies, nil,
+		raw.Getenv("AXIOM_COMPILER_TRACE"), allowed, policy != "", policy, options)
+}
+
 fn check(path text) -> int {
 	if path == "--help" {
 		raw.CLIOut("Usage: axiom check [--scope-policy FILE] FILE.ax\n       axiom check --scope-report [--scope-root MODULE.FUNCTION] [--scope-policy FILE] INPUT\n\nChecks source without publishing an artifact.\nExit statuses: 0 success, 1 rejected source, 2 usage or operational failure.\n")
@@ -151,6 +162,11 @@ fn compileWithInputs(path text, output text, requireEntry bool, testing bool, al
 }
 
 fn compileWithInputsAndScopes(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text, allowed[] text, scopeGate bool, policy text) -> int {
+	return compileConfigured(path, output, requireEntry, testing, allowReuse, policies, shared, trace, allowed, scopeGate, policy,
+		frontend.BuildOptions{Managed: false})
+}
+
+fn compileConfigured(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies[] frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text, allowed[] text, scopeGate bool, policy text, options frontend.BuildOptions) -> int {
 	let times profile.Times = profile.Start(trace)
 	let input text = raw.PathClean(path)
 	var source text = ""
@@ -189,7 +205,7 @@ fn compileWithInputsAndScopes(path text, output text, requireEntry bool, testing
 	times.Check = profile.Elapsed(times) - program.BodyParseMillis
 	if status == 0 { status = contracts.Verify(program)}
 	if status == 0 { status = frontend.CheckScopes(program, allowed, scopeGate, policy)}
-	if status == 0 { status = compileChecked(program, times, output, requireEntry, testing)}
+	if status == 0 { status = compileChecked(program, times, output, requireEntry, testing, options.Managed)}
 	if status == 0 && len(reuse) > 0 { cache.Save(cachePlan)}
 	if trace != "" { profile.Write(times, program, reuse, status)}
 	return status
@@ -219,7 +235,7 @@ fn readScopePolicy(path text) -> ([] text, bool, text) {
 	return scopes, true, ""
 }
 
-fn compileChecked(program frontend.FrontProgram, times profile.Times, output text, requireEntry bool, testing bool) -> int {
+fn compileChecked(program frontend.FrontProgram, times profile.Times, output text, requireEntry bool, testing bool, managed bool) -> int {
 	let root frontend.UnitInfo = program.Units[0]
 	let emit bool = requireEntry || testing
 	if ! emit { return 0}
@@ -290,9 +306,14 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
 		schema = "2"
 		hostABI = "8"
 	}
+	if raw.TextContains(contents, "\"name\":\"ArtifactPublishManagedJSON\"") {
+		schema = "2"
+		hostABI = "9"
+	}
 	let payload text = "{\"schema\":" + schema + ",\"hostABI\":" + hostABI + ",\"driver\":" + boolJSON(state.Driver) + contents
 	times.Encode = profile.Elapsed(times)
-	let status int = backend.Publish(payload, output)
+	var status int = 0
+	if managed { status = backend.PublishManaged(payload, output) } else { status = backend.Publish(payload, output) }
 	times.Publish = profile.Elapsed(times)
 	return status
 }

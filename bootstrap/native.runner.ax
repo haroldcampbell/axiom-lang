@@ -244,6 +244,7 @@ fn artifactProgram(path int) -> int {
 		if hostABI == 6 { supported = true }
 		if hostABI == 7 { supported = true }
 		if hostABI == 8 { supported = true }
+		if hostABI == 9 { supported = true }
 		if supported { supported = version == 2 }
 		if !supported {
 			native.GlobalStore(10, appendString(stringObject("unsupported Axiom host ABI "), valueDescription(boxedInteger(hostABI))))
@@ -1701,10 +1702,10 @@ fn replaceData(pathValue int, before int, after int, mode int) -> bool {
 	if renamed != 0 { removePath(temporary); return false}
 	return true
 }
-fn publishArtifact(payload int, output int) -> int {
+fn artifactData(payload int) -> int {
 	let payloadData int = textData(payload)
 	let length int = native.Tag(message0(payloadData, "length"))
-	if length > 16777164 { return 2}
+	if length > 16777164 { return native.Null() }
 	let header int = message1(classNamed("NSMutableData"), "dataWithLength:", native.Untag(52))
 	let bytes int = message0(header, "mutableBytes")
 	call3(symbol("memcpy"), bytes, "AXIOMABF", native.Untag(8))
@@ -1719,14 +1720,171 @@ fn publishArtifact(payload int, output int) -> int {
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":6,", native.Untag(12)) == native.Null() { hostABI = 6 }
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":7,", native.Untag(12)) == native.Null() { hostABI = 7 }
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":8,", native.Untag(12)) == native.Null() { hostABI = 8 }
+		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":9,", native.Untag(12)) == native.Null() { hostABI = 9 }
 	}
 	native.StoreU16(native.PointerAdd(bytes, 8), version)
 	native.StoreU16(native.PointerAdd(bytes, 10), hostABI)
 	native.StoreU64(native.PointerAdd(bytes, 12), length)
 	call3(symbol("CC_SHA256"), message0(payloadData, "bytes"), native.Untag(length), native.PointerAdd(bytes, 20))
 	message1(header, "appendData:", payloadData)
-	if ! writeDataExclusive(output, header, 420) { return 2}
+	return header
+}
+
+fn publishArtifact(payload int, output int) -> int {
+	let data int = artifactData(payload)
+	if data == native.Null() { return 2 }
+	if ! writeDataExclusive(output, data, 420) { return 2 }
 	return 0
+}
+
+fn managedStat(descriptor int) -> int {
+	let storage int = message1(classNamed("NSMutableData"), "dataWithLength:", native.Untag(144))
+	let bytes int = message0(storage, "mutableBytes")
+	if native.Tag(call2(symbol("fstat"), native.Untag(descriptor), bytes)) != 0 { return native.Null() }
+	return storage
+}
+
+fn managedStampNumber(stamp int, value int) -> int {
+	return appendString(appendString(stamp, stringObject(":")), valueDescription(boxedInteger(value)))
+}
+
+fn managedDirectoryIdentity(directory int) -> int {
+	let storage int = managedStat(directory)
+	if storage == native.Null() { return native.Null() }
+	let bytes int = message0(storage, "bytes")
+	let device int = managedStampNumber(stringObject("1"), native.LoadU64(bytes) & 4294967295)
+	return managedStampNumber(device, native.LoadU64(native.PointerAdd(bytes, 8)))
+}
+
+fn managedStamp(directory int, descriptor int, leaf int) -> int {
+	let container int = managedDirectoryIdentity(directory)
+	let storage int = managedStat(descriptor)
+	if container == native.Null() { return native.Null() }
+	if storage == native.Null() { return native.Null() }
+	let bytes int = message0(storage, "bytes")
+	// Darwin arm64 stat stores the mode and link count at offsets 4 and 6.
+	if native.LoadU16(native.PointerAdd(bytes, 4)) & 61440 != 32768 { return native.Null() }
+	if native.LoadU16(native.PointerAdd(bytes, 6)) != 1 { return native.Null() }
+	var stamp int = managedStampNumber(container, native.LoadU64(bytes) & 4294967295)
+	stamp = managedStampNumber(stamp, native.LoadU64(native.PointerAdd(bytes, 8)))
+	// Size, modification time and birth time survive attaching an xattr and
+	// renaming the staged file. Changes to the contents invalidate the stamp.
+	for offset := 48; offset < 64; offset += 8 {
+		stamp = managedStampNumber(stamp, native.LoadU64(native.PointerAdd(bytes, offset)))
+	}
+	for offset := 80; offset <= 96; offset += 8 {
+		stamp = managedStampNumber(stamp, native.LoadU64(native.PointerAdd(bytes, offset)))
+	}
+	return appendString(appendString(stamp, stringObject(":")), leaf)
+}
+
+fn managedOwned(directory int, descriptor int, leaf int) -> bool {
+	let expected int = managedStamp(directory, descriptor, leaf)
+	if expected == native.Null() { return false }
+	let key text = "org.axiom.build-artifact"
+	let buffer int = message1(classNamed("NSMutableData"), "dataWithLength:", native.Untag(4096))
+	let bytes int = message0(buffer, "mutableBytes")
+	let count int = native.Tag(call6(symbol("fgetxattr"), native.Untag(descriptor), key, bytes, native.Untag(4096), native.Null(), native.Null()))
+	let wanted int = stringBytes(expected)
+	let size int = native.Tag(call1(symbol("strlen"), wanted))
+	if count != size { return false }
+	return call3(symbol("memcmp"), bytes, wanted, native.Untag(size)) == native.Null()
+}
+
+fn managedSetOwner(directory int, descriptor int, leaf int) -> bool {
+	let stamp int = managedStamp(directory, descriptor, leaf)
+	if stamp == native.Null() { return false }
+	let bytes int = stringBytes(stamp)
+	let length int = call1(symbol("strlen"), bytes)
+	return native.Tag(call6(symbol("fsetxattr"), native.Untag(descriptor), "org.axiom.build-artifact",
+		bytes, length, native.Null(), native.Null())) == 0
+}
+
+fn managedDirectoryStillCurrent(directory int) -> bool {
+	let current int = fsOpenDescriptor(textFromString(stringObject("build")), 1048832)
+	if current < 0 { return false }
+	let same bool = stringEqual(managedDirectoryIdentity(directory), managedDirectoryIdentity(current))
+	closeTestFD(current)
+	return same
+}
+
+fn managedCommit(directory int, temporary int, leaf int, replacing bool) -> int {
+	let mode int = call1(symbol("getenv"), "AXIOM_TEST_MANAGED_PUBLISH")
+	if mode != native.Null() {
+		if cstringEqual(mode, "fail") { return 2 }
+		if cstringEqual(mode, "pause") {
+			writeCString(2, "publication: waiting before managed commit\n")
+			for tick := 0; tick < 250; tick++ {
+				if ! watchWait(10) { return 130 }
+			}
+		}
+	}
+	if ! watchWait(0) { return 130 }
+	if ! managedDirectoryStillCurrent(directory) { return 2 }
+	var flags int = 4
+	if replacing { flags = 0 }
+	if native.Tag(call5(symbol("renameatx_np"), native.Untag(directory), stringBytes(temporary),
+		native.Untag(directory), stringBytes(leaf), native.Untag(flags))) != 0 { return 2 }
+	return 0
+}
+
+fn managedStage(directory int, leaf int, data int, replacing bool) -> int {
+	let uuid int = message0(classNamed("NSUUID"), "UUID")
+	let temporary int = appendString(stringObject(".axiom-stage-"), message0(uuid, "UUIDString"))
+	let bytes int = stringBytes(temporary)
+	let descriptor int = native.Tag(call4(symbol("openat"), native.Untag(directory), bytes, native.Untag(2561), native.Untag(420)))
+	if descriptor < 0 { return 2 }
+	let size int = native.Tag(message0(data, "length"))
+	var ready bool = fsWriteAll(descriptor, data, size) == size
+	if ready { ready = managedSetOwner(directory, descriptor, leaf) }
+	let closed int = native.Tag(closeTestFD(descriptor))
+	var status int = 2
+	if ready { if closed == 0 { status = managedCommit(directory, temporary, leaf, replacing) } }
+	if status != 0 { call3(symbol("unlinkat"), native.Untag(directory), bytes, native.Null()) }
+	return status
+}
+
+fn managedPublishLocked(directory int, leaf int, data int) -> int {
+	let existing int = native.Tag(call3(symbol("openat"), native.Untag(directory), stringBytes(leaf), native.Untag(260)))
+	var replacing bool = false
+	if existing < 0 {
+		if testErrno() != 2 { return 3 }
+	} else {
+		replacing = managedOwned(directory, existing, leaf)
+		closeTestFD(existing)
+		if ! replacing { return 3 }
+	}
+	return managedStage(directory, leaf, data, replacing)
+}
+
+fn managedPublishWaiting(directory int, leaf int, data int) -> int {
+	for attempt := 0; attempt < 1000; attempt++ {
+		if ! watchWait(0) { return 130 }
+		if native.Tag(call2(symbol("flock"), native.Untag(directory), native.Untag(6))) == 0 {
+			return managedPublishLocked(directory, leaf, data)
+		}
+		if testErrno() != 35 { return 2 }
+		if ! watchWait(10) { return 130 }
+	}
+	return 2
+}
+
+fn publishManagedArtifact(payload int, output int) -> int {
+	let data int = artifactData(payload)
+	if data == native.Null() { return 2 }
+	let leaf int = message0(textToString(output), "lastPathComponent")
+	if native.Tag(message1(leaf, "hasSuffix:", stringObject(".axb"))) != 1 { return 2 }
+	let build int = textFromString(stringObject("build"))
+	call2(symbol("mkdir"), "build", native.Untag(493))
+	let directory int = fsOpenDescriptor(build, 1048832)
+	if directory < 0 { return 3 }
+	var status int = 2
+	if watchBegin() {
+		status = managedPublishWaiting(directory, leaf, data)
+		watchEnd()
+	}
+	closeTestFD(directory)
+	return status
 }
 
 fn artifactCall(path int, name int, caseName int) -> int {
@@ -3549,6 +3707,9 @@ fn hostCore(context int, name int, arguments int) -> int {
 	}
 	if stringEqual(name, stringObject("raw.ArtifactPublishJSON")) {
 		return hostResult1(boxedInteger(publishArtifact(arrayAt(arguments, 0), arrayAt(arguments, 1))))
+	}
+	if stringEqual(name, stringObject("raw.ArtifactPublishManagedJSON")) {
+		return hostResult1(boxedInteger(publishManagedArtifact(arrayAt(arguments, 0), arrayAt(arguments, 1))))
 	}
 	return native.Null()
 }
