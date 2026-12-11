@@ -1781,8 +1781,11 @@ fn managedStamp(directory int, descriptor int, leaf int) -> int {
 }
 
 fn managedOwned(directory int, descriptor int, leaf int) -> bool {
-	let expected int = managedStamp(directory, descriptor, leaf)
-	if expected == native.Null() { return false }
+	let identity int = managedStamp(directory, descriptor, leaf)
+	if identity == native.Null() { return false }
+	let digest int = managedExistingDigest(descriptor)
+	if digest == native.Null() { return false }
+	let expected int = appendString(appendString(identity, stringObject(":")), digest)
 	let key text = "org.axiom.build-artifact"
 	let buffer int = message1(classNamed("NSMutableData"), "dataWithLength:", native.Untag(4096))
 	let bytes int = message0(buffer, "mutableBytes")
@@ -1793,10 +1796,29 @@ fn managedOwned(directory int, descriptor int, leaf int) -> bool {
 	return call3(symbol("memcmp"), bytes, wanted, native.Untag(size)) == native.Null()
 }
 
-fn managedSetOwner(directory int, descriptor int, leaf int) -> bool {
+fn managedExistingDigest(descriptor int) -> int {
+	let metadata int = managedStat(descriptor)
+	if metadata == native.Null() { return native.Null() }
+	let length int = native.LoadU64(native.PointerAdd(message0(metadata, "bytes"), 96))
+	if length < 52 { return native.Null() }
+	if length > 16777216 { return native.Null() }
+	let data int = message1(classNamed("NSMutableData"), "dataWithLength:", native.Untag(length))
+	if data == native.Null() { return native.Null() }
+	let bytes int = message0(data, "mutableBytes")
+	var offset int = 0
+	for offset < length {
+		let count int = native.Tag(call3(symbol("read"), native.Untag(descriptor), native.PointerAdd(bytes, offset), native.Untag(length - offset)))
+		if count <= 0 { return native.Null() }
+		offset += count
+	}
+	return cImageDigest(data)
+}
+
+fn managedSetOwner(directory int, descriptor int, leaf int, data int) -> bool {
 	let stamp int = managedStamp(directory, descriptor, leaf)
 	if stamp == native.Null() { return false }
-	let bytes int = stringBytes(stamp)
+	let record int = appendString(appendString(stamp, stringObject(":")), cImageDigest(data))
+	let bytes int = stringBytes(record)
 	let length int = call1(symbol("strlen"), bytes)
 	return native.Tag(call6(symbol("fsetxattr"), native.Untag(descriptor), "org.axiom.build-artifact",
 		bytes, length, native.Null(), native.Null())) == 0
@@ -1838,7 +1860,7 @@ fn managedStage(directory int, leaf int, data int, replacing bool) -> int {
 	if descriptor < 0 { return 2 }
 	let size int = native.Tag(message0(data, "length"))
 	var ready bool = fsWriteAll(descriptor, data, size) == size
-	if ready { ready = managedSetOwner(directory, descriptor, leaf) }
+	if ready { ready = managedSetOwner(directory, descriptor, leaf, data) }
 	let closed int = native.Tag(closeTestFD(descriptor))
 	var status int = 2
 	if ready { if closed == 0 { status = managedCommit(directory, temporary, leaf, replacing) } }
