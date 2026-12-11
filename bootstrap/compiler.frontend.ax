@@ -189,6 +189,9 @@ type PackagePolicy struct {
 }
 
 type FrontProgram struct {
+	BuildHints bool
+	Advice []diagnostics.Advisory
+	SeenAdvice map[text]bool
 	Units[] UnitInfo
 	States map[text] int
 	UnitByPath map[text] int
@@ -240,6 +243,10 @@ type FrontProgram struct {
 
 type BuildOptions struct {
 	Managed bool
+	Hints bool
+	StagedRoot text
+	SourceRoot text
+	Advice []diagnostics.Advisory
 }
 
 type Cursor struct {
@@ -3250,6 +3257,48 @@ fn checkExpression(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	return resolved
 }
 
+fn interpolationHint(context SemanticContext, token FrontToken) -> bool {
+	let value text = token.Value
+	if len(value) < 6 || value[0] != '"' || !raw.TextContains(value, "${") || context.Template {
+		return false
+	}
+	var found bool = false
+	var index int = 1
+	for index + 1 < len(value) {
+		if value[index] == '\\' { index += 2; continue }
+		if value[index] == '$' && value[index+1] == '{' {
+			let start int = index + 2
+			index = start
+			for index < len(value) && identifierByte(value[index]) { index++ }
+			if index == start || index >= len(value) || value[index] != '}' || digit(value[start]) { return false }
+			let binding int = findBinding(context, value[start:index])
+			if binding < 0 { return false }
+			let kind text = context.Bindings[binding].Type
+			if kind != "text" && kind != "i32" && kind != "int" && kind != "bool" { return false }
+			found = true
+		}
+		index++
+	}
+	if !found { return false }
+	let source text = context.Unit.Source
+	if token.Start < 0 || token.End > len(source) || source[token.Start:token.End] != value { return false }
+	let prefixed text = "$" + value
+	let end, valid = InterpolatedEnd(prefixed, 0)
+	return valid && end == len(prefixed)
+}
+
+fn recordInterpolationHint(context SemanticContext, token FrontToken) {
+	let path text = context.Unit.Path
+	if !hasPrefix(path, "std.") && interpolationHint(context, token) {
+		let key text = path + "\x00" + raw.Decimal(token.Start)
+		if !context.Program.SeenAdvice[key] {
+			context.Program.SeenAdvice[key] = true
+			context.Program.Advice = append(context.Program.Advice, diagnostics.Advisory{
+				Path: path, Source: context.Unit.Source, Start: token.Start, End: token.End})
+		}
+	}
+}
+
 fn packageFunctionBinding(unit UnitInfo, resolved ExpressionInfo) -> bool {
 	if ! contains(resolved.Binding, ".") || resolved.Name == resolved.Binding{ return false}
 	let module text = prefixName(resolved.Binding)
@@ -3568,6 +3617,7 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	}
 	if node.Kind == "macro-call" { return checkMacroUse(context, node)}
 	if node.Kind == "literal" {
+		if context.Program.BuildHints && node.Token.Class == "string" { recordInterpolationHint(context, node.Token) }
 		var literalType text = "number"
 		if token.Class == "string" { literalType = "text"}
 		if token.Class == "char" { literalType = "char"}

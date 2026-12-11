@@ -3,6 +3,7 @@ use stdlib.collections
 use stdlib.fs
 use stdlib.path
 use stdlib.text
+use compiler.diagnostics
 use compiler.frontend
 use tooling.common
 use tooling.json
@@ -59,6 +60,7 @@ fn BuildCommand(args []text) -> int {
     var cache text = ""
     var locked bool = false
     var offline bool = false
+	var hints text = ""
 	var watch bool = false
 	var scopePolicy text = ""
     var index int = 0
@@ -75,6 +77,10 @@ fn BuildCommand(args []text) -> int {
 		} else if args[index] == "--watch" {
 			watch = true
 			index++
+        } else if args[index] == "--hints" && index+1 < len(args) && hints == "" {
+			hints = args[index+1]
+			if hints != "on" && hints != "off" { return buildUsage() }
+			index += 2
         } else if args[index] == "--cache" && index+1 < len(args) && cache == "" {
             cache = args[index+1]
             index += 2
@@ -96,13 +102,27 @@ fn BuildCommand(args []text) -> int {
     }
 	if watch {
 		if !raw.IsDir(input) { return common.Operational("watch", "the first release watches one local package directory") }
-		return watchPackage(input, output, cache, locked || offline, scopePolicy)
+		return watchPackage(input, output, cache, locked || offline, scopePolicy, hints != "off")
 	}
-	let options frontend.BuildOptions = frontend.BuildOptions{Managed: managedOutput(output)}
+	let options frontend.BuildOptions = frontend.BuildOptions{Managed: managedOutput(output), Hints: hints != "off"}
+	var status int = 0
 	if !raw.IsDir(input) {
-		return buildWithOptions(input, output, []frontend.PackagePolicy{}, scopePolicy, options)
-	}
-	return buildLockedPackageWithOptions(input, output, cache, locked || offline, scopePolicy, options)
+		status = buildWithOptions(input, output, []frontend.PackagePolicy{}, scopePolicy, options)
+	} else { status = buildLockedPackageWithOptions(input, output, cache, locked || offline, scopePolicy, options) }
+	if status == 0 { emitBuildAdvice(options) }
+	return status
+}
+
+fn emitBuildAdvice(options frontend.BuildOptions) {
+    for index := 0; index < len(options.Advice); index++ {
+        let advice diagnostics.Advisory = options.Advice[index]
+        if len(options.StagedRoot) > 0 {
+            let relative, related = raw.PathRelative(options.StagedRoot, advice.Path)
+            if !related || relative == ".." || text.HasPrefix(relative, "../") || raw.IsAbs(relative) { continue }
+            advice.Path = raw.PathJoin(options.SourceRoot, relative)
+        }
+        diagnostics.InterpolationPrefix(advice)
+    }
 }
 
 fn managedOutput(output text) -> bool {
@@ -166,7 +186,7 @@ fn watchFingerprint(root text) -> (text, bool, text) {
 	return common.DigestText(input), true, ""
 }
 
-fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolicy text) -> int {
+fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolicy text, options frontend.BuildOptions) -> int {
 	var data PackageData = PackageData{}
 	var ok bool = false
 	var message text = ""
@@ -174,7 +194,7 @@ fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolic
 	if ok && len(data.Manifest.Dependencies) != 0 {
 		return common.Operational("watch", "the first release supports dependency-free local packages")
 	}
-	return buildLockedPackage(root, output, cache, mandatory, scopePolicy)
+	return buildLockedPackageWithOptions(root, output, cache, mandatory, scopePolicy, options)
 }
 
 fn watchOwnsOutput(output text, expected text) -> bool {
@@ -202,7 +222,7 @@ fn cleanupWatch(lock text, marker text, candidate text, token text) -> bool {
 	return raw.Remove(lock)
 }
 
-fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, scopePolicy text) -> int {
+fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, scopePolicy text, hints bool) -> int {
 	let root text = raw.PathClean(rootValue)
 	let output text = raw.PathClean(outputValue)
 	var fingerprint text = ""
@@ -247,7 +267,8 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 			}
 			if raw.PathKind(candidate) != "missing" { raw.Remove(candidate) }
 			cli.Err("watch: building " + root + "\n")
-			let buildStatus int = watchCandidate(root, candidate, cache, mandatory, scopePolicy)
+			let options frontend.BuildOptions = frontend.BuildOptions{Managed: false, Hints: hints}
+			let buildStatus int = watchCandidate(root, candidate, cache, mandatory, scopePolicy, options)
 			if !raw.WatchWait(0) {
 				result = 130
 				break
@@ -304,6 +325,7 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 					if published {
 						expected = candidateDigest
 						cli.Err("watch: published " + output + "\n")
+						emitBuildAdvice(options)
 					}
 				} else if buildStatus == 1 {
 					cli.Err("watch: source rejected; preserving the last artifact\n")
@@ -461,10 +483,6 @@ fn resolve(root text, repository text, requestedCache text) -> int {
     return 0
 }
 
-fn buildLockedPackage(root text, output text, requestedCache text, mandatory bool, scopePolicy text) -> int {
-    return buildLockedPackageWithOptions(root, output, requestedCache, mandatory, scopePolicy, frontend.BuildOptions{Managed: false})
-}
-
 fn buildLockedPackageWithOptions(root text, output text, requestedCache text, mandatory bool, scopePolicy text, options frontend.BuildOptions) -> int {
     var cache text = requestedCache
     var rootPackage PackageData = PackageData{}
@@ -530,6 +548,8 @@ fn buildLockedPackageWithOptions(root text, output text, requestedCache text, ma
         cli.Err(root + ":1:1: AX104: expected src/main.ax with an executable main declaration\n")
         return 1
     }
+	options.StagedRoot = sourceRoot
+	options.SourceRoot = raw.PathJoin(root, rootPackage.Manifest.Source)
 	let status int = buildWithOptions(entry, output, policies, scopePolicy, options)
     raw.RemoveAll(work)
     return status
@@ -972,7 +992,7 @@ fn reject(message text) -> int {
 }
 
 fn BuildSynopsis() -> text {
-    return "axiom build [--watch] [--locked] [--offline] [--cache DIR] [--scope-policy FILE] [-o OUTPUT] [INPUT]"
+    return "axiom build [--watch] [--locked] [--offline] [--cache DIR] [--scope-policy FILE] [--hints on|off] [-o OUTPUT] [INPUT]"
 }
 
 fn buildUsage() -> int {

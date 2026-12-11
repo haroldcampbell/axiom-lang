@@ -15,6 +15,30 @@ type Detail struct {
     ScopeJSON text
 }
 
+type Advisory struct {
+    Path text
+    Source text
+    Start int
+    End int
+}
+
+fn InterpolationPrefix(advice Advisory) {
+    let message text = "insert $ before the opening quote to interpolate this string"
+    let format text = raw.Getenv("AXIOM_DIAGNOSTIC_FORMAT")
+    if format != "json" {
+        if format == "json-v1" {
+            raw.CLIErr("{\"schemaVersion\":1,\"severity\":\"advice\",\"kind\":\"advice.interpolation-prefix\"," +
+                "\"stage\":\"checker\",\"message\":" + raw.JSONQuote(message) + ",\"primary\":" +
+                span(advice.Path, advice.Start, advice.End) + ",\"details\":{\"insertion\":{\"offset\":" +
+                raw.Decimal(advice.Start) + ",\"text\":\"$\"}},\"related\":[],\"hints\":[" + raw.JSONQuote(message) + "]}\n")
+        } else {
+            let line, column = byteLocation(advice.Source, advice.Start)
+            raw.CLIErr(advice.Path + ":" + raw.Decimal(line) + ":" + raw.Decimal(column) +
+                ": advice.interpolation-prefix: " + message + "\n")
+        }
+    }
+}
+
 fn Report(path text, source text, start int, end int, code text, message text, stage text) -> int {
     return ReportDetail(path, source, start, end, code, message, stage, Detail{})
 }
@@ -41,12 +65,21 @@ fn ReportDetail(path text, source text, start int, end int, code text, message t
         renderRich(path, source, normalizedStart, normalizedEnd, code, message, detail)
         return 1
     }
+    let line, column = byteLocation(source, normalizedStart)
+    var rendered text = message
+    if detail.Kind == "parser.binding-name" { rendered = "expected identifier" }
+    if raw.Getenv("AXIOM_DIAGNOSTIC_STAGE") == "1" { rendered = stage + ": " + rendered }
+    raw.CLIErr(path + ":" + raw.Decimal(line) + ":" + raw.Decimal(column) + ": " + code + ": " + rendered + "\n")
+    return 1
+}
+
+fn byteLocation(source text, start int) -> (int, int) {
     var line int = 1
     var column int = 1
     var offset int = 0
-    for offset < normalizedStart {
+    for offset < start {
         if source[offset] == '\r' {
-            if offset+1 < normalizedStart && source[offset+1] == '\n' { offset++ }
+            if offset+1 < start && source[offset+1] == '\n' { offset++ }
             line++
             column = 1
         } else if source[offset] == '\n' {
@@ -57,11 +90,7 @@ fn ReportDetail(path text, source text, start int, end int, code text, message t
         }
         offset++
     }
-    var rendered text = message
-    if detail.Kind == "parser.binding-name" { rendered = "expected identifier" }
-    if raw.Getenv("AXIOM_DIAGNOSTIC_STAGE") == "1" { rendered = stage + ": " + rendered }
-    raw.CLIErr(path + ":" + raw.Decimal(line) + ":" + raw.Decimal(column) + ": " + code + ": " + rendered + "\n")
-    return 1
+    return line, column
 }
 
 fn span(path text, start int, end int) -> text {
