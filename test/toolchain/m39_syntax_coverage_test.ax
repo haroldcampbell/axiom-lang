@@ -1,0 +1,61 @@
+module syntaxCoverage
+use std.test
+use std.text
+use fixture_support
+
+fn evidence(name text, outcome text) -> text {
+    return "{\"event\":\"result\",\"test\":\"module/calls_test.ax:" + name + "\",\"outcome\":\"" + outcome + "\"}\n"
+}
+
+fn summary(tests int, failures int) -> text {
+    return "{\"event\":\"summary\",\"tests\":" + raw.Decimal(tests) + ",\"failures\":" + raw.Decimal(failures) + "}\n"
+}
+
+fn evaluate(events text, status i32) -> test.CommandResult {
+    fixture_support.WriteText("events.jsonl", events)
+    return fixture_support.Run([]text{"verify", "syntax", "--inventory", "inventory.json",
+        "--inventory-revision", "parent-example", "--toolchain-revision", "child-example", "--results", "events.jsonl"}, status)
+}
+
+fn TestM39Case3901BothDispositionsPass() {
+    fixture_support.Stage("m39/inventory.json", "inventory.json")
+    let accepted test.CommandResult = evaluate(evidence("TestAccept", "pass") + evidence("TestReject", "pass") + summary(2,0), 0)
+    fixture_support.RequireText(accepted.Stdout, "\"inventoryRevision\":\"parent-example\"")
+    fixture_support.RequireText(accepted.Stdout, "\"toolchainRevision\":\"child-example\"")
+    fixture_support.RequireText(accepted.Stdout, "\"uncovered\":[]")
+    fixture_support.RequireText(accepted.Stdout, "\"id\":\"module/calls_test.ax:TestReject\",\"status\":\"passed\"")
+}
+
+fn TestM39Case3902BrokenEvidenceFailsCoverage() {
+    fixture_support.Stage("m39/inventory.json", "inventory.json")
+    let accepted text = evidence("TestAccept", "pass")
+    let missing test.CommandResult = evaluate(accepted + summary(1,0), 1)
+    fixture_support.RequireText(missing.Stdout, "\"uncovered\":[\"AXS-calls-static\"]")
+    fixture_support.RequireText(missing.Stdout, "\"status\":\"missing\"")
+    let skipped test.CommandResult = evaluate(accepted + evidence("TestReject", "skipped") + summary(2,0), 1)
+    fixture_support.RequireText(skipped.Stdout, "\"uncovered\":[\"AXS-calls-static\"]")
+    fixture_support.RequireText(skipped.Stdout, "\"status\":\"skipped\"")
+    let failed test.CommandResult = evaluate(accepted + evidence("TestReject", "fail") + summary(2,1), 1)
+    fixture_support.RequireText(failed.Stdout, "\"uncovered\":[\"AXS-calls-static\"]")
+    fixture_support.RequireText(failed.Stdout, "\"status\":\"failed\"")
+    let unrelated test.CommandResult = evaluate(accepted + evidence("TestReject", "pass") +
+        evidence("OtherTest", "fail") + summary(3,1), 1)
+    fixture_support.RequireText(unrelated.Stdout, "\"uncovered\":[]")
+    fixture_support.RequireText(unrelated.Stdout, "\"failedTests\":1")
+}
+
+fn TestM39Case3903ExplicitGapsAndInvalidMapping() {
+    let fields text = "{\"id\":\"AXS-operand-shape\",\"form\":\"An operand\",\"reference\":\"05-syntax.md#operands\""
+    let rule text = fields + ",\"accept\":{\"gap\":\"acceptance missing\"},\"reject\":{\"inapplicable\":\"no rejection rule\"}}"
+    let intro text = "{\"schemaVersion\":1,\"rules\":["
+    fixture_support.WriteText("inventory.json", intro + rule + "]}")
+    let result test.CommandResult = evaluate(summary(0,0), 0)
+    fixture_support.RequireText(result.Stdout, "\"uncovered\":[\"AXS-operand-shape\"]")
+    fixture_support.RequireText(result.Stdout, "\"status\":\"inapplicable\",\"reason\":\"no rejection rule\"")
+    fixture_support.WriteText("inventory.json", intro + rule + "," + rule + "]}")
+    fixture_support.RequireText(evaluate(summary(0,0), 2).Stderr, "duplicate or invalid syntax rule AXS-operand-shape")
+    fixture_support.WriteText("inventory.json", intro + fields + ",\"accept\":{\"gap\":\"pending\"}}]}")
+    fixture_support.RequireText(evaluate(summary(0,0), 2).Stderr, "missing or invalid disposition for AXS-operand-shape")
+    fixture_support.WriteText("inventory.json", intro + rule + "]}")
+    fixture_support.RequireText(evaluate(evidence("TestAccept", "pass"), 2).Stderr, "result stream has no summary")
+}
