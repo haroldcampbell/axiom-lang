@@ -71,6 +71,17 @@ Dir.mktmpdir("axiom-build-paths-") do |directory|
   stdout, stderr, status = Open3.capture3(axiom, "run", output, chdir: package)
   raise "retry did not publish 43: #{stderr}" unless status.success? && stdout == "43\n"
 
+  modification = File.mtime(output)
+  File.open(output, "r+b") do |artifact|
+    artifact.seek(-1, IO::SEEK_END)
+    artifact.write("!")
+  end
+  File.utime(File.atime(output), modification, output)
+  changed = File.binread(output)
+  _, stderr, status = Open3.capture3(axiom, "build", ".", chdir: package)
+  raise "changed bytes remained eligible: #{stderr}" unless status.exitstatus == 2 &&
+    File.binread(output) == changed
+
   foreign = File.join(directory, "foreign")
   Dir.mkdir(foreign)
   File.rename(File.join(package, "build"), File.join(package, "saved-build"))
