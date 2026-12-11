@@ -1,0 +1,216 @@
+module m38QualifiedCalls
+use std.fs
+use std.test
+use std.text
+
+fn require(condition bool, message text) {
+    if !condition { raw.TestFail(message) }
+}
+
+fn stage(path text) {
+    require(test.StageFixture("m38/" + path, path), "could not stage " + path)
+}
+
+fn invoke(args []text, env []text) -> test.CommandResult {
+    return test.RunAxiomWith(test.Command{Args: args, Environment: env})
+}
+
+fn run(args []text, env []text, expected i32) -> test.CommandResult {
+    let result test.CommandResult = invoke(args, env)
+    require(result.Outcome == test.CommandOutcome.Exited &&
+        result.ExitStatus == expected,
+        args[0] + ": expected exit " + raw.Decimal(expected) +
+        ", got " + raw.Decimal(result.ExitStatus) + "\n" +
+        result.Stdout + result.Stderr)
+    return result
+}
+
+fn read(path text) -> []byte {
+    let data, status = fs.ReadBytes(path, 1048576)
+    require(status == fs.ReadStatus.Ok, "could not read " + path)
+    return data
+}
+
+fn requireSourceError(result test.CommandResult, message text) {
+    require(result.Stdout == "", "unexpected compiler stdout: " + result.Stdout)
+    require(text.Contains(result.Stderr, "AX102") &&
+        text.Contains(result.Stderr, message), result.Stderr)
+}
+
+fn rejectDirect(path text, token text, message text) {
+    let environment []text = []text{"AXIOM_DIAGNOSTIC_FORMAT=json-v1"}
+    let checked test.CommandResult = invoke([]text{"check", path}, environment)
+    let built test.CommandResult = invoke([]text{"build", "-o", "rejected.axb", path}, environment)
+    require(checked.Outcome == test.CommandOutcome.Exited && built.Outcome == test.CommandOutcome.Exited &&
+        checked.ExitStatus == 1 && built.ExitStatus == 1,
+        $"expected check/build exit 1, got ${checked.ExitStatus}/${built.ExitStatus}\n" + checked.Stderr + built.Stderr)
+    requireSourceError(checked, message)
+    require(built.Stderr == checked.Stderr, "check/build diagnostic mismatch")
+    require(built.Stdout == "", "unexpected build stdout")
+    require(!test.WorkspaceExists("rejected.axb"), "rejected build published output")
+    let source text = text(read(path))
+    let start, status = text.IndexFrom(source, token, 0)
+    require(status == text.IndexStatus.Found, "fixture token missing: " + token)
+    let span text = $"\"primary\":{\"path\":\"${path}\",\"start\":${start},\"end\":${start + len(token)}}"
+    require(text.Contains(checked.Stderr, span), "wrong diagnostic span\n" + checked.Stderr)
+}
+
+fn TestM38Case3801MissingStandardMember() {
+    let path text = "3801-missing-stdlib-member.ax"
+    stage(path)
+    rejectDirect(path, "cli.Write", "unresolved qualified call cli.Write")
+}
+
+fn TestM38Case3802MissingImport() {
+    let path text = "3802-missing-import.ax"
+    stage(path)
+    rejectDirect(path, "cli", "unresolved call qualifier cli")
+}
+
+fn TestM38Case3802UnrelatedQualifier() {
+    let path text = "3802-unrelated-qualifier.ax"
+    stage(path)
+    rejectDirect(path, "missing", "unresolved call qualifier missing")
+}
+
+fn rejectPackage(path text, message text) {
+    stage(path)
+    let built test.CommandResult = invoke(
+        []text{"build", "-o", "rejected.axb", path}, []text{})
+    let inspected test.CommandResult = invoke(
+        []text{"inspect", "--workspace", path, "--format", "json"}, []text{})
+    require(built.Outcome == test.CommandOutcome.Exited && inspected.Outcome == test.CommandOutcome.Exited &&
+        built.ExitStatus == 1 && inspected.ExitStatus == 1,
+        $"expected package build/inspect exit 1, got ${built.ExitStatus}/${inspected.ExitStatus}\n" + built.Stderr + inspected.Stderr)
+    requireSourceError(built, message)
+    require(!test.WorkspaceExists("rejected.axb"), "rejected package published output")
+    require(inspected.Stderr == "" &&
+        text.Contains(inspected.Stdout, message) &&
+        text.Contains(inspected.Stdout, "\"directReferences\":\"partial\""),
+        "missing package inspection diagnostic\n" + inspected.Stdout + inspected.Stderr)
+}
+
+fn TestM38Case3803ManifestedPackage() {
+    rejectPackage("3803-package", "unresolved qualified call cli.Write")
+}
+
+fn TestM38Case3804MissingLocalMember() {
+    stage("3804-local")
+    rejectDirect("3804-local/main.ax", "helpers.Missing",
+        "unresolved qualified call helpers.Missing")
+}
+
+fn TestM38Case3805SkippedBranch() {
+    let path text = "3805-skipped-branch.ax"
+    stage(path)
+    rejectDirect(path, "cli.Write", "unresolved qualified call cli.Write")
+}
+
+fn TestM38Case3805InterpolatedCall() {
+    let path text = "3805-placeholder.ax"
+    stage(path)
+    rejectDirect(path, "cli.Capacity", "unresolved qualified call cli.Capacity")
+}
+
+fn TestM38Case3805PipelineCall() {
+    let path text = "3805-pipeline.ax"
+    stage(path)
+    rejectDirect(path, "cli.Write", "unresolved qualified call cli.Write")
+}
+
+fn TestM38Case3806ValidModuleReceiverAndIntrinsic() {
+    let path text = "3806-valid-calls.ax"
+    stage(path)
+    run([]text{"check", path}, []text{}, 0)
+    run([]text{"build", "-o", "valid.axb", path}, []text{}, 0)
+    let result test.CommandResult = run([]text{"run", "valid.axb"}, []text{}, 0)
+    require(result.Stdout == "42\n" && result.Stderr == "", "valid call behavior changed")
+}
+
+fn TestM38Case3807PriorArtifactPreserved() {
+    stage("3806-valid-calls.ax")
+    stage("3801-missing-stdlib-member.ax")
+    run([]text{"build", "-o", "last-good.axb", "3806-valid-calls.ax"}, []text{}, 0)
+    let before text = text(read("last-good.axb"))
+    let rejected test.CommandResult = test.RunAxiom(
+        []text{"build", "-o", "last-good.axb", "3801-missing-stdlib-member.ax"})
+    require(text(read("last-good.axb")) == before, "rejected build changed output bytes")
+    require(rejected.Outcome == test.CommandOutcome.Exited && rejected.ExitStatus == 1,
+        "expected source rejection before publication\n" + rejected.Stderr)
+    requireSourceError(rejected, "unresolved qualified call cli.Write")
+    let result test.CommandResult = run([]text{"run", "last-good.axb"}, []text{}, 0)
+    require(result.Stdout == "42\n", "previous artifact stopped working")
+}
+
+fn TestM38Case3808WarmCacheRejectsRenamedExport() {
+    stage("3808-cache")
+    let warm []text = []text{"AXIOM_COMPILER_CACHE=cache", "AXIOM_DIAGNOSTIC_FORMAT=json-v1"}
+    run([]text{"build", "-o", "first.axb", "3808-cache/main.ax"}, warm, 0)
+    require(raw.AtomicWrite("3808-cache/helpers.ax",
+        []byte("module helpers\nfn Renamed() -> i32 { return 42 }\n")), "could not rename fixture export")
+    let cached test.CommandResult = invoke(
+        []text{"build", "-o", "cached.axb", "3808-cache/main.ax"}, warm)
+    let clean test.CommandResult = invoke(
+        []text{"build", "-o", "clean.axb", "3808-cache/main.ax"},
+        []text{"AXIOM_COMPILER_CACHE", "AXIOM_DIAGNOSTIC_FORMAT=json-v1"})
+    require(cached.Outcome == test.CommandOutcome.Exited && clean.Outcome == test.CommandOutcome.Exited &&
+        cached.ExitStatus == 1 && clean.ExitStatus == 1,
+        $"expected cached/clean build exit 1, got ${cached.ExitStatus}/${clean.ExitStatus}\n" + cached.Stderr + clean.Stderr)
+    requireSourceError(cached, "unresolved qualified call helpers.Answer")
+    require(cached.Stderr == clean.Stderr, "cache changed diagnostic bytes")
+    require(!test.WorkspaceExists("cached.axb") && !test.WorkspaceExists("clean.axb"),
+        "rejected build published output")
+}
+
+fn TestM38Case3810MissingCanonicalLocalPackageMember() {
+    let path text = "3810-local-package"
+    stage(path)
+    let built test.CommandResult = run(
+        []text{"build", "-o", "rejected.axb", path}, []text{}, 1)
+    requireSourceError(built, "unresolved qualified call demo.helpers.Missing")
+    require(!test.WorkspaceExists("rejected.axb"), "rejected package published output")
+    let entry text = path + "/src/main.ax"
+    let original text = text(read(entry))
+    let start, found = text.IndexFrom(original, "Missing", 0)
+    require(found == text.IndexStatus.Found, "could not locate the missing function")
+    require(raw.AtomicWrite(entry, []byte(original[:start] + "Answer" + original[start+7:])), "could not repair fixture")
+    run([]text{"build", "-o", "made.axb", path}, []text{}, 0)
+    require(run([]text{"run", "made.axb"}, []text{}, 0).Stdout == "42\n", "canonical qualification did not run")
+}
+
+fn TestM38Case3802QualifierSuffixCannotResolve() {
+    let path text = "3802-qualifier-suffix.ax"
+    stage(path)
+    rejectDirect(path, "unrelated", "unresolved call qualifier unrelated")
+}
+
+fn TestM38Case3806CanonicalAndSelfQualifiedCalls() {
+    let path text = "3806-canonical-and-self.ax"
+    stage(path)
+    run([]text{"check", path}, []text{}, 0)
+    run([]text{"build", "-o", "canonical.axb", path}, []text{}, 0)
+    require(run([]text{"run", "canonical.axb"}, []text{}, 0).Stdout == "42\n", "canonical call did not run")
+}
+
+fn TestM38Case3811MissingSelfQualifiedMember() {
+    let path text = "3811-self-qualified.ax"
+    stage(path)
+    rejectDirect(path, "main.Missing", "unresolved qualified call main.Missing")
+}
+
+fn TestM38Case3812MissingBareFunction() {
+    let path text = "3812-missing-bare.ax"
+    stage(path)
+    rejectDirect(path, "missing", "unresolved call missing")
+}
+
+fn TestM38Case3812ExplicitMissingModuleImport() {
+    let path text = "3812-missing-module.ax"
+    stage(path)
+    let checked test.CommandResult = run([]text{"check", path}, []text{}, 1)
+    let built test.CommandResult = run([]text{"build", "-o", "rejected.axb", path}, []text{}, 1)
+    require(checked.Stderr == built.Stderr &&
+        text.Contains(checked.Stderr, "AX104") &&
+        text.Contains(checked.Stderr, "nonexistent"), "missing module diagnostic was replaced")
+    require(!test.WorkspaceExists("rejected.axb"), "rejected build published output")
+}
