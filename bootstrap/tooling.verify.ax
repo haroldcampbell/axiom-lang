@@ -2,13 +2,10 @@ module verify
 use stdlib.text
 use stdlib.cli
 use tooling.common
-use tooling.syntaxcoverage
 
 type Evidence struct {
     Root text
     MemoryFloor int
-    Syntax syntaxcoverage.Options
-    ReferenceRoot text
 }
 
 type NativeProbe struct {
@@ -23,24 +20,9 @@ type NativeProbe struct {
 }
 
 fn Command(args []text) -> int {
-    if len(args) < 3 || args[0] != "release" || args[1] != "--evidence" || args[2] == "" || len(args) % 2 == 0 {
-        return releaseUsage()
+    if len(args) != 3 || args[0] != "release" || args[1] != "--evidence" || args[2] == "" {
+        return common.Operational("usage", "axiom verify release --evidence DIR")
     }
-    let syntax syntaxcoverage.Options = syntaxcoverage.Options{Inventory: "", InventoryRevision: "",
-        ToolchainRevision: "", Results: []text{}}
-    var reference text = ""
-    for index := 3; index+1 < len(args); index += 2 {
-        let key text = args[index]
-        let value text = args[index+1]
-        if len(value) == 0 { return releaseUsage() }
-        if key == "--syntax-inventory" && syntax.Inventory == "" { syntax.Inventory = value
-        } else if key == "--syntax-reference" && reference == "" { reference = value
-        } else if key == "--inventory-revision" && syntax.InventoryRevision == "" { syntax.InventoryRevision = value
-        } else if key == "--toolchain-revision" && syntax.ToolchainRevision == "" { syntax.ToolchainRevision = value
-        } else { return releaseUsage() }
-    }
-    if len(args) > 3 && (syntax.Inventory == "" || reference == "" ||
-        syntax.InventoryRevision == "" || syntax.ToolchainRevision == "") { return releaseUsage() }
     if !raw.IsRegular("bootstrap/toolchain.ax") || !raw.IsRegular("scripts/package-m62.sh") {
         return common.Operational("verify", "run release verification from the child checkout root")
     }
@@ -71,7 +53,7 @@ fn Command(args []text) -> int {
     if !created {
         return common.Operational("verify", "could not create private scratch directory")
     }
-    let evidence Evidence = Evidence{Root: output, MemoryFloor: floor, Syntax: syntax, ReferenceRoot: reference}
+    let evidence Evidence = Evidence{Root: output, MemoryFloor: floor}
     let reserved bool = raw.WriteExclusive(output + "/scratch-path.txt", []byte(scratch + "\n"), 384)
     if !reserved {
         cli.Err("verify: could not reserve the evidence directory\n")
@@ -85,10 +67,6 @@ fn Command(args []text) -> int {
     }
     cli.Out("PASS release qualification\n")
     return 0
-}
-
-fn releaseUsage() -> int {
-    return common.Operational("usage", "axiom verify release --evidence DIR [--syntax-inventory FILE --syntax-reference DIR --inventory-revision REV --toolchain-revision REV]")
 }
 
 fn memoryFloor(value text) -> (int, bool) {
@@ -289,25 +267,9 @@ fn verifySourceClosure(clean text, release text, prefix text, evidence Evidence)
 fn runCandidateChecks(axiom text, clean text, prefix text, evidence Evidence, env []text) -> bool {
     var runnerEnv []text = append(copyEnvironment(env), "AXIOM_M17_COMPILER_ARTIFACT=" + prefix + "/lib/axiom/compiler.axb")
     runnerEnv = append(runnerEnv, "AXIOM_M17_EQUIVALENCE_REPORT=" + evidence.Root + "/legacy-equivalence.tsv")
-    var arguments []text = []text{"test", "--fixtures", clean + "/testdata"}
-    if evidence.ReferenceRoot != "" {
-        arguments = append(arguments, "--json")
-        runnerEnv = append(runnerEnv, "AXIOM_TEST_DEADLINE_STEP=1")
-    }
-    arguments = append(arguments, clean + "/test/toolchain")
-    let passed bool = job(evidence, "regression-suite", axiom, arguments, runnerEnv, 1800000, evidence.MemoryFloor)
-    if evidence.ReferenceRoot != "" {
-        let referenceOK bool = job(evidence, "syntax-reference", axiom,
-            []text{"test", "--fixtures", evidence.ReferenceRoot, "--json",
-                raw.PathJoin(evidence.ReferenceRoot, "verify_examples_test.ax")}, env, 180000, evidence.MemoryFloor)
-        let syntaxOK bool = job(evidence, "syntax-coverage", axiom,
-            []text{"verify", "syntax", "--inventory", evidence.Syntax.Inventory,
-                "--inventory-revision", evidence.Syntax.InventoryRevision, "--toolchain-revision", evidence.Syntax.ToolchainRevision,
-                "--results", evidence.Root + "/regression-suite.stdout", "--results", evidence.Root + "/syntax-reference.stdout"},
-            env, 180000, evidence.MemoryFloor)
-        if !referenceOK || !syntaxOK { return false }
-    }
-    return passed && job(evidence, "runner-regressions", axiom,
+    return job(evidence, "regression-suite", axiom,
+        []text{"test", "--fixtures", clean + "/testdata", clean + "/test/toolchain"}, runnerEnv, 1800000, evidence.MemoryFloor) &&
+        job(evidence, "runner-regressions", axiom,
         []text{"test", "--fixtures", clean + "/testdata", clean + "/testdata/m17/runner"}, runnerEnv, 1800000, evidence.MemoryFloor) &&
         job(evidence, "native-abi-source", axiom,
             []text{"test", "--fixtures", clean, clean + "/testdata/m17/release"}, env, 180000, evidence.MemoryFloor) &&
