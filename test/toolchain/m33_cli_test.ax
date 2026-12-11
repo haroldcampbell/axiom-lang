@@ -77,24 +77,64 @@ fn TestM33CommandHelpAndRunArgumentForwarding() {
 fn TestM33InferredBuildOutputs() {
     fixture_support.Stage("m33/direct.ax", "source with spaces.ax")
     fixture_support.Run([]text{"build", "source with spaces.ax"}, 0)
-    fixture_support.Require(test.WorkspaceExists("source with spaces.axb"), "missing inferred direct-file output")
-    let direct test.CommandResult = fixture_support.Run([]text{"run", "source with spaces.axb"}, 0)
+    fixture_support.Require(test.WorkspaceExists("build/source with spaces.axb"), "missing inferred direct-file output")
+    let direct test.CommandResult = fixture_support.Run([]text{"run", "build/source with spaces.axb"}, 0)
     fixture_support.Require(direct.Stdout == "42\n", "inferred direct output did not run")
 
     fixture_support.Stage("m33/package", "package with spaces")
     fixture_support.Run([]text{"build", "package with spaces"}, 0)
-    fixture_support.Require(test.WorkspaceExists("package with spaces.axb"), "missing inferred named-package output")
+    fixture_support.Require(test.WorkspaceExists("build/package with spaces.axb"), "missing inferred named-package output")
 
     fixture_support.Stage("m33/package/axiom.json", "axiom.json")
     fixture_support.Stage("m33/package/src/main.ax", "src/main.ax")
     fixture_support.Run([]text{"build"}, 0)
-    fixture_support.Require(test.WorkspaceExists("out.axb"), "missing current-package out.axb")
-    test.Assert(raw.Remove("out.axb"))
+    fixture_support.Require(test.WorkspaceExists("build/out.axb"), "missing current-package out.axb")
     fixture_support.Run([]text{"build", "."}, 0)
-    fixture_support.Require(test.WorkspaceExists("out.axb"), "missing inferred output for current-directory alias")
+    fixture_support.Require(test.WorkspaceExists("build/out.axb"), "missing inferred output for current-directory alias")
 
     fixture_support.Run([]text{"build", "-o", "chosen.axb", "source with spaces.ax"}, 0)
     fixture_support.Require(test.WorkspaceExists("chosen.axb"), "explicit output was not preserved")
+}
+
+fn TestM33ManagedRepeatAndPrecommitFailure() {
+    fixture_support.Stage("m33/direct.ax", "direct.ax")
+    let initial text = fixture_support.ReadFixtureText("direct.ax")
+    fixture_support.Run([]text{"build", "direct.ax"}, 0)
+    let before text = raw.Hex(raw.SHA256(fixture_support.ReadBytes("build/direct.axb")))
+    test.Assert(test.SetWorkspaceMode("build/direct.axb", 384))
+    fixture_support.WriteText("direct.ax", "module main\nfn main() -> i32 { return false }\n")
+    fixture_support.Run([]text{"build", "direct.ax"}, 1)
+    fixture_support.WriteText("direct.ax", "module main\nfn main() -> i32 { return 43 }\n")
+    let denied test.CommandResult = test.RunAxiomWith(test.Command{Args: []text{"build", "direct.ax"},
+        Environment: []text{"AXIOM_TEST_MANAGED_PUBLISH=fail"}})
+    test.Assert(denied.ExitStatus == 2)
+    test.Assert(raw.Hex(raw.SHA256(fixture_support.ReadBytes("build/direct.axb"))) == before)
+    let mode, size, executable, status = raw.FileMetadata("build/direct.axb")
+    test.Assert(status == 0 && mode & 511 == 384)
+    test.Assert(fixture_support.Run([]text{"run", "build/direct.axb"}, 0).Stdout == "42\n")
+    fixture_support.Run([]text{"build", "-o", "build/direct.axb", "direct.ax"}, 0)
+    test.Assert(fixture_support.Run([]text{"run", "build/direct.axb"}, 0).Stdout == "43\n")
+    fixture_support.Run([]text{"build", "-o", "build/explicit.axb", "direct.ax"}, 0)
+    fixture_support.WriteText("direct.ax", initial)
+    fixture_support.Run([]text{"build", "-o", "build/explicit.axb", "direct.ax"}, 0)
+    test.Assert(fixture_support.Run([]text{"run", "build/explicit.axb"}, 0).Stdout == "42\n")
+}
+
+fn TestM33ManagedOwnershipAndCompetingPublishers() {
+    fixture_support.Stage("m33/direct.ax", "direct.ax")
+    test.Assert(raw.Mkdir("build"))
+    fixture_support.WriteText("build/unrelated.axb", "sentinel\n")
+    fixture_support.Run([]text{"build", "-o", "fresh.axb", "direct.ax"}, 0)
+    test.Assert(raw.AtomicWrite("build/copied.axb", fixture_support.ReadBytes("fresh.axb")))
+    fixture_support.Run([]text{"build", "-o", "build/copied.axb", "direct.ax"}, 2)
+    fixture_support.Run([]text{"build", "-o", "build/unrelated.axb", "direct.ax"}, 2)
+    fixture_support.Run([]text{"build", "-o", "fresh.axb", "direct.ax"}, 2)
+    test.Assert(fixture_support.ReadFixtureText("build/unrelated.axb") == "sentinel\n")
+    fixture_support.EqualFiles("fresh.axb", "build/copied.axb")
+    let args []text = []text{"build", "direct.ax"}
+    let first, second = test.RunAxiomPair(test.Command{Args: args}, test.Command{Args: args})
+    fixture_support.Require(first.ExitStatus == 0 && second.ExitStatus == 0, first.Stderr + second.Stderr)
+    test.Assert(fixture_support.Run([]text{"run", "build/direct.axb"}, 0).Stdout == "42\n")
 }
 
 fn TestM33OccupiedOutputsRemainUnchanged() {
