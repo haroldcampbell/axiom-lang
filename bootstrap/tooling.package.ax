@@ -55,7 +55,9 @@ type Pending struct {
     Via text
 }
 
-fn BuildCommand(args []text) -> int {
+type CompileSource = fn(text, text, []frontend.PackagePolicy, text, frontend.BuildOptions) -> int
+
+fn BuildCommand(args []text, compileSource CompileSource) -> int {
     var output text = ""
     var input text = ""
     var cache text = ""
@@ -103,13 +105,13 @@ fn BuildCommand(args []text) -> int {
     }
 	if watch {
 		if !raw.IsDir(input) { return common.Operational("watch", "the first release watches one local package directory") }
-		return watchPackage(input, output, cache, locked || offline, scopePolicy, hints != "off")
+		return watchPackage(input, output, cache, locked || offline, scopePolicy, hints != "off", compileSource)
 	}
 	let options frontend.BuildOptions = frontend.BuildOptions{Managed: managedOutput(output), Hints: hints != "off"}
 	var status int = 0
 	if !raw.IsDir(input) {
-		status = buildWithOptions(input, output, []frontend.PackagePolicy{}, scopePolicy, options)
-	} else { status = buildLockedPackageWithOptions(input, output, cache, locked || offline, scopePolicy, options) }
+		status = compileSource(input, output, []frontend.PackagePolicy{}, scopePolicy, options)
+	} else { status = buildLockedPackageWithOptions(input, output, cache, locked || offline, scopePolicy, options, compileSource) }
 	if status == 0 { emitBuildAdvice(options) }
 	return status
 }
@@ -190,7 +192,7 @@ fn watchFingerprint(root text) -> (text, bool, text) {
 	return common.DigestText(input), true, ""
 }
 
-fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolicy text, options frontend.BuildOptions) -> int {
+fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolicy text, options frontend.BuildOptions, compileSource CompileSource) -> int {
 	var data PackageData = PackageData{}
 	var ok bool = false
 	var message text = ""
@@ -198,7 +200,7 @@ fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolic
 	if ok && len(data.Manifest.Dependencies) != 0 {
 		return common.Operational("watch", "the first release supports dependency-free local packages")
 	}
-	return buildLockedPackageWithOptions(root, output, cache, mandatory, scopePolicy, options)
+	return buildLockedPackageWithOptions(root, output, cache, mandatory, scopePolicy, options, compileSource)
 }
 
 fn watchOwnsOutput(output text, expected text) -> bool {
@@ -226,7 +228,7 @@ fn cleanupWatch(lock text, marker text, candidate text, token text) -> bool {
 	return raw.Remove(lock)
 }
 
-fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, scopePolicy text, hints bool) -> int {
+fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, scopePolicy text, hints bool, compileSource CompileSource) -> int {
 	let root text = raw.PathClean(rootValue)
 	let output text = raw.PathClean(outputValue)
 	var fingerprint text = ""
@@ -272,7 +274,7 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 			if raw.PathKind(candidate) != "missing" { raw.Remove(candidate) }
 			cli.Err("watch: building " + root + "\n")
 			let options frontend.BuildOptions = frontend.BuildOptions{Managed: false, Hints: hints}
-			let buildStatus int = watchCandidate(root, candidate, cache, mandatory, scopePolicy, options)
+			let buildStatus int = watchCandidate(root, candidate, cache, mandatory, scopePolicy, options, compileSource)
 			if !raw.WatchWait(0) {
 				result = 130
 				break
@@ -487,7 +489,7 @@ fn resolve(root text, repository text, requestedCache text) -> int {
     return 0
 }
 
-fn buildLockedPackageWithOptions(root text, output text, requestedCache text, mandatory bool, scopePolicy text, options frontend.BuildOptions) -> int {
+fn buildLockedPackageWithOptions(root text, output text, requestedCache text, mandatory bool, scopePolicy text, options frontend.BuildOptions, compileSource CompileSource) -> int {
     var cache text = requestedCache
     var rootPackage PackageData = PackageData{}
     var ok bool = false
@@ -554,7 +556,7 @@ fn buildLockedPackageWithOptions(root text, output text, requestedCache text, ma
     }
 	options.StagedRoot = sourceRoot
 	options.SourceRoot = raw.PathJoin(root, rootPackage.Manifest.Source)
-	let status int = buildWithOptions(entry, output, policies, scopePolicy, options)
+	let status int = compileSource(entry, output, policies, scopePolicy, options)
     raw.RemoveAll(work)
     return status
 }
