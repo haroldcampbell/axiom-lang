@@ -38,10 +38,13 @@ recursively. `axiom fmt .` writes canonical formatting across a project,
 and `axiom fmt --check .` lists files that need formatting.
 
 Run `axiom --help` or `axiom COMMAND --help` for installed usage. A build
-without `-o` writes `FILE.axb` for a source file, `DIR.axb` for a named
-package directory, or `out.axb` for the current package. Ordinary builds do
-not replace an occupied output. For a dependency-free local package, keep a
-session-owned last-good artifact with:
+without `-o` writes `build/FILE.axb` for a source file, `build/DIR.axb` for
+a named package directory, or `build/out.axb` for the current package.
+On Darwin arm64, a subsequent build can replace an unchanged Axiom-owned
+`.axb` immediately under the invocation's `build/` directory. Explicit
+outputs outside that directory require an unused destination. For a
+dependency-free local package, keep a session-owned last-good artifact
+with the following command.
 
 ```sh
 axiom build --watch -o app.axb .
