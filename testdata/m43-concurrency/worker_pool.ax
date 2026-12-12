@@ -1,0 +1,93 @@
+module main
+use std.channel
+use std.task
+
+type Boom struct {
+	Code i32
+}
+
+fn unused() -> i32 { return 0}
+
+fn fail() -> i32 {
+	throw Boom{ Code: 7}
+}
+
+fn main() -> i32 {
+	let scope, scopeStatus = task.NewScope(3)
+	if scopeStatus != task.Status.Ok{ return 1}
+	let queue, queueStatus = channel.NewI32(1)
+	if queueStatus != channel.Status.Ok{ return 2}
+	let producerState[] int = [] int { 1, 0}
+	let workerOneState[] int = [] int { 0}
+	let workerTwoState[] int = [] int { 0}
+	let producer fn() -> task.I32Step = fn() -> task.I32Step{
+		if producerState[0] <= 4 {
+			let status channel.Status = channel.Send(queue, i32(producerState[0]))
+			if status == channel.Status.Full{ return task.I32Step{ Next: task.Step.Waiting}}
+			if status != channel.Status.Ok{ return task.I32Step{ Next: task.Step.Failed}}
+			producerState[0] ++
+			return task.I32Step{ Next: task.Step.Yield}
+		}
+		if producerState[1] == 0 {
+			if channel.Close(queue) != channel.Status.Ok{ return task.I32Step{ Next: task.Step.Failed}}
+			producerState[1] = 1
+		}
+		return task.I32Step{ Next: task.Step.Complete}
+	}
+	let workerOne fn() -> task.I32Step = fn() -> task.I32Step{
+		let value, status = channel.Receive(queue)
+		if status == channel.Status.Empty{ return task.I32Step{ Next: task.Step.Waiting}}
+		if status == channel.Status.Closed{
+			return task.I32Step{ Value: i32(workerOneState[0]), Next: task.Step.Complete}
+		}
+		if status != channel.Status.Ok{ return task.I32Step{ Next: task.Step.Failed}}
+		workerOneState[0] += int(value * value)
+		return task.I32Step{ Next: task.Step.Yield}
+	}
+	let workerTwo fn() -> task.I32Step = fn() -> task.I32Step{
+		let value, status = channel.Receive(queue)
+		if status == channel.Status.Empty{ return task.I32Step{ Next: task.Step.Waiting}}
+		if status == channel.Status.Closed{
+			return task.I32Step{ Value: i32(workerTwoState[0]), Next: task.Step.Complete}
+		}
+		if status != channel.Status.Ok{ return task.I32Step{ Next: task.Step.Failed}}
+		workerTwoState[0] += int(value * value)
+		return task.I32Step{ Next: task.Step.Yield}
+	}
+	let producerTask, producerStatus = task.StartSteppedI32(scope, producer)
+	let workerOneTask, workerOneStatus = task.StartSteppedI32(scope, workerOne)
+	let workerTwoTask, workerTwoStatus = task.StartSteppedI32(scope, workerTwo)
+	if producerStatus != task.Status.Ok || workerOneStatus != task.Status.Ok ||
+	workerTwoStatus != task.Status.Ok{ return 3}
+	let limitedTask, limit = task.StartI32(scope, unused)
+	if limit != task.Status.Limit{ return 4}
+	if task.Run(scope) != task.Status.Ok{ return 5}
+	let producerValue, producerJoin = task.JoinI32(producerTask)
+	let one, oneJoin = task.JoinI32(workerOneTask)
+	let two, twoJoin = task.JoinI32(workerTwoTask)
+	if producerJoin != task.Status.Ok || oneJoin != task.Status.Ok || twoJoin != task.Status.Ok{ return 6}
+	if task.Live(scope) != 0 || one + two != 30 { return 7}
+
+	let failedScope, failedScopeStatus = task.NewScope(2)
+	let failedTask, failedStart = task.StartI32(failedScope, fail)
+	let siblingTask, siblingStart = task.StartI32(failedScope, unused)
+	if failedScopeStatus != task.Status.Ok || failedStart != task.Status.Ok || siblingStart != task.Status.Ok ||
+	task.Run(failedScope) != task.Status.Failed{ return 8}
+	let failedValue, failedJoin = task.JoinI32(failedTask)
+	let siblingValue, siblingJoin = task.JoinI32(siblingTask)
+	if failedJoin != task.Status.Failed || siblingJoin != task.Status.Cancelled{ return 9}
+
+	let blockedScope, blockedScopeStatus = task.NewScope(1)
+	let empty, emptyStatus = channel.NewI32(1)
+	let blocked fn() -> task.I32Step = fn() -> task.I32Step{
+		let _, status = channel.Receive(empty)
+		if status == channel.Status.Empty{ return task.I32Step{ Next: task.Step.Waiting}}
+		return task.I32Step{ Next: task.Step.Failed}
+	}
+	let blockedTask, blockedStart = task.StartSteppedI32(blockedScope, blocked)
+	if task.Run(blockedScope) != task.Status.Deadlock{ return 10}
+	task.Cancel(blockedScope)
+	let blockedValue, blockedJoin = task.JoinI32(blockedTask)
+	if blockedJoin != task.Status.Cancelled{ return 11}
+	return one + two
+}

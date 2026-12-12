@@ -1,0 +1,167 @@
+module actor
+
+type Decision enum {
+	Continue
+	Restart
+	Escalate
+}
+
+type Delivery enum {
+	Queued
+	Full
+	Closed
+	Replied
+	Failed
+	Restarted
+	Escalated
+	Empty
+}
+
+type I32HandlerResult struct {
+	State i32
+	Reply i32
+	Failed bool
+}
+
+type RestartBudget struct {
+	State[] int
+}
+
+type Cell struct {
+	Value[] i32
+}
+
+type I32Actor struct {
+	Mailbox[] i32
+	State[] int
+	Initializer fn() -> i32
+	Handler fn(i32, i32) -> I32HandlerResult
+	Budget RestartBudget
+}
+
+fn NewRestartBudget(maxRestarts int, windowMS int) -> (RestartBudget, bool) {
+	if maxRestarts < 0 || maxRestarts > 1024 || windowMS < 1 || windowMS > 3600000 {
+		return RestartBudget{}, false
+	}
+	let budget RestartBudget = RestartBudget{ State: make([] int, maxRestarts + 3)}
+	Configure(budget, maxRestarts, windowMS)
+	return budget, true
+}
+
+fn Configure(budget RestartBudget, maxRestarts int, windowMS int) -> bool {
+	if len(budget.State) != maxRestarts + 3 { return false}
+	budget.State[0] = maxRestarts
+	budget.State[1] = windowMS
+	budget.State[2] = 0
+	return true
+}
+
+fn Failed(budget RestartBudget, atMS int) -> Decision{
+	if len(budget.State) < 3 || atMS < 0 { return Decision.Escalate}
+	let maximum int = budget.State[0]
+	let window int = budget.State[1]
+	if maximum < 0 || window < 1 || len(budget.State) != maximum + 3 { return Decision.Escalate}
+	var retained int = 0
+	for index := 0; index < budget.State[2]; index ++ {
+		let observed int = budget.State[3 + index]
+		if atMS - observed < window {
+			budget.State[3 + retained] = observed
+			retained ++
+		}
+	}
+	budget.State[2] = retained
+	if retained >= maximum { return Decision.Escalate}
+	budget.State[3 + retained] = atMS
+	budget.State[2] ++
+	return Decision.Restart
+}
+
+fn NewCell(value i32) -> Cell{ return Cell{ Value: [] i32 { value}}}
+
+fn Read(cell Cell) -> i32 {
+	if len(cell.Value) != 1 { return 0}
+	return cell.Value[0]
+}
+
+fn Write(cell Cell, value i32) -> bool {
+	if len(cell.Value) != 1 { return false}
+	cell.Value[0] = value
+	return true
+}
+
+fn Increment(cell Cell, delta i32) -> (i32, bool) {
+	if len(cell.Value) != 1 { return 0, false}
+	cell.Value[0] += delta
+	return cell.Value[0], true
+}
+
+fn CopyBytes(value[] byte, limit int) -> ([] byte, bool) {
+	if limit < 0 || len(value) > limit || limit > 1048576 { return[] byte {}, false}
+	let copied[] byte = make([] byte, len(value))
+	copy(copied, value)
+	return copied, true
+}
+
+fn NewI32Actor(capacity int, initializer fn() -> i32,
+handler fn(i32, i32) -> I32HandlerResult, budget RestartBudget) -> (I32Actor, bool) {
+	if capacity < 1 || capacity > 65536 || len(budget.State) < 3 { return I32Actor{}, false}
+	return I32Actor{ Mailbox: make([] i32, capacity),
+		State: [] int { 0, 0, 0, 0, 0, int(initializer()), 0}, Initializer: initializer,
+		Handler: handler, Budget: budget}, true
+}
+
+fn Send(actor I32Actor, message i32) -> Delivery{
+	if len(actor.State) != 7 || len(actor.Mailbox) == 0 { return Delivery.Closed}
+	if actor.State[3] != 0 { return Delivery.Closed}
+	if actor.State[2] == len(actor.Mailbox) { return Delivery.Full}
+	actor.Mailbox[actor.State[1]] = message
+	actor.State[1] = (actor.State[1] + 1) % len(actor.Mailbox)
+	actor.State[2] ++
+	return Delivery.Queued
+}
+
+fn Step(actor I32Actor, atMS int) -> (i32, Delivery) {
+	if len(actor.State) != 7 || len(actor.Mailbox) == 0 || actor.State[3] != 0 {
+		return 0, Delivery.Closed
+	}
+	if actor.State[2] == 0 { return 0, Delivery.Empty}
+	let message i32 = actor.Mailbox[actor.State[0]]
+	actor.State[0] = (actor.State[0] + 1) % len(actor.Mailbox)
+	actor.State[2] --
+	let result I32HandlerResult = actor.Handler(i32(actor.State[5]), message)
+	if ! result.Failed{
+		actor.State[5] = int(result.State)
+		actor.State[6] = int(result.Reply)
+		return result.Reply, Delivery.Replied
+	}
+	let decision Decision = Failed(actor.Budget, atMS)
+	if decision == Decision.Restart{
+		actor.State[4] ++
+		actor.State[5] = int(actor.Initializer())
+		return 0, Delivery.Restarted
+	}
+	actor.State[3] = 1
+	return 0, Delivery.Escalated
+}
+
+fn Current(actor I32Actor) -> i32 {
+	if len(actor.State) != 7 { return 0}
+	return i32(actor.State[5])
+}
+
+fn Generation(actor I32Actor) -> int {
+	if len(actor.State) != 7 { return 0}
+	return actor.State[4]
+}
+
+fn Pending(actor I32Actor) -> int {
+	if len(actor.State) != 7 { return 0}
+	return actor.State[2]
+}
+
+fn Close(actor I32Actor) -> Delivery{
+	if len(actor.State) != 7 { return Delivery.Closed}
+	if actor.State[3] != 0 { return Delivery.Closed}
+	actor.State[3] = 1
+	return Delivery.Closed
+}

@@ -50,6 +50,19 @@ type AliasInfo struct {
 	Public bool
 }
 
+type ConstraintInfo struct {
+	Name text
+	Module text
+	Path text
+	Arms []text
+	Members []text
+	Start int
+	End int
+	NameStart int
+	NameEnd int
+	Public bool
+}
+
 type FunctionInfo struct {
 	Name text
 	Module text
@@ -136,6 +149,7 @@ type UnitInfo struct {
 	Functions[] FunctionInfo
 	Records[] RecordInfo
 	Aliases[] AliasInfo
+	Constraints[] ConstraintInfo
 	Enums[] EnumInfo
 	Tokens[] FrontToken
 	MaximumNesting int
@@ -202,6 +216,8 @@ type FrontProgram struct {
 	RecordDecls map[text] RecordInfo
 	Aliases map[text] AliasInfo
 	AliasNames map[text] bool
+	Constraints map[text] ConstraintInfo
+	ConstraintNames map[text] bool
 	Enums map[text] EnumInfo
 	EnumNames map[text] bool
 	EnumCount int
@@ -351,6 +367,7 @@ type SemanticContext struct {
 	QuoteDepth int
 	TemplateParameters[] ParameterInfo
 	IntegerTypes map[text] bool
+	TypeSets map[text][]text
 	PropagationAllowed bool
 	CatchDepth int
 	FinallyDepth int
@@ -400,6 +417,7 @@ fn newProgram() -> FrontProgram{
 		EmitOrder: [] int {}, Functions: make(map[text][] FunctionInfo),
 		Records: make(map[text] bool), RecordDecls: make(map[text] RecordInfo),
 		Aliases: make(map[text] AliasInfo), AliasNames: make(map[text] bool),
+		Constraints: make(map[text] ConstraintInfo), ConstraintNames: make(map[text] bool),
 		Enums: make(map[text] EnumInfo), EnumNames: make(map[text] bool), EnumCount: 0,
 		MacroCount: 0, MacroWork: 0, Expansions: [] MacroExpansion{}, References: [] DirectReference{}, ActiveMacros: make(map[text] bool),
 		Fields: make(map[text] text), Parents: make(map[text][] int),
@@ -643,6 +661,7 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 	var functions[] FunctionInfo = [] FunctionInfo{}
 	var records[] RecordInfo = [] RecordInfo{}
 	var typeAliases[] AliasInfo = [] AliasInfo{}
+	var constraints[] ConstraintInfo = []ConstraintInfo{}
 	var enums[] EnumInfo = [] EnumInfo{}
 	var declarations map[text] bool = make(map[text] bool)
 	for value(cursor) != "eof" && ! cursor.Failed{
@@ -662,6 +681,15 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 				declarations[function.Name] = true
 				functions = append(functions, function)
 			}
+		} else if value(cursor) == "constraint" {
+			let declared ConstraintInfo = declarationConstraint(cursor, clean, module)
+			if cursor.Failed { rejectCursor(program, clean, source, cursor, "parser"); return false}
+			if declarations[declared.Name] {
+				reject(program, clean, source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
+				return false
+			}
+			declarations[declared.Name] = true
+			constraints = append(constraints, declared)
 		} else if value(cursor) == "type" {
 			if cursor.Pos + 2 < len(tokens) && tokens[cursor.Pos + 2].Value == "enum" {
 				let declared EnumInfo = declarationEnum(cursor, module, clean)
@@ -723,7 +751,7 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 		return false
 	}
 	let unitIndex int = len(program.Units)
-	program.Units = append(program.Units, UnitInfo{ Path: clean, Source: source, Module: module, Imports: imports, Functions: functions, Records: records, Aliases: typeAliases, Enums: enums, Tokens: tokens, MaximumNesting: cursor.MaximumNesting, Entry: entry})
+	program.Units = append(program.Units, UnitInfo{ Path: clean, Source: source, Module: module, Imports: imports, Functions: functions, Records: records, Aliases: typeAliases, Constraints: constraints, Enums: enums, Tokens: tokens, MaximumNesting: cursor.MaximumNesting, Entry: entry})
 	program.UnitByPath[clean] = unitIndex + 1
 	if program.Profile{ program.ParseMillis += raw.MonotonicMillis() - start}
 	return true
@@ -786,47 +814,25 @@ fn resolve(program FrontProgram, input text, dependency text) -> (text, text, in
 }
 
 fn resolvePackageFrom(program FrontProgram, policy PackagePolicy, directory text, dependency text) -> (text, text, int) {
-	let direct text = raw.PathJoin(directory, dependency + ".ax")
-	let rootFile text = raw.PathJoin(policy.SourceRoot, dependency + ".ax")
-	var fallback text = ""
-	for index := 0; index < len(policy.Files); index ++ {
-		let candidate text = raw.PathJoin(policy.SourceRoot, policy.Files[index])
-		if candidate == direct {
-			let body ModuleSource = readModule(program, direct)
-			return direct, body.Text, body.Status
-		}
-		if candidate == rootFile { fallback = candidate}
-	}
-	if fallback != "" {
-		let body ModuleSource = readModule(program, fallback)
-		return fallback, body.Text, body.Status
-	}
-	let namespace text = packageBase(policy.Package)
-	var canonical text = dependency
-	if dependency != namespace && ! hasPrefix(dependency, namespace + ".") { canonical = namespace + "." + dependency}
-	let expectedDir text = packageNamespaceDirectory(policy.SourceRoot, canonical)
-	var exact text = ""
+	let expectedDir text = packageNamespaceDirectory(policy.SourceRoot, dependency)
+	var first text = ""
 	for index := 0; index < len(policy.Files); index ++ {
 		let member text = policy.Files[index]
 		if ! hasSuffix(member, ".ax") { continue}
 		let candidate text = raw.PathJoin(policy.SourceRoot, member)
+		if raw.PathDir(candidate) != expectedDir { continue}
 		let body ModuleSource = readModule(program, candidate)
 		if body.Status != 0 { return candidate, "", 2}
 		let module text = packageModuleHeader(body.Text)
-		if raw.PathDir(candidate) == expectedDir && (module == canonical || module == dependency) {
-			return candidate, body.Text, 0
-		}
-		if exact == "" && module == dependency { exact = candidate}
-		if fallback == "" && hasSuffix(module, "." + dependency) { fallback = candidate}
+		if module == dependency && first == "" { first = candidate}
 	}
-	if exact != "" { return exact, program.Sources[exact].Text, 0}
-	if fallback != "" { return fallback, program.Sources[fallback].Text, 0}
-	return direct, "", 1
+	if first != "" { return first, program.Sources[first].Text, 0}
+	return raw.PathJoin(expectedDir, dependency + ".ax"), "", 1
 }
 
 fn packageNamespaceDirectory(root text, module text) -> text {
 	var directory text = root
-	var start int = len(firstName(module)) + 1
+	var start int = 0
 	for index := start; index <= len(module); index ++ {
 		if index == len(module) || module[index] == '.' {
 			directory = raw.PathJoin(directory, module[start: index])
@@ -1213,9 +1219,8 @@ fn parseTypeParameters(cursor Cursor) -> [] TypeParameterInfo{
 		let token FrontToken = current(cursor)
 		let name text = identifier(cursor)
 		var constraint text = ""
-		if value(cursor) == ":" { advance(cursor); constraint = qualified(cursor)}
+		if value(cursor) == ":" { advance(cursor); constraint = parseConstraintSpelling(cursor)}
 		if names[name]{ fail(cursor, token.Start, token.End, "duplicate type parameter " + name)}
-		if constraint != "" && constraint != "Integer" { fail(cursor, token.Start, previousEnd(cursor), "unknown type constraint " + constraint)}
 		names[name] = true
 		parameters = append(parameters, TypeParameterInfo{ Name: name, Constraint: constraint, Start: token.Start, End: previousEnd(cursor)})
 		if value(cursor) == "," { advance(cursor)} else { break}
@@ -1223,6 +1228,45 @@ fn parseTypeParameters(cursor Cursor) -> [] TypeParameterInfo{
 	expectTypeClose(cursor)
 	if len(parameters) == 0 { fail(cursor, previousEnd(cursor), previousEnd(cursor), "generic declaration requires a type parameter")}
 	return parameters
+}
+
+fn parseConstraintSpelling(cursor Cursor) -> text {
+	var arms[] text = []text{}
+	for !cursor.Failed {
+		arms = append(arms, qualified(cursor))
+		if value(cursor) != "|" { break}
+		advance(cursor)
+	}
+	return joinWith(arms, "|")
+}
+
+fn joinWith(values[] text, separator text) -> text {
+	var result text = ""
+	for index := 0; index < len(values); index ++ {
+		if index > 0 { result += separator}
+		result += values[index]
+	}
+	return result
+}
+
+fn declarationConstraint(cursor Cursor, path text, module text) -> ConstraintInfo {
+	let start int = current(cursor).Start
+	expect(cursor, "constraint")
+	let nameStart int = current(cursor).Start
+	let name text = identifier(cursor)
+	let nameEnd int = previousEnd(cursor)
+	expect(cursor, "=")
+	let spelling text = parseConstraintSpelling(cursor)
+	var arms[] text = []text{}
+	var armStart int = 0
+	for index := 0; index <= len(spelling); index ++ {
+		if index == len(spelling) || spelling[index] == '|' {
+			arms = append(arms, spelling[armStart:index])
+			armStart = index + 1
+		}
+	}
+	return ConstraintInfo{Name: name, Module: module, Path: path, Arms: arms, Members: []text{},
+		Start: start, End: previousEnd(cursor), NameStart: nameStart, NameEnd: nameEnd, Public: publicName(name)}
 }
 
 fn expectTypeClose(cursor Cursor) -> bool {
@@ -1346,6 +1390,16 @@ fn PublishedFunctions(path text, source text) -> ([] FunctionInfo, text) {
 	let program FrontProgram = newProgram()
 	if ! loadUnit(program, path, source, false, false) { return[] FunctionInfo{}, program.FailureMessage}
 	return program.Units[0].Functions, ""
+}
+
+fn PublishedConstraints(path text, source text) -> ([] ConstraintInfo, text) {
+	let program FrontProgram = newProgram()
+	if !loadUnit(program, path, source, false, false) { return []ConstraintInfo{}, program.FailureMessage }
+	return program.Units[0].Constraints, ""
+}
+
+fn ConstraintMembers(program FrontProgram, unit UnitInfo, spelling text, start int, end int) -> []text {
+	return constraintMembers(program, unit, spelling, make(map[text]bool), start, end)
 }
 
 fn PublishedEnum(source text, module text, name text) -> (EnumInfo, text) {
@@ -1831,6 +1885,17 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			program.Aliases[key] = declared
 			program.AliasNames[key] = true
 		}
+		for index := 0; index < len(unit.Constraints); index ++ {
+			let declared ConstraintInfo = unit.Constraints[index]
+			let key text = nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
+			if declarations[key] {
+				reject(program, declared.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
+				return declarationFailure(program, quiet)
+			}
+			declarations[key] = true
+			program.Constraints[key] = declared
+			program.ConstraintNames[key] = true
+		}
 	}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit UnitInfo = program.Units[unitIndex]
@@ -1846,7 +1911,7 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			let declared EnumInfo = unit.Enums[index]
 			let nominal text = nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
 			let key text = "enum:" + nominal
-			if program.EnumNames[key]{
+			if program.EnumNames[key] || declarations[nominal]{
 				reject(program, unit.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
 				return declarationFailure(program, quiet)
 			}
@@ -1875,10 +1940,12 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 				let fieldKey text = record.Name + "." + field.Name
 				field.Type = expandDeclaredType(program, unit, field.Type, [] TypeParameterInfo{}, field.Start, field.End)
 				if program.EnumCount > 0 { field.Type = resolveEnumType(program, unit, field.Type, field.Start, field.End)}
+				record.Fields[fieldIndex].Type = field.Type
 				if program.Fields[fieldKey] == "" {
 					program.Fields[fieldKey] = field.Type
 				}
 			}
+			program.RecordDecls[key] = record
 		}
 		for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex ++ {
 			let function FunctionInfo = unit.Functions[functionIndex]
@@ -2012,6 +2079,100 @@ fn typeKey(program FrontProgram, unit UnitInfo, name text) -> text {
 fn enumByIdentity(program FrontProgram, key text) -> EnumInfo{
 	if program.EnumNames[key]{ return program.Enums[key]}
 	return EnumInfo{ Name: ""}
+}
+
+fn constraintLookup(program FrontProgram, unit UnitInfo, name text) -> ConstraintInfo {
+	if !contains(name, ".") {
+		let local text = nominalTypeKey(program, unit.Path, unit.Module, name)
+		if program.ConstraintNames[local] { return program.Constraints[local]}
+		return ConstraintInfo{}
+	}
+	let prefix text = prefixName(name)
+	let member text = finalName(name)
+	if prefix == unit.Module {
+		let local text = nominalTypeKey(program, unit.Path, unit.Module, member)
+		if program.ConstraintNames[local] { return program.Constraints[local]}
+	}
+	for index := 0; index < len(unit.Imports); index ++ {
+		let imported ImportInfo = unit.Imports[index]
+		if prefix == imported.Alias || prefix == imported.Name {
+			let target int = program.UnitByPath[imported.Path] - 1
+			if target >= 0 {
+				let resolved UnitInfo = program.Units[target]
+				let key text = nominalTypeKey(program, resolved.Path, resolved.Module, member)
+				if program.ConstraintNames[key] { return program.Constraints[key]}
+			}
+		}
+	}
+	return ConstraintInfo{}
+}
+
+fn appendConstraintMember(members[] text, member text) -> []text {
+	for index := 0; index < len(members); index ++ { if members[index] == member { return members}}
+	return append(members, member)
+}
+
+fn constraintMembersFor(context SemanticContext, spelling text, start int, end int) -> []text {
+	return constraintMembers(context.Program, context.Unit, spelling, make(map[text]bool), start, end)
+}
+
+fn constraintMembers(program FrontProgram, unit UnitInfo, spelling text, visiting map[text]bool, start int, end int) -> []text {
+	var result[] text = []text{}
+	var arms[] text = []text{}
+	var armStart int = 0
+	for index := 0; index <= len(spelling); index ++ {
+		if index == len(spelling) || spelling[index] == '|' {
+			arms = append(arms, spelling[armStart:index])
+			armStart = index + 1
+		}
+	}
+	for armIndex := 0; armIndex < len(arms) && !program.Failed; armIndex ++ {
+		let arm text = arms[armIndex]
+		if arm == "Integer" {
+			result = appendConstraintMember(result, "i32")
+			result = appendConstraintMember(result, "i64")
+			result = appendConstraintMember(result, "int")
+			continue
+		}
+		if primitive(arm) {
+			result = appendConstraintMember(result, expandDeclaredType(program, unit, arm, []TypeParameterInfo{}, start, end))
+			continue
+		}
+		let declared ConstraintInfo = constraintLookup(program, unit, arm)
+		if declared.Name != "" {
+			let key text = nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
+			if visiting[key] {
+				reject(program, unit.Path, unit.Source, start, end, "AX102", "constraint cycle through " + declared.Name, "resolver")
+				return result
+			}
+			if declared.Module != unit.Module && !declared.Public {
+				reject(program, unit.Path, unit.Source, start, end, "AX102", "private constraint " + arm, "checker")
+				return result
+			}
+			if !packageDeclarationVisible(program, unit.Path, declared.Path, declared.Module + "." + declared.Name) {
+				rejectPackageView(program, unit, declared.Path, declared.Module + "." + declared.Name, start, end)
+				return result
+			}
+			visiting[key] = true
+			let declaredUnit int = program.UnitByPath[declared.Path] - 1
+			var owner UnitInfo = unit
+			if declaredUnit >= 0 { owner = program.Units[declaredUnit]}
+			for nested := 0; nested < len(declared.Arms); nested ++ {
+				let expanded[] text = constraintMembers(program, owner, declared.Arms[nested], visiting, start, end)
+				for memberIndex := 0; memberIndex < len(expanded); memberIndex ++ { result = appendConstraintMember(result, expanded[memberIndex])}
+			}
+			visiting[key] = false
+			continue
+		}
+		let expanded text = expandDeclaredType(program, unit, arm, []TypeParameterInfo{}, start, end)
+		let enumeration text = resolveEnumType(program, unit, expanded, start, end)
+		if primitive(enumeration) || hasPrefix(enumeration, "enum:") || typeKey(program, unit, enumeration) != "" && program.Records[typeKey(program, unit, enumeration)] {
+			result = appendConstraintMember(result, enumeration)
+		} else {
+			reject(program, unit.Path, unit.Source, start, end, "AX102", "unknown type constraint arm " + arm, "resolver")
+		}
+	}
+	return raw.SortText(result)
 }
 fn resolveEnumType(program FrontProgram, unit UnitInfo, name text, start int, end int) -> text {
 	if program.EnumCount == 0 || hasPrefix(name, "enum:") { return name}
@@ -2313,6 +2474,7 @@ fn readStatement(parser BodyParser) -> BodyNode{
 		return BodyNode{ Kind: "if", Token: token, End: previousEnd(cursor), Operands: parts}
 	}
 	if token.Value == "match" { return readResultMatch(parser, token)}
+	if token.Value == "switch" && switchStatementAhead(cursor) { return readSwitchStatement(parser, token)}
 	if token.Value == "for" { return readLoop(parser, token)}
 	if token.Value == "break" || token.Value == "continue" {
 		advance(cursor)
@@ -2320,6 +2482,65 @@ fn readStatement(parser BodyParser) -> BodyNode{
 	}
 	if token.Value == "{" { return readBody(parser)}
 	return readSimpleStatement(parser)
+}
+
+fn switchStatementAhead(cursor Cursor) -> bool {
+	if cursor.Pos + 2 >= len(cursor.Tokens) || cursor.Tokens[cursor.Pos + 1].Value == "(" { return false}
+	var depth int = 0
+	for index := cursor.Pos + 1; index < len(cursor.Tokens); index ++ {
+		let token text = cursor.Tokens[index].Value
+		if token == "(" || token == "[" { depth ++}
+		if token == ")" || token == "]" { depth --}
+		if depth == 0 && token == "{" {
+			return index + 1 < len(cursor.Tokens) && cursor.Tokens[index + 1].Value == "case"
+		}
+		if depth == 0 && (token == ";" || token == "}" || token == "eof") { return false}
+	}
+	return false
+}
+
+fn readSwitchArmBody(parser BodyParser) -> BodyNode {
+	let cursor Cursor = parser.Cursor
+	let opening FrontToken = current(cursor)
+	var statements[] BodyNode = []BodyNode{}
+	for value(cursor) != "case" && value(cursor) != "default" && value(cursor) != "}" && value(cursor) != "eof" && !cursor.Failed {
+		statements = append(statements, readStatement(parser))
+		if value(cursor) == ";" { advance(cursor)}
+	}
+	return BodyNode{Kind: "block", Token: opening, End: previousEnd(cursor), Operands: statements}
+}
+
+fn readSwitchStatement(parser BodyParser, token FrontToken) -> BodyNode {
+	let cursor Cursor = parser.Cursor
+	advance(cursor)
+	var parts[] BodyNode = []BodyNode{readExpression(parser, 1)}
+	expect(cursor, "{")
+	var cases int = 0
+	var seenDefault bool = false
+	for value(cursor) != "}" && value(cursor) != "eof" && !cursor.Failed {
+		let label FrontToken = current(cursor)
+		if label.Value == "case" {
+			if seenDefault { fail(cursor, label.Start, label.End, "case cannot follow default"); break}
+			advance(cursor)
+			let expression BodyNode = readExpression(parser, 1)
+			expect(cursor, ":")
+			let body BodyNode = readSwitchArmBody(parser)
+			parts = append(parts, BodyNode{Kind: "switch-arm", Token: label, End: body.End, Operands: []BodyNode{expression, body}})
+			cases ++
+		} else if label.Value == "default" {
+			if seenDefault { fail(cursor, label.Start, label.End, "duplicate default"); break}
+			seenDefault = true
+			advance(cursor)
+			expect(cursor, ":")
+			let body BodyNode = readSwitchArmBody(parser)
+			parts = append(parts, BodyNode{Kind: "switch-default", Token: label, End: body.End, Operands: []BodyNode{body}})
+		} else {
+			fail(cursor, label.Start, label.End, "expected case or default")
+		}
+	}
+	expect(cursor, "}")
+	if cases == 0 { fail(cursor, token.Start, token.End, "switch requires at least one case")}
+	return BodyNode{Kind: "switch", Token: token, End: previousEnd(cursor), Operands: parts}
 }
 
 fn exceptionArgumentAhead(cursor Cursor, source text, bare bool) -> bool {
@@ -2376,6 +2597,10 @@ fn skipExceptionSeparators(cursor Cursor) {
 		let next text = cursor.Tokens[cursor.Pos + 1].Value
 		if next == "catch" || next == "finally" { advance(cursor) }
 	}
+}
+
+fn PackageModuleHeader(source text) -> text {
+	return packageModuleHeader(source)
 }
 
 fn diagnoseBindingName(parser BodyParser, keyword text) {
@@ -2824,12 +3049,22 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, qui
 				var syntaxLimit int = len(function.Source) + 1
 				if cursor.Failed{ syntaxLimit = cursor.Failure}
 				let integerTypes map[text] bool = make(map[text] bool)
+				let typeSets map[text][]text = make(map[text][]text)
 				for parameterIndex := 0; parameterIndex < len(function.TypeParameters); parameterIndex ++ {
 					let parameter TypeParameterInfo = function.TypeParameters[parameterIndex]
-					if parameter.Constraint == "Integer" { integerTypes[parameter.Name] = true}
+					if parameter.Constraint != "" {
+						let members[] text = constraintMembers(program, unit, parameter.Constraint, make(map[text]bool), parameter.Start, parameter.End)
+						typeSets[parameter.Name] = members
+						var numericSet bool = len(members) > 0
+						for memberIndex := 0; memberIndex < len(members); memberIndex ++ {
+							let member text = members[memberIndex]
+							if member != "i32" && member != "i64" && member != "int" { numericSet = false}
+						}
+						if numericSet { integerTypes[parameter.Name] = true}
+					}
 				}
 				let context SemanticContext = SemanticContext{ Program: program, Unit: unit, Function: function, Bindings: [] BindingInfo{}, Scope: 0, Lambda: 0, SyntaxLimit: syntaxLimit, QuoteDepth: 0, IntegerTypes: integerTypes,
-					CatchDepth: 0, FinallyDepth: 0, FinallyLoops: 0}
+					TypeSets: typeSets, CatchDepth: 0, FinallyDepth: 0, FinallyLoops: 0}
 				addParameters(context, function.Params, 0)
 				let returned bool = checkBlock(context, body)
 				if ! program.Failed && ! cursor.Failed && len(function.Results) > 0 && ! returned {
@@ -2912,6 +3147,7 @@ fn checkStatement(context SemanticContext, node BodyNode) -> bool {
 		return checkLocalDeclaration(context, node)
 	}
 	if node.Kind == "result-match" { return checkResultMatch(context, node)}
+	if node.Kind == "switch" { return checkSwitch(context, node)}
 	if node.Kind == "if" {
 		if ! checkCondition(context, node.Operands[0]) { return false}
 		let returned bool = checkBlock(context, node.Operands[1])
@@ -2931,6 +3167,88 @@ fn checkStatement(context SemanticContext, node BodyNode) -> bool {
 	if node.Kind == "block" { return checkBlock(context, node)}
 	if node.Kind != "branch" { checkSimpleStatement(context, node)}
 	return false
+}
+
+fn switchLiteralKey(context SemanticContext, selector text, node BodyNode, value ExpressionInfo) -> text {
+	if hasPrefix(selector, "enum:") {
+		if value.Type != selector || value.EnumTag == "" {
+			reject(context.Program, context.Function.Path, context.Function.Source, value.Start, value.End, "AX102", "case label must be a variant of " + selector[5:], "checker")
+			return ""
+		}
+		node.Checked.EnumTag = value.EnumTag
+		return "enum:" + value.EnumTag
+	}
+	if selector == "i32" || selector == "i64" || selector == "int" {
+		let spelling text = signedDecimal(node)
+		if spelling == "" {
+			reject(context.Program, context.Function.Path, context.Function.Source, value.Start, value.End, "AX102", "integer switch case requires a signed decimal literal", "checker")
+			return ""
+		}
+		checkIntegerLiteral(context, node, selector)
+		var normalized text = spelling
+		var start int = 0
+		var negative bool = false
+		if normalized[0] == '-' { negative = true; start = 1}
+		for start < len(normalized) - 1 && normalized[start] == '0' { start ++}
+		normalized = normalized[start:]
+		if negative && normalized != "0" { normalized = "-" + normalized}
+		return "integer:" + normalized
+	}
+	if selector == "text" && node.Kind == "literal" && node.Token.Class == "string" {
+		return "text:" + DecodeLiteral(node.Token.Value)
+	}
+	if selector == "bool" && node.Kind == "name" && (node.Token.Value == "true" || node.Token.Value == "false") {
+		return "bool:" + node.Token.Value
+	}
+	reject(context.Program, context.Function.Path, context.Function.Source, value.Start, value.End, "AX102", "case label must be a compile-time literal of type " + selector, "checker")
+	return ""
+}
+
+fn checkSwitch(context SemanticContext, node BodyNode) -> bool {
+	let selector ExpressionInfo = checkExpression(context, node.Operands[0])
+	let selectorType text = expandDeclaredType(context.Program, context.Unit, selector.Type, context.Function.TypeParameters, selector.Start, selector.End)
+	if selectorType != "i32" && selectorType != "i64" && selectorType != "int" && selectorType != "text" && selectorType != "bool" && !hasPrefix(selectorType, "enum:") {
+		reject(context.Program, context.Function.Path, context.Function.Source, selector.Start, selector.End, "AX102", "switch selector must be an enum, integer, text, or bool", "checker")
+		return false
+	}
+	let seen map[text]bool = make(map[text]bool)
+	var hasDefault bool = false
+	var allReturn bool = true
+	for index := 1; index < len(node.Operands) && !context.Program.Failed; index ++ {
+		let arm BodyNode = node.Operands[index]
+		var body BodyNode
+		if arm.Kind == "switch-default" {
+			hasDefault = true
+			body = arm.Operands[0]
+		} else {
+			let label ExpressionInfo = checkExpression(context, arm.Operands[0])
+			let key text = switchLiteralKey(context, selectorType, arm.Operands[0], label)
+			if key != "" && seen[key] {
+				reject(context.Program, context.Function.Path, context.Function.Source, label.Start, label.End, "AX102", "duplicate switch case " + key, "checker")
+			}
+			seen[key] = true
+			body = arm.Operands[1]
+		}
+		if !checkBlock(context, body) { allReturn = false}
+	}
+	var exhaustive bool = hasDefault
+	if selectorType == "bool" { exhaustive = exhaustive || seen["bool:true"] && seen["bool:false"]}
+	if hasPrefix(selectorType, "enum:") {
+		let declared EnumInfo = enumByIdentity(context.Program, selectorType)
+		exhaustive = hasDefault
+		var missing text = ""
+		for index := 0; index < len(declared.Variants); index ++ {
+			if !seen["enum:" + raw.Decimal(index)] {
+				if missing != "" { missing += ", "}
+				missing += declared.Name + "." + declared.Variants[index].Name
+			}
+		}
+		if missing == "" { exhaustive = true}
+		if !hasDefault && missing != "" {
+			reject(context.Program, context.Function.Path, context.Function.Source, node.Token.Start, node.End, "AX102", "nonexhaustive switch; missing " + missing, "checker")
+		}
+	}
+	return exhaustive && allReturn
 }
 
 fn exceptionDiagnostic(context SemanticContext, node BodyNode, message text) {
@@ -3329,7 +3647,7 @@ fn checkTemplate(program FrontProgram, unit UnitInfo, declared FunctionInfo, dep
 	}
 	let context SemanticContext = SemanticContext{ Program: program, Unit: unit, Function: declared, Bindings: [] BindingInfo{},
 		Scope: 0, Lambda: 0, SyntaxLimit: len(declared.Source) + 1, Template: true, MacroDepth: depth, QuoteDepth: 0,
-		TemplateParameters: declared.Params, IntegerTypes: make(map[text] bool), CatchDepth: 0, FinallyDepth: 0, FinallyLoops: 0}
+		TemplateParameters: declared.Params, IntegerTypes: make(map[text] bool), TypeSets: make(map[text][]text), CatchDepth: 0, FinallyDepth: 0, FinallyLoops: 0}
 	let node BodyNode = quoted.Operands[0]
 	let identity text = declared.Module + "." + declared.Name
 	program.ActiveMacros[identity] = true
@@ -4116,6 +4434,18 @@ fn substituteGenericType(value text, bindings map[text] text) -> text {
 	return value
 }
 
+fn constraintContains(members[] text, wanted text) -> bool {
+	for index := 0; index < len(members); index ++ { if members[index] == wanted { return true}}
+	return false
+}
+
+fn constraintSubset(subset[] text, superset[] text) -> (bool, text) {
+	for index := 0; index < len(subset); index ++ {
+		if !constraintContains(superset, subset[index]) { return false, subset[index]}
+	}
+	return true, ""
+}
+
 fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, explicit[] text, arguments[] ExpressionInfo) -> ExpressionInfo{
 	if ! contains(callable.Binding, ".") {
 		if len(explicit) > 0 {
@@ -4149,6 +4479,9 @@ fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, e
 		}
 	}
 	var integers[] IntegerBinding = [] IntegerBinding{}
+	let declaredUnitIndex int = context.Program.UnitByPath[declared.Path] - 1
+	var declaredUnit UnitInfo = context.Unit
+	if declaredUnitIndex >= 0 { declaredUnit = context.Program.Units[declaredUnitIndex]}
 	for index := 0; index < len(declared.TypeParameters); index ++ {
 		let parameter TypeParameterInfo = declared.TypeParameters[index]
 		let bound text = bindings[parameter.Name]
@@ -4156,10 +4489,17 @@ fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, e
 			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "cannot infer type argument " + parameter.Name + " for " + declared.Name, "checker")
 			continue
 		}
-		if parameter.Constraint == "Integer" && bound != "i32" && bound != "int" && bound != "i64" && ! context.IntegerTypes[bound]{
-			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "type argument " + bound + " does not satisfy Integer", "checker")
+		if parameter.Constraint != "" {
+			let members[] text = constraintMembers(context.Program, declaredUnit, parameter.Constraint, make(map[text]bool), parameter.Start, parameter.End)
+			let possible, parameterBound = context.TypeSets[bound]
+			if parameterBound {
+				let subset, violating = constraintSubset(possible, members)
+				if !subset { reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "type parameter " + bound + " cannot satisfy " + parameter.Constraint + "; member " + violating + " is outside the constraint", "checker")}
+			} else if !constraintContains(members, bound) {
+				reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "type argument " + bound + " does not satisfy " + parameter.Constraint, "checker")
+			}
+			if bound == "i32" || bound == "i64" || bound == "int" { integers = append(integers, IntegerBinding{Parameter: parameter.Name, Type: bound})}
 		}
-		if parameter.Constraint == "Integer" { integers = append(integers, IntegerBinding{ Parameter: parameter.Name, Type: bound})}
 	}
 	let expected[] text = functionParameters(declared.Signature)
 	let results[] text = functionResults(declared.Signature)
@@ -4565,6 +4905,8 @@ fn expandTypeValue(program FrontProgram, unit UnitInfo, value text, bindings map
 	let alias AliasInfo = visibleAlias(program, unit, base)
 	if alias.Name == "" {
 		if len(arguments) > 0 { reject(program, unit.Path, unit.Source, start, end, "AX102", "unknown generic type " + base, "checker")}
+		let record text = typeKey(program, unit, value)
+		if record != "" && program.Records[record] { return record }
 		return value
 	}
 	if ! alias.Public && alias.Module != unit.Module{
@@ -5184,7 +5526,7 @@ fn functionScopeEffect(function FunctionInfo) -> text {
 	if module == "process" && standardScopeModule(function) { return "process.exec"}
 	if module == "host" { return "host"}
 	if module == "mem" || module == "collections" { return "memory.allocate"}
-	if module == "json" && standardScopeModule(function) { return "memory.allocate"}
+	if(module == "json" || module == "yaml" || module == "csv" || module == "task" || module == "channel" || module == "actor") && standardScopeModule(function) { return "memory.allocate"}
 	if module == "crypto" && standardScopeModule(function) { return "crypto.random" }
 	if module == "hash" && standardScopeModule(function) {
 		if function.Name == "SHA256File" { return "filesystem" }

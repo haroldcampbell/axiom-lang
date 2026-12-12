@@ -1342,7 +1342,9 @@ fn declarationRecords(input SnapshotInput, program frontend.FrontProgram) -> [] 
 				var typeParameters[] text = []text{}
 				for index := 0; index < len(declared.TypeParameters); index ++ {
 					let parameter frontend.TypeParameterInfo = declared.TypeParameters[index]
-					typeParameters = append(typeParameters, "{\"constraint\":" + json.Quote(parameter.Constraint) + ",\"name\":" + json.Quote(parameter.Name) + "}")
+					let members[] text = frontend.ConstraintMembers(program, unit, parameter.Constraint, parameter.Start, parameter.End)
+					typeParameters = append(typeParameters, "{\"constraint\":" + json.Quote(parameter.Constraint) +
+						",\"members\":" + json.RenderStringArray(members) + ",\"name\":" + json.Quote(parameter.Name) + "}")
 				}
 				signature = "{\"expanded\":{\"parameters\":" + renderRawArray(parameters) + ",\"results\":" + renderRawArray(results) + "}," +
 					"\"parameters\":" + renderRawArray(sourceParameters) + ",\"results\":" + renderRawArray(sourceResults) +
@@ -1354,6 +1356,24 @@ fn declarationRecords(input SnapshotInput, program frontend.FrontProgram) -> [] 
 			",\"results\":" + renderRawArray(results) + ",\"signature\":" + signature +
 			",\"span\":" + span(path, declared.NameStart, declared.NameEnd) +
 			",\"visibility\":" + json.Quote(visibility) + "}"
+			values = append(values, key + "\x00" + pad(declared.NameStart) + "@semantic-payload@" + record)
+		}
+		for constraintIndex := 0; constraintIndex < len(unit.Constraints); constraintIndex++ {
+			let declared frontend.ConstraintInfo = unit.Constraints[constraintIndex]
+			var spelling text = ""
+			for index := 0; index < len(declared.Arms); index++ {
+				if index > 0 { spelling += "|" }
+				spelling += declared.Arms[index]
+			}
+			let members[] text = frontend.ConstraintMembers(program, unit, spelling, declared.NameStart, declared.NameEnd)
+			var visibility text = "private"
+			if declared.Public { visibility = "public" }
+			let key text = declarationKeyKind(input.Data.Manifest.Package, declared.Module, "constraint", declared.Name)
+			let signature text = "{\"members\":" + json.RenderStringArray(members) + "}"
+			let record text = "{\"entry\":false,\"fingerprints\":{\"checked\":{\"algorithm\":\"axiom-checked-body-v1\",\"coverage\":\"unavailable\"}," +
+				"\"selected\":\"axiom-token-v1\",\"token\":{\"algorithm\":\"axiom-token-v1\",\"coverage\":\"unavailable\"}}," +
+				"\"key\":" + key + ",\"parameters\":[],\"results\":[],\"signature\":" + signature +
+				",\"span\":" + span(path, declared.NameStart, declared.NameEnd) + ",\"visibility\":" + json.Quote(visibility) + "}"
 			values = append(values, key + "\x00" + pad(declared.NameStart) + "@semantic-payload@" + record)
 		}
 	}
@@ -1480,7 +1500,11 @@ fn relativeInspectionPath(root text, path text) -> text {
 }
 
 fn declarationKey(packageName text, moduleName text, name text) -> text {
-	return "[" + json.Quote(packageName) + "," + json.Quote(moduleName) + ",\"function\"," + json.Quote(name) + "]"
+	return declarationKeyKind(packageName, moduleName, "function", name)
+}
+
+fn declarationKeyKind(packageName text, moduleName text, kind text, name text) -> text {
+	return "[" + json.Quote(packageName) + "," + json.Quote(moduleName) + "," + json.Quote(kind) + "," + json.Quote(name) + "]"
 }
 
 fn span(path text, start int, end int) -> text {

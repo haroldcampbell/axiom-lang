@@ -52,6 +52,15 @@ you can also install it from the directory containing the file.
 code --install-extension axiom-language-0.2.2.vsix
 ```
 
+If the extension cannot find the executable, set its absolute path in
+the workspace’s `.vscode/settings.json`. For example
+
+```json
+{
+  "axiom.executable": "/Users/haroldcampbell/work/ai-experiments/axiom/axiom-lang/release/current/bin/axiom"
+}
+```
+
 Open an `.ax` file and select Axiom as the language mode if VS Code has not
 selected it automatically. From the checkout,
 `test/highlighting.ax` has comments, escaped and raw text, a macro, and a

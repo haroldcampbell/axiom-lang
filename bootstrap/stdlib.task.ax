@@ -1,0 +1,164 @@
+module task
+
+type Status enum {
+	Ok
+	Waiting
+	Limit
+	Cancelled
+	Failed
+	Deadlock
+	AlreadyJoined
+}
+
+type Step enum {
+	Yield
+	Waiting
+	Complete
+	Failed
+}
+
+type I32Step struct {
+	Value i32
+	Next Step
+}
+
+type Scope struct {
+	State[] int
+	Tasks[] I32Task
+}
+
+type I32Task struct {
+	Work fn() -> I32Step
+	State[] int
+	Owner[] int
+}
+
+fn NewScope(maxLive int) -> (Scope, Status) {
+	if maxLive < 0 || maxLive > 1024 { return Scope{}, Status.Limit}
+	return Scope{ State: [] int { maxLive, 0, 0, 0}, Tasks: make([] I32Task, maxLive)}, Status.Ok
+}
+
+fn StartI32(scope Scope, work fn() -> i32) -> (I32Task, Status) {
+	return StartSteppedI32(scope, fn() -> I32Step{ return I32Step{ Value: work(), Next: Step.Complete}})
+}
+
+fn StartSteppedI32(scope Scope, work fn() -> I32Step) -> (I32Task, Status) {
+	if len(scope.State) != 4 || len(scope.Tasks) != scope.State[0]{ return I32Task{}, Status.Limit}
+	if scope.State[2] != 0 { return I32Task{}, Status.Cancelled}
+	if scope.State[1] >= scope.State[0]{ return I32Task{}, Status.Limit}
+	var slot int =-1
+	for index := 0; index < len(scope.Tasks); index ++ {
+		if len(scope.Tasks[index].State) == 0 || scope.Tasks[index].State[0] == 5 {
+			slot = index
+			break
+		}
+	}
+	if slot < 0 { return I32Task{}, Status.Limit}
+	let task I32Task = I32Task{ Work: work, State: [] int { 0, 0}, Owner: scope.State}
+	scope.Tasks[slot] = task
+	scope.State[1] ++
+	return task, Status.Ok
+}
+
+fn DriveOne(scope Scope) -> Status{
+	if len(scope.State) != 4 || len(scope.Tasks) != scope.State[0]{ return Status.Deadlock}
+	if scope.State[2] != 0 { return Status.Cancelled}
+	for offset := 0; offset < len(scope.Tasks); offset ++ {
+		let index int = (scope.State[3] + offset) % len(scope.Tasks)
+		let task I32Task = scope.Tasks[index]
+		if len(task.State) == 2 && task.State[0] == 0 {
+			task.State[0] = 1
+			var failed bool = false
+			var outcome Status = Status.Ok
+			var result I32Step = I32Step{ Next: Step.Complete}
+			try {
+				result = task.Work()
+			} catch _ {
+				failed = true
+			}
+			if scope.State[2] != 0 {
+				task.State[0] = 4
+			} else if failed || result.Next == Step.Failed{
+				task.State[0] = 3
+				outcome = Status.Failed
+			} else if result.Next == Step.Waiting{
+				task.State[0] = 0
+				scope.State[3] = (index + 1) % len(scope.Tasks)
+				return Status.Waiting
+			} else if result.Next == Step.Yield{
+				task.State[0] = 0
+			} else {
+				task.State[1] = int(result.Value)
+				task.State[0] = 2
+			}
+			scope.State[3] = (index + 1) % len(scope.Tasks)
+			return outcome
+		}
+	}
+	return Status.Deadlock
+}
+
+fn JoinI32(task I32Task) -> (i32, Status) {
+	if len(task.State) != 2 || len(task.Owner) != 4 { return 0, Status.AlreadyJoined}
+	if task.State[0] == 5 { return 0, Status.AlreadyJoined}
+	if task.State[0] == 0 { return 0, Status.Deadlock}
+	let phase int = task.State[0]
+	let value i32 = i32(task.State[1])
+	task.State[0] = 5
+	if task.Owner[1] > 0 { task.Owner[1] --}
+	if phase == 4 || task.Owner[2] != 0 { return 0, Status.Cancelled}
+	if phase == 3 { return 0, Status.Failed}
+	if phase != 2 { return 0, Status.Deadlock}
+	return value, Status.Ok
+}
+
+fn Run(scope Scope) -> Status{
+	if len(scope.State) != 4 { return Status.Deadlock}
+	var waiting int = 0
+	for {
+		var pending bool = false
+		var pendingCount int = 0
+		for index := 0; index < len(scope.Tasks); index ++ {
+			if len(scope.Tasks[index].State) == 2 && scope.Tasks[index].State[0] == 0 {
+				pending = true
+				pendingCount ++
+			}
+		}
+		if ! pending { return Status.Ok}
+		let status Status = DriveOne(scope)
+		if status == Status.Waiting{
+			waiting ++
+			if waiting >= pendingCount { return Status.Deadlock}
+		} else if status == Status.Ok{
+			waiting = 0
+		} else if status == Status.Failed{
+			for index := 0; index < len(scope.Tasks); index ++ {
+				if len(scope.Tasks[index].State) == 2 && scope.Tasks[index].State[0] == 0 {
+					scope.Tasks[index].State[0] = 4
+				}
+			}
+			return Status.Failed
+		} else {
+			return status
+		}
+	}
+	return Status.Deadlock
+}
+
+fn Cancel(scope Scope) {
+	if len(scope.State) == 4 {
+		scope.State[2] = 1
+		for index := 0; index < len(scope.Tasks); index ++ {
+			if len(scope.Tasks[index].State) == 2 && scope.Tasks[index].State[0] == 0 {
+				scope.Tasks[index].State[0] = 4
+			}
+		}
+	}
+}
+
+fn Live(scope Scope) -> int {
+	if len(scope.State) != 4 { return 0}
+	return scope.State[1]
+}
+
+fn Cancelled(scope Scope) -> bool { return len(scope.State) != 4 || scope.State[2] != 0}

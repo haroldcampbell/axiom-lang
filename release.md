@@ -1,0 +1,110 @@
+# Axiom release history
+
+This history records changes between qualified releases. Run `axiom --version`
+to identify the installed release ID, target, and build fingerprint.
+See [Install and use](README.md#install-and-use) for the current setup.
+
+## Batch 12 · M41–M46 · 2026-12-11
+
+Qualified as `m41-m46-8a55271` on Darwin arm64.
+
+- Added once-evaluated `switch`/`case` dispatch with exhaustive enum checking,
+  scalar defaults, duplicate diagnostics, and formatter support.
+- `axiom run --manifest` now reads reviewed runtime capability grants and an
+  FFI policy path; explicitly present environment settings retain precedence.
+  Configured launch uses host ABI 10.
+- Added deterministic cooperative `std.task`, bounded `std.channel`, and
+  isolated `std.actor` APIs with cancellation, deadlock, restart-budget, cell,
+  and explicit byte-copy outcomes. No CPU-parallel execution is promised.
+- Added named and inline generic constraint unions, specialization checks,
+  forwarding-set validation, and public API/semantic representation.
+- Added bounded `std.yaml` and `std.csv` parsing and emission with typed
+  diagnostics and no partial result on failure.
+- Manifested packages now reserve source-root files for `module main` and
+  derive reusable dotted module names from child directories. Update mixed
+  source roots by moving each module to its matching directory. Direct
+  single-file builds remain compatible.
+
+## M40 · 2026-12-11
+
+Qualified as `m40-help-d6913bf` on Darwin arm64.
+
+- Public `--help` pages now describe each command's purpose, flags,
+  positional arguments, defaults, and exit statuses in separate sections.
+  Command families list their subcommands and provide specific help for
+  each supported nested route.
+
+## Batch 11 · 2026-12-10
+
+Qualified as `batch-11-6264787` on Darwin arm64.
+
+- Builds with inferred output now write under the invocation directory's `build/` directory. Update scripts that expect `FILE.axb`, `DIR.axb`, or `out.axb` directly in the invocation directory. A subsequent build can atomically replace an eligible Axiom-owned output. Rejected edits preserve the previous artifact.
+- Calls to unresolved functions are rejected during `check` and `build`, including qualified calls in skipped branches, pipelines, and interpolation expressions. Imports are file-local. Declare each file's own imports and pass private callbacks explicitly across module boundaries.
+- Successful builds can suggest adding `$` to an ordinary quoted string containing resolvable interpolation markers. Use `axiom build --hints off` to turn off advisories.
+- `axiom verify syntax` checks mapped syntax evidence from complete installed test streams. It reports declared gaps alongside missing, skipped, or failed tests.
+- The managed build publisher uses host ABI 9. Use the runner and toolchain sidecars from the same release.
+
+## Batch 10 · 2026-12-10
+
+Qualified as `batch-10-031af06`. Added typed `throw` and `catch`, lexical `finally`, and function-scoped `defer`. Artifacts using these forms require host ABI 8. Watch mode now retries when a file disappears during the input scan and discards superseded candidates before publication.
+
+## Batch 9 · 2026-12-10
+
+Qualified as `batch-9-64363c5`. Added checked `i64` math, bounded byte patterns, controlled subprocess input and cancellation, a buffered HTTP client, overlap-safe byte copies, and capability-checked OS entropy. Controlled subprocess execution and entropy use host ABI 7.
+
+## Batch 8 · 2026-12-10
+
+Qualified as `batch-8-f4c2146`. Added bounded byte-text operations, filesystem staging and publication, and SHA-256 utilities. `axiom semantic diff` gained terminal views and exact declaration selection. Existing compact JSON output remains compatible. The new filesystem primitives use host ABI 6.
+
+## Batch 7 · P002 renderer · 2026-12-10
+
+Qualified as `p002-10c9eb5` on the Batch 6 toolchain. The standalone renderer provides `check` and `preview`, strict template data, named slots and partials, graph and render limits, and escaping for supported HTML contexts. See the [renderer sources and fixtures](products/html-views/).
+
+## Batch 6 · 2026-12-10
+
+Qualified as `batch-6-f839177`. Added `$"..."` interpolation, exact-length byte-buffer resizing, byte-offset delimiter search, bounded text assembly, and whole-file reads with typed outcomes. The bounded file reader uses host ABI 5.
+
+## Version reporting · 2026-12-09
+
+Qualified as `m33-s05-2cc36bf`. Added `axiom --version`. For a retained installation before this release, identify it by its `release/versions/<id>` directory or run `readlink release/current` to inspect the active local selection.
+
+## Batch 5 · 2026-12-08
+
+Added per-command help, inferred output filenames, last-good watch builds for a dependency-free local package, and a diagnostic for type-before-name local declarations. Inferred outputs were placed directly in the invocation directory. Watch publication requires host ABI 4. Private VS Code extension 0.2.1 added formatting and saved-source diagnostics. Extension 0.2.2 later added standard-library completion and signature help. See [VS Code setup](editors/vscode/README.md).
+
+## Batches 1–4 · 2026-12-07
+
+| Release | Changes |
+| --- | --- |
+| Batch 4 · `batch-4-e9a7e9c` | Composed work bounds and cooperative deadlines. Deadline artifacts require host ABI 3. |
+| Batch 3 · `batch-3-f193250` | Approved Darwin C-library calls and opaque handle ownership. C bridge artifacts require host ABI 2. |
+| Batch 2 · `batch-2-77d9be6` | Checked signed fixed-width integers and exhaustive typed `Result<T,E>` handling. These operations introduced ABF format 2. |
+| Batch 1 | Bounded JSON, semantic report selection, bounded subprocesses, and compile-time scope reports with runtime tracing. |
+
+## Earlier milestones
+
+- M20 introduced executable scope policies and restricted function groups. M21 added aliases and generic functions. M22 introduced the managed-reference `interface` carrier and kept `any` available for values of different types. M23 added structural bounds and side-by-side dependency releases. M24 added propagation of `(T, bool)` pairs. M25 added checked capability requirements at function entry.
+- M9 released package inspection after the E01 prototype at `e849c11`. M10–M15 added reviewed declaration identity mappings, semantic diffs, declaration freezes, manifest editing, and locked API-view enforcement for split-source packages.
+- M4.1 and M4.2 standardized primitive names and executable entry declarations. For current programs use lowercase primitive names and `module main` for the entry file. M6.8 repaired archived handbook examples that showed unsupported forms such as `value.(i32)`, `interface{}`, `switch`, `fallthrough`, `goto`, and `for ... range`. These examples are historical documentation, so their presence in the archive does not establish support in an earlier compiler.
+- M6.2 delivered the zero-Go Axiom-hosted toolchain on Darwin arm64. M16–M18 moved regression checks into fixture-driven Axiom tests and reduced rebuild time. The M18 distribution at `e63f51f` remains the checked-in bootstrap seed, with ABF format 1 and host ABI 1.
+
+The M18-era syntax audit also recorded permissive parsing of some unsupported
+spellings. For example, `0x2a` evaluated to `0`, `4_2` evaluated to `4`, and
+the runner rejected `&^` even when the parser recognized it. Use decimal
+integers and supported bitwise operators in source.
+
+### Replay the M18 stock verification
+
+The stock archive verifier uses the source revision that shipped the archive.
+To replay it, run these commands from the Axiom checkout.
+
+```sh
+stock=$(mktemp -d)
+mkdir "$stock/source"
+git archive e63f51f | tar -x -C "$stock/source"
+(
+    cd "$stock/source"
+    release/darwin-arm64/axiom verify release --evidence "$stock/evidence"
+    ./scripts/package-m62.sh "$stock/axiom-m62-darwin-arm64.tar.gz"
+)
+```

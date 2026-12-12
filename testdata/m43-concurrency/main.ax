@@ -1,0 +1,46 @@
+module main
+use std.actor
+use std.channel
+use std.task
+
+fn forty() -> i32 { return 40}
+
+fn main() -> i32 {
+	let scope, scopeStatus = task.NewScope(1)
+	if scopeStatus != task.Status.Ok{ return 1}
+	let work, startStatus = task.StartI32(scope, forty)
+	if startStatus != task.Status.Ok || task.Live(scope) != 1 { return 2}
+	if task.Run(scope) != task.Status.Ok{ return 3}
+	let value, joinStatus = task.JoinI32(work)
+	if joinStatus != task.Status.Ok || task.Live(scope) != 0 { return 3}
+	let queue, queueStatus = channel.NewI32(1)
+	if queueStatus != channel.Status.Ok || channel.Send(queue, 2) != channel.Status.Ok{ return 4}
+	if channel.Send(queue, 3) != channel.Status.Full || channel.Close(queue) != channel.Status.Ok{ return 5}
+	let queued, receiveStatus = channel.Receive(queue)
+	if receiveStatus != channel.Status.Ok || queued != 2 { return 6}
+	let _, closedStatus = channel.Receive(queue)
+	if closedStatus != channel.Status.Closed{ return 7}
+	let budget, valid = actor.NewRestartBudget(2, 100)
+	if ! valid || actor.Failed(budget, 0) != actor.Decision.Restart || actor.Failed(budget, 10) != actor.Decision.Restart ||
+	actor.Failed(budget, 20) != actor.Decision.Escalate{ return 8}
+	let waitingQueue, waitingStatus = channel.NewI32(1)
+	if waitingStatus != channel.Status.Ok || channel.Send(waitingQueue, 1) != channel.Status.Ok{ return 9}
+	let progress fn() -> bool = fn() -> bool {
+		let drained, status = channel.Receive(waitingQueue)
+		return status == channel.Status.Ok && drained == 1
+	}
+	let notCancelled fn() -> bool = fn() -> bool { return false}
+	let scheduled channel.ScheduledI32Channel = channel.ScheduledI32Channel{
+		Queue: waitingQueue, Progress: progress, Cancelled: notCancelled}
+	// Scheduled channels use the same bounded queue; this replay supplies the
+	// controlled progress event that wakes a blocked capacity-one send.
+	if channel.SendWait(scheduled, 2) != channel.Status.Ok{ return 11}
+	let sent, sentStatus = channel.Receive(waitingQueue)
+	if sentStatus != channel.Status.Ok || sent != 2 { return 12}
+	let noProgress fn() -> bool = fn() -> bool { return false}
+	let blocked, blockedStatus = channel.NewScheduledI32(1, noProgress, notCancelled)
+	if blockedStatus != channel.Status.Ok{ return 13}
+	let blockedValue, deadlocked = channel.ReceiveWait(blocked)
+	if blockedValue != 0 || deadlocked != channel.Status.Deadlock{ return 14}
+	return value + queued
+}

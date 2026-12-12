@@ -1,0 +1,44 @@
+module main
+use std.authority
+use std.cli
+use std.process
+use std.wire
+
+fn neverCancel() -> bool { return false}
+fn cancelNow() -> bool { return true}
+
+fn request(executable text, directory text, arguments[] text, timeout int) -> process.Request{
+	return process.Request{ Executable: executable, Directory: directory, Args: arguments,
+		Environment: [] text {}, TimeoutMS: timeout, Stdout: process.StreamMode.Capture,
+		Stderr: process.StreamMode.Capture, StdoutBytes: 64, StderrBytes: 64}
+}
+
+fn main() -> i32 {
+	let args[] text = cli.Args()
+	let grant, granted = authority.Request("process.exec")
+	if ! granted { return 1}
+	let payload, encoded = wire.Encode(wire.FormatProtobuf,
+	wire.Record{ ID: 7, Name: "job", Active: true})
+	if ! encoded || len(payload) > 64 { return 2}
+	let echoed process.Result = process.RunControlled(grant,
+	request("/bin/cat", args[0], [] text {}, 1000), payload, neverCancel)
+	if echoed.Outcome != process.Outcome.Exited || ! echoed.HasExitCode || echoed.ExitCode != 0 { return 3}
+	let decoded wire.DecodeResult = wire.Decode(wire.FormatProtobuf, echoed.Stdout, 16, 4)
+	if decoded.Status != wire.StatusOK || decoded.Record.ID != 7 || decoded.Record.Name != "job" ||
+	! decoded.Record.Active{ return 4}
+
+	let malformed process.Result = process.RunControlled(grant,
+	request("/bin/sh", args[0], [] text { "-c", "printf bad"}, 1000), [] byte {}, neverCancel)
+	if malformed.Outcome != process.Outcome.Exited ||
+	wire.Decode(wire.FormatProtobuf, malformed.Stdout, 16, 4).Status == wire.StatusOK{ return 5}
+	let timed process.Result = process.RunControlled(grant,
+	request("/bin/sleep", args[0], [] text { "2"}, 20), [] byte {}, neverCancel)
+	if timed.Outcome != process.Outcome.TimedOut{ return 6}
+	let exited process.Result = process.RunControlled(grant,
+	request("/bin/sh", args[0], [] text { "-c", "exit 7"}, 1000), [] byte {}, neverCancel)
+	if exited.Outcome != process.Outcome.Exited || ! exited.HasExitCode || exited.ExitCode != 7 { return 7}
+	let cancelled process.Result = process.RunControlled(grant,
+	request("/bin/sleep", args[0], [] text { "2"}, 1000), [] byte {}, cancelNow)
+	if cancelled.Outcome != process.Outcome.Cancelled{ return 8}
+	return 0
+}

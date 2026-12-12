@@ -6,6 +6,7 @@ use compiler.contracts
 use compiler.diagnostics
 use compiler.driver
 use compiler.frontend
+use compiler.help
 use compiler.profile
 
 type BuildState struct {
@@ -65,7 +66,7 @@ fn buildWithOptions(path text, output text, policies []frontend.PackagePolicy, p
 
 fn check(path text) -> int {
 	if path == "--help" {
-		raw.CLIOut("Usage: axiom check [--scope-policy FILE] FILE.ax\n       axiom check --scope-report [--scope-root MODULE.FUNCTION] [--scope-policy FILE] INPUT\n\nChecks source without publishing an artifact.\nExit statuses: 0 success, 1 rejected source, 2 usage or operational failure.\n")
+		raw.CLIOut(help.Check())
 		return 0
 	}
 	return compile(path, "", false, false, true)
@@ -121,7 +122,7 @@ fn scopeReportUsage() -> int {
 
 fn inspect(path text) -> int {
 	if path == "--help" {
-		raw.CLIOut("Usage: axiom inspect FILE [--format json|pretty|pretty-colored]\n\nExit statuses: 0 complete, 1 source diagnostics, 2 usage or operational failure.\n")
+		raw.CLIOut(help.Inspect())
 		return 0
 	}
 	let input text = raw.PathClean(path)
@@ -316,6 +317,10 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
 		schema = "2"
 		hostABI = "9"
 	}
+	if raw.TextContains(contents, "\"name\":\"ArtifactRunConfigured\"") {
+		schema = "2"
+		hostABI = "10"
+	}
 	let payload text = "{\"schema\":" + schema + ",\"hostABI\":" + hostABI + ",\"driver\":" + boolJSON(state.Driver) + contents
 	times.Encode = profile.Elapsed(times)
 	var status int = 0
@@ -465,6 +470,7 @@ fn lowerStatement(node frontend.BodyNode) -> text {
 		}
 		return "{\"op\":\"result-match\",\"expr\":" + lowerExpression(node.Operands[0]) + ",\"arms\":" + arrayJSON(arms) + "}"
 	}
+	if node.Kind == "switch" { return lowerSwitch(node) }
 	if node.Kind == "if" {
 		var result text = "{\"op\":\"if\",\"expr\":" + lowerExpression(node.Operands[0]) + ",\"body\":" + lowerBlock(node.Operands[1])
 		if len(node.Operands) == 3 {
@@ -509,6 +515,36 @@ fn lowerStatement(node frontend.BodyNode) -> text {
 		return "{\"op\":\"incdec\",\"token\":" + quoteName(node.Token.Value) + ",\"expr\":" + lowerExpression(node.Operands[0]) + fixedOperation(node.Operands[0].Checked) + "}"
 	}
 	return "{\"op\":\"expr\",\"expr\":" + lowerExpression(node.Operands[0]) + "}"
+}
+
+fn lowerSwitch(node frontend.BodyNode) -> text {
+	let temporary text = "$switch:" + raw.Decimal(node.Token.Start)
+	let declaration text = "{\"op\":\"declare\",\"exprs\":[" + lowerExpression(node.Operands[0]) +
+		"],\"names\":[" + quoteName(temporary) + "],\"types\":null}"
+	var alternate text = ""
+	for index := len(node.Operands) - 1; index >= 1; index -- {
+		let arm frontend.BodyNode = node.Operands[index]
+		if arm.Kind == "switch-default" {
+			alternate = lowerBlock(arm.Operands[0])
+		} else {
+			let condition text = "{\"op\":\"binary\",\"token\":\"==\",\"x\":" + lowerName(temporary) +
+				",\"y\":" + lowerExpression(arm.Operands[0]) + "}"
+			var statement text = "{\"op\":\"if\",\"expr\":" + condition + ",\"body\":" + lowerBlock(arm.Operands[1])
+			if alternate != "" {
+				if alternate[0] == '[' { statement += ",\"else\":" + alternate
+				} else { statement += ",\"else\":[" + alternate + "]"}
+			}
+			alternate = statement + "}"
+		}
+	}
+	var body[] text = []text{declaration}
+	if alternate != "" {
+		if alternate[0] == '[' {
+			let contents text = alternate[1:len(alternate) - 1]
+			if contents != "" { body = append(body, contents)}
+		} else { body = append(body, alternate)}
+	}
+	return "{\"op\":\"block\",\"body\":" + arrayJSON(body) + "}"
 }
 
 fn lowerTry(node frontend.BodyNode) -> text {

@@ -44,11 +44,14 @@ The rebuild must use no Go, Python, Apple SDK, native compiler, assembler,
 linker or network. The stock verifier uses a matching source revision. It
 compares R1/R2 and T1/T2 byte for byte, installs the stock archive, and reruns
 the suites with Git and bootstrap history unavailable. Use a new or empty
-evidence directory. [Replay stock verification](README.md#verify-and-package). See
+evidence directory. [Replay stock verification](release.md#replay-the-m18-stock-verification). See
 [the M17 fixture notes](testdata/m17/README.md) for named reruns and an example
 of the evidence retained by the release workflow.
 On success the evidence directory contains `release.tar.gz` and its SHA-256
 manifest. That archive is the one checked by the verifier.
+
+When qualifying a release, record user-visible changes and upgrade steps
+in [release.md](release.md). Include the qualified release ID.
 
 Do not add `.go`, `.go.txt`, `go.mod`, `go.sum`, project-owned C shims or an
 external native-toolchain dependency. Earlier bootstrap implementations are

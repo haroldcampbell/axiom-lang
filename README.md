@@ -7,6 +7,8 @@ are maintained in Axiom source. Installation, use and complete native-runner
 and portable-toolchain rebuilds require no Go, Python, Apple SDK, native
 compiler, assembler, linker or network access.
 
+[Release history](release.md)
+
 ## Install and use
 
 For syntax highlighting, current-buffer formatting, and saved-source
@@ -17,7 +19,7 @@ Use `release/current/bin/axiom` for the latest activated local release.
 The directory contains the runner and its matching compiler, toolchain, and
 standard library. If it is absent, [rebuild and qualify the toolchain](#rebuild-the-complete-toolchain)
 and [retain the result](#retain-and-switch-local-releases). The checked-in
-`release/darwin-arm64` distribution supplies the M18 bootstrap seed.
+`release/darwin-arm64` distribution supplies the bootstrap seed.
 Refresh it only when the existing seed can no longer bootstrap supported
 sources or when adopting a separately qualified new baseline.
 
@@ -168,39 +170,20 @@ export PATH="$PWD/release/current/bin:$PATH"
 axiom --version
 ```
 
-The M18 seed and earlier retained releases predate `--version`.
-`readlink release/current` shows the selected ID for a retained release.
-Invoke those older runners by their explicit versioned path.
-
 Git ignores the versioned installations and the `current` link. They
 live in this checkout, so keep a copy outside it if you need to preserve
 them across machines or after removing the checkout.
 
 ## Verify and package
 
-The stock verifier compares the checked-in archive with a rebuild from its
-matching source tree. Replay the M18 verifier from the revision that shipped
-that distribution. Use the current source rebuild and fixture suite above
-to check a successor toolchain.
+Qualify a candidate from the current source by rebuilding the runner and
+portable toolchain, comparing the successive generations, and running the
+fixture suites on a fresh installation. Retain and activate the qualified
+distribution using the commands above. [Complete toolchain rebuild](#rebuild-the-complete-toolchain)
+· [Local release retention](#retain-and-switch-local-releases).
 
-```sh
-stock=$(mktemp -d)
-mkdir "$stock/source"
-git archive e63f51f | tar -x -C "$stock/source"
-(
-    cd "$stock/source"
-    release/darwin-arm64/axiom verify release --evidence "$stock/evidence"
-    ./scripts/package-m62.sh "$stock/axiom-m62-darwin-arm64.tar.gz"
-)
-```
-
-From the child checkout, give the release verifier a new or empty evidence
-directory. It checks native R1/R2 and portable T1/T2 byte equality, runs the
-regression and example suites from a history-free source copy, and rebuilds
-from a fresh stock install. No Go source or Go
-module remains in the maintained checkout or distribution. The accepted M6.1
-transition seed is preserved by revision and hash in provenance, not as a
-current-tree input.
+The stock archive uses its matching source revision for reproducibility
+checks. [Stock verification replay](release.md#replay-the-m18-stock-verification).
 
 ## Measure and reuse compiler analysis
 

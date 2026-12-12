@@ -1,4 +1,5 @@
 module manifest
+use compiler.help
 use stdlib.collections
 use stdlib.text
 use stdlib.cli
@@ -356,6 +357,127 @@ fn Help() -> text {
         "  view create|replace LABEL (--export QUALIFIED_NAME ...|--empty)\n" +
         "  view add-export|remove-export LABEL QUALIFIED_NAME | view remove LABEL\n" +
         "  All commands accept --workspace ROOT. Edits accept --dry-run and --format json.\n"
+}
+
+fn CommandHelp(route []text) -> text {
+    if len(route) == 0 {
+        return help.Menu("pkg manifest", "Inspect or edit a package manifest.", []help.Detail{
+            help.Row("show", "Print canonical manifest data."),
+            help.Row("validate", "Validate the manifest and its API exports."),
+            help.Row("set", "Change the package name or release."),
+            help.Row("dependency", "Add, edit, rename, or remove a dependency request."),
+            help.Row("extension", "Set or remove an x- extension field."),
+            help.Row("view", "Create, replace, edit, or remove an API view."),
+        })
+    }
+    let action text = route[0]
+    let usage text = "axiom pkg manifest " + action
+    let workspace help.Detail = help.Row("--workspace ROOT", "Directory containing axiom.json. Default: the current directory.")
+    let statuses []help.Detail = []help.Detail{
+        help.Row("0", "Command completed successfully."),
+        help.Row("1", "Manifest data or requested edit was rejected. A concurrent edit may require retrying."),
+        help.Row("2", "Invalid invocation, unavailable input, or operational failure."),
+    }
+    if action == "show" {
+        return help.Page(usage + " [--workspace ROOT] [--format pretty|json]", "Print the package manifest.", []help.Detail{
+            workspace, help.Row("--format pretty|json", "Choose indented JSON (default) or compact JSON."),
+        }, statuses)
+    }
+    if action == "validate" {
+        return help.Page(usage + " [--workspace ROOT]", "Validate the manifest and check that each API view exports valid public declarations.", []help.Detail{workspace}, statuses)
+    }
+    if len(route) == 1 {
+        if action == "dependency" {
+            return help.Menu("pkg manifest dependency", "Edit named dependency requests.", []help.Detail{
+                help.Row("add", "Create a request under a new alias."),
+                help.Row("set", "Change an existing request."),
+                help.Row("rename", "Rename an alias and keep its request."),
+                help.Row("remove", "Remove a dependency request."),
+            })
+        }
+        if action == "extension" {
+            return help.Menu("pkg manifest extension", "Edit x- metadata fields on a package or dependency.", []help.Detail{
+                help.Row("set", "Set an extension to one JSON value."),
+                help.Row("remove", "Remove an extension field."),
+            })
+        }
+        if action == "view" {
+            return help.Menu("pkg manifest view", "Edit named sets of public declarations.", []help.Detail{
+                help.Row("create", "Create an API view with a complete export list."),
+                help.Row("replace", "Replace a view's complete export list."),
+                help.Row("add-export", "Add one public declaration to a view."),
+                help.Row("remove-export", "Remove one declaration from a view."),
+                help.Row("remove", "Remove the entire view."),
+            })
+        }
+    }
+    var usageTail text = ""
+    var purpose text = ""
+    var parameters []help.Detail = []help.Detail{}
+    let packageID help.Detail = help.Row("--package ID", "Set the package identity in namespace/name form.")
+    let release help.Detail = help.Row("--release VERSION", "Set the exact package release, using three decimal components.")
+    if action == "set" {
+        usageTail = " [--package ID] [--release VERSION]"
+        purpose = "Change package metadata. Specify at least one field."
+        parameters = []help.Detail{packageID, release}
+    } else {
+        let operation text = route[1]
+        usageTail = " " + operation
+        if action == "dependency" {
+            let alias help.Detail = help.Row("ALIAS", "Dependency name used in source imports.")
+            if operation == "rename" {
+                usageTail += " OLD NEW"
+                purpose = "Rename a dependency alias and preserve its request. Update source imports that use it."
+                parameters = []help.Detail{help.Row("OLD", "Existing dependency alias."), help.Row("NEW", "Unused replacement alias.")}
+            } else if operation == "remove" {
+                usageTail += " ALIAS"
+                purpose = "Remove a dependency request from the manifest."
+                parameters = []help.Detail{alias}
+            } else {
+                if operation == "add" {
+                    usageTail += " ALIAS --package ID --release VERSION --api VIEW"
+                    purpose = "Add a dependency request under an unused alias."
+                } else {
+                    usageTail += " ALIAS [--package ID] [--release VERSION] [--api VIEW]"
+                    purpose = "Update an existing dependency request. Specify at least one field."
+                }
+                parameters = []help.Detail{alias, packageID, release, help.Row("--api VIEW", "Select the dependency's positive decimal API view label.")}
+            }
+        } else if action == "extension" {
+            usageTail += " KEY [--dependency ALIAS]"
+            parameters = []help.Detail{
+                help.Row("KEY", "Extension field whose name starts with x-."),
+                help.Row("--dependency ALIAS", "Edit the named dependency request. Omit to edit package-level metadata."),
+            }
+            if operation == "set" {
+                usageTail += "\n       (--string TEXT | --number NUMBER | --bool true|false | --null | --value-file FILE)"
+                purpose = "Set an extension field. Choose exactly one value option."
+                parameters = append(parameters, help.Row("--string TEXT", "Store a JSON string, including an empty string."),
+                    help.Row("--number NUMBER", "Store a valid JSON number."),
+                    help.Row("--bool true|false", "Store a JSON Boolean."),
+                    help.Row("--null", "Store JSON null."),
+                    help.Row("--value-file FILE", "Read one JSON value from a file. Object keys must be unique."))
+            } else { purpose = "Remove an extension field." }
+        } else {
+            usageTail += " LABEL"
+            parameters = []help.Detail{help.Row("LABEL", "Positive decimal API view label.")}
+            if operation == "create" || operation == "replace" {
+                usageTail += " (--export QUALIFIED_NAME ... | --empty)"
+                purpose = "Set the full set of exports for this API view. Create requires an unused label. Replace requires an existing view."
+                parameters = append(parameters,
+                    help.Row("--export QUALIFIED_NAME", "Name a public declaration to export. Repeat for each export."),
+                    help.Row("--empty", "Use an empty export list. Choose this instead of --export."))
+            } else if operation == "add-export" || operation == "remove-export" {
+                usageTail += " QUALIFIED_NAME"
+                purpose = "Update one public declaration's membership in an existing view."
+                parameters = append(parameters, help.Row("QUALIFIED_NAME", "Module-qualified declaration name, for example answer.Answer."))
+            } else { purpose = "Remove an existing API view." }
+        }
+    }
+    parameters = append(parameters, workspace,
+        help.Row("--dry-run", "Validate and preview the edit without saving it."),
+        help.Row("--format json", "Write a JSON edit report instead of the human-readable report."))
+    return help.Page(usage + usageTail + "\n       [--workspace ROOT] [--dry-run] [--format json]", purpose, parameters, statuses)
 }
 
 fn usage() -> int {

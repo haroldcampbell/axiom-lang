@@ -208,6 +208,7 @@ fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, boo
         paths = append(paths, files[index])
     }
     let parsed map[int][]frontend.FunctionInfo = make(map[int][]frontend.FunctionInfo)
+	let parsedConstraints map[int][]frontend.ConstraintInfo = make(map[int][]frontend.ConstraintInfo)
     let parsedSources map[int]bool = make(map[int]bool)
     var symbols []Symbol = []Symbol{}
     for exportIndex := 0; exportIndex < len(exports); exportIndex++ {
@@ -223,10 +224,14 @@ fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, boo
             if !parsedSources[sourceIndex] {
                 let functions, diagnostic = frontend.PublishedFunctions(paths[sourceIndex], sources[sourceIndex])
                 if diagnostic != "" { return []Symbol{}, false, paths[sourceIndex] + ": " + diagnostic }
+				let constraints, constraintDiagnostic = frontend.PublishedConstraints(paths[sourceIndex], sources[sourceIndex])
+				if constraintDiagnostic != "" { return []Symbol{}, false, paths[sourceIndex] + ": " + constraintDiagnostic }
                 parsed[sourceIndex] = functions
+				parsedConstraints[sourceIndex] = constraints
                 parsedSources[sourceIndex] = true
             }
-            symbol, ok, message = declarationSymbol(packageData.Manifest.Package, moduleName, name, sources[sourceIndex], exports, parsed[sourceIndex])
+            symbol, ok, message = declarationSymbol(packageData.Manifest.Package, moduleName, name, sources[sourceIndex], exports,
+				parsed[sourceIndex], parsedConstraints[sourceIndex])
             if message != "" { return []Symbol{}, false, "view " + full + ": " + message }
             if ok {
                 if found { return []Symbol{}, false, "duplicate declaration " + full }
@@ -239,23 +244,49 @@ fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, boo
     return symbols, true, ""
 }
 
-fn declarationSymbol(packageName text, moduleName text, name text, source text, visible []text, functions []frontend.FunctionInfo) -> (Symbol, bool, text) {
+fn declarationSymbol(packageName text, moduleName text, name text, source text, visible []text, functions []frontend.FunctionInfo,
+	constraints []frontend.ConstraintInfo) -> (Symbol, bool, text) {
+	for constraintIndex := 0; constraintIndex < len(constraints); constraintIndex++ {
+		let declared frontend.ConstraintInfo = constraints[constraintIndex]
+		if declared.Name != name { continue }
+		let members[] text = apiConstraintMembers(constraints, declared.Arms, make(map[text]bool))
+		return Symbol{Package: packageName, Module: moduleName, Kind: "constraint", Name: name,
+			Signature: "{\"members\":" + json.RenderStringArray(members) + "}"}, true, ""
+	}
     for functionIndex := 0; functionIndex < len(functions); functionIndex++ {
         let declared frontend.FunctionInfo = functions[functionIndex]
         if declared.Macro || declared.Name != name { continue }
+		var genericNames[] text = []text{}
+		for index := 0; index < len(declared.TypeParameters); index++ { genericNames = append(genericNames, declared.TypeParameters[index].Name) }
         var parameters []text = []text{}
         for index := 0; index < len(declared.Params); index++ {
-            let normalized, ok, message = signatureType(declared.Params[index].Type, moduleName, packageName, visible)
+			var normalized text = declared.Params[index].Type
+			var ok bool = true
+			var message text = ""
+			if !collections.ContainsText(genericNames, normalized) { normalized, ok, message = signatureType(normalized, moduleName, packageName, visible) }
             if !ok { return Symbol{}, false, message }
             parameters = append(parameters, normalized)
         }
         var results []text = []text{}
         for index := 0; index < len(declared.Results); index++ {
-            let normalized, ok, message = signatureType(declared.Results[index], moduleName, packageName, visible)
+			var normalized text = declared.Results[index]
+			var ok bool = true
+			var message text = ""
+			if !collections.ContainsText(genericNames, normalized) { normalized, ok, message = signatureType(normalized, moduleName, packageName, visible) }
             if !ok { return Symbol{}, false, message }
             results = append(results, normalized)
         }
-        let signature text = "{\"params\":" + json.RenderStringArray(parameters) + ",\"results\":" + json.RenderStringArray(results) + apiRequirements(declared) + "}"
+		var generics text = ""
+		if len(declared.TypeParameters) > 0 {
+			var rows[] text = []text{}
+			for index := 0; index < len(declared.TypeParameters); index++ {
+				let parameter frontend.TypeParameterInfo = declared.TypeParameters[index]
+				let members[] text = apiConstraintSpelling(constraints, parameter.Constraint)
+				rows = append(rows, "{\"members\":" + json.RenderStringArray(members) + ",\"name\":" + json.Quote(parameter.Name) + "}")
+			}
+			generics = ",\"typeParameters\":" + renderRawArray(rows)
+		}
+		let signature text = "{\"params\":" + json.RenderStringArray(parameters) + ",\"results\":" + json.RenderStringArray(results) + generics + apiRequirements(declared) + "}"
         return Symbol{Package: packageName, Module: moduleName, Kind: "function", Name: name, Signature: signature}, true, ""
     }
     let typeNeedle text = "type " + name + " struct"
@@ -298,6 +329,44 @@ fn declarationSymbol(packageName text, moduleName text, name text, source text, 
         }
     }
     return Symbol{Package: packageName, Module: moduleName, Kind: "record", Name: name, Signature: "{\"fields\":" + renderRawArray(fields) + "}"}, true, ""
+}
+
+fn apiConstraintSpelling(constraints []frontend.ConstraintInfo, spelling text) -> []text {
+	var arms[] text = []text{}
+	var start int = 0
+	for index := 0; index <= len(spelling); index++ {
+		if index == len(spelling) || spelling[index] == '|' {
+			arms = append(arms, spelling[start:index])
+			start = index + 1
+		}
+	}
+	return apiConstraintMembers(constraints, arms, make(map[text]bool))
+}
+
+fn apiConstraintMembers(constraints []frontend.ConstraintInfo, arms []text, visiting map[text]bool) -> []text {
+	var members[] text = []text{}
+	for index := 0; index < len(arms); index++ {
+		let arm text = arms[index]
+		if arm == "Integer" { members = append(members, "I32", "I64", "Int"); continue }
+		var nested int = -1
+		for candidate := 0; candidate < len(constraints); candidate++ { if constraints[candidate].Name == arm { nested = candidate; break } }
+		if nested >= 0 && !visiting[arm] {
+			visiting[arm] = true
+			let expanded[] text = apiConstraintMembers(constraints, constraints[nested].Arms, visiting)
+			for member := 0; member < len(expanded); member++ { if !collections.ContainsText(members, expanded[member]) { members = append(members, expanded[member]) } }
+			visiting[arm] = false
+			continue
+		}
+		var normalized text = arm
+		if arm == "byte" { normalized = "Byte" }
+		if arm == "i32" { normalized = "I32" }
+		if arm == "i64" { normalized = "I64" }
+		if arm == "int" { normalized = "Int" }
+		if arm == "text" { normalized = "Text" }
+		if arm == "bool" { normalized = "Bool" }
+		if !collections.ContainsText(members, normalized) { members = append(members, normalized) }
+	}
+	return raw.SortText(members)
 }
 
 fn apiRequirements(function frontend.FunctionInfo) -> text {

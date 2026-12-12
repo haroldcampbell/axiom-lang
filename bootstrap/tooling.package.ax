@@ -27,6 +27,8 @@ type Manifest struct {
     Source text
     Dependencies []Dependency
     Views []View
+	RuntimeCapabilities []text
+	RuntimeFFIPolicy text
     Fingerprint text
 }
 
@@ -182,8 +184,12 @@ fn watchFingerprint(root text) -> (text, bool, text) {
 		let relative text = files[index]
 		if !text.HasPrefix(relative, "src/") || !text.HasSuffix(relative, ".ax") ||
 			text.Index(relative, "/.axiom-format-") >= 0 { continue }
-		let source, status = fs.ReadBytes(raw.PathJoin(clean, relative), 1048576)
-		if status == fs.ReadStatus.Missing { return "", false, "" }
+		var source []byte = []byte{}
+		var status fs.ReadStatus = fs.ReadStatus.IOFailure
+		for attempt := 0; attempt < 3 && status == fs.ReadStatus.IOFailure; attempt++ {
+			source, status = fs.ReadBytes(raw.PathJoin(clean, relative), 1048576)
+		}
+		if status == fs.ReadStatus.Missing || status == fs.ReadStatus.IOFailure { return "", false, "" }
 		if status != fs.ReadStatus.Ok { return "", false, "cannot observe " + relative }
 		total += len(source)
 		if total > 16777216 { return "", false, "watched package exceeds the 16777216-byte scan limit" }
@@ -623,9 +629,47 @@ fn readPackage(root text) -> (PackageData, bool, text) {
         var body text = ""
         body, ok = raw.ReadText(raw.PathJoin(sourceRoot, files[index]), 1048576)
         if !ok { return PackageData{}, false, path + ": unavailable" }
+		if text.HasSuffix(files[index], ".ax") {
+			let expected, valid = packageModuleForFile(files[index])
+			if !valid { return PackageData{}, false, path + ": invalid module directory segment" }
+			let declared text = frontend.PackageModuleHeader(body)
+			if declared != expected {
+				var shown text = declared
+				if shown == "" { shown = "<missing>" }
+				return PackageData{}, false, path + ": module layout mismatch: declared " + shown + "; expected " + expected +
+					"; expected directory " + packageDirectoryForModule(manifest.Source, declared)
+			}
+		}
         digestInput += path + "\x00" + text.FormatInt(len(body)) + "\n" + body
     }
     return PackageData{Root: root, Manifest: manifest, Digest: common.DigestText(digestInput), Files: files}, true, ""
+}
+
+fn packageModuleForFile(file text) -> (text, bool) {
+	let slash int = text.LastIndexByte(file, '/')
+	if slash < 0 { return "main", true }
+	let directory text = file[:slash]
+	var module text = ""
+	var start int = 0
+	for index := 0; index <= len(directory); index++ {
+		if index == len(directory) || directory[index] == '/' {
+			let segment text = directory[start:index]
+			if !common.Identifier(segment) { return "", false }
+			if module != "" { module += "." }
+			module += segment
+			start = index + 1
+		}
+	}
+	return module, true
+}
+
+fn packageDirectoryForModule(sourceRoot text, module text) -> text {
+	if module == "" || module == "main" { return sourceRoot + "/" }
+	var result text = sourceRoot + "/"
+	for index := 0; index < len(module); index++ {
+		if module[index] == '.' { result += "/" } else { result += module[index:index+1] }
+	}
+	return result + "/"
 }
 
 fn ParseManifest(source text) -> (Manifest, bool, text) {
@@ -633,7 +677,7 @@ fn ParseManifest(source text) -> (Manifest, bool, text) {
     var ok bool = false
     fields, ok = json.Object(source)
     if !ok { return Manifest{}, false, "duplicate JSON field or invalid manifest JSON" }
-    let known []text = []text{"schema", "package", "release", "source", "dependencies", "apiViews"}
+    let known []text = []text{"schema", "package", "release", "source", "dependencies", "apiViews", "runtime"}
     for index := 0; index+1 < len(fields); index += 2 {
         if !collections.ContainsText(known, fields[index]) && !text.HasPrefix(fields[index], "x-") { return Manifest{}, false, "unknown manifest field " + fields[index] }
     }
@@ -716,10 +760,43 @@ fn ParseManifest(source text) -> (Manifest, bool, text) {
         }
         views = append(views, View{Name: viewName, Exports: exports})
     }
+	var runtimeCapabilities []text = []text{}
+	var runtimeFFIPolicy text = ""
+	rawValue, present = json.Field(fields, "runtime")
+	if present {
+		var runtimeFields []text = []text{}
+		runtimeFields, ok = json.Object(rawValue)
+		if !ok { return Manifest{}, false, "runtime must be an object"}
+		for index := 0; index + 1 < len(runtimeFields); index += 2 {
+			let field text = runtimeFields[index]
+			if field != "capabilities" && field != "ffiPolicy" { return Manifest{}, false, "unknown manifest field runtime." + field}
+		}
+		var runtimeValue text = ""
+		var runtimePresent bool = false
+		runtimeValue, runtimePresent = json.Field(runtimeFields, "capabilities")
+		if runtimePresent {
+			runtimeCapabilities, ok = json.StringArray(runtimeValue)
+			if !ok { return Manifest{}, false, "runtime.capabilities must be an array of strings"}
+			let seen map[text]bool = make(map[text]bool)
+			for index := 0; index < len(runtimeCapabilities); index ++ {
+				let scope text = runtimeCapabilities[index]
+				if scope == "" { return Manifest{}, false, "runtime.capabilities contains an empty scope"}
+				if seen[scope] { return Manifest{}, false, "runtime.capabilities contains duplicate scope " + scope}
+				seen[scope] = true
+			}
+		}
+		runtimeValue, runtimePresent = json.Field(runtimeFields, "ffiPolicy")
+		if runtimePresent {
+			runtimeFFIPolicy, ok = json.String(runtimeValue)
+			if !ok { return Manifest{}, false, "runtime.ffiPolicy must be a string"}
+			if runtimeFFIPolicy == "" || text.Contains(runtimeFFIPolicy, "\x00") { return Manifest{}, false, "runtime.ffiPolicy must be a nonempty path without NUL bytes"}
+		}
+	}
     var canonical text = ""
     canonical, ok = json.Canonical(source)
     if !ok { return Manifest{}, false, "invalid schema-1 package manifest" }
-    return Manifest{Package: packageName, Release: release, Source: sourceRoot, Dependencies: dependencies, Views: views, Fingerprint: common.DigestText(canonical)}, true, ""
+    return Manifest{Package: packageName, Release: release, Source: sourceRoot, Dependencies: dependencies, Views: views,
+		RuntimeCapabilities: runtimeCapabilities, RuntimeFFIPolicy: runtimeFFIPolicy, Fingerprint: common.DigestText(canonical)}, true, ""
 }
 
 fn parseSnapshot(source text) -> ([]SnapshotRecord, bool) {

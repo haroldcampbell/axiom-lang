@@ -101,11 +101,24 @@ fn canonical(source text) -> text {
 	var previous Token
 	var unary bool = false
 	var genericDepth int = 0
+	var switchLevels[] int = []int{}
+	var caseBody bool = false
+	var pendingSwitch bool = false
+	var caseLabel bool = false
 	for index := 0; index < len(tokens); index ++ {
 		let current Token = tokens[index]
+		if current.Value == "switch" && index + 1 < len(tokens) && tokens[index + 1].Value != "(" { pendingSwitch = true}
 		let opensGeneric bool = current.Value == "<" && current.Start == previous.End &&
 		(previous.Kind == "word" || previous.Value == ">" || previous.Value == "]")
-		if current.Value == "}" && level > 0 { level --}
+		if current.Value == "case" || current.Value == "default" {
+			if len(switchLevels) > 0 && level == switchLevels[len(switchLevels) - 1] + 1 && caseBody { level --; caseBody = false}
+			if len(switchLevels) > 0 && level == switchLevels[len(switchLevels) - 1] + 1 { caseLabel = true}
+		}
+		if current.Value == "}" && level > 0 {
+			if len(switchLevels) > 0 && level == switchLevels[len(switchLevels) - 1] + 2 && caseBody { level --; caseBody = false}
+			level --
+			if len(switchLevels) > 0 && level == switchLevels[len(switchLevels) - 1] { switchLevels = switchLevels[:len(switchLevels) - 1]}
+		}
 		var newlines int = 0
 		if index > 0 {
 			for at := previous.End; at < current.Start; at ++ {
@@ -124,7 +137,15 @@ fn canonical(source text) -> text {
 			output += " "
 		}
 		output += current.Value
-		if current.Value == "{" { level ++}
+		if current.Value == "{" {
+			if pendingSwitch { switchLevels = append(switchLevels, level); pendingSwitch = false}
+			level ++
+		}
+		if current.Value == ":" && caseLabel {
+			level ++
+			caseBody = true
+			caseLabel = false
+		}
 		if opensGeneric { genericDepth ++}
 		if current.Value == ">" && genericDepth > 0 { genericDepth --}
 		if current.Value == ">>" && genericDepth > 0 { genericDepth -= 2; if genericDepth < 0 { genericDepth = 0}}

@@ -1,0 +1,47 @@
+module main
+use std.actor
+
+fn initial() -> i32 { return 10}
+
+fn handle(state i32, message i32) -> actor.I32HandlerResult{
+	if message < 0 { return actor.I32HandlerResult{ State: state, Failed: true}}
+	let next i32 = state + message
+	return actor.I32HandlerResult{ State: next, Reply: next}
+}
+
+fn main() -> i32 {
+	let budget, valid = actor.NewRestartBudget(2, 1000)
+	if ! valid { return 1}
+	let worker, created = actor.NewI32Actor(3, initial, handle, budget)
+	if ! created { return 2}
+	if actor.Send(worker, 1) != actor.Delivery.Queued || actor.Send(worker,-1) != actor.Delivery.Queued ||
+	actor.Send(worker, 2) != actor.Delivery.Queued || actor.Send(worker, 3) != actor.Delivery.Full{ return 3}
+	let reply, replied = actor.Step(worker, 0)
+	if replied != actor.Delivery.Replied || reply != 11 || actor.Current(worker) != 11 { return 4}
+	let failedReply, restarted = actor.Step(worker, 100)
+	if restarted != actor.Delivery.Restarted || actor.Generation(worker) != 1 ||
+	actor.Current(worker) != 10 || actor.Pending(worker) != 1 { return 5}
+	let queuedReply, queued = actor.Step(worker, 150)
+	if queued != actor.Delivery.Replied || queuedReply != 12 { return 6}
+	if actor.Send(worker,-1) != actor.Delivery.Queued{ return 7}
+	let secondFailedReply, secondRestart = actor.Step(worker, 200)
+	if secondRestart != actor.Delivery.Restarted || actor.Generation(worker) != 2 { return 8}
+	if actor.Send(worker,-1) != actor.Delivery.Queued{ return 9}
+	let escalatedReply, escalated = actor.Step(worker, 300)
+	if escalated != actor.Delivery.Escalated || actor.Send(worker, 1) != actor.Delivery.Closed{ return 10}
+
+	let expiring, expiringValid = actor.NewRestartBudget(2, 1000)
+	if actor.Failed(expiring, 0) != actor.Decision.Restart ||
+	actor.Failed(expiring, 100) != actor.Decision.Restart ||
+	actor.Failed(expiring, 1100) != actor.Decision.Restart{ return 11}
+	let cell actor.Cell = actor.NewCell(0)
+	let firstTotal, first = actor.Increment(cell, 1)
+	let total, second = actor.Increment(cell, 2)
+	if ! first || ! second || total != 3 { return 12}
+	let original[] byte = [] byte { 1, 2, 3}
+	let copied, copiedOK = actor.CopyBytes(original, 3)
+	if ! copiedOK { return 13}
+	original[0] = 9
+	if copied[0] != 1 { return 14}
+	return 0
+}

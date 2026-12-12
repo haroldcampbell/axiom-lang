@@ -245,6 +245,7 @@ fn artifactProgram(path int) -> int {
 		if hostABI == 7 { supported = true }
 		if hostABI == 8 { supported = true }
 		if hostABI == 9 { supported = true }
+		if hostABI == 10 { supported = true }
 		if supported { supported = version == 2 }
 		if !supported {
 			native.GlobalStore(10, appendString(stringObject("unsupported Axiom host ABI "), valueDescription(boxedInteger(hostABI))))
@@ -533,6 +534,8 @@ fn runtimeContext(program int, cliArguments int) -> int {
 	dictionarySet(context, stringObject("files"), newDictionary())
 	dictionarySet(context, stringObject("nextFile"), boxedInteger(0))
 	dictionarySet(context, stringObject("capabilities"), newDictionary())
+	dictionarySet(context, stringObject("manifestCapabilities"), native.Null())
+	dictionarySet(context, stringObject("manifestFFIPolicy"), native.Null())
 	dictionarySet(context, stringObject("foreignOpened"), boxedInteger(0))
 	dictionarySet(context, stringObject("foreignClosed"), boxedInteger(0))
 	dictionarySet(context, stringObject("sqliteDatabases"), newDictionary())
@@ -1721,6 +1724,7 @@ fn artifactData(payload int) -> int {
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":7,", native.Untag(12)) == native.Null() { hostABI = 7 }
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":8,", native.Untag(12)) == native.Null() { hostABI = 8 }
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":9,", native.Untag(12)) == native.Null() { hostABI = 9 }
+		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":10,", native.Untag(13)) == native.Null() { hostABI = 10 }
 	}
 	native.StoreU16(native.PointerAdd(bytes, 8), version)
 	native.StoreU16(native.PointerAdd(bytes, 10), hostABI)
@@ -2428,7 +2432,7 @@ fn controlledProcess(context int, request int, token int, input int, probe int) 
 	let scope int = dictionaryGet(dictionaryGet(context, stringObject("capabilities")), textToString(token))
 	if scope == native.Null() { return processExecResult(out, err, 0, 1) }
 	if !stringEqual(scope, stringObject("process.exec")) { return processExecResult(out, err, 0, 1) }
-	if !launcherGrantsScope(scope) { return processExecResult(out, err, 0, 1) }
+	if !launcherGrantsScope(context, scope) { return processExecResult(out, err, 0, 1) }
 	if !processRequestValid(request) { return processExecResult(out, err, 0, 0) }
 	var stream int = native.Null()
 	var inputFD int = -1
@@ -3127,6 +3131,19 @@ fn artifactRun(path int, arguments int) -> int {
 	if result == native.Null() { return 2}
 	return valueInteger(result)
 }
+fn artifactRunConfigured(path int, arguments int, capabilities int, policy int) -> int {
+	let program int = artifactProgram(textToString(path))
+	if program == native.Null() { return 2}
+	let context int = runtimeContext(program, arguments)
+	dictionarySet(context, stringObject("manifestCapabilities"), textToString(capabilities))
+	dictionarySet(context, stringObject("manifestFFIPolicy"), textToString(policy))
+	let function int = dictionaryGet(dictionaryGet(context, stringObject("functions")), stringField(program, "entry"))
+	if function == native.Null() { return 2}
+	let values int = callFunction(context, function, nullObject(), newArray())
+	if values == native.Null() { native.GlobalStore(11, runtimeError(context)); return 2}
+	if arrayCount(values) != 1 { return 2}
+	return valueInteger(arrayAt(values, 0))
+}
 fn artifactInvoke(path int, name int, arguments int) -> int {
 	let program int = artifactProgram(textToString(path))
 	if program == native.Null() { return 2}
@@ -3496,10 +3513,18 @@ fn hostSQLite(context int, name int, arguments int) -> int {
 	return native.Null()
 }
 
-fn launcherGrantsScope(scope int) -> bool {
-	let configured int = call1(symbol("getenv"), "AXIOM_CAPABILITIES")
+fn launchConfiguration(context int, environment text, fallback text) -> int {
+	let configured int = call1(symbol("getenv"), environment)
+	if configured != native.Null() { return stringObject(configured)}
+	let inherited int = dictionaryGet(context, stringObject(fallback))
+	if isNull(inherited) { return native.Null() }
+	return inherited
+}
+
+fn launcherGrantsScope(context int, scope int) -> bool {
+	let configured int = launchConfiguration(context, "AXIOM_CAPABILITIES", "manifestCapabilities")
 	if configured == native.Null() { return false }
-	let values int = message1(stringObject(configured), "componentsSeparatedByString:", stringObject(","))
+	let values int = message1(configured, "componentsSeparatedByString:", stringObject(","))
 	return native.Tag(message1(values, "containsObject:", scope)) == 1
 }
 
@@ -3531,6 +3556,9 @@ fn hostCore(context int, name int, arguments int) -> int {
 	if stringEqual(name, stringObject("raw.ArtifactCall")) { return artifactCall(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2))}
 	if stringEqual(name, stringObject("raw.ArtifactTestCall")) { return artifactTestCall(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2), arrayAt(arguments, 3))}
 	if stringEqual(name, stringObject("raw.ArtifactRun")) { return hostResult1(boxedInteger(artifactRun(arrayAt(arguments, 0), arrayAt(arguments, 1))))}
+	if stringEqual(name, stringObject("raw.ArtifactRunConfigured")) {
+		return hostResult1(boxedInteger(artifactRunConfigured(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2), arrayAt(arguments, 3))))
+	}
 	if stringEqual(name, stringObject("raw.ArtifactInvoke")) { return hostResult1(boxedInteger(artifactInvoke(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2))))}
 	if stringEqual(name, stringObject("raw.RunExecutable")) { return runExecutable(arrayAt(arguments, 0))}
 	if stringEqual(name, stringObject("raw.TestRunAxiom")) {
@@ -3586,7 +3614,7 @@ fn hostCore(context int, name int, arguments int) -> int {
 		return runtimeFail(context, message)
 	}
 	if stringEqual(name, stringObject("raw.CapabilityGranted")) {
-		return hostResult1(boolean(launcherGrantsScope(textToString(arrayAt(arguments, 0)))))
+		return hostResult1(boolean(launcherGrantsScope(context, textToString(arrayAt(arguments, 0)))))
 	}
 	if stringEqual(name, stringObject("raw.CapabilityToken")) {
 		let scope int = textToString(arrayAt(arguments, 0))
@@ -3940,7 +3968,7 @@ fn entropyBytes(context int, length int, token int) -> int {
 	let scope int = dictionaryGet(dictionaryGet(context, stringObject("capabilities")), textToString(token))
 	if scope == native.Null() { return fsReadResult(native.Null(), 2) }
 	if !stringEqual(scope, stringObject("crypto.random")) { return fsReadResult(native.Null(), 2) }
-	if !launcherGrantsScope(scope) { return fsReadResult(native.Null(), 2) }
+	if !launcherGrantsScope(context, scope) { return fsReadResult(native.Null(), 2) }
 	if length < 0 { return fsReadResult(native.Null(), 1) }
 	if length > 1048576 { return fsReadResult(native.Null(), 1) }
 	let data int = message1(classNamed("NSMutableData"), "dataWithLength:", native.Untag(length))
@@ -4686,9 +4714,9 @@ fn cInvoke(context int, arguments int) -> int {
 		}
 		if !integerFits(native.Untag(argument), width) { return cFailure(5) }
 	}
-	let config int = call1(symbol("getenv"), "AXIOM_FFI_POLICY")
+	let config int = launchConfiguration(context, "AXIOM_FFI_POLICY", "manifestFFIPolicy")
 	if config == native.Null() { return cFailure(2) }
-	let configPath int = stringObject(config)
+	let configPath int = config
 	if !cAbsolutePath(configPath) { return cFailure(2) }
 	let data int = readFileData(textFromString(configPath), 65536)
 	if data == native.Null() { return cFailure(2) }
@@ -6359,6 +6387,7 @@ fn main() -> i32 {
 	if native.ArgCount() >= 3 {
 		if cstringEqual(native.Arg(1), "run") {
 			var invokeArtifact bool = true
+			if cstringEqual(native.Arg(2), "--manifest") { invokeArtifact = false }
 			if native.ArgCount() == 3 {
 				if cstringEqual(native.Arg(2), "--help") { invokeArtifact = false }
 			}
