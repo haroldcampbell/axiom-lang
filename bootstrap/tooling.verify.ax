@@ -1,12 +1,41 @@
 module verify
 use stdlib.text
 use stdlib.cli
+use stdlib.fs
 use tooling.common
 use tooling.process
 
 type Evidence struct {
 	Root text
 	MemoryFloor int
+}
+
+type ReleaseInput struct {
+	Archive text
+	ArchiveSHA256 text
+	CandidateSHA256 text
+	HandoffOnly bool
+}
+
+fn ParseReleaseInput(args[] text) -> (ReleaseInput, bool) {
+	let input ReleaseInput = ReleaseInput{Archive: "", ArchiveSHA256: "", CandidateSHA256: "", HandoffOnly: false}
+	for index := 0; index < len(args); index++ {
+		let flag text = args[index]
+		if flag == "--handoff-only" && !input.HandoffOnly {
+			input.HandoffOnly = true
+			continue
+		}
+		if index + 1 >= len(args) || args[index + 1] == "" { return input, false }
+		index++
+		if flag == "--archive" && input.Archive == "" && raw.IsAbs(args[index]) {
+			input.Archive = args[index]
+		} else if flag == "--sha256" && input.ArchiveSHA256 == "" && len(args[index]) == 64 {
+			input.ArchiveSHA256 = args[index]
+		} else if flag == "--candidate-sha256" && input.CandidateSHA256 == "" && len(args[index]) == 64 {
+			input.CandidateSHA256 = args[index]
+		} else { return input, false }
+	}
+	return input, (input.Archive == "") == (input.ArchiveSHA256 == "")
 }
 
 type NativeProbe struct {
@@ -21,8 +50,12 @@ type NativeProbe struct {
 }
 
 fn Command(args[] text) -> int {
-	if len(args) != 3 || args[0] != "release" || args[1] != "--evidence" || args[2] == "" {
+	if len(args) < 3 || args[0] != "release" || args[1] != "--evidence" || args[2] == "" {
 		return common.Operational("usage", "axiom verify release --evidence DIR")
+	}
+	let input, validInput = ParseReleaseInput(args[3:])
+	if !validInput || input.HandoffOnly && (input.Archive == "" || input.CandidateSHA256 == "") {
+		return common.Operational("usage", "axiom verify release --evidence DIR [--archive FILE --sha256 HASH] [--candidate-sha256 HASH] [--handoff-only]")
 	}
 	if ! raw.IsRegular("bootstrap/toolchain.ax") || ! raw.IsRegular("scripts/package-m62.sh") {
 		return common.Operational("verify", "run release verification from the child checkout root")
@@ -59,14 +92,16 @@ fn Command(args[] text) -> int {
 	if ! reserved {
 		cli.Err("verify: could not reserve the evidence directory\n")
 	}
-	let passed bool = reserved && qualify(root, scratch, evidence)
+	let passed bool = reserved && qualify(root, scratch, evidence, input)
 	if ! raw.RemoveAll(scratch) {
 		return common.Operational("verify", "could not remove scratch directory " + scratch)
 	}
 	if ! passed {
 		return 1
 	}
-	cli.Out("PASS release qualification\n")
+	if input.HandoffOnly {
+		cli.Out("PASS release archive handoff (qualification not run)\n")
+	} else { cli.Out("PASS release qualification\n") }
 	return 0
 }
 
@@ -92,12 +127,21 @@ fn failure(message text) -> bool {
 	return false
 }
 
-fn qualify(root text, scratch text, evidence Evidence) -> bool {
+fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bool {
 	let clean text = scratch + "/child"
 	let stock text = scratch + "/stock"
 	let prefix text = scratch + "/install"
 	let sources text = scratch + "/source.tar"
 	let archive text = scratch + "/release.tar.gz"
+	if input.Archive != "" {
+		let bytes, read = raw.ReadBytes(input.Archive, 16777216)
+		if !read || raw.Hex(raw.SHA256(bytes)) != input.ArchiveSHA256 {
+			return failure("candidate archive SHA-256 mismatch")
+		}
+		if !raw.WriteExclusive(archive, bytes, 384) {
+			return failure("could not reserve the verified candidate archive")
+		}
+	}
 	if ! raw.Mkdir(clean) || ! raw.Mkdir(stock) {
 		return failure("could not create clean-source and stock directories")
 	}
@@ -119,10 +163,22 @@ fn qualify(root text, scratch text, evidence Evidence) -> bool {
 		return false
 	}
 	let release text = stock + "/darwin-arm64"
-	if ! job(evidence, "package", clean + "/scripts/package-m62.sh", [] text { archive}, env, 120000, 0) ||
-	! job(evidence, "stock-archive", "/usr/bin/tar", [] text { "-xzf", archive, "-C", stock}, env, 120000, 0) ||
-	! job(evidence, "install", clean + "/scripts/install.sh", [] text { prefix}, env, 120000, 0) {
+	if input.Archive == "" && !job(evidence, "package", clean + "/scripts/package-m62.sh", []text{archive}, env, 120000, 0) {
 		return false
+	}
+	if ! job(evidence, "stock-archive", "/usr/bin/tar", [] text { "-xzf", archive, "-C", stock}, env, 120000, 0) ||
+	! job(evidence, "install", clean + "/scripts/install.sh", [] text { prefix},
+		append(copyEnvironment(env), "AXIOM_RELEASE_DIR=" + release), 120000, 0) {
+		return false
+	}
+	let candidateSHA, candidateOK = CandidateIdentity(prefix, true)
+	if !candidateOK || input.CandidateSHA256 != "" && candidateSHA != input.CandidateSHA256 {
+		return failure("installed candidate SHA-256 mismatch")
+	}
+	let archiveSHA, archiveOK = digest(archive)
+	if !archiveOK || !record(evidence, "archive-handoff.sha256", archiveSHA + "  release.tar.gz\n") ||
+	!record(evidence, "installed-candidate.sha256", candidateSHA + "\n") {
+		return failure("could not record candidate handoff")
 	}
 	let axiom text = prefix + "/bin/axiom"
 	if ! job(evidence, "distribution", axiom, [] text { "test", "--fixtures", stock, clean + "/test/release"}, env, 120000, 0) ||
@@ -148,6 +204,9 @@ fn qualify(root text, scratch text, evidence Evidence) -> bool {
 	}
 	if ! verifySourceClosure(clean, release, prefix, evidence) {
 		return false
+	}
+	if input.HandoffOnly {
+		return record(evidence, "handoff.status", "status=pass\nqualification=not-run\n")
 	}
 	let restricted, guarded = forbiddenToolEnvironment(axiom, clean, scratch, evidence, env)
 	if ! guarded {
@@ -204,6 +263,39 @@ fn qualify(root text, scratch text, evidence Evidence) -> bool {
 		return failure("could not publish the qualified archive")
 	}
 	return record(evidence, "release.tar.gz.sha256", raw.Hex(raw.SHA256(archiveBytes)) + "  release.tar.gz\n")
+}
+
+// Hash the shipped installation footprint in the same order for a stock tree
+// and an installed prefix. Local activation metadata is outside that footprint.
+fn CandidateIdentity(root text, installed bool) -> (text, bool) {
+	let files []text = []text{"axiom", "compiler.axb", "toolchain.axb", "ACTIVE-SOURCES.txt",
+		"HOST-ABI.json", "VERSION.json", "PROVENANCE.json", "PROVENANCE.md", "LICENSE-NOTICE"}
+	let installedFiles []text = []text{"bin/axiom", "lib/axiom/compiler.axb", "lib/axiom/toolchain.axb",
+		"share/axiom/ACTIVE-SOURCES.txt", "share/axiom/HOST-ABI.json", "share/axiom/VERSION.json",
+		"share/axiom/PROVENANCE.json", "share/axiom/PROVENANCE.md", "share/axiom/LICENSE-NOTICE"}
+	let dirs []text = []text{"bootstrap", "scripts", "toolchain", "src/stdlib"}
+	let installedDirs []text = []text{"share/axiom/bootstrap", "share/axiom/scripts", "share/axiom/toolchain", "lib/axiom/src/stdlib"}
+	var rows text = "m47-candidate-v2\n"
+	for index := 0; index < len(files); index++ {
+		var relative text = files[index]
+		if installed { relative = installedFiles[index] }
+		let hash, read = digest(raw.PathJoin(root, relative))
+		if !read { return "", false }
+		rows += files[index] + "\t" + hash + "\n"
+	}
+	for index := 0; index < len(dirs); index++ {
+		var relative text = dirs[index]
+		if installed { relative = installedDirs[index] }
+		let directory text = raw.PathJoin(root, relative)
+		let paths, listed = fs.ListTree(directory, 4096)
+		if listed != fs.Status.Ok { return "", false }
+		for file := 0; file < len(paths); file++ {
+			let hash, read = digest(raw.PathJoin(directory, paths[file]))
+			if !read { return "", false }
+			rows += dirs[index] + "/" + paths[file] + "\t" + hash + "\n"
+		}
+	}
+	return raw.Hex(raw.SHA256([]byte(rows))), true
 }
 
 fn verifyCleanSource(clean text, evidence Evidence, name text) -> bool {

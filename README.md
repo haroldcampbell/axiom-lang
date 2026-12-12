@@ -211,7 +211,12 @@ run that stage and its prerequisites. For a same-generation resume, pass
 cache. A build retains the plan, source inventory, per-stage hashes, stdout,
 stderr, and traces. Its distribution is under `artifacts/distribution`.
 To run only the M18 gate on an existing installation, pass
-`--distribution INSTALL_DIR` instead of `--seed`.
+`--distribution INSTALL_DIR` instead of `--seed`. The installed files must
+match the candidate extracted by the verifier. To supply an existing archive,
+also pass `--archive ABSOLUTE_FILE --sha256 EXPECTED_HASH`. Add
+`--handoff-only` to check the archive digest, installation and source closure.
+The handoff-only check records `qualification=not-run`. The full release gate
+still runs the independent self-host and regression checks.
 
 ## Measure and reuse compiler analysis
 

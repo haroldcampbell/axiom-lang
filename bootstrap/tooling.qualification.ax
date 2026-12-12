@@ -5,6 +5,7 @@ use tooling.common
 use tooling.format
 use tooling.json
 use tooling.process
+use tooling.verify
 
 type Stage struct {
 	Name text
@@ -1328,17 +1329,6 @@ fn runBuildGraph(root text, seed text, evidence text, cache text, noCache bool, 
 	return 0
 }
 
-fn distributionIdentity(distribution text) -> (text, bool) {
-	let version, versionRead = fs.ReadText(raw.PathJoin(distribution, "share/axiom/VERSION.json"), 1048576)
-	let provenance, provenanceRead = fs.ReadText(raw.PathJoin(distribution, "share/axiom/PROVENANCE.json"), 1048576)
-	if versionRead != fs.ReadStatus.Ok || provenanceRead != fs.ReadStatus.Ok{ return "", false}
-	let runner, runnerOK = fileSHA256(raw.PathJoin(distribution, "bin/axiom"), 16777216)
-	let compiler, compilerOK = fileSHA256(raw.PathJoin(distribution, "lib/axiom/compiler.axb"), 16777216)
-	let toolchain, toolchainOK = fileSHA256(raw.PathJoin(distribution, "lib/axiom/toolchain.axb"), 16777216)
-	if ! runnerOK || ! compilerOK || ! toolchainOK { return "", false}
-	return digestText("m47-distribution-v1\n" + digestText(version) + "\n" + digestText(provenance) + "\n" + runner + "\n" + compiler + "\n" + toolchain + "\n"), true
-}
-
 fn treeIdentity(root text) -> (text, bool) {
 	let paths, listed = fs.ListTree(root, 4096)
 	if listed != fs.Status.Ok{ return "", false}
@@ -1353,9 +1343,10 @@ fn treeIdentity(root text) -> (text, bool) {
 	return digestText(common.Join(rows, "\n")), true
 }
 
-fn releaseInputIdentity(root text, sourceSHA text) -> (text, bool) {
+fn releaseInputIdentity(root text, sourceSHA text, checkoutStock bool) -> (text, bool) {
 	if ! raw.Exists(raw.PathJoin(root, ".git")) { return treeIdentity(root)}
-	let groups[] text = [] text { "scripts", "test", "testdata", "lang-examples", "products", "release/darwin-arm64"}
+	var groups[] text = [] text { "scripts", "test", "testdata", "lang-examples", "products"}
+	if checkoutStock { groups = append(groups, "release/darwin-arm64") }
 	var inputs[] text = [] text { sourceSHA}
 	for index := 0; index < len(groups); index ++ {
 		let directory text = raw.PathJoin(root, groups[index])
@@ -1434,28 +1425,37 @@ fn storeReleaseBundle(token text, cache text, key text, source text, distributio
 	return fs.SetMode(finalPath, 365) == fs.Status.Ok
 }
 
-fn QualifyRelease(root text, distribution text, evidence text, cache text, noCache bool) -> int {
+fn QualifyRelease(root text, executable text, evidence text, cache text, noCache bool, input verify.ReleaseInput) -> int {
 	if ! raw.CapabilityGranted("process.exec") { return common.Operational("qualify", "process.exec capability is required")}
 	if ! emptyDirectory(evidence) { return common.Operational("qualify", "evidence directory must be empty")}
 	let inventory, sourceSHA, frozen = activeInventory(root)
 	if ! frozen { return common.Operational("qualify", "could not freeze the active source inventory")}
-	let distributionSHA, distributionOK = distributionIdentity(distribution)
-	if ! distributionOK { return common.Operational("qualify", "could not identify the candidate distribution")}
-	let inputsSHA, inputsOK = releaseInputIdentity(root, sourceSHA)
-	if ! inputsOK { return common.Operational("qualify", "could not hash release scripts, fixtures, and stock distribution")}
-	let executable text = raw.PathJoin(distribution, "bin/axiom")
-	let request process.Request = qualificationRequest(executable, root,
-	[] text { "verify", "release", "--evidence", evidence}, 1800000)
+	let inputsSHA, inputsOK = releaseInputIdentity(root, sourceSHA, input.Archive == "")
+	if ! inputsOK { return common.Operational("qualify", "could not hash the release inputs")}
+	let distributionSHA text = input.CandidateSHA256
+	var arguments[] text = [] text { "verify", "release", "--evidence", evidence, "--candidate-sha256", distributionSHA}
+	if input.Archive != "" {
+		arguments = append(arguments, "--archive", input.Archive, "--sha256", input.ArchiveSHA256)
+	}
+	if input.HandoffOnly { arguments = append(arguments, "--handoff-only") }
+	let request process.Request = qualificationRequest(executable, root, arguments, 1800000)
 	request.Environment = append(request.Environment, "AXIOM_CAPABILITIES=process.exec")
 	request.Environment = append(request.Environment, "AXIOM_M47_PARALLEL=1")
 	let key text = StageKey("release-verification", "darwin/arm64", distributionSHA,
-	request.Environment, digestText("m47-release-bundle-v2\n" + raw.ArtifactFingerprint()),
-	[] text { "inputs=" + inputsSHA, "distribution=" + distributionSHA}, [] text {}, "M18-release")
+	request.Environment, digestText("m47-release-bundle-v3\n" + raw.ArtifactFingerprint()),
+	[] text { "inputs=" + inputsSHA, "distribution=" + distributionSHA, "archive=" + input.ArchiveSHA256}, [] text {}, "M18-release")
 	let token text = raw.CapabilityToken("process.exec")
 	if token == "" { return common.Operational("qualify", "could not acquire process capability")}
-	if ! noCache && restoreReleaseBundle(token, cache, key, sourceSHA, distributionSHA, evidence) {
-		cli.Out("PASS cached release qualification " + key + "\n")
-		return 0
+	if !input.HandoffOnly && !noCache {
+		var archiveMatches bool = true
+		if input.Archive != "" {
+			let observedSHA, hashed = fileSHA256(input.Archive, 16777216)
+			archiveMatches = hashed && observedSHA == input.ArchiveSHA256
+		}
+		if archiveMatches && restoreReleaseBundle(token, cache, key, sourceSHA, distributionSHA, evidence) {
+			cli.Out("PASS cached release qualification " + key + "\n")
+			return 0
+		}
 	}
 	let started process.AsyncPrimitive = process.Start(token, request)
 	var verified process.AsyncPrimitive = started
@@ -1467,8 +1467,24 @@ fn QualifyRelease(root text, distribution text, evidence text, cache text, noCac
 	! publishText(raw.PathJoin(evidence, "verify.stderr"), text(verified.Stderr)) ||
 	! publishText(raw.PathJoin(evidence, "verify.result.json"), terminal) { return 1}
 	if verified.Outcome != 3 || verified.Status != 0 { return 1}
+	let archiveReceipt, archiveRead = fs.ReadText(raw.PathJoin(evidence, "archive-handoff.sha256"), 128)
+	let candidateReceipt, candidateRead = fs.ReadText(raw.PathJoin(evidence, "installed-candidate.sha256"), 128)
+	if archiveRead != fs.ReadStatus.Ok || len(archiveReceipt) != 64 + len("  release.tar.gz\n") ||
+	candidateRead != fs.ReadStatus.Ok || candidateReceipt != distributionSHA + "\n" ||
+	(input.ArchiveSHA256 != "" && archiveReceipt[:64] != input.ArchiveSHA256) {
+		return common.Operational("qualify", "release verifier did not attest to the archive and installed candidate")
+	}
+	if input.HandoffOnly {
+		let handoff, handoffRead = fs.ReadText(raw.PathJoin(evidence, "handoff.status"), 128)
+		if handoffRead != fs.ReadStatus.Ok || handoff != "status=pass\nqualification=not-run\n" {
+			return common.Operational("qualify", "release verifier did not attest to a handoff-only run")
+		}
+		cli.Out("PASS release archive handoff (qualification not run)\n")
+		return 0
+	}
 	let marker text = "{\"schema\":1,\"key\":" + json.Quote(key) +
 	",\"sourceSHA256\":" + json.Quote(sourceSHA) + ",\"distributionSHA256\":" + json.Quote(distributionSHA) +
+	",\"archiveSHA256\":" + json.Quote(archiveReceipt[:64]) +
 	",\"acceptance\":\"M18-release\",\"inputClosureSHA256\":" + json.Quote(inputsSHA) +
 	",\"sourceInventorySHA256\":" + json.Quote(digestText(inventory)) + "}\n"
 	if ! publishText(raw.PathJoin(evidence, "m47-qualification.json"), marker) { return 1}
@@ -1524,7 +1540,6 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	let status int = runBuildGraph(checkout, seed, buildEvidence, cache, noCache, resume, "")
 	if status != 0 { return status}
 	let distribution text = raw.PathJoin(buildEvidence, "artifacts/distribution")
-	let installed text = raw.PathJoin(evidence, "install")
 	let releaseParent text = raw.PathJoin(checkout, "release")
 	let stock text = raw.PathJoin(releaseParent, "darwin-arm64")
 	if fs.MakeDirectories(releaseParent) != fs.Status.Ok ||
@@ -1533,13 +1548,18 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 		return common.Operational("qualify", "could not stage the graph distribution")
 	}
 	let stage0, read = fs.ReadBytes(raw.PathJoin(stock, "toolchain/stage0.json"), 1048576)
+	let candidateArchive text = raw.PathJoin(evidence, "candidate.tar.gz")
 	if read != fs.ReadStatus.Ok ||
 	fs.Publish(raw.PathJoin(checkout, "toolchain/stage0.json"), stage0, true) != fs.Status.Ok ||
-	! releasePreparation(token, checkout, evidence, "install-distribution", "/bin/sh",
-	[] text { raw.PathJoin(checkout, "scripts/install.sh"), installed}, [] text { "AXIOM_RELEASE_DIR=" + stock}) {
-		return common.Operational("qualify", "could not install the graph distribution")
+	! releasePreparation(token, checkout, evidence, "package-distribution", "/bin/sh",
+	[] text { raw.PathJoin(checkout, "scripts/package-m62.sh"), candidateArchive}, [] text {}) {
+		return common.Operational("qualify", "could not package the graph distribution")
 	}
-	return QualifyRelease(checkout, installed, raw.PathJoin(evidence, "release"), cache, noCache)
+	let archiveSHA, hashed = fileSHA256(candidateArchive, 16777216)
+	let candidateSHA, identified = verify.CandidateIdentity(stock, false)
+	if !hashed || !identified { return common.Operational("qualify", "could not identify the graph candidate") }
+	return QualifyRelease(checkout, raw.PathJoin(stock, "axiom"), raw.PathJoin(evidence, "release"), cache, noCache,
+		verify.ReleaseInput{Archive: candidateArchive, ArchiveSHA256: archiveSHA, CandidateSHA256: candidateSHA, HandoffOnly: false})
 }
 
 fn exactTree(left text, right text) -> bool {
@@ -1723,11 +1743,19 @@ fn Command(args[] text) -> int {
 		if ConformanceClose(args[2], args[4]) { return 0}
 		return common.Operational("qualify", "close conformance failed")
 	}
-	if(len(args) == 9 || len(args) == 10) && args[0] == "release" && args[1] == "--root" &&
+	if len(args) >= 9 && args[0] == "release" && args[1] == "--root" &&
 	args[3] == "--distribution" && args[5] == "--evidence" && args[7] == "--cache" {
-		let noCache bool = len(args) == 10 && args[9] == "--no-cache"
-		if len(args) == 10 && ! noCache { return common.Operational("usage", "unknown qualify release option")}
-		return QualifyRelease(args[2], args[4], args[6], args[8], noCache)
+		let noCache bool = len(args) > 9 && args[9] == "--no-cache"
+		var options[] text = args[9:]
+		if noCache { options = args[10:] }
+		let input, valid = verify.ParseReleaseInput(options)
+		if !valid || input.CandidateSHA256 != "" || input.HandoffOnly && input.Archive == "" {
+			return common.Operational("usage", "qualify release --distribution accepts [--no-cache] [--archive FILE --sha256 HASH] [--handoff-only]")
+		}
+		let candidateSHA, identified = verify.CandidateIdentity(args[4], true)
+		if !identified { return common.Operational("qualify", "could not identify the candidate distribution") }
+		input.CandidateSHA256 = candidateSHA
+		return QualifyRelease(args[2], raw.PathJoin(args[4], "bin/axiom"), args[6], args[8], noCache, input)
 	}
 	return common.Operational("usage", "axiom qualify plan | axiom qualify cache inspect --cache DIR | axiom qualify cache evict --cache DIR --maximum N | axiom qualify release --root ROOT --distribution DIR --evidence EMPTY_DIR --cache DIR [--no-cache] | axiom qualify conformance-failure --evidence EMPTY_DIR | axiom qualify conformance-preflight --root ROOT --evidence EMPTY_DIR --changed CSV --format CSV --outcomes CSV | axiom qualify conformance-cache --cache DIR --evidence EMPTY_DIR --case 4705|4706|4707 | axiom qualify conformance-process --evidence EMPTY_DIR --case 4711|4712 | axiom qualify conformance-close --evidence EMPTY_DIR --case 4713|4714|4715")
 }
