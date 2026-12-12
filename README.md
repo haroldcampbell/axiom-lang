@@ -185,6 +185,30 @@ distribution using the commands above. [Complete toolchain rebuild](#rebuild-the
 The stock archive uses its matching source revision for reproducibility
 checks. [Stock verification replay](release.md#replay-the-m18-stock-verification).
 
+For M47 and later source generations, inspect the explicit qualification graph
+and run the unchanged M18 release gate through the content-addressed evidence
+cache. Use an empty evidence directory each time. `--no-cache` bypasses restore,
+runs every release check, and publishes the exact evidence bundle for later
+validated restores.
+
+```sh
+cache="$PWD/.axiom/qualification-cache"
+evidence=$(mktemp -d)
+axiom qualify plan
+AXIOM_CAPABILITIES=process.exec axiom qualify release \
+  --root "$PWD" --distribution "$PWD/release/current" \
+  --evidence "$evidence" --cache "$cache" --no-cache
+axiom qualify cache inspect --cache "$cache"
+```
+
+For a same-generation resume, rerun `qualify release` with a new empty evidence
+directory and the same root, distribution, and cache. A hit validates the source
+and distribution keys plus the cached archive hash, then restores the original
+M18 evidence bytes. Use `qualify cache evict --cache DIR --maximum N` for bounded
+ordinary-stage eviction. Removing the task-owned cache directory is safe; the
+next `--no-cache` run reconstructs the proof. Failure stdout and stderr remain
+separate in the evidence directory, and interruption reaps owned process groups.
+
 ## Measure and reuse compiler analysis
 
 Set `AXIOM_COMPILER_TRACE` to a fresh output path to record the resolved

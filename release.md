@@ -4,6 +4,20 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M47 · Incremental build orchestration · 2026-12-12
+
+- Added `axiom qualify plan` and content-addressed release qualification with
+  exact M18 evidence restoration, forced-clean `--no-cache` replay, inspection,
+  bounded eviction, source-generation keys, and persisted stage diagnostics.
+- Added deterministic test repetition, fail-fast selection, listing, sharding,
+  compiled-suite artifact reuse, and a measured persistent-worker experiment.
+- `std.process` now exposes owned asynchronous `Start`, `Poll`, `Wait`, and
+  `Cancel` operations with one terminal observation, bounded streams, elapsed
+  time, peak RSS, timeout and process-group cleanup. These operations require
+  host ABI 11.
+- Qualification concurrency is separate operating-system child processes; M43
+  cooperative tasks are not described as OS threads or CPU-parallel workers.
+
 ## Batch 12 · M41–M46 · 2026-12-11
 
 Qualified as `m41-m46-8a55271` on Darwin arm64.

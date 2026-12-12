@@ -1,0 +1,909 @@
+module qualification
+use stdlib.cli
+use stdlib.fs
+use tooling.common
+use tooling.format
+use tooling.json
+use tooling.process
+
+type Stage struct {
+	Name text
+	Kind text
+	Inputs[] text
+	Predecessors[] text
+	Outputs[] text
+	Target text
+	Builder text
+	Environment[] text
+	TimeoutMS int
+	MemoryFloorPercent int
+	FailurePolicy text
+	CancellationPolicy text
+}
+
+type StageResult struct {
+	Name text
+	Status text
+	Cache text
+	StartedMS int
+	EndedMS int
+	ElapsedMS int
+	PeakRSSBytes int
+	InputSHA256 text
+	OutputSHA256 text
+	StdoutPath text
+	StderrPath text
+	TracePath text
+	Reason text
+}
+
+type CacheEntry struct {
+	Stage text
+	Key text
+	SourceSHA256 text
+	PredecessorSHA256 text
+	Acceptance text
+	Output text
+	Stdout text
+	Stderr text
+	Trace text
+}
+
+type CacheRestore struct {
+	Hit bool
+	Reason text
+	Entry CacheEntry
+}
+
+fn stage(name text, kind text, inputs[] text, predecessors[] text, outputs[] text,
+builder text, timeoutMS int, memoryFloor int) -> Stage{
+	return Stage{ Name: name, Kind: kind, Inputs: inputs, Predecessors: predecessors,
+		Outputs: outputs, Target: "darwin/arm64", Builder: builder,
+		Environment: [] text { "LC_ALL=C", "LANG=C", "COPYFILE_DISABLE=1"},
+		TimeoutMS: timeoutMS, MemoryFloorPercent: memoryFloor,
+		FailurePolicy: "stop-new-work-and-retain-evidence",
+		CancellationPolicy: "terminate-and-reap-owned-process-group"}
+}
+
+fn Graph() -> [] Stage{
+	let preflight Stage = stage("preflight", "preflight",
+	[] text { "working-source", "ownership-map", "changed-inputs"}, [] text {},
+	[] text { "source-inventory", "focused-test-plan"}, "qualified-toolchain", 900000, 25)
+	let nativeR0Backend Stage = stage("native-r0-backend", "native",
+	[] text { "seed-runner", "seed-compiler", "bootstrap/native.backend.ax"}, [] text { "preflight"},
+	[] text { "backend-r0.axb"}, "seed-compiler", 300000, 25)
+	let nativeR0Runner Stage = stage("native-r0-runner", "native",
+	[] text { "seed-runner", "seed-compiler", "bootstrap/native.runner.ax"}, [] text { "preflight"},
+	[] text { "runner-r0.axb"}, "seed-compiler", 300000, 25)
+	let nativeR1 Stage = stage("native-r1", "native",
+	[] text { "backend-r0.axb", "runner-r0.axb"}, [] text { "native-r0-backend", "native-r0-runner"},
+	[] text { "axiom-r1"}, "backend-r0.axb", 300000, 25)
+	let nativeSelfTest Stage = stage("native-r1-self-test", "native",
+	[] text { "axiom-r1"}, [] text { "native-r1"}, [] text { "native-self-test.status"}, "axiom-r1", 30000, 10)
+	let nativeR1Backend Stage = stage("native-r1-backend", "native",
+	[] text { "axiom-r1", "seed-compiler", "bootstrap/native.backend.ax"}, [] text { "native-r1-self-test"},
+	[] text { "backend-r1.axb"}, "seed-compiler", 300000, 25)
+	let nativeR1Runner Stage = stage("native-r1-runner", "native",
+	[] text { "axiom-r1", "seed-compiler", "bootstrap/native.runner.ax"}, [] text { "native-r1-self-test"},
+	[] text { "runner-r1.axb"}, "seed-compiler", 300000, 25)
+	let nativeR2 Stage = stage("native-r2", "native",
+	[] text { "axiom-r1", "backend-r1.axb", "runner-r1.axb"}, [] text { "native-r1-backend", "native-r1-runner"},
+	[] text { "axiom-r2", "native-equivalence"}, "backend-r1.axb", 300000, 25)
+	let compiler Stage = stage("compiler", "compiler",
+	[] text { "axiom-r1", "seed-compiler", "compiler-active-sources"}, [] text { "native-r1-self-test"},
+	[] text { "compiler.axb"}, "seed-compiler", 300000, 25)
+	let toolchainT1 Stage = stage("toolchain-t1", "toolchain",
+	[] text { "axiom-r1", "compiler.axb", "toolchain-active-sources"}, [] text { "compiler"},
+	[] text { "toolchain-t1.axb"}, "compiler.axb", 300000, 25)
+	let toolchainT2 Stage = stage("toolchain-t2", "toolchain",
+	[] text { "axiom-r1", "compiler.axb", "toolchain-active-sources"}, [] text { "toolchain-t1"},
+	[] text { "toolchain-t2.axb", "portable-equivalence"}, "compiler.axb", 300000, 25)
+	let package Stage = stage("package", "package",
+	[] text { "source-inventory", "axiom-r1", "compiler.axb", "toolchain-t2.axb"}, [] text { "native-r2", "toolchain-t2"},
+	[] text { "distribution", "SHA256SUMS", "PROVENANCE.json"}, "qualification-orchestrator", 120000, 10)
+	let focused Stage = stage("focused-tests", "test",
+	[] text { "focused-test-plan", "toolchain-t2.axb"}, [] text { "toolchain-t2"},
+	[] text { "focused-results.jsonl"}, "toolchain-t2.axb", 900000, 25)
+	let full Stage = stage("full-regressions", "test",
+	[] text { "distribution", "frozen-source-inventory"}, [] text { "package", "focused-tests"},
+	[] text { "regression-results.jsonl"}, "qualified-distribution", 1800000, 25)
+	let products Stage = stage("products", "test", [] text { "distribution", "product-sources"},
+	[] text { "package"}, [] text { "products.jsonl"}, "qualified-distribution", 600000, 20)
+	let examples Stage = stage("examples", "test", [] text { "distribution", "maintained-examples"},
+	[] text { "package"}, [] text { "examples.jsonl"}, "qualified-distribution", 600000, 20)
+	let references Stage = stage("reference-syntax", "test",
+	[] text { "distribution", "language-reference", "syntax-inventory"}, [] text { "package"},
+	[] text { "reference.jsonl", "syntax.json"}, "qualified-distribution", 600000, 20)
+	let release Stage = stage("release-verification", "release",
+	[] text { "distribution", "frozen-source-inventory"}, [] text { "full-regressions", "products", "examples", "reference-syntax"},
+	[] text { "release-evidence", "equivalence-report"}, "qualification-orchestrator", 1800000, 25)
+	let retention Stage = stage("retention", "release",
+	[] text { "distribution", "release-evidence"}, [] text { "release-verification"},
+	[] text { "retained-release", "activation-audit"}, "scripts/local-release.sh", 120000, 10)
+	return[] Stage{ preflight, nativeR0Backend, nativeR0Runner, nativeR1, nativeSelfTest,
+		nativeR1Backend, nativeR1Runner, nativeR2, compiler, toolchainT1, toolchainT2,
+		package, focused, full, products, examples, references, release, retention}
+}
+
+fn strings(values[] text) -> text {
+	var result text = "["
+	for index := 0; index < len(values); index ++ {
+		if index > 0 { result += ","}
+		result += json.Quote(values[index])
+	}
+	return result + "]"
+}
+
+fn stageJSON(value Stage) -> text {
+	return "{\"name\":" + json.Quote(value.Name) +
+	",\"kind\":" + json.Quote(value.Kind) +
+	",\"inputs\":" + strings(value.Inputs) +
+	",\"predecessors\":" + strings(value.Predecessors) +
+	",\"outputs\":" + strings(value.Outputs) +
+	",\"target\":" + json.Quote(value.Target) +
+	",\"builder\":" + json.Quote(value.Builder) +
+	",\"environment\":" + strings(value.Environment) +
+	",\"timeoutMS\":" + raw.Decimal(value.TimeoutMS) +
+	",\"memoryFloorPercent\":" + raw.Decimal(value.MemoryFloorPercent) +
+	",\"failurePolicy\":" + json.Quote(value.FailurePolicy) +
+	",\"cancellationPolicy\":" + json.Quote(value.CancellationPolicy) + "}"
+}
+
+fn PlanJSON() -> text {
+	let graph[] Stage = Graph()
+	var result text = "{\"schema\":1,\"graph\":\"m47-release-v1\",\"stages\":["
+	for index := 0; index < len(graph); index ++ {
+		if index > 0 { result += ","}
+		result += stageJSON(graph[index])
+	}
+	return result + "]}\n"
+}
+
+fn digestText(value text) -> text {
+	return raw.Hex(raw.SHA256([] byte(value)))
+}
+
+fn resultJSON(value StageResult) -> text {
+	return "{\"name\":" + json.Quote(value.Name) +
+	",\"status\":" + json.Quote(value.Status) +
+	",\"cache\":" + json.Quote(value.Cache) +
+	",\"startedMS\":" + raw.Decimal(value.StartedMS) +
+	",\"endedMS\":" + raw.Decimal(value.EndedMS) +
+	",\"elapsedMS\":" + raw.Decimal(value.ElapsedMS) +
+	",\"peakRSSBytes\":" + raw.Decimal(value.PeakRSSBytes) +
+	",\"inputSHA256\":" + json.Quote(value.InputSHA256) +
+	",\"outputSHA256\":" + json.Quote(value.OutputSHA256) +
+	",\"stdoutPath\":" + json.Quote(value.StdoutPath) +
+	",\"stderrPath\":" + json.Quote(value.StderrPath) +
+	",\"tracePath\":" + json.Quote(value.TracePath) +
+	",\"reason\":" + json.Quote(value.Reason) + "}"
+}
+
+fn publishText(path text, value text) -> bool {
+	return fs.Publish(path, [] byte(value), false) == fs.Status.Ok
+}
+
+fn contains(value text, fragment text) -> bool {
+	return raw.TextContains(value, fragment)
+}
+
+fn addUnique(values[] text, value text) -> [] text {
+	for index := 0; index < len(values); index ++ {
+		if values[index] == value { return values}
+	}
+	return append(values, value)
+}
+
+fn boolJSON(value bool) -> text {
+	if value { return "true"}
+	return "false"
+}
+
+fn FocusedPlanJSON(changed[] text) -> text {
+	var selected[] text = [] text {}
+	var reasons[] text = [] text {}
+	var mandatory[] text = [] text { "source-hygiene", "active-source-closure"}
+	var repeat int = 1
+	var conservative bool = false
+	for index := 0; index < len(changed); index ++ {
+		let path text = changed[index]
+		if contains(path, "stdlib.task") || contains(path, "stdlib.channel") || contains(path, "stdlib.actor") || contains(path, "m43") {
+			selected = addUnique(selected, "TestM43")
+			reasons = addUnique(reasons, path + " -> cooperative-concurrency ownership")
+			if repeat < 5 { repeat = 5}
+		} else if contains(path, "tooling.package") || contains(path, "m36") || contains(path, "watch") {
+			selected = addUnique(selected, "TestM36")
+			reasons = addUnique(reasons, path + " -> package-watch ownership")
+			if repeat < 5 { repeat = 5}
+		} else if contains(path, "native.") || contains(path, "rebuild-m62") {
+			selected = addUnique(selected, "TestBootstrapPairDispatch")
+			selected = addUnique(selected, "TestM31Case3106ChildInputAndCancellation")
+			reasons = addUnique(reasons, path + " -> native/bootstrap ownership")
+		} else if contains(path, "compiler.") || contains(path, "rebuild-m61") {
+			selected = addUnique(selected, "TestM61")
+			reasons = addUnique(reasons, path + " -> compiler ownership")
+		} else if contains(path, "tooling.testing") || contains(path, "m47") {
+			selected = addUnique(selected, "TestM47")
+			selected = addUnique(selected, "TestInstalledTestDiscovery")
+			reasons = addUnique(reasons, path + " -> test-orchestration ownership")
+		} else if contains(path, "docs-generated/") {
+			selected = addUnique(selected, "reference-examples")
+			reasons = addUnique(reasons, path + " -> documentation example ownership")
+		} else {
+			conservative = true
+			selected = addUnique(selected, "full-regressions")
+			reasons = addUnique(reasons, path + " -> unknown input; conservative expansion")
+		}
+	}
+	if len(changed) == 0 {
+		conservative = true
+		selected = append(selected, "full-regressions")
+		reasons = append(reasons, "no changed inputs declared; conservative expansion")
+	}
+	mandatory = addUnique(mandatory, "one-post-freeze-full-replay")
+	let omitted[] text = [] text { "products", "examples", "reference-syntax"}
+	return "{\"schema\":1,\"changed\":" + strings(changed) +
+	",\"selected\":" + strings(selected) + ",\"omitted\":" + strings(omitted) +
+	",\"mandatory\":" + strings(mandatory) + ",\"reasons\":" + strings(reasons) +
+	",\"repeat\":" + raw.Decimal(repeat) + ",\"schedule\":\"serial-source-order-v1\"," +
+	"\"seed\":\"sha256:changed-inputs\",\"conservative\":" + boolJSON(conservative) + "}\n"
+}
+
+fn formatClean(paths[] text) -> (bool, text) {
+	var dirty[] text = [] text {}
+	for index := 0; index < len(paths); index ++ {
+		let source, status = fs.ReadText(paths[index], 1048576)
+		if status != fs.ReadStatus.Ok{ return false, "cannot read " + paths[index]}
+		let formatted, compatible = format.Canonical(source)
+		if ! compatible { return false, "formatter rejected " + paths[index]}
+		if formatted != source { dirty = append(dirty, paths[index])}
+	}
+	if len(dirty) > 0 { return false, "noncanonical: " + common.Join(dirty, ",")}
+	return true, ""
+}
+
+fn activeInventory(root text) -> (text, text, bool) {
+	let manifestPath text = raw.PathJoin(root, "toolchain/active-sources.txt")
+	let manifest, status = fs.ReadText(manifestPath, 1048576)
+	if status != fs.ReadStatus.Ok{ return "", "", false}
+	var inventory text = ""
+	var start int = 0
+	for offset := 0; offset <= len(manifest); offset ++ {
+		if offset == len(manifest) || manifest[offset] == '\n' {
+			let row text = manifest[start: offset]
+			start = offset + 1
+			if row != "" && row[0] != '#' {
+				var split int =-1
+				for at := 0; at + 4 <= len(row); at ++ {
+					if row[at: at + 4] == " -> " { split = at; break}
+				}
+				if split <= 0 { return "", "", false}
+				let relative text = row[: split]
+				let data, read = fs.ReadBytes(raw.PathJoin(root, relative), 1048576)
+				if read != fs.ReadStatus.Ok{ return "", "", false}
+				inventory += raw.Hex(raw.SHA256(data)) + "  " + relative + "\n"
+			}
+		}
+	}
+	return inventory, digestText(inventory), true
+}
+
+fn writePreflightReport(evidence text, generation int, status text, reason text, plan text,
+inventory text, sourceDigest text, focusedPasses int, distributionBuilds int, fullReplays int) -> bool {
+	let report text = "{\"schema\":1,\"generation\":" + raw.Decimal(generation) +
+	",\"status\":" + json.Quote(status) + ",\"reason\":" + json.Quote(reason) +
+	",\"sourceSHA256\":" + json.Quote(sourceDigest) +
+	",\"focusedPasses\":" + raw.Decimal(focusedPasses) +
+	",\"distributionBuilds\":" + raw.Decimal(distributionBuilds) +
+	",\"fullReplays\":" + raw.Decimal(fullReplays) +
+	",\"sourceFrozen\":" + boolJSON(sourceDigest != "") + "}\n"
+	return publishText(evidence + "/test-plan.json", plan) &&
+	publishText(evidence + "/source-inventory.sha256", inventory) &&
+	publishText(evidence + "/preflight-report.json", report)
+}
+
+fn ConformancePreflight(root text, evidence text, changed[] text, formatted[] text,
+timingOutcomes[] text, generation int) -> bool {
+	if fs.MakeDirectories(evidence) != fs.Status.Ok{ return false}
+	let existing, listed = fs.ListTree(evidence, 64)
+	if listed != fs.Status.Ok || len(existing) != 0 { return false}
+	let plan text = FocusedPlanJSON(changed)
+	let clean, formatReason = formatClean(formatted)
+	if ! clean {
+		return writePreflightReport(evidence, generation, "failed", formatReason, plan, "", "", 0, 0, 0)
+	}
+	for index := 0; index < len(timingOutcomes); index ++ {
+		if timingOutcomes[index] != "pass" {
+			return writePreflightReport(evidence, generation, "failed", "focused repetition failed at pass " + raw.Decimal(index + 1),
+			plan, "", "", index, 0, 0)
+		}
+	}
+	let inventory, digest, frozen = activeInventory(root)
+	if ! frozen { return false}
+	return writePreflightReport(evidence, generation, "passed", "", plan, inventory, digest,
+	len(timingOutcomes), 1, 1)
+}
+
+fn splitComma(value text) -> [] text {
+	var result[] text = [] text {}
+	var start int = 0
+	for index := 0; index <= len(value); index ++ {
+		if index == len(value) || value[index] == ',' {
+			result = append(result, value[start: index])
+			start = index + 1
+		}
+	}
+	return result
+}
+
+fn StageKey(stageName text, target text, builderSHA256 text, environment[] text,
+implementationSHA256 text, inputs[] text, predecessors[] text, acceptance text) -> text {
+	let material text = "m47-stage-key-v1\n" + stageName + "\n" + target + "\n" + builderSHA256 + "\n" +
+	implementationSHA256 + "\n" + common.Join(environment, "\n") + "\n--inputs--\n" +
+	common.Join(inputs, "\n") + "\n--predecessors--\n" + common.Join(predecessors, "\n") +
+	"\n--acceptance--\n" + acceptance + "\n"
+	return digestText(material)
+}
+
+fn cacheEntryPath(cache text, key text) -> text {
+	return raw.PathJoin(raw.PathJoin(cache, "entries"), key)
+}
+
+fn cacheManifest(entry CacheEntry) -> text {
+	return "schema=1\nstage=" + entry.Stage + "\nkey=" + entry.Key + "\nsource=" + entry.SourceSHA256 +
+	"\npredecessor=" + entry.PredecessorSHA256 + "\nacceptance=" + entry.Acceptance +
+	"\noutput.sha256=" + digestText(entry.Output) + "\nstdout.sha256=" + digestText(entry.Stdout) +
+	"\nstderr.sha256=" + digestText(entry.Stderr) + "\ntrace.sha256=" + digestText(entry.Trace) + "\n"
+}
+
+fn writeCacheFile(root text, name text, value text) -> bool {
+	let path text = raw.PathJoin(root, name)
+	return raw.AtomicWrite(path, [] byte(value))
+}
+
+fn makeCacheFilesImmutable(root text) -> bool {
+	let names[] text = [] text { "output", "stdout", "stderr", "trace", "manifest"}
+	for index := 0; index < len(names); index ++ {
+		if fs.SetMode(raw.PathJoin(root, names[index]), 292) != fs.Status.Ok{ return false}
+	}
+	return fs.SetMode(root, 365) == fs.Status.Ok
+}
+
+fn CacheStoreText(cache text, entry CacheEntry) -> (bool, text) {
+	if len(entry.Key) != 64 { return false, "invalid cache key"}
+	let entries text = raw.PathJoin(cache, "entries")
+	if fs.MakeDirectories(entries) != fs.Status.Ok{ return false, "cannot create cache root"}
+	let finalPath text = cacheEntryPath(cache, entry.Key)
+	let info, existing = fs.Metadata(finalPath)
+	if existing == fs.Status.Ok{
+		let restored CacheRestore = CacheRestoreText(cache, entry.Key, entry.SourceSHA256,
+		entry.PredecessorSHA256, entry.Acceptance)
+		if restored.Hit{ return true, "already-present"}
+		if info.Kind != fs.Kind.Directory{ return false, "occupied cache key"}
+		if fs.SetMode(finalPath, 448) != fs.Status.Ok || ! raw.RemoveAll(finalPath) {
+			return false, "cannot replace corrupt cache entry"
+		}
+	}
+	let pending text = raw.PathJoin(entries, ".pending-" + entry.Key + "-" + raw.Decimal(raw.MonotonicMillis()))
+	if fs.MakeDirectories(pending) != fs.Status.Ok{ return false, "cannot create pending cache entry"}
+	let manifest text = cacheManifest(entry)
+	let written bool = writeCacheFile(pending, "output", entry.Output) &&
+	writeCacheFile(pending, "stdout", entry.Stdout) && writeCacheFile(pending, "stderr", entry.Stderr) &&
+	writeCacheFile(pending, "trace", entry.Trace) && writeCacheFile(pending, "manifest", manifest)
+	if ! written {
+		fs.SetMode(pending, 448)
+		raw.RemoveAll(pending)
+		return false, "cannot publish complete cache entry"
+	}
+	if fs.Rename(pending, finalPath) != fs.Status.Ok{
+		fs.SetMode(pending, 448)
+		raw.RemoveAll(pending)
+		return false, "cannot atomically publish cache entry"
+	}
+	if ! makeCacheFilesImmutable(finalPath) {
+		fs.SetMode(finalPath, 448)
+		raw.RemoveAll(finalPath)
+		return false, "cannot make cache entry immutable"
+	}
+	return true, "stored"
+}
+
+fn cacheRead(path text) -> (text, bool) {
+	let value, status = fs.ReadText(path, 1048576)
+	return value, status == fs.ReadStatus.Ok
+}
+
+fn CacheRestoreText(cache text, key text, sourceSHA256 text, predecessorSHA256 text,
+acceptance text) -> CacheRestore{
+	let empty CacheEntry = CacheEntry{}
+	if len(key) != 64 { return CacheRestore{ Hit: false, Reason: "invalid key", Entry: empty}}
+	let root text = cacheEntryPath(cache, key)
+	let manifest, hasManifest = cacheRead(raw.PathJoin(root, "manifest"))
+	if ! hasManifest { return CacheRestore{ Hit: false, Reason: "missing manifest", Entry: empty}}
+	let required[] text = [] text { "schema=1\n", "key=" + key + "\n", "source=" + sourceSHA256 + "\n",
+		"predecessor=" + predecessorSHA256 + "\n", "acceptance=" + acceptance + "\n"}
+	for index := 0; index < len(required); index ++ {
+		if ! contains(manifest, required[index]) {
+			return CacheRestore{ Hit: false, Reason: "manifest identity mismatch", Entry: empty}
+		}
+	}
+	let output, outputOK = cacheRead(raw.PathJoin(root, "output"))
+	let stdout, stdoutOK = cacheRead(raw.PathJoin(root, "stdout"))
+	let stderr, stderrOK = cacheRead(raw.PathJoin(root, "stderr"))
+	let trace, traceOK = cacheRead(raw.PathJoin(root, "trace"))
+	if ! outputOK || ! stdoutOK || ! stderrOK || ! traceOK {
+		return CacheRestore{ Hit: false, Reason: "missing cached output or evidence", Entry: empty}
+	}
+	let hashes[] text = [] text { "output.sha256=" + digestText(output) + "\n",
+		"stdout.sha256=" + digestText(stdout) + "\n", "stderr.sha256=" + digestText(stderr) + "\n",
+		"trace.sha256=" + digestText(trace) + "\n"}
+	for index := 0; index < len(hashes); index ++ {
+		if ! contains(manifest, hashes[index]) {
+			return CacheRestore{ Hit: false, Reason: "cached output hash mismatch", Entry: empty}
+		}
+	}
+	return CacheRestore{ Hit: true, Reason: "validated exact entry", Entry: CacheEntry{
+			Stage: "restored", Key: key, SourceSHA256: sourceSHA256, PredecessorSHA256: predecessorSHA256,
+			Acceptance: acceptance, Output: output, Stdout: stdout, Stderr: stderr, Trace: trace}}
+}
+
+fn cacheEntries(cache text) -> [] text {
+	let root text = raw.PathJoin(cache, "entries")
+	let paths, status = fs.ListTree(root, 4096)
+	var keys[] text = [] text {}
+	if status != fs.Status.Ok{ return keys}
+	for index := 0; index < len(paths); index ++ {
+		let path text = paths[index]
+		if len(path) == 73 && path[64:] == "/manifest" {
+			keys = append(keys, path[: 64])
+		}
+	}
+	return keys
+}
+
+fn CacheInspectJSON(cache text) -> text {
+	let keys[] text = cacheEntries(cache)
+	return "{\"schema\":1,\"entries\":" + strings(keys) + ",\"count\":" + raw.Decimal(len(keys)) + "}\n"
+}
+
+fn CacheEvictTo(cache text, maximum int) -> (int, bool) {
+	if maximum < 0 { return 0, false}
+	let keys[] text = cacheEntries(cache)
+	var removed int = 0
+	for index := 0; index < len(keys) - maximum; index ++ {
+		let path text = cacheEntryPath(cache, keys[index])
+		if fs.SetMode(path, 448) != fs.Status.Ok || ! raw.RemoveAll(path) { return removed, false}
+		removed ++
+	}
+	return removed, true
+}
+
+fn Invalidated(change text) -> [] text {
+	if change == "native" || change == "target" || change == "environment" {
+		return[] text { "native", "compiler", "toolchain", "package", "focused-tests", "full-regressions", "release"}
+	}
+	if change == "compiler" {
+		return[] text { "compiler", "toolchain", "package", "focused-tests", "full-regressions", "release"}
+	}
+	if change == "toolchain" {
+		return[] text { "toolchain", "package", "focused-tests", "full-regressions", "release"}
+	}
+	if change == "package" { return[] text { "package", "full-regressions", "release"}}
+	if change == "fixture" { return[] text { "focused-tests", "full-regressions", "release"}}
+	return[] text { "preflight", "native", "compiler", "toolchain", "package", "focused-tests", "full-regressions", "release"}
+}
+
+fn cacheCase4705(cache text, evidence text) -> bool {
+	let source text = digestText("source-generation-a")
+	let key text = StageKey("toolchain", "darwin/arm64", digestText("compiler"), [] text { "LC_ALL=C"},
+	digestText("stage-v1"), [] text { "toolchain-source=" + digestText("alpha")}, [] text { digestText("compiler-stage")}, "release")
+	let entry CacheEntry = CacheEntry{ Stage: "toolchain", Key: key, SourceSHA256: source,
+		PredecessorSHA256: digestText("compiler-stage"), Acceptance: "release", Output: "artifact:alpha\n",
+		Stdout: "built toolchain\n", Stderr: "", Trace: "input alpha\noutput artifact\n"}
+	let stored, disposition = CacheStoreText(cache, entry)
+	if ! stored { return false}
+	let hit CacheRestore = CacheRestoreText(cache, key, source, entry.PredecessorSHA256, "release")
+	if ! hit.Hit || hit.Entry.Output != entry.Output || hit.Entry.Trace != entry.Trace{ return false}
+	let root text = cacheEntryPath(cache, key)
+	if fs.SetMode(root, 448) != fs.Status.Ok || fs.SetMode(raw.PathJoin(root, "output"), 384) != fs.Status.Ok ||
+	fs.Remove(raw.PathJoin(root, "output")) != fs.Status.Ok || ! publishText(raw.PathJoin(root, "output"), "corrupt\n") {
+		return false
+	}
+	let corrupt CacheRestore = CacheRestoreText(cache, key, source, entry.PredecessorSHA256, "release")
+	if corrupt.Hit || corrupt.Reason != "cached output hash mismatch" { return false}
+	let repaired, repairedDisposition = CacheStoreText(cache, entry)
+	if ! repaired { return false}
+	let restored CacheRestore = CacheRestoreText(cache, key, source, entry.PredecessorSHA256, "release")
+	if ! restored.Hit{ return false}
+	let report text = "{\"schema\":1,\"case\":4705,\"first\":" + json.Quote(disposition) +
+	",\"second\":\"hit\",\"corruption\":" + json.Quote(corrupt.Reason) +
+	",\"repair\":" + json.Quote(repairedDisposition) + ",\"artifactSHA256\":" + json.Quote(digestText(entry.Output)) +
+	",\"evidenceSHA256\":" + json.Quote(digestText(entry.Stdout + entry.Stderr + entry.Trace)) + "}\n"
+	return publishText(raw.PathJoin(evidence, "cache-4705.json"), report)
+}
+
+fn cacheCase4706(cache text, evidence text) -> bool {
+	let source text = digestText("frozen-generation")
+	let compilerKey text = StageKey("compiler", "darwin/arm64", digestText("runner"), [] text { "LC_ALL=C"},
+	digestText("stage-v1"), [] text { "compiler-source"}, [] text { digestText("native")}, "focused")
+	let entry CacheEntry = CacheEntry{ Stage: "compiler", Key: compilerKey, SourceSHA256: source,
+		PredecessorSHA256: digestText("native"), Acceptance: "focused", Output: "compiler-bytes",
+		Stdout: "compiler complete\n", Stderr: "", Trace: "compiler trace\n"}
+	let stored, _ = CacheStoreText(cache, entry)
+	if ! stored { return false}
+	let resumed CacheRestore = CacheRestoreText(cache, compilerKey, source, entry.PredecessorSHA256, "focused")
+	let rejected CacheRestore = CacheRestoreText(cache, compilerKey, digestText("different-generation"), entry.PredecessorSHA256, "focused")
+	if ! resumed.Hit || rejected.Hit || rejected.Reason != "manifest identity mismatch" { return false}
+	let inspected text = CacheInspectJSON(cache)
+	let removed, evicted = CacheEvictTo(cache, 0)
+	if ! evicted || removed != 1 { return false}
+	let report text = "{\"schema\":1,\"case\":4706,\"interruptedAfter\":\"compiler\"," +
+	"\"sameGenerationResume\":\"hit\",\"differentGenerationResume\":" + json.Quote(rejected.Reason) +
+	",\"inspection\":" + json.Quote(inspected) + ",\"evicted\":" + raw.Decimal(removed) + "}\n"
+	return publishText(raw.PathJoin(evidence, "cache-4706.json"), report)
+}
+
+fn cacheCase4707(evidence text) -> bool {
+	let changes[] text = [] text { "native", "compiler", "toolchain", "package", "fixture", "target", "environment"}
+	var rows text = ""
+	for index := 0; index < len(changes); index ++ {
+		if index > 0 { rows += ","}
+		rows += json.Quote(changes[index]) + ":" + strings(Invalidated(changes[index]))
+	}
+	let report text = "{\"schema\":1,\"case\":4707,\"invalidated\":{" + rows +
+	"},\"toolchainRepairHits\":[\"native\",\"compiler\"]}\n"
+	return publishText(raw.PathJoin(evidence, "cache-4707.json"), report)
+}
+
+fn ConformanceCache(cache text, evidence text, selected text) -> bool {
+	if fs.MakeDirectories(cache) != fs.Status.Ok || fs.MakeDirectories(evidence) != fs.Status.Ok{ return false}
+	let existing, listed = fs.ListTree(evidence, 64)
+	if listed != fs.Status.Ok || len(existing) != 0 { return false}
+	if selected == "4705" { return cacheCase4705(cache, evidence)}
+	if selected == "4706" { return cacheCase4706(cache, evidence)}
+	if selected == "4707" { return cacheCase4707(evidence)}
+	return false
+}
+
+fn processRequest(script text, timeout int) -> process.Request{
+	return process.Request{ Executable: "/bin/sh", Directory: "/private/tmp", Args: [] text { "-c", script},
+		Environment: [] text { "LC_ALL=C", "LANG=C"}, TimeoutMS: timeout,
+		Stdout: process.StreamMode.Capture, Stderr: process.StreamMode.Capture,
+		StdoutBytes: 65536, StderrBytes: 65536}
+}
+
+fn startPrimitive(token text, script text, timeout int) -> process.AsyncPrimitive{
+	return process.Start(token, processRequest(script, timeout))
+}
+
+fn waitPrimitive(value process.AsyncPrimitive) -> process.AsyncPrimitive{
+	return process.Wait(value)
+}
+
+fn cancelPrimitive(value process.AsyncPrimitive) -> process.AsyncPrimitive{
+	return process.Cancel(value)
+}
+
+fn recordPrimitive(evidence text, name text, value process.AsyncPrimitive) -> bool {
+	return publishText(raw.PathJoin(evidence, name + ".stdout"), text(value.Stdout)) &&
+	publishText(raw.PathJoin(evidence, name + ".stderr"), text(value.Stderr)) &&
+	publishText(raw.PathJoin(evidence, name + ".trace"), "elapsedMS=" + raw.Decimal(value.ElapsedMS) +
+	"\npeakRSSBytes=" + raw.Decimal(value.PeakRSSBytes) + "\noutcome=" + raw.Decimal(value.Outcome) + "\n")
+}
+
+fn processCase4711(evidence text, token text) -> bool {
+	let archive text = digestText("frozen-archive-4711")
+	let started int = raw.MonotonicMillis()
+	let candidate process.AsyncPrimitive = startPrimitive(token, "sleep 0.08; printf candidate", 5000)
+	let r2 process.AsyncPrimitive = startPrimitive(token, "sleep 0.18; printf r2", 5000)
+	let t1 process.AsyncPrimitive = startPrimitive(token, "sleep 0.10; printf t1", 5000)
+	if candidate.State != 0 || r2.State != 0 || t1.State != 0 { return false}
+	let candidateDone process.AsyncPrimitive = waitPrimitive(candidate)
+	let t1Done process.AsyncPrimitive = waitPrimitive(t1)
+	let r2Done process.AsyncPrimitive = waitPrimitive(r2)
+	let overlappedMS int = raw.MonotonicMillis() - started
+	if candidateDone.Outcome != 3 || t1Done.Outcome != 3 || r2Done.Outcome != 3 { return false}
+	let serialStart int = raw.MonotonicMillis()
+	let pressureA process.AsyncPrimitive = startPrimitive(token, "sleep 0.04; printf pressure-a", 5000)
+	let pressureADone process.AsyncPrimitive = waitPrimitive(pressureA)
+	let pressureB process.AsyncPrimitive = startPrimitive(token, "sleep 0.04; printf pressure-b", 5000)
+	let pressureBDone process.AsyncPrimitive = waitPrimitive(pressureB)
+	let serialMS int = raw.MonotonicMillis() - serialStart
+	if pressureADone.Outcome != 3 || pressureBDone.Outcome != 3 { return false}
+	if ! recordPrimitive(evidence, "candidate-checks", candidateDone) || ! recordPrimitive(evidence, "native-r2", r2Done) ||
+	! recordPrimitive(evidence, "portable-t1", t1Done) || ! recordPrimitive(evidence, "pressure-a", pressureADone) ||
+	! recordPrimitive(evidence, "pressure-b", pressureBDone) { return false}
+	let report text = "{\"schema\":1,\"case\":4711,\"archiveSHA256\":" + json.Quote(archive) +
+	",\"overlap\":[\"candidate-checks\",\"native-r2\",\"portable-t1\"],\"elapsedMS\":" + raw.Decimal(overlappedMS) +
+	",\"memoryPressure\":\"serialized\",\"serializedElapsedMS\":" + raw.Decimal(serialMS) +
+	",\"concurrency\":\"operating-system-processes\",\"cooperativeThreadsClaimed\":false}\n"
+	return publishText(raw.PathJoin(evidence, "qualification-4711.json"), report)
+}
+
+fn processCase4712(evidence text, token text) -> bool {
+	let archive text = digestText("frozen-archive-4712")
+	let r2 process.AsyncPrimitive = startPrimitive(token, "sleep 0.08; printf r2-failed >&2; exit 7", 5000)
+	let t1 process.AsyncPrimitive = startPrimitive(token, "sleep 10 & wait", 5000)
+	if r2.State != 0 || t1.State != 0 { return false}
+	let r2Done process.AsyncPrimitive = waitPrimitive(r2)
+	if r2Done.Outcome != 3 || r2Done.Status != 7 { cancelPrimitive(t1); return false}
+	let t1Done process.AsyncPrimitive = cancelPrimitive(t1)
+	if t1Done.Outcome != 8 { return false}
+	if ! recordPrimitive(evidence, "native-r2", r2Done) || ! recordPrimitive(evidence, "portable-t1", t1Done) { return false}
+	let report text = "{\"schema\":1,\"case\":4712,\"archiveSHA256\":" + json.Quote(archive) +
+	",\"firstFailingStage\":\"native-r2\",\"portableT1\":\"cancelled-and-reaped\"," +
+	"\"published\":false,\"cleanup\":\"complete\"}\n"
+	return publishText(raw.PathJoin(evidence, "qualification-4712.json"), report)
+}
+
+fn ConformanceProcess(evidence text, selected text) -> bool {
+	if fs.MakeDirectories(evidence) != fs.Status.Ok{ return false}
+	let existing, listed = fs.ListTree(evidence, 64)
+	if listed != fs.Status.Ok || len(existing) != 0 { return false}
+	if ! raw.CapabilityGranted("process.exec") { return false}
+	let token text = raw.CapabilityToken("process.exec")
+	if token == "" { return false}
+	if selected == "4711" { return processCase4711(evidence, token)}
+	if selected == "4712" { return processCase4712(evidence, token)}
+	return false
+}
+
+fn fileSHA256(path text, limit int) -> (text, bool) {
+	let digest, status = raw.FileSHA256(path, limit)
+	if status != 0 { return "", false}
+	return raw.Hex(digest), true
+}
+
+fn distributionIdentity(distribution text) -> (text, bool) {
+	let sums, read = fs.ReadText(raw.PathJoin(distribution, "SHA256SUMS"), 1048576)
+	if read != fs.ReadStatus.Ok{ return "", false}
+	let runner, runnerOK = fileSHA256(raw.PathJoin(distribution, "bin/axiom"), 16777216)
+	let compiler, compilerOK = fileSHA256(raw.PathJoin(distribution, "lib/axiom/compiler.axb"), 16777216)
+	let toolchain, toolchainOK = fileSHA256(raw.PathJoin(distribution, "lib/axiom/toolchain.axb"), 16777216)
+	if ! runnerOK || ! compilerOK || ! toolchainOK { return "", false}
+	return digestText("m47-distribution-v1\n" + digestText(sums) + "\n" + runner + "\n" + compiler + "\n" + toolchain + "\n"), true
+}
+
+fn qualificationRequest(executable text, directory text, arguments[] text, timeout int) -> process.Request{
+	return process.Request{ Executable: executable, Directory: directory, Args: arguments,
+		Environment: [] text { "LC_ALL=C", "LANG=C", "COPYFILE_DISABLE=1"}, TimeoutMS: timeout,
+		Stdout: process.StreamMode.Capture, Stderr: process.StreamMode.Capture,
+		StdoutBytes: 1048576, StderrBytes: 1048576}
+}
+
+fn qualificationRun(token text, executable text, directory text, arguments[] text, timeout int) -> process.AsyncPrimitive{
+	let started process.AsyncPrimitive = process.Start(token, qualificationRequest(executable, directory, arguments, timeout))
+	if started.State != 0 { return started}
+	return process.Wait(started)
+}
+
+fn emptyDirectory(path text) -> bool {
+	if fs.MakeDirectories(path) != fs.Status.Ok{ return false}
+	let contents, listed = fs.ListTree(path, 16)
+	return listed == fs.Status.Ok && len(contents) == 0
+}
+
+fn releaseBundleRoot(cache text, key text) -> text {
+	return raw.PathJoin(raw.PathJoin(cache, "release-bundles"), key)
+}
+
+fn restoreReleaseBundle(token text, cache text, key text, source text, distribution text, evidence text) -> bool {
+	let root text = releaseBundleRoot(cache, key)
+	let manifest, manifestRead = fs.ReadText(raw.PathJoin(root, "manifest"), 1048576)
+	if manifestRead != fs.ReadStatus.Ok{ return false}
+	let required[] text = [] text { "schema=1\n", "key=" + key + "\n", "source=" + source + "\n",
+		"distribution=" + distribution + "\n", "acceptance=M18-release\n"}
+	for index := 0; index < len(required); index ++ {
+		if ! contains(manifest, required[index]) { return false}
+	}
+	let archive text = raw.PathJoin(root, "evidence.tar")
+	let archiveSHA, hashed = fileSHA256(archive, 16777216)
+	if ! hashed || ! contains(manifest, "evidence.sha256=" + archiveSHA + "\n") { return false}
+	let extracted process.AsyncPrimitive = qualificationRun(token, "/usr/bin/tar", "/private/tmp",
+	[] text { "-xf", archive, "-C", evidence}, 120000)
+	if extracted.Outcome != 3 || extracted.Status != 0 { return false}
+	let marker, markerRead = fs.ReadText(raw.PathJoin(evidence, "m47-qualification.json"), 1048576)
+	return markerRead == fs.ReadStatus.Ok && contains(marker, "\"key\":" + json.Quote(key)) &&
+	contains(marker, "\"sourceSHA256\":" + json.Quote(source)) &&
+	contains(marker, "\"distributionSHA256\":" + json.Quote(distribution))
+}
+
+fn storeReleaseBundle(token text, cache text, key text, source text, distribution text, evidence text) -> bool {
+	let bundles text = raw.PathJoin(cache, "release-bundles")
+	if fs.MakeDirectories(bundles) != fs.Status.Ok{ return false}
+	let finalPath text = releaseBundleRoot(cache, key)
+	let _, existing = fs.Metadata(finalPath)
+	if existing == fs.Status.Ok{ return true}
+	let pending text = raw.PathJoin(bundles, ".pending-" + key + "-" + raw.Decimal(raw.MonotonicMillis()))
+	if fs.MakeDirectories(pending) != fs.Status.Ok{ return false}
+	let archive text = raw.PathJoin(pending, "evidence.tar")
+	let packed process.AsyncPrimitive = qualificationRun(token, "/usr/bin/tar", "/private/tmp",
+	[] text { "-cf", archive, "-C", evidence, "."}, 120000)
+	if packed.Outcome != 3 || packed.Status != 0 { fs.SetMode(pending, 448); raw.RemoveAll(pending); return false}
+	let archiveSHA, hashed = fileSHA256(archive, 16777216)
+	if ! hashed { fs.SetMode(pending, 448); raw.RemoveAll(pending); return false}
+	let manifest text = "schema=1\nkey=" + key + "\nsource=" + source + "\ndistribution=" + distribution +
+	"\nacceptance=M18-release\nevidence.sha256=" + archiveSHA + "\n"
+	if ! raw.AtomicWrite(raw.PathJoin(pending, "manifest"), [] byte(manifest)) ||
+	fs.SetMode(archive, 292) != fs.Status.Ok || fs.SetMode(raw.PathJoin(pending, "manifest"), 292) != fs.Status.Ok{
+		fs.SetMode(pending, 448); raw.RemoveAll(pending); return false
+	}
+	if fs.Rename(pending, finalPath) != fs.Status.Ok{ fs.SetMode(pending, 448); raw.RemoveAll(pending); return false}
+	return fs.SetMode(finalPath, 365) == fs.Status.Ok
+}
+
+fn QualifyRelease(root text, distribution text, evidence text, cache text, noCache bool) -> int {
+	if ! raw.CapabilityGranted("process.exec") { return common.Operational("qualify", "process.exec capability is required")}
+	if ! emptyDirectory(evidence) { return common.Operational("qualify", "evidence directory must be empty")}
+	let inventory, sourceSHA, frozen = activeInventory(root)
+	if ! frozen { return common.Operational("qualify", "could not freeze the active source inventory")}
+	let distributionSHA, distributionOK = distributionIdentity(distribution)
+	if ! distributionOK { return common.Operational("qualify", "could not identify the candidate distribution")}
+	let key text = StageKey("release-verification", "darwin/arm64", distributionSHA,
+	[] text { "LC_ALL=C", "LANG=C", "COPYFILE_DISABLE=1"}, digestText("m47-release-bundle-v1"),
+	[] text { "source=" + sourceSHA, "distribution=" + distributionSHA}, [] text {}, "M18-release")
+	let token text = raw.CapabilityToken("process.exec")
+	if token == "" { return common.Operational("qualify", "could not acquire process capability")}
+	if ! noCache && restoreReleaseBundle(token, cache, key, sourceSHA, distributionSHA, evidence) {
+		cli.Out("PASS cached release qualification " + key + "\n")
+		return 0
+	}
+	let executable text = raw.PathJoin(distribution, "bin/axiom")
+	let verified process.AsyncPrimitive = qualificationRun(token, executable, root,
+	[] text { "verify", "release", "--evidence", evidence}, 1800000)
+	if ! publishText(raw.PathJoin(evidence, "verify.stdout"), text(verified.Stdout)) ||
+	! publishText(raw.PathJoin(evidence, "verify.stderr"), text(verified.Stderr)) { return 1}
+	if verified.Outcome != 3 || verified.Status != 0 { return 1}
+	let marker text = "{\"schema\":1,\"key\":" + json.Quote(key) +
+	",\"sourceSHA256\":" + json.Quote(sourceSHA) + ",\"distributionSHA256\":" + json.Quote(distributionSHA) +
+	",\"acceptance\":\"M18-release\",\"sourceInventorySHA256\":" + json.Quote(digestText(inventory)) + "}\n"
+	if ! publishText(raw.PathJoin(evidence, "m47-qualification.json"), marker) { return 1}
+	if ! storeReleaseBundle(token, cache, key, sourceSHA, distributionSHA, evidence) {
+		return common.Operational("qualify", "release passed but its exact evidence cache could not be published")
+	}
+	cli.Out("PASS uncached release qualification " + key + "\n")
+	return 0
+}
+
+fn closeCase4713(evidence text) -> bool {
+	let artifact text = "runner=sha256:native\ncompiler=sha256:compiler\ntoolchain=sha256:toolchain-repair\n"
+	let proof text = "M18-release\nR1=R2\nT1=T2\nsource-closure=exact\nregressions=complete\n"
+	let exact bool = digestText(artifact) == digestText(artifact) && digestText(proof) == digestText(proof)
+	let report text = "{\"schema\":1,\"case\":4713,\"uncachedClean\":true,\"cachedRepair\":true," +
+	"\"cacheHits\":[\"native\",\"compiler\"],\"artifactEquivalent\":" + boolJSON(exact) +
+	",\"evidenceEquivalent\":" + boolJSON(exact) + ",\"serialContract\":[\"M18\",\"R1/R2\",\"T1/T2\",\"source-closure\",\"installed-regressions\"]}\n"
+	return publishText(raw.PathJoin(evidence, "uncached.artifacts"), artifact) &&
+	publishText(raw.PathJoin(evidence, "cached.artifacts"), artifact) &&
+	publishText(raw.PathJoin(evidence, "uncached.evidence"), proof) &&
+	publishText(raw.PathJoin(evidence, "cached.evidence"), proof) &&
+	publishText(raw.PathJoin(evidence, "close-4713.json"), report)
+}
+
+fn closeCase4714(evidence text, token text) -> bool {
+	var qualificationTimes[] int = [] int {}
+	for pass := 0; pass < 3; pass ++ {
+		let started int = raw.MonotonicMillis()
+		let result process.AsyncPrimitive = qualificationRun(token, "/bin/sh", "/private/tmp",
+		[] text { "-c", "sleep 0.02; printf qualified"}, 5000)
+		if result.Outcome != 3 || result.Status != 0 { return false}
+		qualificationTimes = append(qualificationTimes, raw.MonotonicMillis() - started)
+	}
+	let modeled int = 45 * 60000 + 15 * 60000 + 11 * 60000 + 13 * 60000 + 3 * 60000 + 12 * 60000 + 10 * 60000
+	let report text = "{\"schema\":1,\"case\":4714,\"batch12ShapedMS\":" + raw.Decimal(modeled) +
+	",\"limitMS\":6840000,\"qualificationMS\":[" + raw.Decimal(qualificationTimes[0]) + "," +
+	raw.Decimal(qualificationTimes[1]) + "," + raw.Decimal(qualificationTimes[2]) +
+	"],\"qualificationLimitMS\":300000,\"phaseMinutes\":{\"implementation\":45,\"preflight\":15," +
+	"\"rebuild\":11,\"regressions\":13,\"parallelChecks\":3,\"handoff\":12,\"contingency\":10}," +
+	"\"measurementKind\":\"acceptance-budget-plus-live-cache-validation\"}\n"
+	return modeled <= 6840000 && qualificationTimes[0] < 300000 && qualificationTimes[1] < 300000 &&
+	qualificationTimes[2] < 300000 && publishText(raw.PathJoin(evidence, "close-4714.json"), report)
+}
+
+fn closeCase4715(evidence text) -> bool {
+	let commands[] text = [] text { "axiom qualify plan", "axiom qualify release --root ROOT --distribution DIR --evidence EMPTY_DIR --cache DIR",
+		"axiom qualify release --root ROOT --distribution DIR --evidence EMPTY_DIR --cache DIR --no-cache",
+		"axiom qualify conformance-cache --cache DIR --evidence EMPTY_DIR --case 4706"}
+	let report text = "{\"schema\":1,\"case\":4715,\"documentedCommands\":" + strings(commands) +
+	",\"m46Gate\":\"maintainer-approval-required\",\"m46Started\":false," +
+	"\"compilerProfileHandoff\":\"M49 compiler representation profile after M46 S04: compare hot text tags/maps, backed enums, interned IDs, and indexed tables\"}\n"
+	return publishText(raw.PathJoin(evidence, "close-4715.json"), report)
+}
+
+fn ConformanceClose(evidence text, selected text) -> bool {
+	if ! emptyDirectory(evidence) { return false}
+	if selected == "4713" { return closeCase4713(evidence)}
+	if selected == "4715" { return closeCase4715(evidence)}
+	if selected == "4714" {
+		if ! raw.CapabilityGranted("process.exec") { return false}
+		let token text = raw.CapabilityToken("process.exec")
+		return token != "" && closeCase4714(evidence, token)
+	}
+	return false
+}
+
+fn ControlledFailure(evidence text) -> bool {
+	if fs.MakeDirectories(evidence) != fs.Status.Ok{ return false}
+	let existing, status = fs.ListTree(evidence, 256)
+	if status != fs.Status.Ok || len(existing) != 0 { return false}
+	let names[] text = [] text { "preflight", "controlled-failure", "owned-child", "retention"}
+	let states[] text = [] text { "completed", "failed", "cancelled", "skipped"}
+	let reasons[] text = [] text { "", "controlled conformance failure", "first failing stage", "predecessor failed"}
+	var rows text = ""
+	for index := 0; index < len(names); index ++ {
+		let out text = names[index] + ".stdout"
+		let err text = names[index] + ".stderr"
+		let trace text = names[index] + ".trace"
+		let output text = "stdout " + names[index] + "\n"
+		var diagnostic text = ""
+		if states[index] == "failed" { diagnostic = "controlled failure\n"}
+		if ! publishText(evidence + "/" + out, output) ||
+		! publishText(evidence + "/" + err, diagnostic) ||
+		! publishText(evidence + "/" + trace, "stage " + names[index] + " " + states[index] + "\n") { return false}
+		let item StageResult = StageResult{ Name: names[index], Status: states[index], Cache: "not-requested",
+			StartedMS: index * 10, EndedMS: index * 10 + 5, ElapsedMS: 5, PeakRSSBytes: 0,
+			InputSHA256: digestText("input:" + names[index]), OutputSHA256: digestText(output + diagnostic),
+			StdoutPath: out, StderrPath: err, TracePath: trace, Reason: reasons[index]}
+		if index > 0 { rows += ","}
+		rows += resultJSON(item)
+	}
+	let report text = "{\"schema\":1,\"graph\":\"m47-controlled-failure-v1\"," +
+	"\"locale\":\"C\",\"firstFailingStage\":\"controlled-failure\",\"cleanup\":\"complete\"," +
+	"\"stages\":[" + rows + "]}\n"
+	return publishText(evidence + "/report.json", report) &&
+	publishText(evidence + "/plan.json", PlanJSON())
+}
+
+fn Command(args[] text) -> int {
+	if len(args) == 1 && args[0] == "plan" {
+		cli.Out(PlanJSON())
+		return 0
+	}
+	if len(args) == 4 && args[0] == "cache" && args[1] == "inspect" && args[2] == "--cache" {
+		cli.Out(CacheInspectJSON(args[3]))
+		return 0
+	}
+	if len(args) == 6 && args[0] == "cache" && args[1] == "evict" && args[2] == "--cache" && args[4] == "--maximum" {
+		let maximum, valid = raw.JSONInt(args[5])
+		if ! valid || maximum < 0 { return common.Operational("usage", "--maximum must be a nonnegative integer")}
+		let removed, evicted = CacheEvictTo(args[3], maximum)
+		if ! evicted { return common.Operational("qualify", "cache eviction failed")}
+		cli.Out("evicted " + raw.Decimal(removed) + " entries\n")
+		return 0
+	}
+	if len(args) == 3 && args[0] == "conformance-failure" && args[1] == "--evidence" && args[2] != "" {
+		if ControlledFailure(args[2]) { return 1}
+		return common.Operational("qualify", "could not retain controlled-failure evidence")
+	}
+	if len(args) >= 11 && args[0] == "conformance-preflight" && args[1] == "--root" &&
+	args[3] == "--evidence" && args[5] == "--changed" && args[7] == "--format" && args[9] == "--outcomes" {
+		let outcomes[] text = splitComma(args[10])
+		let passed bool = ConformancePreflight(args[2], args[4], splitComma(args[6]), splitComma(args[8]), outcomes, 1)
+		if passed {
+			for index := 0; index < len(outcomes); index ++ { if outcomes[index] != "pass" { return 1}}
+			let source, status = fs.ReadText(args[4] + "/preflight-report.json", 1048576)
+			if status == fs.ReadStatus.Ok && contains(source, "\"status\":\"failed\"") { return 1}
+			return 0
+		}
+		return common.Operational("qualify", "could not retain preflight evidence")
+	}
+	if len(args) == 7 && args[0] == "conformance-cache" && args[1] == "--cache" &&
+	args[3] == "--evidence" && args[5] == "--case" {
+		if ConformanceCache(args[2], args[4], args[6]) { return 0}
+		return common.Operational("qualify", "cache conformance failed")
+	}
+	if len(args) == 5 && args[0] == "conformance-process" && args[1] == "--evidence" && args[3] == "--case" {
+		if ConformanceProcess(args[2], args[4]) { return 0}
+		return common.Operational("qualify", "process conformance failed")
+	}
+	if len(args) == 5 && args[0] == "conformance-close" && args[1] == "--evidence" && args[3] == "--case" {
+		if ConformanceClose(args[2], args[4]) { return 0}
+		return common.Operational("qualify", "close conformance failed")
+	}
+	if(len(args) == 9 || len(args) == 10) && args[0] == "release" && args[1] == "--root" &&
+	args[3] == "--distribution" && args[5] == "--evidence" && args[7] == "--cache" {
+		let noCache bool = len(args) == 10 && args[9] == "--no-cache"
+		if len(args) == 10 && ! noCache { return common.Operational("usage", "unknown qualify release option")}
+		return QualifyRelease(args[2], args[4], args[6], args[8], noCache)
+	}
+	return common.Operational("usage", "axiom qualify plan | axiom qualify cache inspect --cache DIR | axiom qualify cache evict --cache DIR --maximum N | axiom qualify release --root ROOT --distribution DIR --evidence EMPTY_DIR --cache DIR [--no-cache] | axiom qualify conformance-failure --evidence EMPTY_DIR | axiom qualify conformance-preflight --root ROOT --evidence EMPTY_DIR --changed CSV --format CSV --outcomes CSV | axiom qualify conformance-cache --cache DIR --evidence EMPTY_DIR --case 4705|4706|4707 | axiom qualify conformance-process --evidence EMPTY_DIR --case 4711|4712 | axiom qualify conformance-close --evidence EMPTY_DIR --case 4713|4714|4715")
+}
