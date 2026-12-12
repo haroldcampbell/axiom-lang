@@ -185,29 +185,33 @@ distribution using the commands above. [Complete toolchain rebuild](#rebuild-the
 The stock archive uses its matching source revision for reproducibility
 checks. [Stock verification replay](release.md#replay-the-m18-stock-verification).
 
-For M47 and later source generations, inspect the explicit qualification graph
-and run the unchanged M18 release gate through the content-addressed evidence
-cache. Use an empty evidence directory each time. `--no-cache` bypasses restore,
-runs every release check, and publishes the exact evidence bundle for later
-validated restores.
+The qualification graph can build from a bootstrap seed before running the M18
+release gate. Use a new evidence directory for each invocation and share the
+cache between a baseline and its repairs.
 
 ```sh
-cache="$PWD/.axiom/qualification-cache"
-evidence=$(mktemp -d)
+seed="$PWD/release/darwin-arm64"
+cache=$(mktemp -d)
+baseline=$(mktemp -d)
+repair=$(mktemp -d)
+release_evidence=$(mktemp -d)
 axiom qualify plan
+AXIOM_CAPABILITIES=process.exec axiom qualify build \
+  --root "$PWD" --seed "$seed" --evidence "$baseline" --cache "$cache"
+# After a toolchain-only change, read build-report.json for native and compiler hits.
+AXIOM_CAPABILITIES=process.exec axiom qualify build \
+  --root "$PWD" --seed "$seed" --evidence "$repair" --cache "$cache"
 AXIOM_CAPABILITIES=process.exec axiom qualify release \
-  --root "$PWD" --distribution "$PWD/release/current" \
-  --evidence "$evidence" --cache "$cache" --no-cache
-axiom qualify cache inspect --cache "$cache"
+  --root "$PWD" --seed "$seed" --evidence "$release_evidence" --cache "$cache" --no-cache
 ```
 
-For a same-generation resume, rerun `qualify release` with a new empty evidence
-directory and the same root, distribution, and cache. A hit validates the source
-and distribution keys plus the cached archive hash, then restores the original
-M18 evidence bytes. Use `qualify cache evict --cache DIR --maximum N` for bounded
-ordinary-stage eviction. Removing the task-owned cache directory is safe; the
-next `--no-cache` run reconstructs the proof. Failure stdout and stderr remain
-separate in the evidence directory, and interruption reaps owned process groups.
+For a focused bootstrap check, pass `--through STAGE` to `qualify build` to
+run that stage and its prerequisites. For a same-generation resume, pass
+`--resume PRIOR_BUILD_EVIDENCE` with a new evidence directory and the original
+cache. A build retains the plan, source inventory, per-stage hashes, stdout,
+stderr, and traces. Its distribution is under `artifacts/distribution`.
+To run only the M18 gate on an existing installation, pass
+`--distribution INSTALL_DIR` instead of `--seed`.
 
 ## Measure and reuse compiler analysis
 

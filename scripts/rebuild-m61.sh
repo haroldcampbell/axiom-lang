@@ -5,6 +5,13 @@ mode=distribution
 case "${1:-}" in
   --compiler) mode=compiler; shift ;;
   --toolchain) mode=toolchain; shift ;;
+  --assemble)
+    mode=assemble
+    [ "$#" -eq 4 ] || { echo 'usage: scripts/rebuild-m61.sh --assemble COMPILER TOOLCHAIN EMPTY_OUTPUT_DIRECTORY' >&2; exit 2; }
+    compiled_compiler=$2
+    compiled_toolchain=$3
+    shift 3
+    ;;
 esac
 if [ "$#" -ne 1 ] || [ -z "$1" ] || [ "${1#--}" != "$1" ]; then
   echo 'usage: scripts/rebuild-m61.sh [--compiler|--toolchain] EMPTY_OUTPUT_DIRECTORY' >&2
@@ -54,7 +61,7 @@ trace=${AXIOM_REBUILD_TRACE:-/dev/null}
 printf 'runner darwin/arm64 %s\n' "$observed_runner" >> "$trace"
 printf 'builder %s\n' "$(shasum -a 256 "$builder" | cut -d' ' -f1)" >> "$trace"
 
-if [ "$mode" != distribution ]; then
+if [ "$mode" = compiler ] || [ "$mode" = toolchain ]; then
   printf 'invoke runner compiler build %s.axb\n' "$mode" >> "$trace"
   "$runner" run "$builder" -- build -o "$output/$mode.axb" "$root/bootstrap/$mode.ax"
   echo "rebuilt development $mode.axb"
@@ -82,7 +89,12 @@ for required in bootstrap/compiler.ax bootstrap/toolchain.ax scripts/rebuild-m61
   grep -Fq "$required ->" "$manifest" || { echo "undeclared active source: $required" >&2; exit 1; }
 done
 
-if "$runner" run "$builder" -- supports-build-pair >/dev/null 2>&1; then
+if [ "$mode" = assemble ]; then
+  cp "$compiled_compiler" "$output/compiler.axb"
+  cp "$compiled_toolchain" "$output/toolchain.axb"
+  cp "$runner" "$output/axiom"
+  chmod 755 "$output/axiom" "$output/scripts/rebuild-m62.sh"
+elif "$runner" run "$builder" -- supports-build-pair >/dev/null 2>&1; then
   printf 'invoke runner compiler build-pair compiler.axb toolchain.axb\n' >> "$trace"
   "$runner" run "$builder" -- build-pair "$root/bootstrap/compiler.ax" "$output/compiler.axb" \
     "$root/bootstrap/toolchain.ax" "$output/toolchain.axb"
@@ -116,6 +128,11 @@ if [ -n "$stage0_snapshot" ]; then
   snapshot_field=",\"implementationSnapshotSHA256\":\"$stage0_snapshot\""
 fi
 dispatch_hash=$(shasum -a 256 "$root/toolchain/runner-dispatch.txt" | cut -d' ' -f1)
+if [ "$mode" = assemble ]; then
+  sed -e "s/\"sha256\":\"[a-f0-9]*\"/\"sha256\":\"$observed_runner\"/" \
+    -e "s/\"dispatchSHA256\":\"[a-f0-9]*\"/\"dispatchSHA256\":\"$dispatch_hash\"/" \
+    "$stage0" > "$output/toolchain/stage0.json"
+fi
 cat > "$output/PROVENANCE.json" <<EOF
 {"schema":1,"sourceManifestSHA256":"$manifest_hash","runner":{"target":"darwin/arm64","provenanceRevision":"$stage0_revision","sha256":"$observed_runner","dispatchSHA256":"$dispatch_hash"$snapshot_field},"payloads":{"compiler.axb":{"builderSHA256":"$builder_hash","sha256":"$compiler_hash"},"toolchain.axb":{"builderSHA256":"$builder_hash","sha256":"$toolchain_hash"}}}
 EOF

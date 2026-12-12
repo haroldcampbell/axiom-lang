@@ -2,6 +2,7 @@ module verify
 use stdlib.text
 use stdlib.cli
 use tooling.common
+use tooling.process
 
 type Evidence struct {
 	Root text
@@ -156,9 +157,7 @@ fn qualify(root text, scratch text, evidence Evidence) -> bool {
 		Backend: scratch + "/sentinel-backend.axb", Source: clean, Work: scratch,
 		Report: evidence, SubjectEnv: restricted, HostEnv: env}
 	let checksPassed bool = verifyNative(probe) && verifyCompilerTokenLimit(probe) &&
-	runCandidateChecks(axiom, clean, prefix, evidence, restricted) &&
-	verifyLoopback(probe) &&
-	recordLegacyEquivalenceInputs(probe) &&
+	verifyCandidateAndNative(probe, release, prefix, root) &&
 	reproduce(probe, release, shipped)
 	let calls, logRead = raw.ReadText(scratch + "/forbidden-tool.log", 1048576)
 	if ! logRead || ! record(evidence, "forbidden-tools.log", calls) {
@@ -633,18 +632,24 @@ fn verifyNativeBranches(evidence Evidence) -> bool {
 
 fn verifyNativeRejections(probe NativeProbe, arm text, control text) -> bool {
 	let stem text = probe.Work + "/"
+	// The source checker rejects missing names before lowering. Use a minimal
+	// ABF payload to exercise the independent native fixup check as well.
+	let unresolved text = `{"entry":"main","functions":[{"name":"main","params":[],"body":[{"op":"return","exprs":[{"op":"call","x":{"op":"name","name":"missingBranchTarget"},"args":[]}]}]}]}`
 	if ! compileProbe(probe, "unsupported", arm + "unsupported.ax", stem + "unsupported.axb") ||
 	! emitProbe(probe, "unsupported", stem + "unsupported.axb", stem + "unsupported", "", 1) ||
 	! jobExpected(probe.Report, "compile-unresolved", probe.Runner,
-	[] text { "run", probe.Compiler, "--", "build", "-o", stem + "unresolved.axb", control + "639-fixups/unresolved.ax"},
+	[] text { "run", probe.Compiler, "--", "build", "-o", stem + "unresolved-source.axb", control + "639-fixups/unresolved.ax"},
 	probe.SubjectEnv, 30000, 0, 1) ||
 	! evidenceContains(probe.Report, "compile-unresolved.stderr", "AX102: unresolved call missingBranchTarget") ||
+	raw.ArtifactPublishJSON(unresolved, stem + "unresolved.axb") != 0 ||
+	! emitProbe(probe, "unresolved", stem + "unresolved.axb", stem + "unresolved", stem + "unresolved.tsv", 1) ||
+	! evidenceContains(probe.Report, "emit-unresolved.stderr", "unresolved branch target missingBranchTarget") ||
 	! compileProbe(probe, "invalid-register", control + "638-aarch64/invalid-register.ax", stem + "invalid-register.axb") ||
 	! emitProbe(probe, "invalid-register", stem + "invalid-register.axb", stem + "invalid-register", "", 1) ||
 	! evidenceContains(probe.Report, "emit-invalid-register.stderr", "instruction operands do not fit the AArch64 form") {
 		return false
 	}
-	let paths[] text = [] text { "unsupported", "unresolved.axb", "invalid-register"}
+	let paths[] text = [] text { "unsupported", "unresolved-source.axb", "unresolved", "unresolved.tsv", "invalid-register"}
 	for i := 0; i < len(paths); i ++ {
 		if raw.Exists(stem + paths[i]) {
 			return failure("rejected native build published " + paths[i])
@@ -746,6 +751,74 @@ fn unsignedWord(input text, base int) -> (int, bool) {
 	return value, true
 }
 
+fn nativeRebuildEnvironment(probe NativeProbe) -> [] text {
+	let evidence Evidence = probe.Report
+	let initial[] text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_NATIVE_REBUILD_TRACE=" + evidence.Root + "/native-rebuild.trace")
+	return append(initial, "AXIOM_REBUILD_TRACE=" + evidence.Root + "/t1.trace")
+}
+
+fn candidateChecks(probe NativeProbe, prefix text) -> bool {
+	return runCandidateChecks(probe.Runner, probe.Source, prefix, probe.Report, probe.SubjectEnv) &&
+	verifyLoopback(probe) && recordLegacyEquivalenceInputs(probe)
+}
+
+fn releaseRequest(root text, executable text, arguments[] text, env[] text, timeout int) -> process.Request{
+	var explicit[] text = [] text {}
+	for index := 0; index < len(env); index ++ {
+		if text.Index(env[index], "=") > 0 { explicit = append(explicit, env[index])}
+	}
+	return process.Request{ Executable: executable, Directory: root, Args: arguments, Environment: explicit,
+		TimeoutMS: timeout, Stdout: process.StreamMode.Capture, Stderr: process.StreamMode.Capture,
+		StdoutBytes: 1048576, StderrBytes: 1048576}
+}
+
+fn canOverlapRebuild(probe NativeProbe) -> bool {
+	if raw.Getenv("AXIOM_M47_PARALLEL") != "1" || ! raw.CapabilityGranted("process.exec") { return false}
+	let free, _, status, outcome = raw.VerifyRun("/usr/bin/memory_pressure", [] text { "-Q"}, [] text { "LC_ALL=C"}, 4000, 0)
+	if outcome != 0 || status != 0 { return false}
+	let marker text = "free percentage: "
+	let index int = text.Index(free, marker)
+	if index < 0 { return false}
+	let tail text = free[index + len(marker):]
+	let end int = text.Index(tail, "%")
+	if end < 1 || end > 3 { return false}
+	let percentage, valid = unsignedWord(tail[: end], 10)
+	return valid && percentage <= 100 && percentage >= probe.Report.MemoryFloor
+}
+
+fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root text) -> bool {
+	let evidence Evidence = probe.Report
+	let executable text = release + "/scripts/rebuild-m62.sh"
+	let args[] text = [] text { probe.Work + "/t1"}
+	let env[] text = nativeRebuildEnvironment(probe)
+	if ! canOverlapRebuild(probe) {
+		return record(evidence, "native-rebuild.schedule", "mode=serial\n") && candidateChecks(probe, prefix) &&
+		job(evidence, "native-self-rebuild", executable, args, env, 1800000, evidence.MemoryFloor)
+	}
+	if ! record(evidence, "native-rebuild.schedule", "mode=parallel\n") { return false}
+	let request process.Request = releaseRequest(root, executable, args, env, 1800000)
+	let started process.AsyncPrimitive = process.Start(raw.CapabilityToken("process.exec"), request)
+	var terminal process.AsyncPrimitive = started
+	var checksPassed bool = false
+	if started.State == 0 {
+		checksPassed = candidateChecks(probe, prefix)
+		terminal = process.Poll(started)
+		if terminal.State == 0 {
+			if checksPassed { terminal = process.Wait(started)} else { terminal = process.Cancel(started)}
+		}
+	}
+	var outcome int = terminal.Outcome
+	if terminal.Outcome == 3 { outcome = 0}
+	let recorded bool = saveJob(evidence, "native-self-rebuild", text(terminal.Stdout), text(terminal.Stderr),
+	terminal.Status, outcome, 1800000, evidence.MemoryFloor, terminal.ElapsedMS)
+	if ! recorded { return false}
+	if terminal.Outcome != 3 || terminal.Status != 0 {
+		return failure("native-self-rebuild failed. See " + evidence.Root + "/native-self-rebuild.status")
+	}
+	cli.Out("PASS native-self-rebuild\n")
+	return checksPassed
+}
+
 fn reproduce(probe NativeProbe, release text, shipped text) -> bool {
 	let scratch text = probe.Work
 	let evidence Evidence = probe.Report
@@ -755,12 +828,6 @@ fn reproduce(probe NativeProbe, release text, shipped text) -> bool {
 	let nativeTrace text = evidence.Root + "/native-rebuild.trace"
 	let firstTrace text = evidence.Root + "/t1.trace"
 	let secondTrace text = evidence.Root + "/t2.trace"
-	var initial[] text = append(copyEnvironment(env), "AXIOM_NATIVE_REBUILD_TRACE=" + nativeTrace)
-	initial = append(initial, "AXIOM_REBUILD_TRACE=" + firstTrace)
-	if ! job(evidence, "native-self-rebuild", release + "/scripts/rebuild-m62.sh",
-	[] text { first}, initial, 1800000, evidence.MemoryFloor) {
-		return false
-	}
 	let rebuilt, read = digest(first + "/axiom")
 	if ! read || rebuilt != shipped || ! sameFile(release + "/axiom", first + "/axiom") {
 		return failure("stock and rebuilt native runners differ")
@@ -869,16 +936,20 @@ fn job(evidence Evidence, name text, executable text, args[] text, env[] text, t
 fn jobExpected(evidence Evidence, name text, executable text, args[] text, env[] text, timeout int, floor int, expected int) -> bool {
 	let started int = raw.MonotonicMillis()
 	let stdout, stderr, status, outcome = raw.VerifyRun(executable, args, env, timeout, floor)
-	let conditions text = "outcome=" + raw.Decimal(outcome) + "\nexit=" + raw.Decimal(status) +
-	"\ntimeoutMs=" + raw.Decimal(timeout) + "\nmemoryFreeFloor=" + raw.Decimal(floor) +
-	"\nelapsedMs=" + raw.Decimal(raw.MonotonicMillis() - started) + "\n"
-	if ! record(evidence, name + ".stdout", stdout) || ! record(evidence, name + ".stderr", stderr) ||
-	! record(evidence, name + ".status", conditions) {
-		return false
-	}
+	if ! saveJob(evidence, name, stdout, stderr, status, outcome, timeout, floor, raw.MonotonicMillis() - started) { return false}
 	if outcome != 0 || status != expected {
 		return failure(name + " failed. See " + evidence.Root + "/" + name + ".status")
 	}
 	cli.Out("PASS " + name + "\n")
 	return true
+}
+
+fn saveJob(evidence Evidence, name text, stdout text, stderr text, status int, outcome int,
+timeout int, floor int, elapsed int) -> bool {
+	let conditions text = "outcome=" + raw.Decimal(outcome) + "\nexit=" + raw.Decimal(status) +
+	"\ntimeoutMs=" + raw.Decimal(timeout) + "\nmemoryFreeFloor=" + raw.Decimal(floor) +
+	"\nelapsedMs=" + raw.Decimal(elapsed) + "\n"
+	let out bool = record(evidence, name + ".stdout", stdout)
+	let err bool = record(evidence, name + ".stderr", stderr)
+	return record(evidence, name + ".status", conditions) && out && err
 }
