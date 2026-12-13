@@ -147,6 +147,8 @@ type UnitInfo struct {
 	Module text
 	Imports[] ImportInfo
 	Functions[] FunctionInfo
+	FunctionMatches map[text][] FunctionInfo
+	TypeKeys map[text]text
 	Records[] RecordInfo
 	Aliases[] AliasInfo
 	Constraints[] ConstraintInfo
@@ -282,6 +284,7 @@ type BindingInfo struct {
 	Name text
 	Type text
 	Mutable bool
+	Previous int
 	Scope int
 	Lambda int
 	Start int
@@ -360,6 +363,8 @@ type SemanticContext struct {
 	Unit UnitInfo
 	Function FunctionInfo
 	Bindings[] BindingInfo
+	BindingIndex map[text]int
+	BindingCount int
 	Scope int
 	Lambda int
 	SyntaxLimit int
@@ -2067,11 +2072,21 @@ fn enumLookup(program FrontProgram, unit UnitInfo, name text) -> EnumInfo{
 }
 
 fn typeKey(program FrontProgram, unit UnitInfo, name text) -> text {
+	if unit.TypeKeys == nil { unit.TypeKeys = make(map[text]text) }
+	let cached, found = unit.TypeKeys[name]
+	if found { return cached }
+	let key text = resolveTypeKey(program, unit, name)
+	unit.TypeKeys[name] = key
+	return key
+}
+
+fn resolveTypeKey(program FrontProgram, unit UnitInfo, name text) -> text {
 	if contains(name, "@") { return name }
-	if ! contains(name, ".") { return nominalTypeKey(program, unit.Path, unit.Module, name) }
-	let prefix text = prefixName(name)
-	let member text = finalName(name)
-	if prefix == unit.Module{ return nominalTypeKey(program, unit.Path, unit.Module, member) }
+	let dot int = lastDot(name)
+	if dot < 0 { return nominalTypeKey(program, unit.Path, unit.Module, name) }
+	let prefix text = name[:dot]
+	let member text = name[dot + 1:]
+	if prefix == unit.Module { return nominalTypeKey(program, unit.Path, unit.Module, member) }
 	for index := 0; index < len(unit.Imports); index ++ {
 		let imported ImportInfo = unit.Imports[index]
 		if prefix == imported.Alias || prefix == imported.Name{
@@ -2312,9 +2327,9 @@ fn functionType(params[] text, results[] text) -> text {
 }
 
 fn finalName(value text) -> text {
-	var start int = 0
-	for index := 0; index < len(value); index ++ { if value[index] == '.' { start = index + 1}}
-	return value[start:]
+	let dot int = lastDot(value)
+	if dot < 0 { return value }
+	return value[dot + 1:]
 }
 
 fn moduleHeader(source text) -> text {
@@ -3072,7 +3087,8 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, qui
 						if numericSet { integerTypes[parameter.Name] = true}
 					}
 				}
-				let context SemanticContext = SemanticContext{ Program: program, Unit: unit, Function: function, Bindings: [] BindingInfo{}, Scope: 0, Lambda: 0, SyntaxLimit: syntaxLimit, QuoteDepth: 0, IntegerTypes: integerTypes,
+				let context SemanticContext = SemanticContext{ Program: program, Unit: unit, Function: function, Bindings: [] BindingInfo{},
+					BindingIndex: make(map[text]int), BindingCount: 0, Scope: 0, Lambda: 0, SyntaxLimit: syntaxLimit, QuoteDepth: 0, IntegerTypes: integerTypes,
 					TypeSets: typeSets, CatchDepth: 0, FinallyDepth: 0, FinallyLoops: 0}
 				addParameters(context, function.Params, 0)
 				let returned bool = checkBlock(context, body)
@@ -3119,7 +3135,8 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, qui
 fn addParameters(context SemanticContext, parameters[] ParameterInfo, scope int) {
 	for index := 0; index < len(parameters); index ++ {
 		let parameter ParameterInfo = parameters[index]
-		context.Bindings = append(context.Bindings, BindingInfo{ Name: parameter.Name, Type: parameter.Type, Mutable: false, Scope: scope, Lambda: context.Lambda, Start: parameter.Start, End: parameter.End})
+		pushBinding(context, BindingInfo{ Name: parameter.Name, Type: parameter.Type, Mutable: false, Scope: scope,
+			Lambda: context.Lambda, Start: parameter.Start, End: parameter.End})
 	}
 }
 
@@ -3655,6 +3672,7 @@ fn checkTemplate(program FrontProgram, unit UnitInfo, declared FunctionInfo, dep
 		return quoted
 	}
 	let context SemanticContext = SemanticContext{ Program: program, Unit: unit, Function: declared, Bindings: [] BindingInfo{},
+		BindingIndex: make(map[text]int), BindingCount: 0,
 		Scope: 0, Lambda: 0, SyntaxLimit: len(declared.Source) + 1, Template: true, MacroDepth: depth, QuoteDepth: 0,
 		TemplateParameters: declared.Params, IntegerTypes: make(map[text] bool), TypeSets: make(map[text][]text), CatchDepth: 0, FinallyDepth: 0, FinallyLoops: 0}
 	let node BodyNode = quoted.Operands[0]
@@ -4782,10 +4800,16 @@ fn localFunctionExists(context SemanticContext, name text) -> bool {
 }
 
 fn functionMatches(program FrontProgram, unit UnitInfo, name text) -> [] FunctionInfo{
+	// The declaration index and imports are fixed before body checking.
+	if unit.FunctionMatches == nil { unit.FunctionMatches = make(map[text][] FunctionInfo) }
+	let cached, found = unit.FunctionMatches[name]
+	if found { return cached }
 	var matches[] FunctionInfo = [] FunctionInfo{}
-	let qualifiedName bool = contains(name, ".")
-	let target text = finalName(name)
-	let prefix text = prefixName(name)
+	let dot int = lastDot(name)
+	let qualifiedName bool = dot >= 0
+	var target text = name
+	var prefix text = ""
+	if qualifiedName { target = name[dot + 1:]; prefix = name[:dot] }
 	let candidates[] FunctionInfo = program.Functions[target]
 	for index := 0; index < len(candidates); index ++ {
 		let function FunctionInfo = candidates[index]
@@ -4796,6 +4820,7 @@ fn functionMatches(program FrontProgram, unit UnitInfo, name text) -> [] Functio
 			matches = append(matches, function)
 		}
 	}
+	unit.FunctionMatches[name] = matches
 	return matches
 }
 
@@ -5030,22 +5055,29 @@ fn recordField(program FrontProgram, unit UnitInfo, typeName text, field text) -
 }
 
 fn findBinding(context SemanticContext, name text) -> int {
-	for offset := 0; offset < len(context.Bindings); offset ++ {
-		let index int = len(context.Bindings) - 1 - offset
-		if context.Bindings[index].Name == name { return index}
+	return context.BindingIndex[name] - 1
+}
+
+fn pushBinding(context SemanticContext, binding BindingInfo) {
+	// Each stack entry saves the previous binding for the same name.
+	binding.Previous = context.BindingIndex[binding.Name]
+	let position int = context.BindingCount
+	if position == len(context.Bindings) {
+		context.Bindings = append(context.Bindings, binding)
+	} else {
+		context.Bindings[position] = binding
 	}
-	return-1
+	context.BindingCount++
+	context.BindingIndex[binding.Name] = context.BindingCount
 }
 
 fn bind(context SemanticContext, token FrontToken, bindingType text, mutable bool) {
-	for offset := 0; offset < len(context.Bindings); offset ++ {
-		let index int = len(context.Bindings) - 1 - offset
-		if context.Bindings[index].Scope < context.Scope{ break}
-		if context.Bindings[index].Name == token.Value{
-			reject(context.Program, context.Function.Path, context.Function.Source, token.Start, token.End, "AX102", "duplicate declaration " + token.Value, "checker")
-		}
+	let previous int = findBinding(context, token.Value)
+	if previous >= 0 && context.Bindings[previous].Scope >= context.Scope {
+		reject(context.Program, context.Function.Path, context.Function.Source, token.Start, token.End, "AX102", "duplicate declaration " + token.Value, "checker")
 	}
-	context.Bindings = append(context.Bindings, BindingInfo{ Name: token.Value, Type: bindingType, Mutable: mutable, Scope: context.Scope, Lambda: context.Lambda, Start: token.Start, End: token.End})
+	pushBinding(context, BindingInfo{ Name: token.Value, Type: bindingType, Mutable: mutable, Scope: context.Scope,
+		Lambda: context.Lambda, Start: token.Start, End: token.End})
 }
 
 fn bindToken(context SemanticContext, expression ExpressionInfo, bindingType text, mutable bool) {
@@ -5054,9 +5086,17 @@ fn bindToken(context SemanticContext, expression ExpressionInfo, bindingType tex
 }
 
 fn trimBindings(context SemanticContext, scope int) {
-	var keep int = len(context.Bindings)
-	for keep > 0 && context.Bindings[keep - 1].Scope >= scope { keep --}
-	context.Bindings = context.Bindings[: keep]
+	var keep int = context.BindingCount
+	for keep > 0 && context.Bindings[keep - 1].Scope >= scope {
+		keep--
+		let binding BindingInfo = context.Bindings[keep]
+		if binding.Previous == 0 {
+			delete(context.BindingIndex, binding.Name)
+		} else {
+			context.BindingIndex[binding.Name] = binding.Previous
+		}
+	}
+	context.BindingCount = keep
 }
 
 fn requireMutable(context SemanticContext, expression ExpressionInfo) {
@@ -5187,18 +5227,28 @@ fn join(values[] text) -> text {
 	return result
 }
 
-fn contains(value text, fragment text) -> bool { return textIndex(value, fragment) >= 0}
+fn contains(value text, fragment text) -> bool {
+	let count int = len(fragment)
+	if count == 0 { return true }
+	let first byte = fragment[0]
+	let last int = len(value) - count
+	for index := 0; index <= last; index ++ {
+		if value[index] == first && (count == 1 || value[index:index + count] == fragment) { return true }
+	}
+	return false
+}
 
-fn textIndex(value text, fragment text) -> int {
-	if fragment == "" { return 0}
-	for index := 0; index + len(fragment) <= len(value); index ++ { if value[index: index + len(fragment)] == fragment { return index}}
-	return-1
+fn lastDot(value text) -> int {
+	for index := len(value) - 1; index >= 0; index-- {
+		if value[index] == '.' { return index }
+	}
+	return -1
 }
 
 fn prefixName(value text) -> text {
-	let suffix text = finalName(value)
-	if len(suffix) == len(value) { return ""}
-	return value[: len(value) - len(suffix) - 1]
+	let dot int = lastDot(value)
+	if dot < 0 { return "" }
+	return value[:dot]
 }
 
 fn semanticPrecedence(operator text) -> int {

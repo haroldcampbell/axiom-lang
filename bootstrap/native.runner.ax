@@ -26,14 +26,12 @@ fn initializeFoundation() -> int {
 	native.GlobalStore(1, symbol("sel_registerName"))
 	native.GlobalStore(2, symbol("objc_getClass"))
 	native.GlobalStore(3, call1(native.GlobalLoad(2), "NSString"))
-	native.GlobalStore(4, call1(native.GlobalLoad(2), "NSNull"))
 	native.GlobalStore(5, call1(native.GlobalLoad(2), "NSMutableArray"))
 	native.GlobalStore(6, call1(native.GlobalLoad(2), "NSMutableDictionary"))
 	native.GlobalStore(7, call1(native.GlobalLoad(2), "NSNumber"))
 	native.GlobalStore(8, call1(native.GlobalLoad(2), "NSData"))
 	native.GlobalStore(9, call1(native.GlobalLoad(2), "NSMutableData"))
 	native.GlobalStore(12, call1(native.GlobalLoad(2), "NSDictionary"))
-	native.GlobalStore(13, call1(native.GlobalLoad(2), "NSJSONSerialization"))
 	native.GlobalStore(14, call1(native.GlobalLoad(2), "NSAutoreleasePool"))
 	native.GlobalStore(15, call1(native.GlobalLoad(2), "NSArray"))
 
@@ -45,7 +43,6 @@ fn initializeFoundation() -> int {
 	native.GlobalStore(21, call1(native.GlobalLoad(1), "objectAtIndex:"))
 	native.GlobalStore(22, call1(native.GlobalLoad(1), "longLongValue"))
 	native.GlobalStore(23, call1(native.GlobalLoad(1), "boolValue"))
-	native.GlobalStore(24, call1(native.GlobalLoad(1), "null"))
 	native.GlobalStore(25, call1(native.GlobalLoad(1), "isKindOfClass:"))
 	native.GlobalStore(26, call1(native.GlobalLoad(1), "array"))
 	native.GlobalStore(27, call1(native.GlobalLoad(1), "addObject:"))
@@ -55,7 +52,6 @@ fn initializeFoundation() -> int {
 	native.GlobalStore(31, call1(native.GlobalLoad(1), "setObject:forKey:"))
 	native.GlobalStore(32, call1(native.GlobalLoad(1), "removeObjectForKey:"))
 	native.GlobalStore(33, call1(native.GlobalLoad(1), "numberWithLongLong:"))
-	native.GlobalStore(34, call1(native.GlobalLoad(1), "numberWithBool:"))
 	native.GlobalStore(35, call1(native.GlobalLoad(1), "description"))
 	native.GlobalStore(36, call1(native.GlobalLoad(1), "retain"))
 	native.GlobalStore(37, call1(native.GlobalLoad(1), "autorelease"))
@@ -146,9 +142,19 @@ fn initializeFoundation() -> int {
 	registerOperation(operations, "--", 133)
 	registerOperation(operations, "++", 134)
 	native.GlobalStore(47, operations)
-	native.GlobalStore(41, call2(native.GlobalLoad(0), native.GlobalLoad(4), native.GlobalLoad(24)))
-	native.GlobalStore(42, call3(native.GlobalLoad(0), native.GlobalLoad(7), native.GlobalLoad(34), native.Untag(1)))
-	native.GlobalStore(43, call3(native.GlobalLoad(0), native.GlobalLoad(7), native.GlobalLoad(34), native.Untag(0)))
+	let nullClass int = call1(native.GlobalLoad(2), "NSNull")
+	let nullSelector int = call1(native.GlobalLoad(1), "null")
+	let boolSelector int = call1(native.GlobalLoad(1), "numberWithBool:")
+	native.GlobalStore(41, call2(native.GlobalLoad(0), nullClass, nullSelector))
+	native.GlobalStore(42, call3(native.GlobalLoad(0), native.GlobalLoad(7), boolSelector, native.Untag(1)))
+	native.GlobalStore(43, call3(native.GlobalLoad(0), native.GlobalLoad(7), boolSelector, native.Untag(0)))
+	let bytes int = call1(symbol("malloc"), native.Untag(256))
+	if bytes == native.Null() { return 0 }
+	for index := 0; index < 256; index++ { native.StoreU8(native.PointerAdd(bytes, index), index) }
+	native.GlobalStore(4, bytes)
+	native.GlobalStore(13, rawStringObject("data"))
+	native.GlobalStore(24, rawStringObject("text"))
+	native.GlobalStore(34, rawStringObject("$literalValue"))
 	native.GlobalStore(44, rawStringObject("token"))
 	native.GlobalStore(45, rawStringObject("x"))
 	native.GlobalStore(46, rawStringObject("y"))
@@ -370,6 +376,8 @@ fn normalizeOperations(value int) -> int {
 		let code int = operationNameCode(operation)
 		if code > 0 { dictionarySet(value, native.GlobalLoad(49), boxedInteger(code))}
 	}
+	// Literal caches are populated only in memory after loading the artifact.
+	if operationCode(operationField(value)) == 2 { dictionaryRemove(value, native.GlobalLoad(34)) }
 	let token int = tokenField(value)
 	if token != native.Null() {
 		let code int = operationNameCode(token)
@@ -459,20 +467,18 @@ fn collectionValue(kind text, items int, element int) -> int {
 }
 fn bytesValue(data int) -> int {
 	let result int = wrapperCode(8)
-	dictionarySet(result, stringObject("data"), data)
+	dictionarySet(result, native.GlobalLoad(13), data)
 	return result
 }
-fn byteData(value int) -> int { return dictionaryGet(value, stringObject("data"))}
+fn byteData(value int) -> int { return dictionaryGet(value, native.GlobalLoad(13))}
 fn isByteType(type int) -> bool {
 	if isNull(type) { return false}
 	if ! stringEqual(stringField(type, "kind"), stringObject("named")) { return false}
 	return stringEqual(stringField(type, "name"), stringObject("byte"))
 }
 fn appendByte(value int, byteValue int) -> int {
-	let memory int = call1(symbol("malloc"), native.Untag(1))
-	native.StoreU8(memory, byteValue)
+	let memory int = native.PointerAdd(native.GlobalLoad(4), byteValue & 255)
 	message2(byteData(value), "appendBytes:length:", memory, native.Untag(1))
-	call1(symbol("free"), memory)
 	return value
 }
 
@@ -907,7 +913,7 @@ fn binaryValueAtWidth(context int, token int, left int, right int, width int) ->
 
 fn textFromData(data int) -> int {
 	let result int = wrapperCode(1)
-	dictionarySet(result, stringObject("data"), data)
+	dictionarySet(result, native.GlobalLoad(13), data)
 	return result
 }
 fn textFromString(value int) -> int {
@@ -915,7 +921,7 @@ fn textFromString(value int) -> int {
 	let data int = message2(classNamed("NSData"), "dataWithBytes:length:", stringBytes(value), native.Untag(length))
 	return textFromData(data)
 }
-fn textData(value int) -> int { return dictionaryGet(value, stringObject("data"))}
+fn textData(value int) -> int { return dictionaryGet(value, native.GlobalLoad(13))}
 fn textLength(value int) -> int { return native.Tag(message0(textData(value), "length"))}
 fn textBytes(value int) -> int { return message0(textData(value), "bytes")}
 fn textToString(value int) -> int {
@@ -954,15 +960,27 @@ fn decodeTextLiteral(source int) -> int {
 	if data == native.Null() { return native.Null()}
 	return textFromData(data)
 }
-fn textMapKey(value int) -> int {
-	let encoded int = message1(textData(value), "base64EncodedStringWithOptions:", native.Null())
-	return appendString(stringObject("s:"), encoded)
-}
 fn valueMapKey(value int) -> int {
-	if hasWrapperKind(value, "text") { return textMapKey(value)}
-	if hasWrapperCode(value, 16) { return appendString(stringObject("i64:"), message0(wideNumber(value), "stringValue"))}
+	let kind int = wrapperKind(value)
+	if kind == 1 { return textData(value) }
+	if kind == 16 { return appendString(stringObject("i64:"), message0(wideNumber(value), "stringValue"))}
 	if objectIsClass(value, native.GlobalLoad(7)) { return appendString(stringObject("i:"), valueDescription(value))}
 	return appendString(stringObject("p:"), valueDescription(value))
+}
+
+fn mapRangeKeys(entries int) -> int {
+	let encodedKeys int = newDictionary()
+	let keys int = message0(entries, "allKeys")
+	for index := 0; index < arrayCount(keys); index++ {
+		let key int = arrayAt(keys, index)
+		var encoded int = key
+		if objectIsClass(key, native.GlobalLoad(8)) {
+			let base64 int = message1(key, "base64EncodedStringWithOptions:", native.Null())
+			encoded = appendString(stringObject("s:"), base64)
+		}
+		dictionarySet(encodedKeys, encoded, key)
+	}
+	return encodedKeys
 }
 
 fn zeroValue(type int) -> int {
@@ -1173,10 +1191,8 @@ fn convertValue(type int, value int) -> int {
 			let data int = message0(classNamed("NSMutableData"), "data")
 			for index := 0; index < arrayCount(items); index ++ {
 				let byteValue int = valueInteger(arrayAt(items, index))
-				let memory int = call1(symbol("malloc"), native.Untag(1))
-				native.StoreU8(memory, byteValue)
+				let memory int = native.PointerAdd(native.GlobalLoad(4), byteValue & 255)
 				message2(data, "appendBytes:length:", memory, native.Untag(1))
-				call1(symbol("free"), memory)
 			}
 			return textFromData(data)
 		}
@@ -5398,6 +5414,26 @@ fn callValue(context int, callable int, arguments int, environment int, module i
 	return hostCall(context, name, arguments)
 }
 
+fn literalValue(expression int) -> int {
+	let cached int = dictionaryGet(expression, native.GlobalLoad(34))
+	if cached != native.Null() { return cached }
+	let token int = operationCode(tokenField(expression))
+	let text int = dictionaryGet(expression, native.GlobalLoad(24))
+	var value int = native.Null()
+	if token == 120 {
+		let bits int = message0(text, "longLongValue")
+		if boolValue(stringField(expression, "wide")) { value = wideInteger(bits) } else { value = boxedInteger(native.Tag(bits)) }
+	} else if token == 121 {
+		value = boxedInteger(native.LoadU8(stringBytes(text)))
+	} else if token == 122 {
+		value = decodeTextLiteral(text)
+	} else {
+		value = textFromString(text)
+	}
+	if value != native.Null() { dictionarySet(expression, native.GlobalLoad(34), value) }
+	return value
+}
+
 fn evaluatePrimary(context int, expression int, environment int, module int, operation int) -> int {
 	if operation == 1 {
 		let name int = nameField(expression)
@@ -5408,21 +5444,7 @@ fn evaluatePrimary(context int, expression int, environment int, module int, ope
 		if stringEqual(name, stringObject("nil")) { return nullObject()}
 		return symbolValue(name)
 	}
-	if operation == 2 {
-		let token int = operationCode(tokenField(expression))
-		let text int = stringField(expression, "text")
-		if token == 120 {
-			let bits int = message0(text, "longLongValue")
-			if boolValue(stringField(expression, "wide")) { return wideInteger(bits)}
-			return boxedInteger(native.Tag(bits))
-		}
-		if token == 121 {
-			let bytes int = stringBytes(text)
-			return boxedInteger(native.LoadU8(bytes))
-		}
-		if token == 122 { return decodeTextLiteral(text)}
-		return textFromString(text)
-	}
+	if operation == 2 { return literalValue(expression) }
 	if operation == 3 { return typeValue(stringField(expression, "type"))}
 	if operation == 4 { return closureValue(stringField(expression, "function"), environment, module)}
 	return native.Null()
@@ -5774,10 +5796,14 @@ fn executeRange(context int, statement int, environment int, module int) -> int 
 	let names int = stringField(statement, "names")
 	var count int = valueLength(value)
 	var items int = native.Null()
+	var entries int = native.Null()
+	var encodedKeys int = native.Null()
 	let kind int = wrapperKind(value)
 	if isSequenceKind(kind) { items = dictionaryGet(value, stringObject("items"))}
 	if kind == 12 {
-		items = message0(dictionaryGet(value, stringObject("entries")), "allKeys")
+		entries = dictionaryGet(value, stringObject("entries"))
+		encodedKeys = mapRangeKeys(entries)
+		items = message0(encodedKeys, "allKeys")
 		items = message1(items, "sortedArrayUsingSelector:", selector("compare:"))
 		count = arrayCount(items)
 	}
@@ -5794,7 +5820,7 @@ fn executeRange(context int, statement int, environment int, module int) -> int 
 		if kind == 12 {
 			let encoded int = arrayAt(items, index)
 			key = textFromString(message1(encoded, "substringFromIndex:", native.Untag(2)))
-			item = dictionaryGet(dictionaryGet(value, stringObject("entries")), encoded)
+			item = dictionaryGet(entries, dictionaryGet(encodedKeys, encoded))
 		}
 		if arrayCount(names) > 0 {
 			if native.Tag(message0(arrayAt(names, 0), "length")) > 0 { environmentDefine(scope, arrayAt(names, 0), key)}
