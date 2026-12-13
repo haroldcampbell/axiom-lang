@@ -91,7 +91,7 @@ fn options(args[] text) -> (TestOptions, bool) {
 	return settings, true
 }
 
-fn Command(args[] text, compileTest fn(text, text) -> int) -> int {
+fn Command(args[] text, compileTest fn(text, text, map[text] frontend.LexedSource) -> int) -> int {
 	let settings, valid = options(args)
 	if ! valid { return common.Operational("usage", "axiom test [--fixtures ROOT] [--run PREFIX] [--repeat N] [--fail-fast] [--seed VALUE] [--list] [--shard INDEX/COUNT | --file-shard INDEX/COUNT] [--cache DIR] [--worker-experiment REPORT] [--json] [ROOT|FILE_test.ax]")}
 	if settings.WorkerReport != "" && (settings.Cache != "" || settings.List) {
@@ -123,7 +123,7 @@ fn Command(args[] text, compileTest fn(text, text) -> int) -> int {
 	return result
 }
 
-fn runTests(settings TestOptions, root text, files[] text, work text, compileTest fn(text, text) -> int) -> int {
+fn runTests(settings TestOptions, root text, files[] text, work text, compileTest fn(text, text, map[text] frontend.LexedSource) -> int) -> int {
 	var total int = 0
 	var failed int = 0
 	var ordinal int = 0
@@ -173,11 +173,12 @@ fn runTests(settings TestOptions, root text, files[] text, work text, compileTes
 		let artifact text = raw.PathJoin(work, "suite-" + raw.Decimal(fileIndex) + ".axb")
 		if settings.WorkerReport != "" {
 			let coldArtifact text = artifact + ".cold"
+			let tokens map[text] frontend.LexedSource = make(map[text] frontend.LexedSource)
 			let coldStart int = raw.MonotonicMillis()
-			if compileTest(file, coldArtifact) != 0 { return common.Operational("worker", "cold compile failed for " + file)}
+			if compileTest(file, coldArtifact, tokens) != 0 { return common.Operational("worker", "cold compile failed for " + file)}
 			coldMS += raw.MonotonicMillis() - coldStart
 			let warmStart int = raw.MonotonicMillis()
-			if compileTest(file, artifact) != 0 { return common.Operational("worker", "warm compile failed for " + file)}
+			if compileTest(file, artifact, tokens) != 0 { return common.Operational("worker", "warm compile failed for " + file)}
 			warmMS += raw.MonotonicMillis() - warmStart
 			let coldBytes, coldRead = raw.ReadBytes(coldArtifact, 16777216)
 			let warmBytes, warmRead = raw.ReadBytes(artifact, 16777216)
@@ -221,9 +222,10 @@ fn runTests(settings TestOptions, root text, files[] text, work text, compileTes
 		let report text = "{\"schema\":1,\"prototype\":\"same-process-repeated-compilation\"," +
 		"\"coldMS\":" + raw.Decimal(coldMS) + ",\"warmMS\":" + raw.Decimal(warmMS) +
 		",\"files\":" + raw.Decimal(workerFiles) + ",\"artifactsEqual\":" + boolJSON(workerArtifactsEqual) +
+		",\"reuse\":\"immutable exact-source lexical tokens within each file pair\"" +
 		",\"workspaceIsolation\":\"fresh ArtifactTestCall workspace per result\"," +
 		"\"processMetrics\":" + json.Quote(raw.ProcessMetricsJSON()) +
-		",\"decision\":\"defer\",\"reason\":\"prototype exposes no justified immutable parsed-state gain\"}\n"
+		",\"decision\":\"defer\",\"reason\":\"full-suite speed and memory evidence required before adoption\"}\n"
 		if ! raw.AtomicWrite(settings.WorkerReport, [] byte(report)) { return common.Operational("worker", "cannot publish experiment report")}
 	}
 	return testSummary(settings, total, failed)
@@ -284,8 +286,8 @@ fn artifactCacheKey(settings TestOptions, root text, file text) -> (text, bool) 
 }
 
 fn cachedCompile(settings TestOptions, root text, file text, artifact text,
-compileTest fn(text, text) -> int) -> bool {
-	if settings.Cache == "" { return compileTest(file, artifact) == 0}
+compileTest fn(text, text, map[text] frontend.LexedSource) -> int) -> bool {
+	if settings.Cache == "" { return compileTest(file, artifact, nil) == 0}
 	if ! raw.MkdirAll(settings.Cache) { return false}
 	let key, keyed = artifactCacheKey(settings, root, file)
 	if ! keyed { return false}
@@ -298,7 +300,7 @@ compileTest fn(text, text) -> int) -> bool {
 		raw.AppendText(raw.PathJoin(settings.Cache, "events.log"), "hit " + key + "\n")
 		return true
 	}
-	if compileTest(file, artifact) != 0 { return false}
+	if compileTest(file, artifact, nil) != 0 { return false}
 	let built, read = raw.ReadBytes(artifact, 16777216)
 	if ! read { return false}
 	let checksum text = raw.Hex(raw.SHA256(built)) + "\n"

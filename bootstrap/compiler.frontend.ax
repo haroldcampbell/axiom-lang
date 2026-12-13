@@ -269,6 +269,7 @@ type BuildOptions struct {
 type Cursor struct {
 	Tokens[] FrontToken
 	Pos int
+	OwnTokens bool
 	Failed bool
 	Failure int
 	FailureEnd int
@@ -461,10 +462,10 @@ fn Prepare(path text, source text, requireEntry bool, testing bool, profile bool
 	return prepare(program, path, source, requireEntry, testing, profile)
 }
 
-fn PrepareShared(path text, source text, profile bool, reuse map[text] LexedSource) -> (FrontProgram, int) {
+fn PrepareShared(path text, source text, requireEntry bool, testing bool, profile bool, reuse map[text] LexedSource) -> (FrontProgram, int) {
 	let program FrontProgram = newProgram()
 	program.LexReuse = reuse
-	return prepare(program, path, source, true, false, profile)
+	return prepare(program, path, source, requireEntry, testing, profile)
 }
 
 fn PreparePackage(path text, source text, requireEntry bool, testing bool, profile bool, policies[] PackagePolicy) -> (FrontProgram, int) {
@@ -1271,8 +1272,16 @@ fn declarationConstraint(cursor Cursor, path text, module text) -> ConstraintInf
 
 fn expectTypeClose(cursor Cursor) -> bool {
 	if value(cursor) == ">>" {
-		cursor.Tokens[cursor.Pos].Value = ">"
-		cursor.Tokens[cursor.Pos].Kind = ">"
+		// A type parser may split this token, which belongs to the lexical input.
+		if !cursor.OwnTokens {
+			let tokens[]FrontToken = make([]FrontToken, len(cursor.Tokens))
+			copy(tokens, cursor.Tokens)
+			cursor.Tokens = tokens
+			cursor.OwnTokens = true
+		}
+		let token FrontToken = current(cursor)
+		cursor.Tokens[cursor.Pos] = FrontToken{Kind: ">", Class: token.Class, Value: ">",
+			Start: token.Start, End: token.End, Precedence: token.Precedence}
 		return true
 	}
 	return expect(cursor, ">")
@@ -4979,7 +4988,8 @@ fn visibleAlias(program FrontProgram, unit UnitInfo, name text) -> AliasInfo{
 }
 
 fn unitForPath(program FrontProgram, path text) -> UnitInfo{
-	for index := 0; index < len(program.Units); index ++ { if program.Units[index].Path == path { return program.Units[index]}}
+	let index int = program.UnitByPath[path] - 1
+	if index >= 0 { return program.Units[index] }
 	return UnitInfo{}
 }
 
