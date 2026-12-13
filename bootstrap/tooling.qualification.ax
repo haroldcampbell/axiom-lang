@@ -331,6 +331,88 @@ timingOutcomes[] text, generation int) -> bool {
 	len(timingOutcomes), 1, 1)
 }
 
+fn preflightInputs(root text) -> (text, bool) {
+	let groups[]text = []text{"bootstrap", "scripts", "toolchain", "test", "testdata", "lang-examples", "products"}
+	var inputs text = "m47-focused-preflight-v1\n"
+	for index := 0; index < len(groups); index++ {
+		let digest, ok = treeIdentity(raw.PathJoin(root, groups[index]))
+		if !ok { return "", false }
+		inputs += groups[index] + " " + digest + "\n"
+	}
+	return digestText(inputs), true
+}
+
+fn changedSourcePaths(root text, changed[]text) -> ([]text, bool) {
+	var sources[]text = []text{}
+	for index := 0; index < len(changed); index++ {
+		let relative text = changed[index]
+		if relative == "" || relative == "." || relative == ".." || raw.IsAbs(relative) || raw.PathClean(relative) != relative ||
+			len(relative) > 3 && relative[:3] == "../" { return sources, false }
+		if len(relative) >= 3 && relative[len(relative) - 3:] == ".ax" {
+			var path text = raw.PathJoin(root, relative)
+			if len(relative) >= 15 && relative[:15] == "docs-generated/" { path = raw.PathJoin(raw.PathDir(root), relative) }
+			if raw.IsRegular(path) { sources = append(sources, path) }
+		}
+	}
+	return sources, true
+}
+
+fn checkedPreflight(root text, runner text, evidence text, changed[]text) -> int {
+	if !raw.IsAbs(root) || !raw.IsAbs(runner) || !raw.IsRegular(runner) || !raw.IsAbs(evidence) || !outsideSource(root, evidence) {
+		return common.Operational("qualify", "preflight requires an absolute root and installed runner, and evidence outside the source")
+	}
+	let token text = raw.CapabilityToken("process.exec")
+	if token == "" { return common.Operational("qualify", "process.exec capability is required") }
+	let paths, valid = changedSourcePaths(root, changed)
+	if !valid { return common.Operational("qualify", "changed paths must be checkout-relative") }
+	if !emptyDirectory(evidence) { return common.Operational("qualify", "evidence directory must be empty") }
+	let plan text = FocusedPlanJSON(changed)
+	let before, hashed = preflightInputs(root)
+	let inventory, sourceSHA, frozen = activeInventory(root)
+	let selected, selectedOK = json.StringArray(fieldValue(plan, "selected"))
+	let repeatCount text = fieldValue(plan, "repeat")
+	if !hashed || !frozen || !selectedOK { return common.Operational("qualify", "could not inventory preflight inputs") }
+	cli.Out(plan)
+	let clean, formatReason = formatClean(paths)
+	var reason text = formatReason
+	var passes int = 0
+	let seed text = digestText(common.Join(changed, "\n") + "\n" + before)
+	for index := 0; index < len(selected) && reason == ""; index++ {
+		var suite text = selected[index]
+		// Unknown ownership still gets a bootstrap check here and the full suite after freeze.
+		if suite == "full-regressions" { suite = "TestBootstrapPairDispatch" }
+		var args[]text = []text{"test", "--run", suite, "--repeat", repeatCount, "--seed", seed, "--fail-fast",
+			"--json", "--fixtures", raw.PathJoin(root, "testdata"), raw.PathJoin(root, "test/toolchain")}
+		if suite == "reference-examples" {
+			let reference text = raw.PathJoin(raw.PathDir(root), "docs-generated/language-reference")
+			args = []text{"test", "--json", "--fixtures", reference, raw.PathJoin(reference, "verify_examples_test.ax")}
+		}
+		let result process.AsyncPrimitive = qualificationRun(token, runner, root, args, 300000)
+		let base text = raw.PathJoin(evidence, "focused-" + raw.Decimal(index + 1))
+		let stdout text = text(result.Stdout)
+		if !publishText(base + ".stdout", stdout) || !publishText(base + ".stderr", text(result.Stderr)) ||
+			!publishText(base + ".status", "suite=" + suite + "\noutcome=" + raw.Decimal(result.Outcome) + "\nexit=" +
+				raw.Decimal(result.Status) + "\nelapsedMS=" + raw.Decimal(result.ElapsedMS) + "\npeakRSSBytes=" + raw.Decimal(result.PeakRSSBytes) + "\n") { return 1 }
+		if result.Outcome != 3 || result.Status != 0 || !contains(stdout, "\"event\":\"summary\"") ||
+			contains(stdout, "\"event\":\"summary\",\"tests\":0,") {
+			reason = "focused suite failed or selected no tests: " + suite
+		} else { passes++ }
+	}
+	if reason == "" {
+		let after, stable = preflightInputs(root)
+		if !stable || before != after { reason = "preflight inputs changed during the checks" }
+	}
+	if !clean || reason != "" {
+		writePreflightReport(evidence, 1, "failed", reason, plan, "", "", passes, 0, 0)
+		cli.Err("qualify: " + reason + "\n")
+		return 1
+	}
+	if !writePreflightReport(evidence, 1, "passed", "", plan, inventory, sourceSHA, passes, 0, 0) ||
+		!publishText(raw.PathJoin(evidence, "preflight-inputs.sha256"), before + "\n") { return 1 }
+	cli.Out("PASS focused preflight " + before + "\n")
+	return 0
+}
+
 fn splitComma(value text) -> [] text {
 	var result[] text = [] text {}
 	var start int = 0
@@ -1516,13 +1598,24 @@ fn outsideSource(root text, path text) -> bool {
 	return resolved && (relative == ".." || len(relative) > 3 && relative[: 3] == "../")
 }
 
-fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool, resume text) -> int {
+fn matchesPreflight(root text, evidence text) -> bool {
+	let expected, hashed = preflightInputs(root)
+	let recorded, read = fs.ReadText(raw.PathJoin(evidence, "preflight-inputs.sha256"), 128)
+	let report, reportRead = fs.ReadText(raw.PathJoin(evidence, "preflight-report.json"), 1048576)
+	return hashed && read == fs.ReadStatus.Ok && recorded == expected + "\n" &&
+		reportRead == fs.ReadStatus.Ok && fieldValue(report, "status") == "\"passed\"" && fieldValue(report, "sourceFrozen") == "true"
+}
+
+fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool, resume text, preflight text) -> int {
 	if ! raw.IsAbs(root) || ! raw.IsAbs(seed) || ! raw.IsAbs(evidence) || ! raw.IsAbs(cache) ||
 	! outsideSource(root, evidence) || ! outsideSource(root, cache) {
 		return common.Operational("qualify", "release requires absolute paths with evidence and cache outside the source root")
 	}
 	if ! raw.CapabilityGranted("process.exec") {
 		return common.Operational("qualify", "process.exec capability is required")
+	}
+	if preflight != "" && (!raw.IsAbs(preflight) || !outsideSource(root, preflight)) {
+		return common.Operational("qualify", "preflight evidence must be an absolute path outside the source root")
 	}
 	if ! emptyDirectory(evidence) {
 		return common.Operational("qualify", "evidence directory must be empty")
@@ -1535,6 +1628,15 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	[] text { "-cf", archive, "--exclude=./.git", "--exclude=./release", "--exclude=./historical", "--exclude=./bin", "."}, [] text {}) ||
 	! releasePreparation(token, root, evidence, "source-unpack", "/usr/bin/tar", [] text { "-xf", archive, "-C", checkout}, [] text {}) {
 		return common.Operational("qualify", "could not freeze the clean release source")
+	}
+	if preflight != "" {
+		if !matchesPreflight(checkout, preflight) {
+			return common.Operational("qualify", "preflight evidence does not match the frozen release source and test inputs")
+		}
+		if !releasePreparation(token, checkout, evidence, "retain-preflight", "/bin/cp",
+			[]text{"-R", preflight, raw.PathJoin(evidence, "preflight")}, []text{}) {
+			return common.Operational("qualify", "could not retain focused preflight evidence")
+		}
 	}
 	let buildEvidence text = raw.PathJoin(evidence, "build")
 	let status int = runBuildGraph(checkout, seed, buildEvidence, cache, noCache, resume, "")
@@ -1667,6 +1769,15 @@ fn Command(args[] text) -> int {
 		cli.Out(PlanJSON())
 		return 0
 	}
+	if (len(args) == 7 || len(args) == 9) && args[0] == "preflight" && args[1] == "--root" &&
+		args[3] == "--runner" && args[5] == "--evidence" {
+		var changed[]text = []text{}
+		if len(args) == 9 {
+			if args[7] != "--changed" || args[8] == "" { return common.Operational("usage", "preflight accepts --changed CSV") }
+			changed = splitComma(args[8])
+		}
+		return checkedPreflight(args[2], args[4], args[6], changed)
+	}
 	if len(args) == 5 && args[0] == "compare-build" && args[1] == "--cached" && args[3] == "--uncached" {
 		if ! compareBuildEvidence(args[2], args[4]) {
 			return common.Operational("qualify", "build evidence differs or does not show native and compiler cache hits")
@@ -1694,11 +1805,22 @@ fn Command(args[] text) -> int {
 	}
 	if len(args) >= 9 && args[0] == "release" && args[1] == "--root" &&
 	args[3] == "--seed" && args[5] == "--evidence" && args[7] == "--cache" {
-		let noCache bool = len(args) == 10 && args[9] == "--no-cache"
+		var noCache bool = false
 		var resume text = ""
-		if len(args) == 11 && args[9] == "--resume" && raw.IsAbs(args[10]) { resume = args[10]}
-		if len(args) != 9 && ! noCache && resume == "" { return common.Operational("usage", "unknown qualify release option")}
-		return runReleaseGraph(args[2], args[4], args[6], args[8], noCache, resume)
+		var preflight text = ""
+		for index := 9; index < len(args); index++ {
+			if args[index] == "--no-cache" && !noCache {
+				noCache = true
+			} else if args[index] == "--resume" && resume == "" && index + 1 < len(args) && raw.IsAbs(args[index + 1]) {
+				index++
+				resume = args[index]
+			} else if args[index] == "--preflight" && preflight == "" && index + 1 < len(args) && raw.IsAbs(args[index + 1]) {
+				index++
+				preflight = args[index]
+			} else { return common.Operational("usage", "unknown qualify release option") }
+		}
+		if noCache && resume != "" { return common.Operational("usage", "--no-cache cannot resume a prior run") }
+		return runReleaseGraph(args[2], args[4], args[6], args[8], noCache, resume, preflight)
 	}
 	if len(args) == 4 && args[0] == "cache" && args[1] == "inspect" && args[2] == "--cache" {
 		cli.Out(CacheInspectJSON(args[3]))
