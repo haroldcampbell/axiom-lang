@@ -4,7 +4,17 @@ module main
 // by native.backend.ax. ABF validation, VM behavior and command policy live in
 // this Axiom source.
 
-fn symbol(name text) -> int { return native.Symbol(name)}
+// Only static native names reach this process-lifetime lookup.
+fn symbol(name text) -> int {
+	let cache int = native.GlobalLoad(4)
+	if cache == native.Null() { return native.Symbol(name)}
+	let table int = native.Untag(native.LoadU64(native.PointerAdd(cache, 288)))
+	let saved int = call2(native.Untag(native.LoadU64(native.PointerAdd(cache, 272))), table, name)
+	if saved != native.Null() { return saved}
+	let address int = native.Symbol(name)
+	if address != native.Null() { call3(native.Untag(native.LoadU64(native.PointerAdd(cache, 280))), table, name, address)}
+	return address
+}
 fn call0(function int) -> int { return native.Call0(function)}
 fn call1(function int, a any) -> int { return native.Call1(function, a)}
 fn call2(function int, a any, b any) -> int { return native.Call2(function, a, b)}
@@ -150,18 +160,21 @@ fn initializeFoundation() -> int {
 	native.GlobalStore(41, call2(native.GlobalLoad(0), nullClass, nullSelector))
 	native.GlobalStore(42, call3(native.GlobalLoad(0), native.GlobalLoad(7), boolSelector, native.Untag(1)))
 	native.GlobalStore(43, call3(native.GlobalLoad(0), native.GlobalLoad(7), boolSelector, native.Untag(0)))
-	let bytes int = call1(symbol("malloc"), native.Untag(288))
+	let bytes int = call1(symbol("malloc"), native.Untag(296))
 	if bytes == native.Null() { return 0}
 	for index := 0; index < 256; index ++ { native.StoreU8(native.PointerAdd(bytes, index), index)}
 	let createNameTable int = symbol("CFDictionaryCreateMutable")
 	let strings int = call4(createNameTable, native.Null(), native.Null(), native.Null(), native.Null())
 	let selectors int = call4(createNameTable, native.Null(), native.Null(), native.Null(), native.Null())
+	let symbols int = call4(createNameTable, native.Null(), native.Null(), native.Null(), native.Null())
+	if symbols == native.Null() { return 0}
 	if strings == native.Null() { return 0}
 	if selectors == native.Null() { return 0}
 	native.StoreU64(native.PointerAdd(bytes, 256), native.Tag(strings))
 	native.StoreU64(native.PointerAdd(bytes, 264), native.Tag(selectors))
 	native.StoreU64(native.PointerAdd(bytes, 272), native.Tag(symbol("CFDictionaryGetValue")))
 	native.StoreU64(native.PointerAdd(bytes, 280), native.Tag(symbol("CFDictionarySetValue")))
+	native.StoreU64(native.PointerAdd(bytes, 288), native.Tag(symbols))
 	native.GlobalStore(4, bytes)
 	native.GlobalStore(13, rawStringObject("data"))
 	native.GlobalStore(24, rawStringObject("text"))
@@ -404,7 +417,7 @@ fn appendString(left int, right int) -> int { return message1(left, "stringByApp
 fn valueDescription(value int) -> int {
 	if isNull(value) { return stringObject("<nil>")}
 	if hasWrapperCode(value, 16) { return message0(wideNumber(value), "stringValue")}
-	if hasWrapperKind(value, "text") {
+	if hasWrapperCode(value, 1) {
 		let decoded int = textToString(value)
 		if decoded != native.Null() { return decoded}
 		return stringObject("<invalid-utf8>")
@@ -459,25 +472,6 @@ fn wrapperCode(kind int) -> int {
 	dictionarySet(result, native.GlobalLoad(48), boxedInteger(kind))
 	return result
 }
-fn kindCode(kind text) -> int {
-	if cstringEqual(kind, "text") { return 1}
-	if cstringEqual(kind, "record") { return 2}
-	if cstringEqual(kind, "symbol") { return 3}
-	if cstringEqual(kind, "multi") { return 4}
-	if cstringEqual(kind, "type") { return 5}
-	if cstringEqual(kind, "closure") { return 6}
-	if cstringEqual(kind, "method") { return 7}
-	if cstringEqual(kind, "bytes") { return 8}
-	if cstringEqual(kind, "environment") { return 9}
-	if cstringEqual(kind, "runtime") { return 10}
-	if cstringEqual(kind, "flow") { return 11}
-	if cstringEqual(kind, "map") { return 12}
-	if cstringEqual(kind, "slice") { return 13}
-	if cstringEqual(kind, "array") { return 14}
-	if cstringEqual(kind, "pointer") { return 15}
-	return 0
-}
-fn wrapper(kind text) -> int { return wrapperCode(kindCode(kind))}
 fn recordValue(typeName text) -> int {
 	let result int = wrapperCode(2)
 	dictionarySet(result, stringObject("type"), stringObject(typeName))
@@ -494,7 +488,6 @@ fn wrapperKind(value int) -> int {
 	return integerValue(encoded)
 }
 fn hasWrapperCode(value int, kind int) -> bool { return wrapperKind(value) == kind}
-fn hasWrapperKind(value int, kind text) -> bool { return hasWrapperCode(value, kindCode(kind))}
 fn symbolValue(name int) -> int {
 	let result int = wrapperCode(3)
 	dictionarySet(result, stringObject("name"), name)
@@ -523,8 +516,8 @@ fn methodValue(receiver int, name int) -> int {
 	dictionarySet(result, stringObject("name"), name)
 	return result
 }
-fn collectionValue(kind text, items int, element int) -> int {
-	let result int = wrapper(kind)
+fn collectionValue(kind int, items int, element int) -> int {
+	let result int = wrapperCode(kind)
 	dictionarySet(result, stringObject("items"), items)
 	dictionarySet(result, stringObject("element"), element)
 	return result
@@ -1062,7 +1055,7 @@ fn zeroValue(type int) -> int {
 			if count >= 0 {
 				let items int = newArray()
 				for index := 0; index < count; index ++ { arrayAdd(items, zeroValue(stringField(type, "elem")))}
-				return collectionValue("array", items, stringField(type, "elem"))
+				return collectionValue(14, items, stringField(type, "elem"))
 			}
 		}
 		return nullObject()
@@ -1155,7 +1148,7 @@ fn sliceValue(context int, value int, low int, high int) -> int {
 		if end < low { return runtimeFail(context, stringObject("slice bounds out of range"))}
 		if end > arrayCount(items) { return runtimeFail(context, stringObject("slice bounds out of range"))}
 		let selected int = message2(items, "subarrayWithRange:", native.Untag(low), native.Untag(end - low))
-		return collectionValue("slice", arrayCopy(selected), dictionaryGet(value, stringObject("element")))
+		return collectionValue(13, arrayCopy(selected), dictionaryGet(value, stringObject("element")))
 	}
 	return runtimeFail(context, stringObject("value is not sliceable"))
 }
@@ -1181,7 +1174,7 @@ fn evaluateComposite(context int, expression int, environment int, module int) -
 	let kind int = stringField(type, "kind")
 	let elements int = stringField(expression, "elements")
 	if stringEqual(kind, stringObject("map")) {
-		let result int = wrapper("map")
+		let result int = wrapperCode(12)
 		let entries int = newDictionary()
 		dictionarySet(result, stringObject("entries"), entries)
 		dictionarySet(result, stringObject("element"), stringField(type, "elem"))
@@ -1215,11 +1208,11 @@ fn evaluateComposite(context int, expression int, environment int, module int) -
 		}
 		let lengthObject int = stringField(type, "length")
 		if ! isNull(lengthObject) {
-			if integerValue(lengthObject) >= 0 { return collectionValue("array", items, stringField(type, "elem"))}
+			if integerValue(lengthObject) >= 0 { return collectionValue(14, items, stringField(type, "elem"))}
 		}
-		return collectionValue("slice", items, stringField(type, "elem"))
+		return collectionValue(13, items, stringField(type, "elem"))
 	}
-	let result int = wrapper("record")
+	let result int = wrapperCode(2)
 	let fields int = newDictionary()
 	dictionarySet(result, stringObject("fields"), fields)
 	dictionarySet(result, stringObject("type"), stringField(type, "name"))
@@ -1245,15 +1238,15 @@ fn convertValue(type int, value int) -> int {
 	let kind int = stringField(type, "kind")
 	if stringEqual(kind, stringObject("slice")) {
 		if isByteType(stringField(type, "elem")) {
-			if hasWrapperKind(value, "text") { return bytesValue(message0(textData(value), "mutableCopy"))}
+			if hasWrapperCode(value, 1) { return bytesValue(message0(textData(value), "mutableCopy"))}
 		}
 		return value
 	}
 	if ! stringEqual(kind, stringObject("named")) { return value}
 	let name int = stringField(type, "name")
 	if stringEqual(name, stringObject("string")) {
-		if hasWrapperKind(value, "text") { return value}
-		if hasWrapperKind(value, "bytes") { return textFromData(message0(byteData(value), "copy"))}
+		if hasWrapperCode(value, 1) { return value}
+		if hasWrapperCode(value, 8) { return textFromData(message0(byteData(value), "copy"))}
 		if isSequence(value) {
 			let items int = dictionaryGet(value, stringObject("items"))
 			let data int = message0(classNamed("NSMutableData"), "data")
@@ -1291,12 +1284,12 @@ fn builtinCall(context int, name int, arguments int) -> int {
 	if code == 2 {
 		if arrayCount(arguments) < 1 { return runtimeFail(context, stringObject("make expects a type"))}
 		let typed int = arrayAt(arguments, 0)
-		if ! hasWrapperKind(typed, "type") { return runtimeFail(context, stringObject("make expects a type"))}
+		if ! hasWrapperCode(typed, 5) { return runtimeFail(context, stringObject("make expects a type"))}
 		let type int = dictionaryGet(typed, stringObject("value"))
 		let kind int = stringField(type, "kind")
 		let values int = newArray()
 		if stringEqual(kind, stringObject("map")) {
-			let result int = wrapper("map")
+			let result int = wrapperCode(12)
 			dictionarySet(result, stringObject("entries"), newDictionary())
 			dictionarySet(result, stringObject("element"), stringField(type, "elem"))
 			arrayAdd(values, result)
@@ -1312,7 +1305,7 @@ fn builtinCall(context int, name int, arguments int) -> int {
 			}
 			let items int = newArray()
 			for index := 0; index < count; index ++ { arrayAdd(items, zeroValue(stringField(type, "elem")))}
-			arrayAdd(values, collectionValue("slice", items, stringField(type, "elem")))
+			arrayAdd(values, collectionValue(13, items, stringField(type, "elem")))
 			return values
 		}
 		return runtimeFail(context, stringObject("unsupported make type"))
@@ -1320,13 +1313,13 @@ fn builtinCall(context int, name int, arguments int) -> int {
 	if code == 3 {
 		if arrayCount(arguments) < 2 { return runtimeFail(context, stringObject("append expects values"))}
 		let source int = arrayAt(arguments, 0)
-		if hasWrapperKind(source, "bytes") {
+		if hasWrapperCode(source, 8) {
 			for index := 1; index < arrayCount(arguments); index ++ { appendByte(source, valueInteger(arrayAt(arguments, index)))}
 			let values int = newArray()
 			arrayAdd(values, source)
 			return values
 		}
-		if ! hasWrapperKind(source, "slice") { return runtimeFail(context, stringObject("append expects a slice"))}
+		if ! hasWrapperCode(source, 13) { return runtimeFail(context, stringObject("append expects a slice"))}
 		let items int = dictionaryGet(source, stringObject("items"))
 		for index := 1; index < arrayCount(arguments); index ++ { arrayAdd(items, arrayAt(arguments, index))}
 		let values int = newArray()
@@ -1339,16 +1332,16 @@ fn builtinCall(context int, name int, arguments int) -> int {
 		let source int = arrayAt(arguments, 1)
 		var count int = valueLength(destination)
 		if valueLength(source) < count { count = valueLength(source)}
-		if hasWrapperKind(destination, "bytes") {
-			if hasWrapperKind(source, "bytes") {
+		if hasWrapperCode(destination, 8) {
+			if hasWrapperCode(source, 8) {
 				call3(symbol("memcpy"), message0(byteData(destination), "mutableBytes"), message0(byteData(source), "bytes"), native.Untag(count))
 				let values int = newArray()
 				arrayAdd(values, boxedInteger(count))
 				return values
 			}
 		}
-		if hasWrapperKind(destination, "slice") {
-			if hasWrapperKind(source, "slice") {
+		if hasWrapperCode(destination, 13) {
+			if hasWrapperCode(source, 13) {
 				let destinationItems int = dictionaryGet(destination, stringObject("items"))
 				let sourceItems int = dictionaryGet(source, stringObject("items"))
 				for index := 0; index < count; index ++ { arraySet(destinationItems, index, arrayAt(sourceItems, index))}
@@ -1372,8 +1365,8 @@ fn builtinCall(context int, name int, arguments int) -> int {
 	if code == 7 {
 		let typed int = arrayAt(arguments, 0)
 		let cell int = newArray()
-		if hasWrapperKind(typed, "type") { arrayAdd(cell, zeroValue(dictionaryGet(typed, stringObject("value"))))} else { arrayAdd(cell, nullObject())}
-		let pointer int = wrapper("pointer")
+		if hasWrapperCode(typed, 5) { arrayAdd(cell, zeroValue(dictionaryGet(typed, stringObject("value"))))} else { arrayAdd(cell, nullObject())}
+		let pointer int = wrapperCode(15)
 		dictionarySet(pointer, stringObject("cell"), cell)
 		let values int = newArray()
 		arrayAdd(values, pointer)
@@ -1506,8 +1499,8 @@ fn hostResult3(first int, second int, third int) -> int {
 }
 
 fn jsonData(value int) -> int {
-	if hasWrapperKind(value, "text") { return textData(value)}
-	if hasWrapperKind(value, "bytes") { return byteData(value)}
+	if hasWrapperCode(value, 1) { return textData(value)}
+	if hasWrapperCode(value, 8) { return byteData(value)}
 	return native.Null()
 }
 fn jsonParse(value int) -> int {
@@ -1547,7 +1540,7 @@ fn jsonArrayFragments(context int, value int) -> int {
 		if encoded == native.Null() { return native.Null()}
 		arrayAdd(items, encoded)
 	}
-	let result int = collectionValue("slice", items, namedType("text"))
+	let result int = collectionValue(13, items, namedType("text"))
 	dictionarySet(cache, data, result)
 	dictionarySet(context, stringObject("jsonArrayCount"), boxedInteger(cacheCount + 1))
 	return result
@@ -1661,7 +1654,7 @@ fn jsonObjectFragments(context int, value int) -> int {
 		if encoded == native.Null() { return native.Null()}
 		arrayAdd(items, encoded)
 	}
-	let result int = collectionValue("slice", items, namedType("text"))
+	let result int = collectionValue(13, items, namedType("text"))
 	dictionarySet(cache, data, result)
 	dictionarySet(context, stringObject("jsonObjectCount"), boxedInteger(cacheCount + 1))
 	return result
@@ -2027,7 +2020,7 @@ fn artifactTestCall(path int, name int, caseName int, fixtureRoot int, memo int)
 	if program == native.Null() { return hostResult3(textFromString(stringObject("")), textFromString(native.GlobalLoad(10)), boxedInteger(2))}
 	let argumentItems int = newArray()
 	arrayAdd(argumentItems, caseName)
-	let cliArguments int = collectionValue("slice", argumentItems, namedType("text"))
+	let cliArguments int = collectionValue(13, argumentItems, namedType("text"))
 	let nested int = runtimeContext(program, cliArguments)
 	dictionarySet(nested, stringObject("captureChannels"), boolean(true))
 	dictionarySet(nested, stringObject("testExecutable"), runningExecutable())
@@ -2096,7 +2089,7 @@ fn readTestWord(pointer int) -> int {
 fn loadTestPointer(slot int) -> int { return native.Untag(native.LoadU64(slot))}
 
 fn testCString(value int) -> int {
-	if ! hasWrapperKind(value, "text") { return native.Null()}
+	if ! hasWrapperCode(value, 1) { return native.Null()}
 	let length int = textLength(value)
 	let bytes int = textBytes(value)
 	if length > 0 {
@@ -2251,7 +2244,7 @@ fn testCommandClock() -> int {
 }
 
 fn processTextLength(value int) -> int {
-	if ! hasWrapperKind(value, "text") { return-1}
+	if ! hasWrapperCode(value, 1) { return-1}
 	let length int = textLength(value)
 	if length > 65536 { return-1}
 	if length > 0 {
@@ -2605,7 +2598,7 @@ outcome int, metrics int) -> int {
 	arrayAdd(result, boxedInteger(status))
 	arrayAdd(result, bytesValue(out))
 	arrayAdd(result, bytesValue(err))
-	arrayAdd(result, collectionValue("slice", metrics, namedType("int")))
+	arrayAdd(result, collectionValue(13, metrics, namedType("int")))
 	return result
 }
 
@@ -2906,7 +2899,7 @@ fn testEnvChanges(edits int) -> int {
 	var size int = 0
 	for index := 0; index < arrayCount(edits); index ++ {
 		let entry int = arrayAt(edits, index)
-		if ! hasWrapperKind(entry, "text") { return native.Null()}
+		if ! hasWrapperCode(entry, 1) { return native.Null()}
 		let length int = textLength(entry)
 		size += length + 1
 		if size > 65536 { return native.Null()}
@@ -3344,7 +3337,7 @@ fn copyTestFixture(manager int, source int, destination int) -> bool {
 	if ! createTestDirectory(manager, destination) { return false}
 	let items int = newArray()
 	for index := 0; index < arrayCount(names); index ++ { arrayAdd(items, textFromString(arrayAt(names, index)))}
-	let ordered int = dictionaryGet(sortTextValues(collectionValue("slice", items, namedType("text"))), stringObject("items"))
+	let ordered int = dictionaryGet(sortTextValues(collectionValue(13, items, namedType("text"))), stringObject("items"))
 	for index := 0; index < arrayCount(ordered); index ++ {
 		let name int = textToString(arrayAt(ordered, index))
 		let input int = message1(source, "stringByAppendingPathComponent:", name)
@@ -3542,7 +3535,7 @@ fn artifactInvoke(path int, name int, arguments int) -> int {
 fn runExecutable(path int) -> int {
 	let program int = artifactProgram(textToString(path))
 	if program == native.Null() { return hostResult2(textFromString(stringObject("")), boxedInteger(2))}
-	let arguments int = collectionValue("slice", newArray(), namedType("text"))
+	let arguments int = collectionValue(13, newArray(), namedType("text"))
 	let nested int = runtimeContext(program, arguments)
 	dictionarySet(nested, stringObject("captureChannels"), boolean(true))
 	let function int = dictionaryGet(dictionaryGet(nested, stringObject("functions")), stringField(program, "entry"))
@@ -3649,7 +3642,7 @@ fn httpClient(context int, client int, callback int, maximum int) -> int {
 	if values != native.Null() {
 		if arrayCount(values) == 1 {
 			let response int = arrayAt(values, 0)
-			if hasWrapperKind(response, "record") {
+			if hasWrapperCode(response, 2) {
 				status = valueInteger(recordGet(response, "Status"))
 				responseBody = recordGet(response, "Body")
 			}
@@ -3925,8 +3918,8 @@ fn hostCore(context int, name int, arguments int) -> int {
 	if stringEqual(name, stringObject("raw.SHA256")) {
 		let value int = arrayAt(arguments, 0)
 		var data int = native.Null()
-		if hasWrapperKind(value, "bytes") { data = byteData(value)}
-		if hasWrapperKind(value, "text") { data = textData(value)}
+		if hasWrapperCode(value, 8) { data = byteData(value)}
+		if hasWrapperCode(value, 1) { data = textData(value)}
 		if data == native.Null() { return hostResult1(bytesValue(message0(classNamed("NSMutableData"), "data")))}
 		let digest int = message1(classNamed("NSMutableData"), "dataWithLength:", native.Untag(32))
 		call3(symbol("CC_SHA256"), message0(data, "bytes"), message0(data, "length"), message0(digest, "mutableBytes"))
@@ -4187,8 +4180,8 @@ fn pathJoin(left int, right int) -> int {
 	return textFromString(message1(first, "stringByAppendingPathComponent:", second))
 }
 fn bytesFromValue(value int) -> int {
-	if hasWrapperKind(value, "bytes") { return byteData(value)}
-	if hasWrapperKind(value, "text") { return textData(value)}
+	if hasWrapperCode(value, 8) { return byteData(value)}
+	if hasWrapperCode(value, 1) { return textData(value)}
 	return native.Null()
 }
 fn hexValue(value int) -> int {
@@ -4227,7 +4220,7 @@ fn sortTextValues(value int) -> int {
 			arraySet(result, position, item)
 		}
 	}
-	return collectionValue("slice", result, namedType("text"))
+	return collectionValue(13, result, namedType("text"))
 }
 
 fn listFilesystem(rootValue int, suffixValue int, relative bool, strict bool) -> int {
@@ -4257,7 +4250,7 @@ fn listFilesystem(rootValue int, suffixValue int, relative bool, strict bool) ->
 		}
 		entry = message0(enumerator, "nextObject")
 	}
-	return sortTextValues(collectionValue("slice", items, namedType("text")))
+	return sortTextValues(collectionValue(13, items, namedType("text")))
 }
 
 fn temporaryTemplate(prefix int) -> int {
@@ -4593,7 +4586,7 @@ fn fsPathOperation(pathValue int, operation int, permissions int) -> int {
 }
 
 fn fsListBounded(pathValue int, limit int) -> int {
-	let empty int = collectionValue("slice", newArray(), namedType("text"))
+	let empty int = collectionValue(13, newArray(), namedType("text"))
 	if limit < 0 { return hostResult2(empty, boxedInteger(1))}
 	if limit > 4096 { return hostResult2(empty, boxedInteger(1))}
 	let meta int = fsMetadata(pathValue)
@@ -4625,7 +4618,7 @@ fn fsListBounded(pathValue int, limit int) -> int {
 		}
 		entry = message0(enumerator, "nextObject")
 	}
-	return hostResult2(sortTextValues(collectionValue("slice", files, namedType("text"))), boxedInteger(0))
+	return hostResult2(sortTextValues(collectionValue(13, files, namedType("text"))), boxedInteger(0))
 }
 
 fn hostFilesystem(context int, name int, arguments int) -> int {
@@ -4715,12 +4708,12 @@ fn hostFilesystem(context int, name int, arguments int) -> int {
 	}
 	if stringEqual(name, stringObject("raw.ListTree")) {
 		let paths int = listFilesystem(arrayAt(arguments, 0), native.Null(), true, true)
-		if paths == native.Null() { return hostResult2(collectionValue("slice", newArray(), namedType("text")), boolean(false))}
+		if paths == native.Null() { return hostResult2(collectionValue(13, newArray(), namedType("text")), boolean(false))}
 		return hostResult2(paths, boolean(true))
 	}
 	if stringEqual(name, stringObject("raw.ListFiles")) {
 		let paths int = listFilesystem(arrayAt(arguments, 0), arrayAt(arguments, 1), false, false)
-		if paths == native.Null() { return hostResult1(collectionValue("slice", newArray(), namedType("text")))}
+		if paths == native.Null() { return hostResult1(collectionValue(13, newArray(), namedType("text")))}
 		return hostResult1(paths)
 	}
 	if stringEqual(name, stringObject("raw.Exists")) { return hostResult1(boolean(fileExists(arrayAt(arguments, 0), false)))}
@@ -4815,12 +4808,12 @@ fn hostJSON(context int, name int, arguments int) -> int {
 	// order so dispatch does not repeat eight string comparisons per field.
 	if stringEqual(name, stringObject("raw.JSONObject")) {
 		let fragments int = jsonObjectFragments(context, arrayAt(arguments, 0))
-		if fragments == native.Null() { return hostResult2(collectionValue("slice", newArray(), namedType("text")), boolean(false))}
+		if fragments == native.Null() { return hostResult2(collectionValue(13, newArray(), namedType("text")), boolean(false))}
 		return hostResult2(fragments, boolean(true))
 	}
 	if stringEqual(name, stringObject("raw.JSONArray")) {
 		let fragments int = jsonArrayFragments(context, arrayAt(arguments, 0))
-		if fragments == native.Null() { return hostResult2(collectionValue("slice", newArray(), namedType("text")), boolean(false))}
+		if fragments == native.Null() { return hostResult2(collectionValue(13, newArray(), namedType("text")), boolean(false))}
 		return hostResult2(fragments, boolean(true))
 	}
 	if stringEqual(name, stringObject("raw.JSONString")) {
@@ -5629,7 +5622,7 @@ fn evaluateOperation(context int, expression int, environment int, module int, o
 			if operationCode(operationField(operand)) == 1 {
 				let cell int = environmentCell(environment, nameField(operand))
 				if cell == native.Null() { return runtimeFail(context, stringObject("unknown address target"))}
-				let pointer int = wrapper("pointer")
+				let pointer int = wrapperCode(15)
 				dictionarySet(pointer, stringObject("cell"), cell)
 				return pointer
 			}
@@ -5699,7 +5692,7 @@ fn evaluateOperation(context int, expression int, environment int, module int, o
 	if operation == 11 { return evaluateComposite(context, expression, environment, module)}
 	if operation == 12 {
 		let pointer int = evaluate(context, xField(expression), environment, module)
-		if ! hasWrapperKind(pointer, "pointer") { return runtimeFail(context, stringObject("cannot dereference value"))}
+		if ! hasWrapperCode(pointer, 15) { return runtimeFail(context, stringObject("cannot dereference value"))}
 		return arrayAt(dictionaryGet(pointer, stringObject("cell")), 0)
 	}
 	return native.Null()
@@ -5774,7 +5767,7 @@ fn assignTarget(context int, target int, value int, environment int, module int,
 	}
 	if operation == 12 {
 		let pointer int = evaluate(context, stringField(target, "x"), environment, module)
-		if ! hasWrapperKind(pointer, "pointer") { runtimeFail(context, stringObject("cannot assign through value")); return false}
+		if ! hasWrapperCode(pointer, 15) { runtimeFail(context, stringObject("cannot assign through value")); return false}
 		arraySet(dictionaryGet(pointer, stringObject("cell")), 0, value)
 		return true
 	}
@@ -5817,8 +5810,8 @@ fn executeDeclaration(context int, statement int, environment int, module int) -
 				let lengthObject int = stringField(type, "length")
 				if ! isNull(lengthObject) {
 					if integerValue(lengthObject) >= 0 {
-						if hasWrapperKind(value, "array") {
-							value = collectionValue("array", arrayCopy(dictionaryGet(value, stringObject("items"))), dictionaryGet(value, stringObject("element")))
+						if hasWrapperCode(value, 14) {
+							value = collectionValue(14, arrayCopy(dictionaryGet(value, stringObject("items"))), dictionaryGet(value, stringObject("element")))
 						}
 					}
 				}
@@ -6152,7 +6145,7 @@ fn executeStatement(context int, statement int, environment int, module int) -> 
 	if operation == 22 {
 		let values int = newArray()
 		if stringEqual(stringField(statement, "token"), stringObject("goto")) { arrayAdd(values, nameField(statement))}
-		let flow int = wrapper("flow")
+		let flow int = wrapperCode(11)
 		dictionarySet(flow, stringObject("kind"), stringField(statement, "token"))
 		dictionarySet(flow, stringObject("values"), values)
 		return flow
@@ -6565,7 +6558,7 @@ fn textFromCString(value any) -> int {
 fn commandArguments(start int) -> int {
 	let items int = newArray()
 	for index := start; index < native.ArgCount(); index ++ { arrayAdd(items, textFromCString(native.Arg(index)))}
-	return collectionValue("slice", items, namedType("text"))
+	return collectionValue(13, items, namedType("text"))
 }
 
 fn writeRuntimeFailure() -> int {

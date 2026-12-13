@@ -169,7 +169,7 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 	if ! raw.Mkdir(clean) || ! raw.Mkdir(stock) {
 		return failure("could not create clean-source and stock directories")
 	}
-	let env[] text = [] text { "LC_ALL=C", "LANG=C", "COPYFILE_DISABLE=1", "AXIOM_CAPABILITIES=",
+	let env[] text = [] text { "LC_ALL=C", "LANG=C", "COPYFILE_DISABLE=1", "AXIOM_CAPABILITIES",
 		"AXIOM_STDLIB", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE", "AXIOM_INSTALL_RUNNER",
 		"AXIOM_NATIVE_LISTING", "AXIOM_DIAGNOSTIC_STAGE", "AXIOM_DIAGNOSTIC_FORMAT", "AXIOM_REPOSITORY_TRACE",
 		"AXIOM_RUNNER", "AXIOM_BUILDER", "AXIOM_EXPECTED_RUNNER_SHA256", "AXIOM_REBUILD_TRACE", "AXIOM_NATIVE_REBUILD_TRACE"}
@@ -241,8 +241,7 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 		Backend: scratch + "/sentinel-backend.axb", Source: clean, Work: scratch,
 		Report: evidence, SubjectEnv: restricted, HostEnv: env}
 	let scheduled bool = raw.Getenv("AXIOM_M47_PARALLEL") == "1" && raw.CapabilityGranted("process.exec")
-	let checksPassed bool = verifyNative(probe) &&
-	verifyCandidateAndNative(probe, release, prefix, root, shipped, scheduled) &&
+	let checksPassed bool = verifyCandidateAndNative(probe, release, prefix, root, shipped, scheduled) &&
 	reproduce(probe, release, shipped, scheduled)
 	let calls, logRead = raw.ReadText(scratch + "/forbidden-tool.log", 1048576)
 	if ! logRead || ! record(evidence, "forbidden-tools.log", calls) {
@@ -401,8 +400,12 @@ fn FileShards(job ReleaseJob) -> [] ReleaseJob{
 }
 
 fn FileShardsInLanes(job ReleaseJob, count int) -> [] ReleaseJob{
+	return fileShardsAt(job, count, count / 2)
+}
+
+fn fileShardsAt(job ReleaseJob, count int, firstLane int) -> [] ReleaseJob{
 	var shards[] ReleaseJob = [] ReleaseJob{}
-	let secondLane int = count / 2 + 1
+	let secondLane int = firstLane + 1
 	let total text = raw.Decimal(count)
 	for index := 1; index <= count; index ++ {
 		let suffix text = raw.Decimal(index)
@@ -978,6 +981,16 @@ fn releaseJobAssertions(evidence Evidence, job ReleaseJob) -> bool {
 }
 
 fn RunReleaseJobs(root text, evidence Evidence, jobs[] ReleaseJob, parallel bool) -> bool {
+	return RunReleaseJobsWithPrelude(root, evidence, jobs, parallel, "", fn() -> bool { return true})
+}
+
+fn startReleaseWork(token text, root text, job ReleaseJob) -> ReleaseWork{
+	let request process.Request = releaseRequest(root, job.Executable, job.Arguments, job.Environment, job.TimeoutMS)
+	let started int = raw.MonotonicMillis()
+	return ReleaseWork{ Job: job, Handle: process.Start(token, request), StartedMS: started}
+}
+
+fn RunReleaseJobsWithPrelude(root text, evidence Evidence, jobs[] ReleaseJob, parallel bool, early text, prepare fn() -> bool) -> bool {
 	let token text = raw.CapabilityToken("process.exec")
 	if token == "" { return failure("could not acquire process capability for release jobs")}
 	var active[] ReleaseWork = [] ReleaseWork{}
@@ -988,10 +1001,44 @@ fn RunReleaseJobs(root text, evidence Evidence, jobs[] ReleaseJob, parallel bool
 	var checkedAt int = 0
 	var room bool = false
 	var plan text = ""
+	let prelude text = "native-fixture-probes"
+	if early != "" { plan = prelude + "\t\n"}
 	for index := 0; index < len(jobs); index ++ {
-		plan += jobs[index].Name + "\t" + common.Join(jobs[index].Predecessors, ",") + "\n"
+		let job ReleaseJob = jobs[index]
+		var dependencies[] text = job.Predecessors
+		if early != "" && job.Name != early { dependencies = append(copyEnvironment(dependencies), prelude)}
+		plan += job.Name + "\t" + common.Join(dependencies, ",") + "\n"
 	}
 	if ! record(evidence, "release-jobs.plan.tsv", plan) { return false}
+	// Native fixture probes already supervise one child at a time. One
+	// independent reproduction job may run beside them under the same limit.
+	if early != "" && parallel {
+		for index := 0; index < len(jobs); index ++ {
+			let job ReleaseJob = jobs[index]
+			if job.Name != early || len(job.Predecessors) != 0 { continue}
+			if ! releaseMemoryAvailable(token, root, evidence.MemoryFloor) { break}
+			let work ReleaseWork = startReleaseWork(token, root, job)
+			startedJobs[job.Name] = true
+			remaining --
+			if work.Handle.State == 0 { active = append(active, work)
+			} else if releaseJobPassed(evidence, work, work.Handle) {
+				completedJobs[job.Name] = true
+			} else { failed = job.Name}
+			break
+		}
+	}
+	if early != "" {
+		if failed != "" {
+			record(evidence, prelude + ".status", "state=skipped\nreason=release job failed\n")
+		} else {
+			let start int = raw.MonotonicMillis()
+			let passed bool = prepare()
+			var outcome text = "fail"
+			if passed { outcome = "pass"}
+			if ! record(evidence, prelude + ".status", "status=" + outcome + "\nelapsedMs=" +
+			raw.Decimal(raw.MonotonicMillis() - start) + "\n") || ! passed { failed = prelude}
+		}
+	}
 	for(remaining > 0 || len(active) > 0) && failed == "" {
 		var running[] ReleaseWork = [] ReleaseWork{}
 		for index := 0; index < len(active); index ++ {
@@ -1025,13 +1072,10 @@ fn RunReleaseJobs(root text, evidence Evidence, jobs[] ReleaseJob, parallel bool
 			}
 			startedJobs[job.Name] = true
 			remaining --
-			let request process.Request = releaseRequest(root, job.Executable, job.Arguments, job.Environment, job.TimeoutMS)
-			let started int = raw.MonotonicMillis()
-			let handle process.AsyncPrimitive = process.Start(token, request)
-			let work ReleaseWork = ReleaseWork{ Job: job, Handle: handle, StartedMS: started}
-			if handle.State == 0 {
+			let work ReleaseWork = startReleaseWork(token, root, job)
+			if work.Handle.State == 0 {
 				active = append(active, work)
-			} else if releaseJobPassed(evidence, work, handle) {
+			} else if releaseJobPassed(evidence, work, work.Handle) {
 				completedJobs[job.Name] = true
 			} else {
 				failed = job.Name
@@ -1143,7 +1187,7 @@ fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root t
 	let nativeJob ReleaseJob = ReleaseJob{ Name: "native-self-rebuild", Executable: release + "/scripts/rebuild-m62.sh",
 		Arguments: [] text { probe.Work + "/t1"}, Environment: nativeRebuildEnvironment(probe), TimeoutMS: 1800000}
 	if ! scheduled {
-		if ! record(evidence, "native-rebuild.schedule", "mode=serial\n") ||
+		if ! verifyNative(probe) || ! record(evidence, "native-rebuild.schedule", "mode=serial\n") ||
 		! jobExpected(evidence, tokenLimit.Name, tokenLimit.Executable, tokenLimit.Arguments,
 		tokenLimit.Environment, tokenLimit.TimeoutMS, evidence.MemoryFloor, tokenLimit.ExpectedExit[0]) ||
 		! releaseJobAssertions(evidence, tokenLimit) { return false}
@@ -1172,11 +1216,23 @@ fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root t
 		var count int = 16
 		if files < count { count = files}
 		if count < 2 { count = 2}
-		shards = FileShardsInLanes(regressions, count)
-		for index := 0; index < len(shards); index ++ {
-			let shard ReleaseJob = shards[index]
-			if index > 0 { shard.Predecessors = append(shard.Predecessors, "native-r1-self-test")}
-			jobs = append(jobs, shard)
+		var secondLane int = count / 2
+		// The measured later half of the installed suite takes longer.
+		// Give its lane seven of the sixteen contiguous file batches.
+		if count == 16 { secondLane = 9}
+		shards = fileShardsAt(regressions, count, secondLane)
+		let remainingLane int = len(shards) - secondLane
+		for offset := 0; offset < secondLane || offset < remainingLane; offset ++ {
+			if offset < secondLane {
+				let first ReleaseJob = shards[offset]
+				if offset > 0 { first.Predecessors = append(first.Predecessors, "native-r1-self-test")}
+				jobs = append(jobs, first)
+			}
+			if offset < remainingLane {
+				let second ReleaseJob = shards[secondLane + offset]
+				if offset > 0 { second.Predecessors = append(second.Predecessors, "native-r1-self-test")}
+				jobs = append(jobs, second)
+			}
 		}
 	} else {
 		regressions.Predecessors = [] text { "native-r2"}
@@ -1184,7 +1240,8 @@ fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root t
 	}
 	jobs = append(jobs, runnerChecks, examples)
 	return record(evidence, "native-rebuild.schedule", "mode=" + mode + "\n") &&
-	RunReleaseJobs(root, evidence, jobs, overlap) && recordNativeReproduction(probe, shipped) &&
+	RunReleaseJobsWithPrelude(root, evidence, jobs, overlap, "native-r0-runner", fn() -> bool { return verifyNative(probe)}) &&
+	recordNativeReproduction(probe, shipped) &&
 	(!overlap || MergeRegressionEvidence(evidence, regressions, shards)) &&
 	verifyLoopback(probe) && recordLegacyEquivalenceInputs(probe)
 }

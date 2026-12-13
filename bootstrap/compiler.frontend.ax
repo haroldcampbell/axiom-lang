@@ -1772,11 +1772,27 @@ fn InterpolatedEnd(source text, start int) -> (int, bool) {
 	return end, ok
 }
 
+// A long repeated symbol run can cross the token limit without allocating
+// each token. Match the entire required prefix before reporting the limit.
+fn symbolRunOverTokenLimit(source text, start int, length int, required int, symbol byte) -> int {
+	if required < 1024 || length - start < required || joinsSymbol(symbol, symbol) { return 0}
+	let end int = start + required
+	let unit text = source[start: start + 1]
+	let sample text = unit + unit + unit + unit
+	if source[start: start + 4] != sample || source[end - 4: end] != sample { return 0}
+	var repeated text = sample
+	for len(repeated) < required { repeated += repeated}
+	if source[start: end] != repeated[: required]{ return 0}
+	if end < length && joinsSymbol(symbol, source[end]) { return end + 1}
+	return end
+}
+
 fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 	var tokens[] FrontToken = [] FrontToken{}
 	var pos int = 0
 	let length int = len(source)
 	let classes[] byte = lexByteClasses()
+	var nextLimitProbe int = 0
 	for pos < length {
 		let currentByte byte = source[pos]
 		let byteClass byte = classes[currentByte]
@@ -1827,6 +1843,11 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 			if quoteByte == '\'' { kind = "char"}
 			tokens = append(tokens, FrontToken{ Kind: kind, Class: kind, Value: source[start: pos], Start: start, End: pos})
 		} else {
+			if pos >= nextLimitProbe && length > 262144 {
+				nextLimitProbe = pos + 4096
+				let over int = symbolRunOverTokenLimit(source, pos, length, 262145 - len(tokens), currentByte)
+				if over > 0 { return tokens, false,-1, over, "token limit exceeds 262144"}
+			}
 			let start int = pos
 			pos ++
 			if pos < length && joinsSymbol(currentByte, source[pos]) {
