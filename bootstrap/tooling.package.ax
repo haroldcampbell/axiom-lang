@@ -184,13 +184,22 @@ fn watchFingerprint(root text) -> (text, bool, text) {
 		let relative text = files[index]
 		if !text.HasPrefix(relative, "src/") || !text.HasSuffix(relative, ".ax") ||
 			text.Index(relative, "/.axiom-format-") >= 0 { continue }
+		let sourcePath text = raw.PathJoin(clean, relative)
 		var source []byte = []byte{}
 		var status fs.ReadStatus = fs.ReadStatus.IOFailure
 		for attempt := 0; attempt < 3 && status == fs.ReadStatus.IOFailure; attempt++ {
-			source, status = fs.ReadBytes(raw.PathJoin(clean, relative), 1048576)
+			source, status = fs.ReadBytes(sourcePath, 1048576)
 		}
 		if status == fs.ReadStatus.Missing || status == fs.ReadStatus.IOFailure { return "", false, "" }
-		if status != fs.ReadStatus.Ok { return "", false, "cannot observe " + relative }
+		if status != fs.ReadStatus.Ok{
+			// A file can be replaced between enumeration and the descriptor read.
+			let current, observed = fs.Metadata(sourcePath)
+			if observed == fs.Status.Missing ||
+			(status == fs.ReadStatus.NotRegular && observed == fs.Status.Ok && current.Kind == fs.Kind.Regular) {
+				return "", false, ""
+			}
+			return "", false, "cannot observe " + relative
+		}
 		total += len(source)
 		if total > 16777216 { return "", false, "watched package exceeds the 16777216-byte scan limit" }
 		input += "\n" + relative + "\x00" + raw.Decimal(len(source)) + "\n" + text(source)
