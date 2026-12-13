@@ -1,0 +1,66 @@
+module main
+use stdlib.cli
+use tooling.verify
+
+fn sleepingPeer(marker text) -> verify.ReleaseJob {
+	return verify.ReleaseJob{ Name: "owned-peer", Executable: "/bin/sh", TimeoutMS: 5000,
+		Arguments: []text{"-c", "/bin/sleep 30 & child=$!; printf 'peer-out\\n'; printf 'peer-err\\n' >&2; printf '%s\\n' \"$$\" \"$child\" > \"$1\"; wait", "fixture", marker} }
+}
+
+fn failedRelease(root text, evidence verify.Evidence, marker text, peer verify.ReleaseJob) -> bool {
+	let failure verify.ReleaseJob = verify.ReleaseJob{ Name: "forced-failure", Executable: "/bin/sh", TimeoutMS: 5000,
+		Arguments: []text{"-c", "while [ ! -s \"$1\" ]; do /bin/sleep 0.02; done; printf 'failure-out\\n'; printf 'failure-err\\n' >&2; exit 7", "fixture", marker} }
+	let skipped verify.ReleaseJob = verify.ReleaseJob{ Name: "queued-check", Executable: "/bin/sh", TimeoutMS: 5000,
+		Arguments: []text{"-c", "printf 'unexpected start'"} }
+	return verify.RunReleaseJobs(root, evidence, []verify.ReleaseJob{failure, peer, skipped}, true)
+}
+
+fn main() -> i32 {
+	let args[]text = cli.Args()
+	if len(args) < 4 || len(args) > 5 { return 2 }
+	let mode text = args[0]
+	let root text = args[1]
+	let prefix text = args[2]
+	let evidence verify.Evidence = verify.Evidence{ Root: args[3], MemoryFloor: 25 }
+	if mode == "nested-peer" {
+		cli.Out("nested-peer-started\n")
+		if verify.RunReleaseJobs(root, evidence, []verify.ReleaseJob{sleepingPeer(evidence.Root + "/nested.pids")}, false) { return 0 }
+		return 1
+	}
+	if mode == "nested-failure" && len(args) == 5 {
+		evidence.MemoryFloor = 1
+		let peer verify.ReleaseJob = verify.ReleaseJob{ Name: "nested-peer", Executable: prefix + "/bin/axiom", TimeoutMS: 5000,
+			Environment: []text{"LC_ALL=C", "LANG=C", "AXIOM_CAPABILITIES=process.exec"},
+			Arguments: []text{"run", args[4], "--", "nested-peer", root, prefix, evidence.Root} }
+		if failedRelease(root, evidence, evidence.Root + "/nested.pids", peer) { return 0 }
+		cli.Exit(1)
+		return 1
+	}
+	if mode == "failure" {
+		evidence.MemoryFloor = 1
+		let marker text = evidence.Root + "/peer.pids"
+		if failedRelease(root, evidence, marker, sleepingPeer(marker)) { return 0 }
+		cli.Exit(1)
+		return 1
+	}
+	if mode == "pressure" { evidence.MemoryFloor = 100 }
+	let env[]text = []text{"LC_ALL=C", "LANG=C", "AXIOM_CAPABILITIES=", "PATH=/usr/bin:/bin"}
+	let installed[]verify.ReleaseJob = verify.InstalledJobs(prefix + "/bin/axiom", root, prefix, evidence, env)
+	let bootstrap verify.ReleaseJob = installed[0]
+	var suite text = root + "/test/toolchain/m18"
+	if len(args) == 5 { suite = args[4] }
+	bootstrap.Arguments = []text{"test", "--fixtures", root + "/testdata", suite}
+	var jobs[]verify.ReleaseJob = []verify.ReleaseJob{bootstrap, installed[2]}
+	if mode == "sharded" {
+		let shards[]verify.ReleaseJob = verify.FileShards(bootstrap)
+		jobs = []verify.ReleaseJob{shards[0], shards[1], installed[2]}
+		if verify.RunReleaseJobs(root, evidence, jobs, true) && verify.MergeRegressionEvidence(evidence, bootstrap, shards) { return 0 }
+		cli.Exit(1)
+		return 1
+	}
+	if !verify.RunReleaseJobs(root, evidence, jobs, mode != "serial") {
+		cli.Exit(1)
+		return 1
+	}
+	return 0
+}

@@ -16,6 +16,7 @@ type TestOptions struct {
 	Seed text
 	ShardIndex int
 	ShardCount int
+	ShardFiles bool
 	Cache text
 	WorkerReport text
 }
@@ -40,7 +41,7 @@ fn shard(value text) -> (int, int, bool) {
 
 fn options(args[] text) -> (TestOptions, bool) {
 	let settings TestOptions = TestOptions{ Root: "", Prefix: "", Fixtures: "", JSON: false,
-		Repeat: 1, FailFast: false, List: false, Seed: "", ShardIndex: 0, ShardCount: 1, Cache: "", WorkerReport: ""}
+		Repeat: 1, FailFast: false, List: false, Seed: "", ShardIndex: 0, ShardCount: 1, ShardFiles: false, Cache: "", WorkerReport: ""}
 	for index := 0; index < len(args); index ++ {
 		let argument text = args[index]
 		if argument == "--run" && settings.Prefix == "" && index + 1 < len(args) {
@@ -66,11 +67,12 @@ fn options(args[] text) -> (TestOptions, bool) {
 			index ++
 			settings.Seed = args[index]
 			if settings.Seed == "" || len(settings.Seed) > 128 { return settings, false}
-		} else if argument == "--shard" && settings.ShardCount == 1 && index + 1 < len(args) {
+		} else if (argument == "--shard" || argument == "--file-shard") && settings.ShardCount == 1 && !settings.ShardFiles && index + 1 < len(args) {
 			index ++
 			var valid bool = false
 			settings.ShardIndex, settings.ShardCount, valid = shard(args[index])
 			if ! valid { return settings, false}
+			settings.ShardFiles = argument == "--file-shard"
 		} else if argument == "--cache" && settings.Cache == "" && index + 1 < len(args) {
 			index ++
 			settings.Cache = raw.PathClean(args[index])
@@ -91,7 +93,7 @@ fn options(args[] text) -> (TestOptions, bool) {
 
 fn Command(args[] text, compileTest fn(text, text) -> int) -> int {
 	let settings, valid = options(args)
-	if ! valid { return common.Operational("usage", "axiom test [--fixtures ROOT] [--run PREFIX] [--repeat N] [--fail-fast] [--seed VALUE] [--list] [--shard INDEX/COUNT] [--cache DIR] [--worker-experiment REPORT] [--json] [ROOT|FILE_test.ax]")}
+	if ! valid { return common.Operational("usage", "axiom test [--fixtures ROOT] [--run PREFIX] [--repeat N] [--fail-fast] [--seed VALUE] [--list] [--shard INDEX/COUNT | --file-shard INDEX/COUNT] [--cache DIR] [--worker-experiment REPORT] [--json] [ROOT|FILE_test.ax]")}
 	if settings.WorkerReport != "" && (settings.Cache != "" || settings.List) {
 		return common.Operational("usage", "--worker-experiment cannot be combined with --cache or --list")
 	}
@@ -129,7 +131,8 @@ fn runTests(settings TestOptions, root text, files[] text, work text, compileTes
 	var warmMS int = 0
 	var workerArtifactsEqual bool = true
 	var workerFiles int = 0
-	if settings.Repeat > 1 || settings.FailFast || settings.ShardCount > 1 || settings.List{
+	let caseShards bool = !settings.ShardFiles && settings.ShardCount > 1
+	if settings.Repeat > 1 || settings.FailFast || caseShards || settings.List{
 		if settings.JSON{
 			cli.Out("{\"event\":\"schedule\",\"mode\":\"serial-source-order-v1\",\"seed\":" + json.Quote(settings.Seed) +
 			",\"repeat\":" + raw.Decimal(settings.Repeat) + ",\"shard\":" + json.Quote(raw.Decimal(settings.ShardIndex + 1) + "/" + raw.Decimal(settings.ShardCount)) + "}\n")
@@ -138,7 +141,13 @@ fn runTests(settings TestOptions, root text, files[] text, work text, compileTes
 			" shard " + raw.Decimal(settings.ShardIndex + 1) + "/" + raw.Decimal(settings.ShardCount) + "\n")
 		}
 	}
-	for fileIndex := 0; fileIndex < len(files); fileIndex ++ {
+	var firstFile int = 0
+	var endFile int = len(files)
+	if settings.ShardFiles {
+		firstFile = len(files) * settings.ShardIndex / settings.ShardCount
+		endFile = len(files) * (settings.ShardIndex + 1) / settings.ShardCount
+	}
+	for fileIndex := firstFile; fileIndex < endFile; fileIndex ++ {
 		let file text = files[fileIndex]
 		let source, read = raw.ReadText(file, 1048576)
 		if ! read { return common.Operational("discovery", "cannot read " + file)}
@@ -147,7 +156,7 @@ fn runTests(settings TestOptions, root text, files[] text, work text, compileTes
 		let matching[] frontend.FunctionInfo = selectCases(unit.Functions, settings.Prefix)
 		var cases[] frontend.FunctionInfo = [] frontend.FunctionInfo{}
 		for caseIndex := 0; caseIndex < len(matching); caseIndex ++ {
-			if ordinal % settings.ShardCount == settings.ShardIndex{ cases = append(cases, matching[caseIndex])}
+			if settings.ShardFiles || ordinal % settings.ShardCount == settings.ShardIndex{ cases = append(cases, matching[caseIndex])}
 			ordinal ++
 		}
 		if len(cases) == 0 { continue}
@@ -192,7 +201,7 @@ fn runTests(settings TestOptions, root text, files[] text, work text, compileTes
 					var outcome text = "pass"
 					if status != 0 { outcome = "fail"}
 					var schedule text = ""
-					if settings.Repeat > 1 || settings.ShardCount > 1 {
+					if settings.Repeat > 1 || caseShards {
 						schedule = ",\"iteration\":" + raw.Decimal(iteration) + ",\"seed\":" + json.Quote(settings.Seed)
 					}
 					cli.Out("{\"event\":\"result\",\"test\":" + json.Quote(identity) + ",\"outcome\":" + json.Quote(outcome) +
@@ -226,7 +235,7 @@ fn boolJSON(value bool) -> text {
 }
 
 fn repeatLabel(settings TestOptions, iteration int) -> text {
-	if settings.Repeat == 1 && settings.ShardCount == 1 { return ""}
+	if settings.Repeat == 1 && (settings.ShardCount == 1 || settings.ShardFiles) { return ""}
 	return " [repeat " + raw.Decimal(iteration) + "/" + raw.Decimal(settings.Repeat) + " seed " + settings.Seed + "]"
 }
 

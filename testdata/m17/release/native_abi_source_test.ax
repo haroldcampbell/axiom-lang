@@ -35,7 +35,7 @@ fn identifier(value byte) -> bool {
         (value >= '0' && value <= '9') || value == '_'
 }
 
-fn operations(source text, uses map[text]bool, declared map[text]bool, path text) {
+fn operations(source text, uses map[text]bool, declared map[text]bool, lowered map[text]bool, path text) {
     for i := 0; i + 4 < len(source); i++ {
         if source[i] == 'r' && source[i:i + 4] == "raw." {
             var end int = i + 4
@@ -44,8 +44,13 @@ fn operations(source text, uses map[text]bool, declared map[text]bool, path text
             }
             if end > i + 4 {
                 let operation text = source[i:end]
-                require(declared[operation], path + " uses undeclared ABI operation " + operation)
-                uses[operation] = true
+                if path == "bootstrap/compiler.intrinsics.ax" && lowered[operation] {
+                    // The compiler also recognizes operations lowered directly by the native backend.
+                    require(!declared[operation], operation + " unexpectedly also has runner dispatch")
+                } else {
+                    require(declared[operation], path + " uses undeclared ABI operation " + operation)
+                    uses[operation] = true
+                }
             }
             i = end - 1
         }
@@ -58,6 +63,14 @@ fn TestHostABIActiveUseInventory() {
     test.Assert(test.StageFixture("testdata/m61/620-boundary/forbidden-symbols.txt", "forbidden.txt"))
     let dispatch []text = lines(read("dispatch.txt"))
     let forbidden []text = lines(read("forbidden.txt"))
+    let backend text = read("bootstrap/native.backend.ax")
+    let nativeOps []text = []text{"NativeArgCount", "NativeArgEquals"}
+    let lowered map[text]bool = make(map[text]bool)
+    for i := 0; i < len(nativeOps); i++ {
+        let name text = nativeOps[i]
+        require(raw.TextContains(backend, "targetName == \"" + name + "\""), "native backend does not lower " + name)
+        lowered["raw." + name] = true
+    }
     let declared map[text]bool = make(map[text]bool)
     for i := 0; i < len(dispatch); i++ {
         declared[dispatch[i]] = true
@@ -72,7 +85,7 @@ fn TestHostABIActiveUseInventory() {
             require(!raw.TextContains(source, forbidden[j]), path + " still uses " + forbidden[j])
         }
         if raw.TextContains(source, "raw.") {
-            operations(source, uses, declared, path)
+            operations(source, uses, declared, lowered, path)
         }
     }
     for i := 0; i < len(dispatch); i++ {

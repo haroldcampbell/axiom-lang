@@ -70,6 +70,10 @@ locked dependency aliases. Select all seven M15 tests with
 `--run TestM15`. Select `TestManifestPublicationRace` or
 `TestCompetingArtifactPublishers` to exercise concurrent publication.
 
+Use `--file-shard INDEX/COUNT` to partition a suite into contiguous groups of
+whole test files. Each shard keeps the suite-relative test names and executes
+its files in source order.
+
 The seed uses Axiom Binary Format (ABF) 1 and host ABI 1. The current runner
 accepts ABF 1 and 2. Checked integer operations and typed results use ABF 2
 when their lowered operations require it. C bridge artifacts require host

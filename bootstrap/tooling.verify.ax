@@ -49,6 +49,20 @@ type NativeProbe struct {
 	HostEnv[] text
 }
 
+type ReleaseJob struct {
+	Name text
+	Executable text
+	Arguments[] text
+	Environment[] text
+	TimeoutMS int
+}
+
+type ReleaseWork struct {
+	Job ReleaseJob
+	Handle process.AsyncPrimitive
+	StartedMS int
+}
+
 fn Command(args[] text) -> int {
 	if len(args) < 3 || args[0] != "release" || args[1] != "--evidence" || args[2] == "" {
 		return common.Operational("usage", "axiom verify release --evidence DIR")
@@ -355,17 +369,63 @@ fn verifySourceClosure(clean text, release text, prefix text, evidence Evidence)
 	return record(evidence, "active-source.inventory", hashes)
 }
 
-fn runCandidateChecks(axiom text, clean text, prefix text, evidence Evidence, env[] text) -> bool {
+fn InstalledJobs(axiom text, clean text, prefix text, evidence Evidence, env[] text) -> [] ReleaseJob {
 	var runnerEnv[] text = append(copyEnvironment(env), "AXIOM_M17_COMPILER_ARTIFACT=" + prefix + "/lib/axiom/compiler.axb")
 	runnerEnv = append(runnerEnv, "AXIOM_M17_EQUIVALENCE_REPORT=" + evidence.Root + "/legacy-equivalence.tsv")
-	return job(evidence, "regression-suite", axiom,
-	[] text { "test", "--fixtures", clean + "/testdata", clean + "/test/toolchain"}, runnerEnv, 1800000, evidence.MemoryFloor) &&
-	job(evidence, "runner-regressions", axiom,
-	[] text { "test", "--fixtures", clean + "/testdata", clean + "/testdata/m17/runner"}, runnerEnv, 1800000, evidence.MemoryFloor) &&
-	job(evidence, "native-abi-source", axiom,
-	[] text { "test", "--fixtures", clean, clean + "/testdata/m17/release"}, env, 180000, evidence.MemoryFloor) &&
-	job(evidence, "maintained-examples", axiom,
-	[] text { "test", "--fixtures", clean, clean + "/test/examples"}, env, 1800000, evidence.MemoryFloor)
+	return [] ReleaseJob {
+		ReleaseJob{ Name: "regression-suite", Executable: axiom, Environment: runnerEnv, TimeoutMS: 1800000,
+			Arguments: [] text { "test", "--fixtures", clean + "/testdata", clean + "/test/toolchain"}},
+		ReleaseJob{ Name: "runner-regressions", Executable: axiom, Environment: runnerEnv, TimeoutMS: 1800000,
+			Arguments: [] text { "test", "--fixtures", clean + "/testdata", clean + "/testdata/m17/runner"}},
+		ReleaseJob{ Name: "native-abi-source", Executable: axiom, Environment: env, TimeoutMS: 180000,
+			Arguments: [] text { "test", "--fixtures", clean, clean + "/testdata/m17/release"}},
+		ReleaseJob{ Name: "maintained-examples", Executable: axiom, Environment: env, TimeoutMS: 1800000,
+			Arguments: [] text { "test", "--fixtures", clean, clean + "/test/examples"}},
+	}
+}
+
+fn FileShards(job ReleaseJob) -> [] ReleaseJob {
+	var shards[]ReleaseJob = []ReleaseJob{}
+	for index := 1; index <= 2; index++ {
+		let suffix text = raw.Decimal(index)
+		let arguments[]text = append(copyEnvironment(job.Arguments), "--file-shard", suffix + "/2")
+		shards = append(shards, ReleaseJob{ Name: job.Name + "-" + suffix, Executable: job.Executable,
+			Arguments: arguments, Environment: job.Environment, TimeoutMS: job.TimeoutMS })
+	}
+	return shards
+}
+
+fn MergeRegressionEvidence(evidence Evidence, job ReleaseJob, shards[] ReleaseJob) -> bool {
+	var stdout text = ""
+	var stderr text = ""
+	var tests int = 0
+	var elapsed int = 0
+	let timer text = "elapsedMs="
+	for index := 0; index < len(shards); index++ {
+		let base text = evidence.Root + "/" + shards[index].Name
+		let out, outRead = raw.ReadText(base + ".stdout", 1048576)
+		let err, errRead = raw.ReadText(base + ".stderr", 1048576)
+		let status, statusRead = raw.ReadText(base + ".status", 4096)
+		if !outRead || !errRead || !statusRead || !text.HasSuffix(out, "\n") {
+			return failure("could not read regression shard evidence")
+		}
+		let summaryAt int = text.LastIndexByte(out[:len(out) - 1], '\n') + 1
+		let summary text = out[summaryAt:]
+		let fields[]text = whitespaceFields(summary)
+		let timerAt int = text.Index(status, timer)
+		if len(fields) != 4 || timerAt < 0 { return failure("incomplete regression shard summary") }
+		let count, counted = unsignedWord(fields[0], 10)
+		let duration, timed = unsignedWord(text.Trim(status[timerAt + len(timer):]), 10)
+		if !counted || !timed || summary != raw.Decimal(count) + " tests, 0 failures\n" {
+			return failure("invalid regression shard summary")
+		}
+		stdout += out[:summaryAt]
+		stderr += err
+		tests += count
+		elapsed += duration
+	}
+	stdout += raw.Decimal(tests) + " tests, 0 failures\n"
+	return saveJob(evidence, job.Name, stdout, stderr, 0, 0, job.TimeoutMS, evidence.MemoryFloor, elapsed)
 }
 
 fn recordLegacyEquivalenceInputs(probe NativeProbe) -> bool {
@@ -849,11 +909,6 @@ fn nativeRebuildEnvironment(probe NativeProbe) -> [] text {
 	return append(initial, "AXIOM_REBUILD_TRACE=" + evidence.Root + "/t1.trace")
 }
 
-fn candidateChecks(probe NativeProbe, prefix text) -> bool {
-	return runCandidateChecks(probe.Runner, probe.Source, prefix, probe.Report, probe.SubjectEnv) &&
-	verifyLoopback(probe) && recordLegacyEquivalenceInputs(probe)
-}
-
 fn releaseRequest(root text, executable text, arguments[] text, env[] text, timeout int) -> process.Request{
 	var explicit[] text = [] text {}
 	for index := 0; index < len(env); index ++ {
@@ -864,10 +919,13 @@ fn releaseRequest(root text, executable text, arguments[] text, env[] text, time
 		StdoutBytes: 1048576, StderrBytes: 1048576}
 }
 
-fn canOverlapRebuild(probe NativeProbe) -> bool {
-	if raw.Getenv("AXIOM_M47_PARALLEL") != "1" || ! raw.CapabilityGranted("process.exec") { return false}
-	let free, _, status, outcome = raw.VerifyRun("/usr/bin/memory_pressure", [] text { "-Q"}, [] text { "LC_ALL=C"}, 4000, 0)
-	if outcome != 0 || status != 0 { return false}
+fn releaseMemoryAvailable(token text, root text, floor int) -> bool {
+	let request process.Request = releaseRequest(root, "/usr/bin/memory_pressure", []text{"-Q"}, []text{"LC_ALL=C"}, 4000)
+	let running process.AsyncPrimitive = process.Start(token, request)
+	if running.State != 0 { return false }
+	let sample process.AsyncPrimitive = process.Wait(running)
+	if sample.Outcome != 3 || sample.Status != 0 { return false }
+	let free text = text(sample.Stdout)
 	let marker text = "free percentage: "
 	let index int = text.Index(free, marker)
 	if index < 0 { return false}
@@ -875,40 +933,106 @@ fn canOverlapRebuild(probe NativeProbe) -> bool {
 	let end int = text.Index(tail, "%")
 	if end < 1 || end > 3 { return false}
 	let percentage, valid = unsignedWord(tail[: end], 10)
-	return valid && percentage <= 100 && percentage >= probe.Report.MemoryFloor
+	return valid && percentage <= 100 && percentage >= 2 * floor
+}
+
+fn releaseJobPassed(evidence Evidence, work ReleaseWork, terminal process.AsyncPrimitive) -> bool {
+	var outcome int = terminal.Outcome
+	if terminal.Outcome == 3 { outcome = 0 }
+	let job ReleaseJob = work.Job
+	let logged bool = saveJob(evidence, job.Name, text(terminal.Stdout), text(terminal.Stderr), terminal.Status,
+		outcome, job.TimeoutMS, evidence.MemoryFloor, terminal.ElapsedMS)
+	let traced bool = record(evidence, job.Name + ".process", "startedMS=" + raw.Decimal(work.StartedMS) +
+		"\nobservedMS=" + raw.Decimal(raw.MonotonicMillis()) + "\npeakRSSBytes=" + raw.Decimal(terminal.PeakRSSBytes) +
+		"\nprocessOutcome=" + raw.Decimal(terminal.Outcome) + "\n")
+	if !logged || !traced || terminal.Outcome != 3 || terminal.Status != 0 { return false }
+	cli.Out("PASS " + job.Name + "\n")
+	return true
+}
+
+fn RunReleaseJobs(root text, evidence Evidence, jobs[] ReleaseJob, parallel bool) -> bool {
+	let token text = raw.CapabilityToken("process.exec")
+	if token == "" { return failure("could not acquire process capability for release jobs") }
+	var active[] ReleaseWork = [] ReleaseWork{}
+	var next int = 0
+	var failed text = ""
+	var checkedAt int = 0
+	var room bool = false
+	for (next < len(jobs) || len(active) > 0) && failed == "" {
+		var running[] ReleaseWork = [] ReleaseWork{}
+		for index := 0; index < len(active); index++ {
+			let work ReleaseWork = active[index]
+			let terminal process.AsyncPrimitive = process.Poll(work.Handle)
+			if terminal.State == 0 { running = append(running, work) } else if !releaseJobPassed(evidence, work, terminal) && failed == "" {
+				failed = work.Job.Name
+			}
+		}
+		active = running
+		for next < len(jobs) && len(active) < 2 && failed == "" {
+			if len(active) > 0 {
+				if !parallel { break }
+				let now int = raw.MonotonicMillis()
+				if checkedAt == 0 || now - checkedAt >= 1000 {
+					room = releaseMemoryAvailable(token, root, evidence.MemoryFloor)
+					checkedAt = now
+				}
+				if !room { break }
+			}
+			let job ReleaseJob = jobs[next]
+			next++
+			let request process.Request = releaseRequest(root, job.Executable, job.Arguments, job.Environment, job.TimeoutMS)
+			let started int = raw.MonotonicMillis()
+			let handle process.AsyncPrimitive = process.Start(token, request)
+			let work ReleaseWork = ReleaseWork{ Job: job, Handle: handle, StartedMS: started }
+			if handle.State == 0 { active = append(active, work) } else if !releaseJobPassed(evidence, work, handle) {
+				failed = job.Name
+			}
+		}
+		if len(active) > 0 && failed == "" { raw.TransportWait(0, 20) }
+	}
+	for index := 0; index < len(active); index++ {
+		let work ReleaseWork = active[index]
+		var terminal process.AsyncPrimitive = process.Poll(work.Handle)
+		if terminal.State == 0 {
+			terminal = process.Cancel(work.Handle)
+		}
+		releaseJobPassed(evidence, work, terminal)
+	}
+	for index := next; index < len(jobs); index++ {
+		record(evidence, jobs[index].Name + ".status", "state=skipped\nreason=release job failed\n")
+	}
+	if !record(evidence, "release-jobs.status", "firstFailingStage=" + failed + "\n") { return false }
+	if failed != "" { return failure(failed + " failed. See " + evidence.Root + "/" + failed + ".status") }
+	return true
 }
 
 fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root text) -> bool {
 	let evidence Evidence = probe.Report
-	let executable text = release + "/scripts/rebuild-m62.sh"
-	let args[] text = [] text { probe.Work + "/t1"}
-	let env[] text = nativeRebuildEnvironment(probe)
-	if ! canOverlapRebuild(probe) {
-		return record(evidence, "native-rebuild.schedule", "mode=serial\n") && candidateChecks(probe, prefix) &&
-		job(evidence, "native-self-rebuild", executable, args, env, 1800000, evidence.MemoryFloor)
-	}
-	if ! record(evidence, "native-rebuild.schedule", "mode=parallel\n") { return false}
-	let request process.Request = releaseRequest(root, executable, args, env, 1800000)
-	let started process.AsyncPrimitive = process.Start(raw.CapabilityToken("process.exec"), request)
-	var terminal process.AsyncPrimitive = started
-	var checksPassed bool = false
-	if started.State == 0 {
-		checksPassed = candidateChecks(probe, prefix)
-		terminal = process.Poll(started)
-		if terminal.State == 0 {
-			if checksPassed { terminal = process.Wait(started)} else { terminal = process.Cancel(started)}
+	let candidate[] ReleaseJob = InstalledJobs(probe.Runner, probe.Source, prefix, evidence, probe.SubjectEnv)
+	let nativeJob ReleaseJob = ReleaseJob{ Name: "native-self-rebuild", Executable: release + "/scripts/rebuild-m62.sh",
+		Arguments: [] text { probe.Work + "/t1" }, Environment: nativeRebuildEnvironment(probe), TimeoutMS: 1800000 }
+	if raw.Getenv("AXIOM_M47_PARALLEL") != "1" || !raw.CapabilityGranted("process.exec") {
+		if !record(evidence, "native-rebuild.schedule", "mode=serial\n") { return false }
+		for index := 0; index < len(candidate); index++ {
+			let check ReleaseJob = candidate[index]
+			if !job(evidence, check.Name, check.Executable, check.Arguments, check.Environment, check.TimeoutMS, evidence.MemoryFloor) { return false }
 		}
+		return verifyLoopback(probe) && recordLegacyEquivalenceInputs(probe) &&
+			job(evidence, nativeJob.Name, nativeJob.Executable, nativeJob.Arguments, nativeJob.Environment, nativeJob.TimeoutMS, evidence.MemoryFloor)
 	}
-	var outcome int = terminal.Outcome
-	if terminal.Outcome == 3 { outcome = 0}
-	let recorded bool = saveJob(evidence, "native-self-rebuild", text(terminal.Stdout), text(terminal.Stderr),
-	terminal.Status, outcome, 1800000, evidence.MemoryFloor, terminal.ElapsedMS)
-	if ! recorded { return false}
-	if terminal.Outcome != 3 || terminal.Status != 0 {
-		return failure("native-self-rebuild failed. See " + evidence.Root + "/native-self-rebuild.status")
+	let overlap bool = releaseMemoryAvailable(raw.CapabilityToken("process.exec"), root, evidence.MemoryFloor)
+	var mode text = "serial"
+	var jobs[] ReleaseJob = append(candidate, nativeJob)
+	var shards[]ReleaseJob = []ReleaseJob{}
+	if overlap {
+		mode = "parallel"
+		shards = FileShards(candidate[0])
+		jobs = [] ReleaseJob{nativeJob, shards[0], shards[1]}
+		for index := 1; index < len(candidate); index++ { jobs = append(jobs, candidate[index]) }
 	}
-	cli.Out("PASS native-self-rebuild\n")
-	return checksPassed
+	return record(evidence, "native-rebuild.schedule", "mode=" + mode + "\n") &&
+		RunReleaseJobs(root, evidence, jobs, overlap) && (!overlap || MergeRegressionEvidence(evidence, candidate[0], shards)) &&
+		verifyLoopback(probe) && recordLegacyEquivalenceInputs(probe)
 }
 
 fn reproduce(probe NativeProbe, release text, shipped text) -> bool {
