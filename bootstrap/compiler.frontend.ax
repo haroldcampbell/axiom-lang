@@ -149,6 +149,7 @@ type UnitInfo struct {
 	Functions[] FunctionInfo
 	FunctionMatches map[text][] FunctionInfo
 	TypeKeys map[text] text
+	ExpandedTypes map[text] text
 	Records[] RecordInfo
 	Aliases[] AliasInfo
 	Constraints[] ConstraintInfo
@@ -164,6 +165,11 @@ type UnitInfo struct {
 type LexedSource struct {
 	Source text
 	Tokens[] FrontToken
+}
+
+type CallSignature struct {
+	Expected[] text
+	Result text
 }
 
 type ModuleSource struct {
@@ -207,6 +213,8 @@ type PackagePolicy struct {
 
 type FrontProgram struct {
 	BuildHints bool
+	DeclarationsReady bool
+	CallSignatures map[text] CallSignature
 	Advice[] diagnostics.Advisory
 	SeenAdvice map[text] bool
 	Units[] UnitInfo
@@ -435,10 +443,11 @@ fn newProgram() -> FrontProgram{
 	}
 }
 
-fn TestDeclarations(path text, source text) -> (UnitInfo, bool) {
+fn TestDeclarations(path text, source text, tokens map[text] LexedSource) -> (UnitInfo, bool) {
 	let empty UnitInfo = UnitInfo{ Functions: [] FunctionInfo{}}
 	if ! contains(source, "std") { return empty, true}
 	let program FrontProgram = newProgram()
+	program.LexReuse = tokens
 	if ! Load(program, path, source, false, true) {
 		report(program)
 		return empty, false
@@ -2049,6 +2058,7 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			return declarationFailure(program, quiet)
 		}
 	}
+	program.DeclarationsReady = true
 	return 0
 }
 
@@ -4577,8 +4587,8 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] Body
 		return ExpressionInfo{ Type: callable.Type[5:], Start: start, End: end}
 	}
 	if hasPrefix(callable.Type, "fn(") {
-		let expected[] text = functionParameters(callable.Type)
-		let results[] text = functionResults(callable.Type)
+		let signature CallSignature = callSignature(context.Program, callable.Type)
+		let expected[] text = signature.Expected
 		if len(arguments) != len(expected) {
 			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "wrong argument count", "checker")
 		} else {
@@ -4600,9 +4610,7 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] Body
 				}
 			}
 		}
-		if len(results) == 0 { return ExpressionInfo{ Type: "void", Start: start, End: end}}
-		if len(results) == 1 { return ExpressionInfo{ Type: results[0], Start: start, End: end}}
-		return ExpressionInfo{ Type: "tuple(" + join(results) + ")", Start: start, End: end}
+		return ExpressionInfo{ Type: signature.Result, Start: start, End: end}
 	}
 	return ExpressionInfo{ Type: "any", Start: start, End: end}
 }
@@ -4895,6 +4903,14 @@ fn signatureType(function FunctionInfo) -> text {
 }
 
 fn expandDeclaredType(program FrontProgram, unit UnitInfo, value text, parameters[] TypeParameterInfo, start int, end int) -> text {
+	if len(parameters) == 0 && program.DeclarationsReady{
+		if unit.ExpandedTypes == nil { unit.ExpandedTypes = make(map[text] text)}
+		let cached, found = unit.ExpandedTypes[value]
+		if found { return cached}
+		let expanded text = expandTypeValue(program, unit, value, make(map[text] text), make(map[text] bool), start, end)
+		if ! program.Failed{ unit.ExpandedTypes[value] = expanded}
+		return expanded
+	}
 	let bindings map[text] text = make(map[text] text)
 	for index := 0; index < len(parameters); index ++ { bindings[parameters[index].Name] = parameters[index].Name}
 	return expandTypeValue(program, unit, value, bindings, make(map[text] bool), start, end)
@@ -5176,6 +5192,22 @@ fn mapKey(value text) -> text {
 		if value[index] == ']' { depth --; if depth == 0 { return value[4: index]}}
 	}
 	return ""
+}
+
+fn callSignature(program FrontProgram, value text) -> CallSignature{
+	if program.CallSignatures == nil { program.CallSignatures = make(map[text] CallSignature)}
+	let saved CallSignature = program.CallSignatures[value]
+	if saved != nil { return saved}
+	let signature CallSignature = CallSignature{ Expected: [] text {}, Result: "void"}
+	let arrow int = functionArrow(value)
+	if arrow >= 0 { signature.Expected = splitTypes(value[3: arrow])}
+	if arrow >= 0 && len(value) >= arrow + 4 {
+		let results[] text = splitTypes(value[arrow + 4: len(value) - 1])
+		if len(results) == 1 { signature.Result = results[0]}
+		if len(results) > 1 { signature.Result = "tuple(" + join(results) + ")"}
+	}
+	program.CallSignatures[value] = signature
+	return signature
 }
 
 fn functionParameters(value text) -> [] text {

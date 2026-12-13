@@ -67,10 +67,6 @@ fn dataAddress(compiler NativeCompiler, offset int, register int) {
     address(compiler, compiler.Layout.DataPrefix+offset, register)
 }
 
-fn globalAddress(compiler NativeCompiler, slot int, register int) {
-    address(compiler, compiler.Layout.GlobalOffset+slot*8, register)
-}
-
 fn address(compiler NativeCompiler, dataOffset int, register int) {
     let pageSize int = compiler.Layout.PageSize
     let pcPage int = (compiler.Layout.CodeOffset+len(compiler.Code))/pageSize
@@ -268,16 +264,12 @@ fn compileNativeCall(compiler NativeCompiler, frame Frame, name text, arguments 
         let slot int = decimal(stringField(arguments[0], "text"))
         if slot < 0 || slot >= 64 { return false }
         if name == "GlobalLoad" && len(arguments) == 1 {
-            globalAddress(compiler, slot, 0)
-            emit(compiler, arm64.Load64(0, 0, 0))
+			emit(compiler, arm64.Load64(0, 21, slot * 8))
             return true
         }
         if name == "GlobalStore" && len(arguments) == 2 {
             if !compileExpression(compiler, frame, arguments[1]) { return false }
-            let valueOffset int = addLocal(frame, "", 1)
-            storeFrame(compiler, 0, valueOffset)
-            globalAddress(compiler, slot, 1)
-            loadFrame(compiler, 0, valueOffset)
+			emit(compiler, arm64.AddImmediate(1, 21, slot * 8))
             emit(compiler, arm64.Store64(0, 1))
             return true
         }
@@ -808,6 +800,35 @@ fn compileStatement(compiler NativeCompiler, frame Frame, statement text) -> boo
     return false
 }
 
+// An exact argument forwarder can pass control directly to the foreign
+// function. X30 already holds the address of the original caller.
+fn emitNativeCallForwarder(compiler NativeCompiler, params[] text, body[] text) -> bool {
+	if len(body) != 1 || stringField(body[0], "op") != "return" { return false}
+	let returned[] text = decodedArray(decodeObject(body[0]), "exprs")
+	if len(returned) != 1 || stringField(returned[0], "op") != "call" { return false}
+	let fields[] text = decodeObject(returned[0])
+	let target, hasTarget = fieldValue(fields, "x")
+	if ! hasTarget || stringField(target, "op") != "select" { return false}
+	let receiver, hasReceiver = objectField(target, "x")
+	if ! hasReceiver || stringField(receiver, "op") != "name" || stringField(receiver, "name") != "native" { return false}
+	let intrinsic text = stringField(target, "name")
+	if len(intrinsic) != 5 || intrinsic[: 4] != "Call" || intrinsic[4] < '0' || intrinsic[4] > '6' { return false}
+	let count int = int(intrinsic[4] - '0')
+	let arguments[] text = decodedArray(fields, "args")
+	if len(arguments) != count + 1 || len(params) != len(arguments) { return false}
+	let names map[text] bool = make(map[text] bool)
+	for index := 0; index < len(params); index ++ {
+		let param text = stringValue(params[index])
+		if param == "" || names[param]{ return false}
+		if stringField(arguments[index], "op") != "name" || stringField(arguments[index], "name") != param { return false}
+		names[param] = true
+	}
+	emit(compiler, arm64.Move(16, 0))
+	for index := 0; index < count; index ++ { emit(compiler, arm64.Move(index, index + 1))}
+	emit(compiler, arm64.BranchRegister(16))
+	return true
+}
+
 fn compileFunction(compiler NativeCompiler, function text) -> bool {
     let fields []text = decodeObject(function)
     let name text = decodedString(fields, "name")
@@ -817,6 +838,7 @@ fn compileFunction(compiler NativeCompiler, function text) -> bool {
     let returnLabel text = "$return-" + raw.Decimal(compiler.Serial)
     var frame Frame = Frame{Names: []text{}, Offsets: []int{}, ReturnLabel: returnLabel}
     mark(compiler, name)
+	if emitNativeCallForwarder(compiler, params, body) { return true}
     emit(compiler, arm64.PushPair(29, 30))
     emit(compiler, arm64.AddImmediate(29, 31, 0))
     emit(compiler, arm64.SubImmediatePages(31, 31, 2))
@@ -847,11 +869,15 @@ fn compileProgram(payload text) -> (NativeCompiler, bool) {
     emit(compiler, arm64.PushPair(29, 30))
     emit(compiler, arm64.AddImmediate(29, 31, 0))
     emit(compiler, arm64.PushPair(19, 20))
+	// Reserve a callee-saved register for the process-wide native globals.
+	emit(compiler, arm64.PushPair(21, 22))
+	address(compiler, compiler.Layout.GlobalOffset, 21)
     emit(compiler, arm64.Move(20, 1))
     emit(compiler, arm64.AddRegister(19, 0, 0))
     emit(compiler, arm64.AddImmediate(19, 19, 1))
     branch(compiler, entry, true)
     emit(compiler, arm64.ShiftRightOne(0, 0))
+	emit(compiler, arm64.PopPair(21, 22))
     emit(compiler, arm64.PopPair(19, 20))
     emit(compiler, arm64.PopPair(29, 30))
     emit(compiler, arm64.Return())

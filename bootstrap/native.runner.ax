@@ -22,6 +22,8 @@ fn initializeFoundation() -> int {
 	if foundation == native.Null() { return 0}
 	if crypto == native.Null() { return 0}
 	if sqlite == native.Null() { return 0}
+	let coreFoundation int = native.OpenLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+	if coreFoundation == native.Null() { return 0}
 	native.GlobalStore(0, symbol("objc_msgSend"))
 	native.GlobalStore(1, symbol("sel_registerName"))
 	native.GlobalStore(2, symbol("objc_getClass"))
@@ -148,13 +150,22 @@ fn initializeFoundation() -> int {
 	native.GlobalStore(41, call2(native.GlobalLoad(0), nullClass, nullSelector))
 	native.GlobalStore(42, call3(native.GlobalLoad(0), native.GlobalLoad(7), boolSelector, native.Untag(1)))
 	native.GlobalStore(43, call3(native.GlobalLoad(0), native.GlobalLoad(7), boolSelector, native.Untag(0)))
-	let bytes int = call1(symbol("malloc"), native.Untag(256))
+	let bytes int = call1(symbol("malloc"), native.Untag(288))
 	if bytes == native.Null() { return 0}
 	for index := 0; index < 256; index ++ { native.StoreU8(native.PointerAdd(bytes, index), index)}
+	let createNameTable int = symbol("CFDictionaryCreateMutable")
+	let strings int = call4(createNameTable, native.Null(), native.Null(), native.Null(), native.Null())
+	let selectors int = call4(createNameTable, native.Null(), native.Null(), native.Null(), native.Null())
+	if strings == native.Null() { return 0}
+	if selectors == native.Null() { return 0}
+	native.StoreU64(native.PointerAdd(bytes, 256), native.Tag(strings))
+	native.StoreU64(native.PointerAdd(bytes, 264), native.Tag(selectors))
+	native.StoreU64(native.PointerAdd(bytes, 272), native.Tag(symbol("CFDictionaryGetValue")))
+	native.StoreU64(native.PointerAdd(bytes, 280), native.Tag(symbol("CFDictionarySetValue")))
 	native.GlobalStore(4, bytes)
 	native.GlobalStore(13, rawStringObject("data"))
 	native.GlobalStore(24, rawStringObject("text"))
-	native.GlobalStore(34, rawStringObject("$literalValue"))
+	native.GlobalStore(34, rawStringObject("$evaluatedValue"))
 	native.GlobalStore(44, rawStringObject("token"))
 	native.GlobalStore(45, rawStringObject("x"))
 	native.GlobalStore(46, rawStringObject("y"))
@@ -162,7 +173,15 @@ fn initializeFoundation() -> int {
 }
 
 fn classNamed(name text) -> int { return call1(native.GlobalLoad(2), name)}
-fn selector(name text) -> int { return call1(native.GlobalLoad(1), name)}
+fn selector(name text) -> int {
+	let cache int = native.GlobalLoad(4)
+	let table int = native.Untag(native.LoadU64(native.PointerAdd(cache, 264)))
+	let saved int = call2(native.Untag(native.LoadU64(native.PointerAdd(cache, 272))), table, name)
+	if saved != native.Null() { return saved}
+	let registered int = call1(native.GlobalLoad(1), name)
+	call3(native.Untag(native.LoadU64(native.PointerAdd(cache, 280))), table, name, registered)
+	return registered
+}
 fn message0(receiver int, name text) -> int { return call2(native.GlobalLoad(0), receiver, selector(name))}
 fn message1(receiver int, name text, a any) -> int { return call3(native.GlobalLoad(0), receiver, selector(name), a)}
 fn message2(receiver int, name text, a any, b any) -> int { return call4(native.GlobalLoad(0), receiver, selector(name), a, b)}
@@ -184,9 +203,26 @@ fn autoreleaseObject(value int) -> int {
 fn drainAutoreleasePool(pool int) -> int { return call2(native.GlobalLoad(0), pool, native.GlobalLoad(38))}
 
 fn rawStringObject(value any) -> int { return call3(native.GlobalLoad(0), native.GlobalLoad(3), native.GlobalLoad(16), value)}
-fn stringObject(value any) -> int { return rawStringObject(value)}
+// Only pass native literals and names forwarded from native literals here.
+// Their image addresses remain valid keys throughout the process.
+fn stringObject(value text) -> int {
+	let cache int = native.GlobalLoad(4)
+	if cache == native.Null() { return rawStringObject(value)}
+	let table int = native.Untag(native.LoadU64(native.PointerAdd(cache, 256)))
+	let saved int = call2(native.Untag(native.LoadU64(native.PointerAdd(cache, 272))), table, value)
+	if saved != native.Null() { return saved}
+	let created int = rawStringObject(value)
+	if created != native.Null() {
+		retainObject(created)
+		call3(native.Untag(native.LoadU64(native.PointerAdd(cache, 280))), table, value, created)
+	}
+	return created
+}
 fn stringBytes(value int) -> int { return call2(native.GlobalLoad(0), value, native.GlobalLoad(17))}
-fn stringEqual(left int, right int) -> bool { return native.Tag(call3(native.GlobalLoad(0), left, native.GlobalLoad(18), right)) == 1}
+fn stringEqual(left int, right int) -> bool {
+	if left == right { return left != native.Null()}
+	return native.Tag(call3(native.GlobalLoad(0), left, native.GlobalLoad(18), right)) == 1
+}
 fn stringField(object int, name text) -> int { return call3(native.GlobalLoad(0), object, native.GlobalLoad(19), stringObject(name))}
 fn operationField(object int) -> int { return dictionaryGet(object, native.GlobalLoad(49))}
 fn nameField(object int) -> int { return dictionaryGet(object, native.GlobalLoad(54))}
@@ -226,12 +262,28 @@ fn rejectArtifact(message text) -> int {
 }
 
 fn artifactProgram(path int) -> int {
+	return readArtifactProgram(path, native.Null())
+}
+
+fn readArtifactProgram(path int, memo int) -> int {
 	native.GlobalStore(10, stringObject("invalid Axiom binary"))
 	let data int = message3(classNamed("NSData"), "dataWithContentsOfFile:options:error:", path, native.Null(), native.Null())
 	if data == native.Null() { return rejectArtifact("artifact is unavailable")}
 	let length int = native.Tag(message0(data, "length"))
 	if length < 52 { return rejectArtifact("truncated Axiom binary header")}
 	if length > 16777216 { return rejectArtifact("Axiom binary exceeds 16777216 bytes")}
+	var remember bool = false
+	if memo != native.Null() {
+		if length <= 262144 {
+			remember = true
+			let previous int = dictionaryGet(memo, native.GlobalLoad(13))
+			if previous != native.Null() {
+				if native.Tag(message1(data, "isEqualToData:", previous)) == 1 {
+					return stringField(memo, "program")
+				}
+			}
+		}
+	}
 	let bytes int = message0(data, "bytes")
 	if call3(symbol("memcmp"), bytes, "AXIOMABF", native.Untag(8)) != native.Null() { return rejectArtifact("invalid Axiom binary magic")}
 	let version int = native.LoadU16(native.PointerAdd(bytes, 8))
@@ -272,7 +324,6 @@ fn artifactProgram(path int) -> int {
 	if payload == native.Null() { return native.Null()}
 	let program int = message3(classNamed("NSJSONSerialization"), "JSONObjectWithData:options:error:", payload, native.Untag(1), native.Null())
 	if program == native.Null() { return rejectArtifact("decode Axiom binary: invalid JSON")}
-	normalizeOperations(program)
 	if integerValue(stringField(program, "schema")) != version { return rejectArtifact("Axiom binary metadata does not match header")}
 	if integerValue(stringField(program, "hostABI")) != hostABI { return rejectArtifact("Axiom binary metadata does not match header")}
 	let functions int = stringField(program, "functions")
@@ -284,6 +335,7 @@ fn artifactProgram(path int) -> int {
 	var found bool = false
 	for index := 0; index < count; index ++ {
 		let function int = arrayAt(functions, index)
+		dictionaryRemove(function, stringObject("$normalizedBody"))
 		let name int = stringField(function, "name")
 		let module int = stringField(function, "module")
 		var qualified int = name
@@ -296,6 +348,10 @@ fn artifactProgram(path int) -> int {
 	if ! found { return rejectArtifact("missing Axiom entry")}
 	let fingerprint int = message2(classNamed("NSData"), "dataWithBytes:length:", native.PointerAdd(bytes, 20), native.Untag(32))
 	dictionarySet(program, stringObject("artifactFingerprint"), hexValue(bytesValue(fingerprint)))
+	if remember {
+		dictionarySet(memo, native.GlobalLoad(13), data)
+		dictionarySet(memo, stringObject("program"), program)
+	}
 	return program
 }
 
@@ -376,8 +432,10 @@ fn normalizeOperations(value int) -> int {
 		let code int = operationNameCode(operation)
 		if code > 0 { dictionarySet(value, native.GlobalLoad(49), boxedInteger(code))}
 	}
-	// Literal caches are populated only in memory after loading the artifact.
-	if operationCode(operationField(value)) == 2 { dictionaryRemove(value, native.GlobalLoad(34))}
+	// Evaluated values are populated only in memory after loading the artifact.
+	let opcode int = operationCode(operationField(value))
+	if opcode == 1 { dictionaryRemove(value, native.GlobalLoad(34))}
+	if opcode == 2 { dictionaryRemove(value, native.GlobalLoad(34))}
 	let token int = tokenField(value)
 	if token != native.Null() {
 		let code int = operationNameCode(token)
@@ -386,6 +444,12 @@ fn normalizeOperations(value int) -> int {
 	let keys int = message0(value, "allKeys")
 	for index := 0; index < arrayCount(keys); index ++ {
 		normalizeOperations(dictionaryGet(value, arrayAt(keys, index)))
+	}
+	if opcode == 4 {
+		let function int = dictionaryGet(value, native.GlobalLoad(59))
+		if objectIsClass(function, native.GlobalLoad(12)) {
+			dictionarySet(function, stringObject("$normalizedBody"), boolean(true))
+		}
 	}
 	return value
 }
@@ -572,7 +636,9 @@ fn runtimeContext(program int, cliArguments int) -> int {
 		}
 		dictionarySet(dictionaryGet(context, stringObject("functions")), qualified, function)
 	}
-	dictionarySet(context, stringObject("functionSuffixes"), indexFunctionSuffixes(dictionaryGet(context, stringObject("functions"))))
+	let localFunctions int = newDictionary()
+	dictionarySet(context, stringObject("localFunctions"), localFunctions)
+	dictionarySet(context, stringObject("functionSuffixes"), indexFunctionSuffixes(dictionaryGet(context, stringObject("functions")), localFunctions))
 	let types int = stringField(program, "types")
 	if ! isNull(types) {
 		for index := 0; index < arrayCount(types); index ++ {
@@ -1372,7 +1438,7 @@ fn runtimeConstants() -> int {
 	return values
 }
 
-fn indexFunctionSuffixes(functions int) -> int {
+fn indexFunctionSuffixes(functions int, localFunctions int) -> int {
 	let suffixes int = newDictionary()
 	let keys int = message0(functions, "allKeys")
 	let dot int = stringObject(".")
@@ -1384,6 +1450,14 @@ fn indexFunctionSuffixes(functions int) -> int {
 			let function int = dictionaryGet(functions, key)
 			var suffix int = arrayAt(parts, count - 1)
 			for part := count - 2; part >= 0; part -- {
+				let prefixParts int = message2(parts, "subarrayWithRange:", native.Null(), native.Untag(part + 1))
+				let prefix int = message1(prefixParts, "componentsJoinedByString:", dot)
+				var locals int = dictionaryGet(localFunctions, prefix)
+				if locals == native.Null() {
+					locals = newDictionary()
+					dictionarySet(localFunctions, prefix, locals)
+				}
+				dictionarySet(locals, suffix, function)
 				if dictionaryGet(suffixes, suffix) == native.Null() {
 					dictionarySet(suffixes, suffix, function)
 				} else {
@@ -1399,8 +1473,8 @@ fn indexFunctionSuffixes(functions int) -> int {
 fn findRuntimeFunction(context int, name int, module int) -> int {
 	let functions int = dictionaryGet(context, stringObject("functions"))
 	if ! stringEqual(module, stringObject("main")) {
-		let qualified int = appendString(appendString(module, stringObject(".")), name)
-		let local int = dictionaryGet(functions, qualified)
+		let locals int = dictionaryGet(dictionaryGet(context, stringObject("localFunctions")), module)
+		let local int = dictionaryGet(locals, name)
 		if local != native.Null() { return local}
 	}
 	let exact int = dictionaryGet(functions, name)
@@ -1943,11 +2017,11 @@ fn publishManagedArtifact(payload int, output int) -> int {
 }
 
 fn artifactCall(path int, name int, caseName int) -> int {
-	return artifactTestCall(path, name, caseName, textFromString(stringObject("")))
+	return artifactTestCall(path, name, caseName, textFromString(stringObject("")), native.Null())
 }
 
-fn artifactTestCall(path int, name int, caseName int, fixtureRoot int) -> int {
-	let program int = artifactProgram(textToString(path))
+fn artifactTestCall(path int, name int, caseName int, fixtureRoot int, memo int) -> int {
+	let program int = readArtifactProgram(textToString(path), memo)
 	if program == native.Null() { return hostResult3(textFromString(stringObject("")), textFromString(native.GlobalLoad(10)), boxedInteger(2))}
 	let argumentItems int = newArray()
 	arrayAdd(argumentItems, caseName)
@@ -1966,7 +2040,7 @@ fn artifactTestCall(path int, name int, caseName int, fixtureRoot int) -> int {
 	if previous == native.Null() { removeTestWorkspace(workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot save working directory")), boxedInteger(2))}
 	if call2(symbol("getcwd"), previous, native.Untag(4096)) == native.Null() { call1(symbol("free"), previous); removeTestWorkspace(workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot save working directory")), boxedInteger(2))}
 	if native.Tag(call1(symbol("chdir"), work)) != 0 { call1(symbol("free"), previous); removeTestWorkspace(workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot enter test directory")), boxedInteger(2))}
-	dictionarySet(nested, stringObject("testWorkspace"), stringObject(work))
+	dictionarySet(nested, stringObject("testWorkspace"), rawStringObject(work))
 	let results int = callFunction(nested, function, nullObject(), newArray())
 	cleanupOwnedProcesses(nested)
 	call1(symbol("chdir"), previous)
@@ -1983,7 +2057,7 @@ fn artifactTestCall(path int, name int, caseName int, fixtureRoot int) -> int {
 }
 
 fn removeTestWorkspace(path int) -> int {
-	message2(message0(classNamed("NSFileManager"), "defaultManager"), "removeItemAtPath:error:", stringObject(path), native.Null())
+	message2(message0(classNamed("NSFileManager"), "defaultManager"), "removeItemAtPath:error:", rawStringObject(path), native.Null())
 	return call1(symbol("free"), path)
 }
 
@@ -2003,7 +2077,7 @@ fn runningExecutable() -> int {
 	if status == 0 {
 		let canonical int = call2(symbol("realpath"), buffer, native.Null())
 		if canonical != native.Null() {
-			path = stringObject(canonical)
+			path = rawStringObject(canonical)
 			call1(symbol("free"), canonical)
 		}
 	}
@@ -3285,7 +3359,7 @@ fn stageTestFixture(context int, source int, destination int) -> bool {
 	let template int = call1(symbol("strdup"), stringBytes(message1(workspace, "stringByAppendingPathComponent:", stringObject(".fixture-XXXXXX"))))
 	if template == native.Null() { return false}
 	if call1(symbol("mkdtemp"), template) == native.Null() { call1(symbol("free"), template); return false}
-	let staged int = message1(stringObject(template), "stringByAppendingPathComponent:", stringObject("fixture"))
+	let staged int = message1(rawStringObject(template), "stringByAppendingPathComponent:", stringObject("fixture"))
 	var published bool = false
 	if copyTestFixture(manager, input, staged) {
 		let output int = testPathFrom(manager, workspace, outputParts, true)
@@ -3816,7 +3890,7 @@ fn hostSQLite(context int, name int, arguments int) -> int {
 
 fn launchConfiguration(context int, environment text, fallback text) -> int {
 	let configured int = call1(symbol("getenv"), environment)
-	if configured != native.Null() { return stringObject(configured)}
+	if configured != native.Null() { return rawStringObject(configured)}
 	let inherited int = dictionaryGet(context, stringObject(fallback))
 	if isNull(inherited) { return native.Null()}
 	return inherited
@@ -3855,7 +3929,16 @@ fn hostCore(context int, name int, arguments int) -> int {
 		return hostResult2(textFromData(data), boolean(true))
 	}
 	if stringEqual(name, stringObject("raw.ArtifactCall")) { return artifactCall(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2))}
-	if stringEqual(name, stringObject("raw.ArtifactTestCall")) { return artifactTestCall(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2), arrayAt(arguments, 3))}
+	if stringEqual(name, stringObject("raw.ArtifactTestCall")) {
+		// Keep only the latest small, byte-validated program in this test invocation.
+		// Each test still creates its own runtime context and workspace.
+		var memo int = stringField(context, "testProgramMemo")
+		if memo == native.Null() {
+			memo = newDictionary()
+			dictionarySet(context, stringObject("testProgramMemo"), memo)
+		}
+		return artifactTestCall(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2), arrayAt(arguments, 3), memo)
+	}
 	if stringEqual(name, stringObject("raw.ArtifactRun")) { return hostResult1(boxedInteger(artifactRun(arrayAt(arguments, 0), arrayAt(arguments, 1))))}
 	if stringEqual(name, stringObject("raw.ArtifactRunConfigured")) {
 		return hostResult1(boxedInteger(artifactRunConfigured(arrayAt(arguments, 0), arrayAt(arguments, 1), arrayAt(arguments, 2), arrayAt(arguments, 3))))
@@ -4840,7 +4923,7 @@ fn cInspectImage(data int) -> int {
 			if nameOffset >= size { return native.Null()}
 			let pointer int = native.PointerAdd(command, nameOffset)
 			if call3(symbol("memchr"), pointer, native.Null(), native.Untag(size - nameOffset)) == native.Null() { return native.Null()}
-			let name int = stringObject(pointer)
+			let name int = rawStringObject(pointer)
 			if ! cAbsolutePath(name) { return native.Null()}
 			if kind == 13 {
 				if nameField(metadata) != native.Null() { return native.Null()}
@@ -4917,7 +5000,7 @@ fn cLoadImages(images int) -> int {
 	let directory int = call1(symbol("mkdtemp"), template)
 	if directory == native.Null() { call1(symbol("free"), template); return native.Null()}
 	let opened int = newArray()
-	let current int = cLoadImageSequence(stringObject(directory), images, opened)
+	let current int = cLoadImageSequence(rawStringObject(directory), images, opened)
 	removeTestWorkspace(template)
 	if current == native.Null() {
 		for index := arrayCount(opened) - 1; index >= 0; index -- {
@@ -5200,7 +5283,7 @@ fn deadlineClock(context int) -> int {
 	if stringField(context, "testExecutable") != native.Null() {
 		let selected int = call1(symbol("getenv"), "AXIOM_TEST_DEADLINE_STEP")
 		if selected != native.Null() {
-			let step int = native.Tag(message0(stringObject(selected), "longLongValue"))
+			let step int = native.Tag(message0(rawStringObject(selected), "longLongValue"))
 			if step > 0 {
 				if step <= 1000 {
 					let tick int = integerValue(stringField(context, "deadlineTick"))
@@ -5243,6 +5326,11 @@ fn startDeadline(context int, previous int, duration int) -> int {
 }
 
 fn callFunctionInner(context int, function int, captured int, arguments int) -> int {
+	let body int = bodyField(function)
+	if ! boolValue(stringField(function, "$normalizedBody")) {
+		normalizeOperations(body)
+		dictionarySet(function, stringObject("$normalizedBody"), boolean(true))
+	}
 	let depth int = integerValue(dictionaryGet(context, stringObject("depth")))
 	let params int = stringField(function, "params")
 	// The runtime context's parent slot is reserved here for the optional
@@ -5257,7 +5345,7 @@ fn callFunctionInner(context int, function int, captured int, arguments int) -> 
 		let previous int = stringField(context, "defers")
 		retainObject(previous)
 		dictionaryRemove(context, stringObject("defers"))
-		flow = executeStatements(context, bodyField(function), environment, stringField(function, "module"))
+		flow = executeStatements(context, body, environment, stringField(function, "module"))
 		runDefers(context)
 		if previous != native.Null() { dictionarySet(context, stringObject("defers"), previous)
 		} else { dictionaryRemove(context, stringObject("defers"))}
@@ -5265,7 +5353,7 @@ fn callFunctionInner(context int, function int, captured int, arguments int) -> 
 		if ! runtimeOK(context) { flow = native.Null()}
 		if stringField(context, "deadlineExpired") != native.Null() { flow = native.Null()}
 	} else {
-		flow = executeStatements(context, bodyField(function), environment, stringField(function, "module"))
+		flow = executeStatements(context, body, environment, stringField(function, "module"))
 	}
 	dictionarySet(context, stringObject("depth"), boxedInteger(depth))
 	if flow == native.Null() {
@@ -5439,10 +5527,15 @@ fn evaluatePrimary(context int, expression int, environment int, module int, ope
 		let name int = nameField(expression)
 		let value int = environmentGet(environment, name)
 		if value != native.Null() { return value}
-		if stringEqual(name, stringObject("true")) { return boolean(true)}
-		if stringEqual(name, stringObject("false")) { return boolean(false)}
-		if stringEqual(name, stringObject("nil")) { return nullObject()}
-		return symbolValue(name)
+		let saved int = dictionaryGet(expression, native.GlobalLoad(34))
+		if saved != native.Null() { return saved}
+		var fallback int = native.Null()
+		if stringEqual(name, stringObject("true")) { fallback = boolean(true)
+		} else if stringEqual(name, stringObject("false")) { fallback = boolean(false)
+		} else if stringEqual(name, stringObject("nil")) { fallback = nullObject()
+		} else { fallback = symbolValue(name)}
+		dictionarySet(expression, native.GlobalLoad(34), fallback)
+		return fallback
 	}
 	if operation == 2 { return literalValue(expression)}
 	if operation == 3 { return typeValue(stringField(expression, "type"))}
@@ -6568,7 +6661,7 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 }
 
 fn executableForLookup() -> int {
-	let executable int = stringObject(native.Arg(0))
+	let executable int = rawStringObject(native.Arg(0))
 	let directory int = message0(executable, "stringByDeletingLastPathComponent")
 	if native.Tag(message0(directory, "length")) == 0 { return runningExecutable()}
 	return executable
@@ -6711,7 +6804,7 @@ fn main() -> i32 {
 				if native.ArgCount() > 3 {
 					if cstringEqual(native.Arg(3), "--") { start = 4}
 				}
-				let status int = runArtifact(stringObject(native.Arg(2)), start, false)
+				let status int = runArtifact(rawStringObject(native.Arg(2)), start, false)
 				drainAutoreleasePool(processPool)
 				return status
 			}

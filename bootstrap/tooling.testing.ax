@@ -151,7 +151,11 @@ fn runTests(settings TestOptions, root text, files[] text, work text, compileTes
 		let file text = files[fileIndex]
 		let source, read = raw.ReadText(file, 1048576)
 		if ! read { return common.Operational("discovery", "cannot read " + file)}
-		let unit, discovered = frontend.TestDeclarations(file, source)
+		var discoveredTokens map[text] frontend.LexedSource = nil
+		if ! settings.List && settings.WorkerReport == "" {
+			discoveredTokens = make(map[text] frontend.LexedSource)
+		}
+		let unit, discovered = frontend.TestDeclarations(file, source, discoveredTokens)
 		if ! discovered { return common.Operational("discovery", "cannot load test file " + file)}
 		let matching[] frontend.FunctionInfo = selectCases(unit.Functions, settings.Prefix)
 		var cases[] frontend.FunctionInfo = [] frontend.FunctionInfo{}
@@ -184,7 +188,7 @@ fn runTests(settings TestOptions, root text, files[] text, work text, compileTes
 			let warmBytes, warmRead = raw.ReadBytes(artifact, 16777216)
 			if ! coldRead || ! warmRead || text(coldBytes) != text(warmBytes) { workerArtifactsEqual = false}
 			workerFiles ++
-		} else if ! cachedCompile(settings, root, file, artifact, compileTest) {
+		} else if ! cachedCompile(settings, root, file, artifact, discoveredTokens, compileTest) {
 			return common.Operational("discovery", "cannot compile " + file)
 		}
 		for caseIndex := 0; caseIndex < len(cases); caseIndex ++ {
@@ -285,9 +289,9 @@ fn artifactCacheKey(settings TestOptions, root text, file text) -> (text, bool) 
 	return digest(material + "fixtures=" + fixtures + "\n"), true
 }
 
-fn cachedCompile(settings TestOptions, root text, file text, artifact text,
+fn cachedCompile(settings TestOptions, root text, file text, artifact text, tokens map[text] frontend.LexedSource,
 compileTest fn(text, text, map[text] frontend.LexedSource) -> int) -> bool {
-	if settings.Cache == "" { return compileTest(file, artifact, nil) == 0}
+	if settings.Cache == "" { return compileTest(file, artifact, tokens) == 0}
 	if ! raw.MkdirAll(settings.Cache) { return false}
 	let key, keyed = artifactCacheKey(settings, root, file)
 	if ! keyed { return false}
@@ -300,7 +304,7 @@ compileTest fn(text, text, map[text] frontend.LexedSource) -> int) -> bool {
 		raw.AppendText(raw.PathJoin(settings.Cache, "events.log"), "hit " + key + "\n")
 		return true
 	}
-	if compileTest(file, artifact, nil) != 0 { return false}
+	if compileTest(file, artifact, tokens) != 0 { return false}
 	let built, read = raw.ReadBytes(artifact, 16777216)
 	if ! read { return false}
 	let checksum text = raw.Hex(raw.SHA256(built)) + "\n"

@@ -230,3 +230,18 @@ fn TestM47Case4715RecoveryAndHandoff() {
 	text.Contains(report, "M49 compiler representation profile after M46 S04") &&
 	text.Contains(report, "backed enums, interned IDs, and indexed tables"), "recovery commands or post-M46 handoff are incomplete")
 }
+
+fn TestM47Case4718ArtifactReuseChecksBytes() {
+	fixture_support.WriteText("memo.ax", "module main\nfn main() -> i32 { return 0 }\nfn Probe() { raw.CLIOut(\"probe\\n\") }\n")
+	fixture_support.Run([] text { "build", "-o", "memo.axb", "memo.ax"}, 0)
+	let first, firstDiagnostic, firstStatus = raw.ArtifactTestCall("memo.axb", "Probe", "first", "")
+	let second, secondDiagnostic, secondStatus = raw.ArtifactTestCall("memo.axb", "Probe", "second", "")
+	test.Assert(firstStatus == 0 && first == "probe\n" && firstDiagnostic == "")
+	test.Assert(secondStatus == firstStatus && second == first && secondDiagnostic == firstDiagnostic)
+	let corrupted[] byte = fixture_support.ReadBytes("memo.axb")
+	let last int = len(corrupted) - 1
+	corrupted[last] = corrupted[last] ^ byte(1)
+	test.Assert(raw.AtomicWrite("memo.axb", corrupted))
+	let output, diagnostic, status = raw.ArtifactTestCall("memo.axb", "Probe", "replaced", "")
+	test.Assert(status == 2 && output == "" && text.Contains(diagnostic, "invalid Axiom binary checksum"))
+}
