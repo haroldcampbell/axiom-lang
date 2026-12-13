@@ -55,6 +55,14 @@ type ReleaseJob struct {
 	Arguments[] text
 	Environment[] text
 	TimeoutMS int
+	Predecessors[] text
+	ExpectedExit[] int
+	Compare[] ReleaseComparison
+}
+
+type ReleaseComparison struct {
+	Expected text
+	Actual text
 }
 
 type ReleaseWork struct {
@@ -229,9 +237,10 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 	let probe NativeProbe = NativeProbe{ Runner: axiom, Compiler: prefix + "/lib/axiom/compiler.axb",
 		Backend: scratch + "/sentinel-backend.axb", Source: clean, Work: scratch,
 		Report: evidence, SubjectEnv: restricted, HostEnv: env}
+	let scheduled bool = raw.Getenv("AXIOM_M47_PARALLEL") == "1" && raw.CapabilityGranted("process.exec")
 	let checksPassed bool = verifyNative(probe) && verifyCompilerTokenLimit(probe) &&
-	verifyCandidateAndNative(probe, release, prefix, root) &&
-	reproduce(probe, release, shipped)
+	verifyCandidateAndNative(probe, release, prefix, root, shipped, scheduled) &&
+	reproduce(probe, release, shipped, scheduled)
 	let calls, logRead = raw.ReadText(scratch + "/forbidden-tool.log", 1048576)
 	if ! logRead || ! record(evidence, "forbidden-tools.log", calls) {
 		return failure("could not retain forbidden-tool evidence")
@@ -390,7 +399,7 @@ fn FileShards(job ReleaseJob) -> [] ReleaseJob {
 		let suffix text = raw.Decimal(index)
 		let arguments[]text = append(copyEnvironment(job.Arguments), "--file-shard", suffix + "/2")
 		shards = append(shards, ReleaseJob{ Name: job.Name + "-" + suffix, Executable: job.Executable,
-			Arguments: arguments, Environment: job.Environment, TimeoutMS: job.TimeoutMS })
+			Arguments: arguments, Environment: job.Environment, TimeoutMS: job.TimeoutMS, Predecessors: job.Predecessors })
 	}
 	return shards
 }
@@ -940,12 +949,30 @@ fn releaseJobPassed(evidence Evidence, work ReleaseWork, terminal process.AsyncP
 	var outcome int = terminal.Outcome
 	if terminal.Outcome == 3 { outcome = 0 }
 	let job ReleaseJob = work.Job
+	var expectedExit int = 0
+	if len(job.ExpectedExit) != 0 { expectedExit = job.ExpectedExit[0] }
 	let logged bool = saveJob(evidence, job.Name, text(terminal.Stdout), text(terminal.Stderr), terminal.Status,
 		outcome, job.TimeoutMS, evidence.MemoryFloor, terminal.ElapsedMS)
 	let traced bool = record(evidence, job.Name + ".process", "startedMS=" + raw.Decimal(work.StartedMS) +
 		"\nobservedMS=" + raw.Decimal(raw.MonotonicMillis()) + "\npeakRSSBytes=" + raw.Decimal(terminal.PeakRSSBytes) +
-		"\nprocessOutcome=" + raw.Decimal(terminal.Outcome) + "\n")
-	if !logged || !traced || terminal.Outcome != 3 || terminal.Status != 0 { return false }
+		"\nprocessOutcome=" + raw.Decimal(terminal.Outcome) + "\nexpectedExit=" + raw.Decimal(expectedExit) + "\n")
+	if !logged || !traced || terminal.Outcome != 3 || terminal.Status != expectedExit { return false }
+	if len(job.Compare) > 0 {
+		var proof text = ""
+		var equal bool = true
+		for index := 0; index < len(job.Compare); index++ {
+			let comparison ReleaseComparison = job.Compare[index]
+			let expected, expectedRead = digest(comparison.Expected)
+			let actual, actualRead = digest(comparison.Actual)
+			proof += "expected=" + expected + " actual=" + actual + "\n"
+			if !expectedRead || !actualRead || expected != actual { equal = false }
+		}
+		var result text = "mismatch"
+		if equal { result = "match" }
+		if !record(evidence, job.Name + ".proof", proof + "result=" + result + "\n") || !equal {
+			return failure(job.Name + " artifact comparison failed")
+		}
+	}
 	cli.Out("PASS " + job.Name + "\n")
 	return true
 }
@@ -954,21 +981,39 @@ fn RunReleaseJobs(root text, evidence Evidence, jobs[] ReleaseJob, parallel bool
 	let token text = raw.CapabilityToken("process.exec")
 	if token == "" { return failure("could not acquire process capability for release jobs") }
 	var active[] ReleaseWork = [] ReleaseWork{}
-	var next int = 0
+	let startedJobs map[text]bool = make(map[text]bool)
+	let completedJobs map[text]bool = make(map[text]bool)
+	var remaining int = len(jobs)
 	var failed text = ""
 	var checkedAt int = 0
 	var room bool = false
-	for (next < len(jobs) || len(active) > 0) && failed == "" {
+	var plan text = ""
+	for index := 0; index < len(jobs); index++ {
+		plan += jobs[index].Name + "\t" + common.Join(jobs[index].Predecessors, ",") + "\n"
+	}
+	if !record(evidence, "release-jobs.plan.tsv", plan) { return false }
+	for (remaining > 0 || len(active) > 0) && failed == "" {
 		var running[] ReleaseWork = [] ReleaseWork{}
 		for index := 0; index < len(active); index++ {
 			let work ReleaseWork = active[index]
 			let terminal process.AsyncPrimitive = process.Poll(work.Handle)
-			if terminal.State == 0 { running = append(running, work) } else if !releaseJobPassed(evidence, work, terminal) && failed == "" {
+			if terminal.State == 0 {
+				running = append(running, work)
+			} else if releaseJobPassed(evidence, work, terminal) {
+				completedJobs[work.Job.Name] = true
+			} else if failed == "" {
 				failed = work.Job.Name
 			}
 		}
 		active = running
-		for next < len(jobs) && len(active) < 2 && failed == "" {
+		for index := 0; index < len(jobs) && len(active) < 2 && failed == ""; index++ {
+			let job ReleaseJob = jobs[index]
+			if startedJobs[job.Name] { continue }
+			var ready bool = true
+			for parent := 0; parent < len(job.Predecessors); parent++ {
+				if !completedJobs[job.Predecessors[parent]] { ready = false }
+			}
+			if !ready { continue }
 			if len(active) > 0 {
 				if !parallel { break }
 				let now int = raw.MonotonicMillis()
@@ -978,16 +1023,21 @@ fn RunReleaseJobs(root text, evidence Evidence, jobs[] ReleaseJob, parallel bool
 				}
 				if !room { break }
 			}
-			let job ReleaseJob = jobs[next]
-			next++
+			startedJobs[job.Name] = true
+			remaining--
 			let request process.Request = releaseRequest(root, job.Executable, job.Arguments, job.Environment, job.TimeoutMS)
 			let started int = raw.MonotonicMillis()
 			let handle process.AsyncPrimitive = process.Start(token, request)
 			let work ReleaseWork = ReleaseWork{ Job: job, Handle: handle, StartedMS: started }
-			if handle.State == 0 { active = append(active, work) } else if !releaseJobPassed(evidence, work, handle) {
+			if handle.State == 0 {
+				active = append(active, work)
+			} else if releaseJobPassed(evidence, work, handle) {
+				completedJobs[job.Name] = true
+			} else {
 				failed = job.Name
 			}
 		}
+		if len(active) == 0 && remaining > 0 && failed == "" { failed = "unsatisfied-release-dependencies" }
 		if len(active) > 0 && failed == "" { raw.TransportWait(0, 20) }
 	}
 	for index := 0; index < len(active); index++ {
@@ -998,20 +1048,87 @@ fn RunReleaseJobs(root text, evidence Evidence, jobs[] ReleaseJob, parallel bool
 		}
 		releaseJobPassed(evidence, work, terminal)
 	}
-	for index := next; index < len(jobs); index++ {
-		record(evidence, jobs[index].Name + ".status", "state=skipped\nreason=release job failed\n")
+	for index := 0; index < len(jobs); index++ {
+		if !startedJobs[jobs[index].Name] { record(evidence, jobs[index].Name + ".status", "state=skipped\nreason=release job failed\n") }
 	}
 	if !record(evidence, "release-jobs.status", "firstFailingStage=" + failed + "\n") { return false }
 	if failed != "" { return failure(failed + " failed. See " + evidence.Root + "/" + failed + ".status") }
 	return true
 }
 
-fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root text) -> bool {
+fn rebuildJob(probe NativeProbe, name text, runner text, builder text, source text, output text, after[]text) -> ReleaseJob {
+	return ReleaseJob{ Name: name, Executable: runner,
+		Arguments: []text{"run", builder, "--", "build", "-o", output, source},
+		Environment: probe.SubjectEnv, TimeoutMS: 1800000, Predecessors: after }
+}
+
+fn portableJob(probe NativeProbe, name text, source text, runner text, builder text, output text,
+trace text, shipped text, after[]text) -> ReleaseJob {
+	var env[]text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_RUNNER=" + runner, "AXIOM_BUILDER=" + builder)
+	env = append(env, "AXIOM_EXPECTED_RUNNER_SHA256=" + shipped, "AXIOM_REBUILD_TRACE=" + trace)
+	return ReleaseJob{ Name: name, Executable: "/bin/sh",
+		Arguments: []text{source + "/scripts/rebuild-m61.sh", output}, Environment: env,
+		TimeoutMS: 1800000, Predecessors: after }
+}
+
+fn ReproductionJobs(probe NativeProbe, release text, shipped text) -> []ReleaseJob {
+	let work text = probe.Work
+	let r1 text = work + "/axiom-r1"
+	let r2 text = work + "/axiom-r2"
+	let c1 text = work + "/compiler-c1.axb"
+	let first text = work + "/t1"
+	let backend text = release + "/bootstrap/native.backend.ax"
+	let runner text = release + "/bootstrap/native.runner.ax"
+	let selfTest[]text = []text{"native-r1-self-test"}
+	let r0Backend ReleaseJob = rebuildJob(probe, "native-r0-backend", probe.Runner, probe.Compiler, backend, work + "/backend-r0.axb", []text{})
+	let r0Runner ReleaseJob = rebuildJob(probe, "native-r0-runner", probe.Runner, probe.Compiler, runner, work + "/runner-r0.axb", []text{})
+	let buildR1 ReleaseJob = rebuildJob(probe, "native-r1", probe.Runner, work + "/backend-r0.axb", work + "/runner-r0.axb",
+		r1, []text{"native-r0-backend", "native-r0-runner"})
+	let checkR1 ReleaseJob = ReleaseJob{ Name: "native-r1-self-test", Executable: r1, Arguments: []text{"--native-self-test"},
+		Environment: probe.SubjectEnv, TimeoutMS: 30000, ExpectedExit: []int{42}, Predecessors: []text{"native-r1"},
+		Compare: []ReleaseComparison{ReleaseComparison{Expected: release + "/axiom", Actual: r1}} }
+	let r1Backend ReleaseJob = rebuildJob(probe, "native-r1-backend", r1, probe.Compiler, backend, work + "/backend-r1.axb", selfTest)
+	let r1Runner ReleaseJob = rebuildJob(probe, "native-r1-runner", r1, probe.Compiler, runner, work + "/runner-r1.axb", selfTest)
+	let buildR2 ReleaseJob = rebuildJob(probe, "native-r2", r1, work + "/backend-r1.axb", work + "/runner-r1.axb",
+		r2, []text{"native-r1-backend", "native-r1-runner"})
+	buildR2.Compare = []ReleaseComparison{
+		ReleaseComparison{Expected: work + "/backend-r0.axb", Actual: work + "/backend-r1.axb"},
+		ReleaseComparison{Expected: work + "/runner-r0.axb", Actual: work + "/runner-r1.axb"},
+		ReleaseComparison{Expected: r1, Actual: r2},
+	}
+	let buildC1 ReleaseJob = rebuildJob(probe, "portable-c1", r1, probe.Compiler, release + "/bootstrap/compiler.ax", c1, selfTest)
+	let t1 ReleaseJob = portableJob(probe, "portable-t1", release, r1, c1, first, probe.Report.Root + "/t1.trace",
+		shipped, []text{"portable-c1"})
+	t1.Compare = []ReleaseComparison{
+		ReleaseComparison{Expected: release + "/toolchain.axb", Actual: first + "/toolchain.axb"},
+		ReleaseComparison{Expected: probe.Compiler, Actual: first + "/compiler.axb"},
+	}
+	let t2 ReleaseJob = portableJob(probe, "portable-self-rebuild", first, r1, first + "/compiler.axb", work + "/t2",
+		probe.Report.Root + "/t2.trace", shipped, []text{"portable-t1", "native-r2"})
+	// Prefer ready reproduction work over long-running regression shards.
+	return []ReleaseJob{t2, buildR2, t1, buildC1, r1Backend, r1Runner, checkR1, buildR1, r0Backend, r0Runner}
+}
+
+fn recordNativeReproduction(probe NativeProbe, shipped text) -> bool {
+	let work text = probe.Work
+	let compiler, hasCompiler = digest(probe.Compiler)
+	let backend, hasBackend = digest(work + "/backend-r1.axb")
+	let runner, hasRunner = digest(work + "/runner-r1.axb")
+	let r1, hasR1 = digest(work + "/axiom-r1")
+	let r2, hasR2 = digest(work + "/axiom-r2")
+	let builder, hasBuilder = digest(work + "/compiler-c1.axb")
+	return hasCompiler && hasBackend && hasRunner && hasR1 && hasR2 && hasBuilder && r1 == shipped && r2 == shipped &&
+		record(probe.Report, "native-rebuild.trace", "input-runner " + shipped + "\ninput-compiler " + compiler +
+		"\nbackend-payload " + backend + "\nrunner-payload " + runner + "\nr1 " + r1 + "\nr2 " + r2 +
+		"\nportable-builder " + builder + "\n")
+}
+
+fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root text, shipped text, scheduled bool) -> bool {
 	let evidence Evidence = probe.Report
 	let candidate[] ReleaseJob = InstalledJobs(probe.Runner, probe.Source, prefix, evidence, probe.SubjectEnv)
 	let nativeJob ReleaseJob = ReleaseJob{ Name: "native-self-rebuild", Executable: release + "/scripts/rebuild-m62.sh",
 		Arguments: [] text { probe.Work + "/t1" }, Environment: nativeRebuildEnvironment(probe), TimeoutMS: 1800000 }
-	if raw.Getenv("AXIOM_M47_PARALLEL") != "1" || !raw.CapabilityGranted("process.exec") {
+	if !scheduled {
 		if !record(evidence, "native-rebuild.schedule", "mode=serial\n") { return false }
 		for index := 0; index < len(candidate); index++ {
 			let check ReleaseJob = candidate[index]
@@ -1022,20 +1139,30 @@ fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root t
 	}
 	let overlap bool = releaseMemoryAvailable(raw.CapabilityToken("process.exec"), root, evidence.MemoryFloor)
 	var mode text = "serial"
-	var jobs[] ReleaseJob = append(candidate, nativeJob)
+	var jobs[] ReleaseJob = ReproductionJobs(probe, release, shipped)
+	let regressions ReleaseJob = candidate[0]
+	let runnerChecks ReleaseJob = candidate[1]
+	let examples ReleaseJob = candidate[3]
+	regressions.Predecessors = []text{"native-r2"}
+	runnerChecks.Predecessors = regressions.Predecessors
+	examples.Predecessors = regressions.Predecessors
+	jobs = append(jobs, candidate[2])
 	var shards[]ReleaseJob = []ReleaseJob{}
 	if overlap {
 		mode = "parallel"
-		shards = FileShards(candidate[0])
-		jobs = [] ReleaseJob{nativeJob, shards[0], shards[1]}
-		for index := 1; index < len(candidate); index++ { jobs = append(jobs, candidate[index]) }
+		shards = FileShards(regressions)
+		jobs = append(jobs, shards[0], shards[1])
+	} else {
+		jobs = append(jobs, regressions)
 	}
+	jobs = append(jobs, runnerChecks, examples)
 	return record(evidence, "native-rebuild.schedule", "mode=" + mode + "\n") &&
-		RunReleaseJobs(root, evidence, jobs, overlap) && (!overlap || MergeRegressionEvidence(evidence, candidate[0], shards)) &&
+		RunReleaseJobs(root, evidence, jobs, overlap) && recordNativeReproduction(probe, shipped) &&
+		(!overlap || MergeRegressionEvidence(evidence, regressions, shards)) &&
 		verifyLoopback(probe) && recordLegacyEquivalenceInputs(probe)
 }
 
-fn reproduce(probe NativeProbe, release text, shipped text) -> bool {
+fn reproduce(probe NativeProbe, release text, shipped text, scheduled bool) -> bool {
 	let scratch text = probe.Work
 	let evidence Evidence = probe.Report
 	let env[] text = probe.SubjectEnv
@@ -1044,8 +1171,10 @@ fn reproduce(probe NativeProbe, release text, shipped text) -> bool {
 	let nativeTrace text = evidence.Root + "/native-rebuild.trace"
 	let firstTrace text = evidence.Root + "/t1.trace"
 	let secondTrace text = evidence.Root + "/t2.trace"
-	let rebuilt, read = digest(first + "/axiom")
-	if ! read || rebuilt != shipped || ! sameFile(release + "/axiom", first + "/axiom") {
+	var runner text = first + "/axiom"
+	if scheduled { runner = scratch + "/axiom-r1" }
+	let rebuilt, read = digest(runner)
+	if ! read || rebuilt != shipped || ! sameFile(release + "/axiom", runner) {
 		return failure("stock and rebuilt native runners differ")
 	}
 	let trace, traceRead = raw.ReadText(nativeTrace, 1048576)
@@ -1053,12 +1182,12 @@ fn reproduce(probe NativeProbe, release text, shipped text) -> bool {
 	! raw.TextContains(trace, "r1 " + shipped + "\nr2 " + shipped + "\n") {
 		return failure("native rebuild trace does not match the stock runner")
 	}
-	var next[] text = append(copyEnvironment(env), "AXIOM_RUNNER=" + first + "/axiom")
-	next = append(next, "AXIOM_BUILDER=" + first + "/compiler.axb")
-	next = append(next, "AXIOM_REBUILD_TRACE=" + secondTrace)
-	if ! job(evidence, "portable-self-rebuild", first + "/scripts/rebuild-m61.sh",
-	[] text { second}, next, 1800000, evidence.MemoryFloor) {
-		return false
+	if !scheduled {
+		var next[] text = append(copyEnvironment(env), "AXIOM_RUNNER=" + runner)
+		next = append(next, "AXIOM_BUILDER=" + first + "/compiler.axb")
+		next = append(next, "AXIOM_REBUILD_TRACE=" + secondTrace)
+		if !job(evidence, "portable-self-rebuild", first + "/scripts/rebuild-m61.sh",
+		[] text { second}, next, 1800000, evidence.MemoryFloor) { return false }
 	}
 	let a, listedA = portableInventory(first)
 	let b, listedB = portableInventory(second)
