@@ -4,6 +4,8 @@ use compiler.driver
 use compiler.intrinsics
 
 type FrontToken struct {
+	BodyClose int
+	BodyDepth int
 	Kind text
 	Class text
 	Value text
@@ -277,6 +279,9 @@ type BuildOptions struct {
 }
 
 type Cursor struct {
+	Last int
+	// Keep the current token available to the parser's lookahead checks.
+	Token FrontToken
 	Tokens[] FrontToken
 	Pos int
 	OwnTokens bool
@@ -639,12 +644,12 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 		reject(program, clean, source, tokens[len(tokens) - 1].Start, tokens[len(tokens) - 1].End, "AX105", "token limit exceeds 262144", "lexer")
 		return false
 	}
-	var cursor Cursor = Cursor{ Tokens: tokens, Pos: 0}
+	var cursor Cursor = newCursor(tokens, 0, 0, 0)
 	if ! expect(cursor, "module") {
 		rejectCursor(program, clean, source, cursor, "parser")
 		return false
 	}
-	let moduleStart int = current(cursor).Start
+	let moduleStart int = cursor.Token.Start
 	let module text = qualified(cursor)
 	if cursor.Failed{
 		rejectCursor(program, clean, source, cursor, "parser")
@@ -656,9 +661,9 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 	}
 	var imports[] ImportInfo = [] ImportInfo{}
 	var aliases map[text] bool = make(map[text] bool)
-	for value(cursor) == "use" {
+	for cursor.Token.Value == "use" {
 		advance(cursor)
-		let importStart int = current(cursor).Start
+		let importStart int = cursor.Token.Start
 		let dependency text = qualified(cursor)
 		let importEnd int = previousEnd(cursor)
 		if cursor.Failed{
@@ -679,8 +684,8 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 	var constraints[] ConstraintInfo = [] ConstraintInfo{}
 	var enums[] EnumInfo = [] EnumInfo{}
 	var declarations map[text] bool = make(map[text] bool)
-	for value(cursor) != "eof" && ! cursor.Failed{
-		if value(cursor) == "@" {
+	for cursor.Token.Value != "eof" && ! cursor.Failed{
+		if cursor.Token.Value == "@" {
 			var grouped[] FunctionInfo = [] FunctionInfo{}
 			if cursor.Pos + 1 < len(tokens) && functionAnnotation(tokens[cursor.Pos + 1].Value) {
 				grouped = append(grouped, declarationRequiredFunction(cursor, clean, source, module))
@@ -696,7 +701,7 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 				declarations[function.Name] = true
 				functions = append(functions, function)
 			}
-		} else if value(cursor) == "constraint" {
+		} else if cursor.Token.Value == "constraint" {
 			let declared ConstraintInfo = declarationConstraint(cursor, clean, module)
 			if cursor.Failed{ rejectCursor(program, clean, source, cursor, "parser"); return false}
 			if declarations[declared.Name]{
@@ -705,7 +710,7 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 			}
 			declarations[declared.Name] = true
 			constraints = append(constraints, declared)
-		} else if value(cursor) == "type" {
+		} else if cursor.Token.Value == "type" {
 			if cursor.Pos + 2 < len(tokens) && tokens[cursor.Pos + 2].Value == "enum" {
 				let declared EnumInfo = declarationEnum(cursor, module, clean)
 				if cursor.Failed{
@@ -743,7 +748,7 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 			}
 			declarations[record.Name] = true
 			records = append(records, record)
-		} else if value(cursor) == "fn" || value(cursor) == "macro" {
+		} else if cursor.Token.Value == "fn" || cursor.Token.Value == "macro" {
 			var function FunctionInfo = FunctionInfo{}
 			function = declarationFunction(cursor, clean, source, module)
 			if cursor.Failed{
@@ -758,7 +763,7 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 			if function.Macro{ program.MacroCount ++}
 			functions = append(functions, function)
 		} else {
-			fail(cursor, current(cursor).Start, current(cursor).End, "expected type or fn declaration")
+			fail(cursor, cursor.Token.Start, cursor.Token.End, "expected type or fn declaration")
 		}
 	}
 	if cursor.Failed{
@@ -983,15 +988,15 @@ fn recordModuleNames(index DirectoryIndex, name text, path text) {
 }
 
 fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> [] FunctionInfo{
-	let groupStart int = current(cursor).Start
+	let groupStart int = cursor.Token.Start
 	var permitted[] text = [] text {}
 	var rejected[] text = [] text {}
 	var complexity text = ""
 	var seenPermitted bool = false
 	var seenRejected bool = false
-	for value(cursor) == "@" && ! cursor.Failed{
+	for cursor.Token.Value == "@" && ! cursor.Failed{
 		advance(cursor)
-		let annotation FrontToken = current(cursor)
+		let annotation FrontToken = cursor.Token
 		let name text = identifier(cursor)
 		if name != "permitted_scopes" && name != "rejected_scopes" && name != "complexity" {
 			fail(cursor, annotation.Start, annotation.End, "unknown declaration annotation " + name)
@@ -1003,8 +1008,8 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 		}
 		expect(cursor, "(")
 		var values[] text = [] text {}
-		for value(cursor) != ")" && value(cursor) != "eof" && ! cursor.Failed{
-			let literal FrontToken = current(cursor)
+		for cursor.Token.Value != ")" && cursor.Token.Value != "eof" && ! cursor.Failed{
+			let literal FrontToken = cursor.Token
 			if literal.Class != "string" {
 				fail(cursor, literal.Start, literal.End, "scope annotation expects string literals")
 				return[] FunctionInfo{}
@@ -1016,7 +1021,7 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 				return[] FunctionInfo{}
 			}
 			values = append(values, scope)
-			if value(cursor) == "," { advance(cursor)} else { break}
+			if cursor.Token.Value == "," { advance(cursor)} else { break}
 		}
 		expect(cursor, ")")
 		if len(values) == 0 {
@@ -1036,13 +1041,13 @@ fn declarationScopeGroup(cursor Cursor, path text, source text, module text) -> 
 	let groupEnd int = previousEnd(cursor)
 	expect(cursor, "{")
 	var functions[] FunctionInfo = [] FunctionInfo{}
-	for value(cursor) != "}" && value(cursor) != "eof" && ! cursor.Failed{
-		if value(cursor) != "fn" && value(cursor) != "@" {
-			fail(cursor, current(cursor).Start, current(cursor).End, "scope group expects function declarations")
+	for cursor.Token.Value != "}" && cursor.Token.Value != "eof" && ! cursor.Failed{
+		if cursor.Token.Value != "fn" && cursor.Token.Value != "@" {
+			fail(cursor, cursor.Token.Start, cursor.Token.End, "scope group expects function declarations")
 			return functions
 		}
 		var function FunctionInfo
-		if value(cursor) == "@" {
+		if cursor.Token.Value == "@" {
 			function = declarationRequiredFunction(cursor, path, source, module)
 		} else { function = declarationFunction(cursor, path, source, module)}
 		function.PermittedScopes = permitted
@@ -1070,10 +1075,10 @@ fn declarationRequiredFunction(cursor Cursor, path text, source text, module tex
 	var starts[] int = [] int {}
 	var ends[] int = [] int {}
 	let contracts FunctionInfo = FunctionInfo{ CostClass: "", CostSize: "", CostDepth: - 1, DeadlineMillis: 0, DeadlineHandler: ""}
-	for value(cursor) == "@" && ! cursor.Failed{
-		let start int = current(cursor).Start
+	for cursor.Token.Value == "@" && ! cursor.Failed{
+		let start int = cursor.Token.Start
 		advance(cursor)
-		let annotation FrontToken = current(cursor)
+		let annotation FrontToken = cursor.Token
 		let name text = identifier(cursor)
 		if name == "cost_bound" {
 			readCostContract(cursor, contracts, annotation)
@@ -1088,7 +1093,7 @@ fn declarationRequiredFunction(cursor Cursor, path text, source text, module tex
 			return FunctionInfo{}
 		}
 		expect(cursor, "(")
-		let literal FrontToken = current(cursor)
+		let literal FrontToken = cursor.Token
 		if literal.Class != "string" {
 			fail(cursor, literal.Start, literal.End, "requires expects a literal scope")
 			return FunctionInfo{}
@@ -1113,8 +1118,8 @@ fn declarationRequiredFunction(cursor Cursor, path text, source text, module tex
 		starts = append(starts, start)
 		ends = append(ends, previousEnd(cursor))
 	}
-	if value(cursor) != "fn" {
-		fail(cursor, current(cursor).Start, current(cursor).End, "requires annotation expects a function declaration")
+	if cursor.Token.Value != "fn" {
+		fail(cursor, cursor.Token.Start, cursor.Token.End, "requires annotation expects a function declaration")
 		return FunctionInfo{}
 	}
 	let function FunctionInfo = declarationFunction(cursor, path, source, module)
@@ -1131,7 +1136,7 @@ fn declarationRequiredFunction(cursor Cursor, path text, source text, module tex
 }
 
 fn annotationInteger(cursor Cursor) -> int {
-	let token FrontToken = current(cursor)
+	let token FrontToken = cursor.Token
 	if ! decimalLiteral(token.Value) || ! decimalMagnitudeFits(token.Value, "4611686018427387903") {
 		fail(cursor, token.Start, token.End, "expected a non-negative integer literal")
 		return 0
@@ -1143,16 +1148,16 @@ fn annotationInteger(cursor Cursor) -> int {
 fn readCostContract(cursor Cursor, function FunctionInfo, annotation FrontToken) -> bool {
 	if function.CostClass != "" { fail(cursor, annotation.Start, annotation.End, "duplicate cost_bound annotation"); return false}
 	expect(cursor, "(")
-	let classification FrontToken = current(cursor)
+	let classification FrontToken = cursor.Token
 	if classification.Class != "string" {
 		fail(cursor, classification.Start, classification.End, "cost_bound expects constant or linear")
 		return false
 	}
 	function.CostClass = DecodeLiteral(classification.Value)
 	advance(cursor)
-	for value(cursor) == "," && ! cursor.Failed{
+	for cursor.Token.Value == "," && ! cursor.Failed{
 		advance(cursor)
-		let argument FrontToken = current(cursor)
+		let argument FrontToken = cursor.Token
 		let name text = identifier(cursor)
 		expect(cursor, ":")
 		if name == "size" && function.CostSize == "" {
@@ -1178,7 +1183,7 @@ fn readDeadlineContract(cursor Cursor, function FunctionInfo, annotation FrontTo
 	expect(cursor, ":")
 	function.DeadlineMillis = annotationInteger(cursor)
 	if function.DeadlineMillis == 0 { fail(cursor, annotation.Start, previousEnd(cursor), "deadline duration must be positive")}
-	if value(cursor) == "," {
+	if cursor.Token.Value == "," {
 		advance(cursor)
 		expect(cursor, "handler")
 		expect(cursor, ":")
@@ -1227,18 +1232,18 @@ fn scopeCovers(scopes[] text, effect text) -> bool {
 
 fn parseTypeParameters(cursor Cursor) -> [] TypeParameterInfo{
 	var parameters[] TypeParameterInfo = [] TypeParameterInfo{}
-	if value(cursor) != "<" { return parameters}
+	if cursor.Token.Value != "<" { return parameters}
 	advance(cursor)
 	var names map[text] bool = make(map[text] bool)
-	for value(cursor) != ">" && value(cursor) != ">>" && value(cursor) != "eof" && ! cursor.Failed{
-		let token FrontToken = current(cursor)
+	for cursor.Token.Value != ">" && cursor.Token.Value != ">>" && cursor.Token.Value != "eof" && ! cursor.Failed{
+		let token FrontToken = cursor.Token
 		let name text = identifier(cursor)
 		var constraint text = ""
-		if value(cursor) == ":" { advance(cursor); constraint = parseConstraintSpelling(cursor)}
+		if cursor.Token.Value == ":" { advance(cursor); constraint = parseConstraintSpelling(cursor)}
 		if names[name]{ fail(cursor, token.Start, token.End, "duplicate type parameter " + name)}
 		names[name] = true
 		parameters = append(parameters, TypeParameterInfo{ Name: name, Constraint: constraint, Start: token.Start, End: previousEnd(cursor)})
-		if value(cursor) == "," { advance(cursor)} else { break}
+		if cursor.Token.Value == "," { advance(cursor)} else { break}
 	}
 	expectTypeClose(cursor)
 	if len(parameters) == 0 { fail(cursor, previousEnd(cursor), previousEnd(cursor), "generic declaration requires a type parameter")}
@@ -1249,7 +1254,7 @@ fn parseConstraintSpelling(cursor Cursor) -> text {
 	var arms[] text = [] text {}
 	for ! cursor.Failed{
 		arms = append(arms, qualified(cursor))
-		if value(cursor) != "|" { break}
+		if cursor.Token.Value != "|" { break}
 		advance(cursor)
 	}
 	return joinWith(arms, "|")
@@ -1265,9 +1270,9 @@ fn joinWith(values[] text, separator text) -> text {
 }
 
 fn declarationConstraint(cursor Cursor, path text, module text) -> ConstraintInfo{
-	let start int = current(cursor).Start
+	let start int = cursor.Token.Start
 	expect(cursor, "constraint")
-	let nameStart int = current(cursor).Start
+	let nameStart int = cursor.Token.Start
 	let name text = identifier(cursor)
 	let nameEnd int = previousEnd(cursor)
 	expect(cursor, "=")
@@ -1285,7 +1290,7 @@ fn declarationConstraint(cursor Cursor, path text, module text) -> ConstraintInf
 }
 
 fn expectTypeClose(cursor Cursor) -> bool {
-	if value(cursor) == ">>" {
+	if cursor.Token.Value == ">>" {
 		// A type parser may split this token, which belongs to the lexical input.
 		if ! cursor.OwnTokens{
 			let tokens[] FrontToken = make([] FrontToken, len(cursor.Tokens))
@@ -1293,18 +1298,19 @@ fn expectTypeClose(cursor Cursor) -> bool {
 			cursor.Tokens = tokens
 			cursor.OwnTokens = true
 		}
-		let token FrontToken = current(cursor)
+		let token FrontToken = cursor.Token
 		cursor.Tokens[cursor.Pos] = FrontToken{ Kind: ">", Class: token.Class, Value: ">",
 			Start: token.Start, End: token.End, Precedence: token.Precedence}
+		cursor.Token = cursor.Tokens[cursor.Pos]
 		return true
 	}
 	return expect(cursor, ">")
 }
 
 fn declarationAlias(cursor Cursor, path text, module text) -> AliasInfo{
-	let start int = current(cursor).Start
+	let start int = cursor.Token.Start
 	expect(cursor, "type")
-	let nameStart int = current(cursor).Start
+	let nameStart int = cursor.Token.Start
 	let name text = identifier(cursor)
 	let nameEnd int = previousEnd(cursor)
 	let parameters[] TypeParameterInfo = parseTypeParameters(cursor)
@@ -1315,17 +1321,17 @@ fn declarationAlias(cursor Cursor, path text, module text) -> AliasInfo{
 }
 
 fn declarationType(cursor Cursor, path text, source text, module text) -> RecordInfo{
-	let start int = current(cursor).Start
+	let start int = cursor.Token.Start
 	expect(cursor, "type")
-	let nameStart int = current(cursor).Start
+	let nameStart int = cursor.Token.Start
 	let name text = identifier(cursor)
 	let nameEnd int = previousEnd(cursor)
 	expect(cursor, "struct")
 	expect(cursor, "{")
 	var fields[] FieldInfo = [] FieldInfo{}
 	var seen map[text] bool = make(map[text] bool)
-	for value(cursor) != "}" && value(cursor) != "eof" && ! cursor.Failed{
-		let fieldStart int = current(cursor).Start
+	for cursor.Token.Value != "}" && cursor.Token.Value != "eof" && ! cursor.Failed{
+		let fieldStart int = cursor.Token.Start
 		let field text = identifier(cursor)
 		let fieldEnd int = previousEnd(cursor)
 		let fieldType text = parseType(cursor)
@@ -1341,16 +1347,16 @@ fn declarationType(cursor Cursor, path text, source text, module text) -> Record
 }
 
 fn declarationEnum(cursor Cursor, module text, path text) -> EnumInfo{
-	let start int = current(cursor).Start
+	let start int = cursor.Token.Start
 	expect(cursor, "type")
-	let nameStart int = current(cursor).Start
+	let nameStart int = cursor.Token.Start
 	let name text = identifier(cursor)
 	let nameEnd int = previousEnd(cursor)
 	expect(cursor, "enum")
 	var backing text = ""
-	if value(cursor) == "<" {
+	if cursor.Token.Value == "<" {
 		advance(cursor)
-		let token FrontToken = current(cursor)
+		let token FrontToken = cursor.Token
 		backing = identifier(cursor)
 		if backing != "i32" && backing != "text" {
 			fail(cursor, token.Start, token.End, "enum backing type must be i32 or text")
@@ -1362,8 +1368,8 @@ fn declarationEnum(cursor Cursor, module text, path text) -> EnumInfo{
 	var variants[] VariantInfo = [] VariantInfo{}
 	let names map[text] bool = make(map[text] bool)
 	let values map[text] bool = make(map[text] bool)
-	for value(cursor) != "}" && value(cursor) != "eof" && ! cursor.Failed{
-		let token FrontToken = current(cursor)
+	for cursor.Token.Value != "}" && cursor.Token.Value != "eof" && ! cursor.Failed{
+		let token FrontToken = cursor.Token
 		let variant text = identifier(cursor)
 		if names[variant]{ fail(cursor, token.Start, token.End, "duplicate enum variant " + variant)}
 		if public && ! publicName(variant) { fail(cursor, token.Start, token.End, "public enum variant must start with uppercase")}
@@ -1371,13 +1377,13 @@ fn declarationEnum(cursor Cursor, module text, path text) -> EnumInfo{
 		var literal text = ""
 		if backing != "" {
 			expect(cursor, ":")
-			let literalStart int = current(cursor).Start
+			let literalStart int = cursor.Token.Start
 			var sign text = ""
-			if backing == "i32" && value(cursor) == "-" {
+			if backing == "i32" && cursor.Token.Value == "-" {
 				advance(cursor)
 				sign = "-"
 			}
-			let rawToken FrontToken = current(cursor)
+			let rawToken FrontToken = cursor.Token
 			advance(cursor)
 			var ok bool = false
 			literal, ok = enumLiteral(backing, rawToken, sign)
@@ -1440,7 +1446,7 @@ fn PublishedEnum(source text, module text, name text) -> (EnumInfo, text) {
 		if token.Value == "{" { depth ++}
 		if token.Value == "}" { depth --}
 		if depth == 0 && token.Value == "type" && tokens[index + 1].Value == name && tokens[index + 2].Value == "enum" {
-			let cursor Cursor = Cursor{ Tokens: tokens, Pos: index, Failed: false}
+			let cursor Cursor = newCursor(tokens, index, 0, 0)
 			let declared EnumInfo = declarationEnum(cursor, module, "")
 			if cursor.Failed{ return EnumInfo{ Name: ""}, cursor.Message}
 			return declared, ""
@@ -1508,50 +1514,50 @@ fn hexValue(value byte) -> int {
 }
 
 fn declarationFunction(cursor Cursor, path text, source text, module text) -> FunctionInfo{
-	let start int = current(cursor).Start
-	let macroDeclaration bool = value(cursor) == "macro"
+	let start int = cursor.Token.Start
+	let macroDeclaration bool = cursor.Token.Value == "macro"
 	advance(cursor)
-	let nameStart int = current(cursor).Start
+	let nameStart int = cursor.Token.Start
 	let name text = identifier(cursor)
 	let nameEnd int = previousEnd(cursor)
 	let typeParameters[] TypeParameterInfo = parseTypeParameters(cursor)
 	expect(cursor, "(")
 	var params[] ParameterInfo = [] ParameterInfo{}
 	var names map[text] bool = make(map[text] bool)
-	for value(cursor) != ")" && value(cursor) != "eof" && ! cursor.Failed{
-		let parameterStart int = current(cursor).Start
+	for cursor.Token.Value != ")" && cursor.Token.Value != "eof" && ! cursor.Failed{
+		let parameterStart int = cursor.Token.Start
 		let parameter text = identifier(cursor)
 		let parameterEnd int = previousEnd(cursor)
 		let parameterType text = parseType(cursor)
 		if names[parameter]{ fail(cursor, parameterStart, parameterEnd, "duplicate parameter " + parameter)}
 		names[parameter] = true
 		params = append(params, ParameterInfo{ Name: parameter, Type: parameterType, SourceType: parameterType, Start: parameterStart, End: parameterEnd, TypeEnd: previousEnd(cursor)})
-		if value(cursor) == "," { advance(cursor)} else { break}
+		if cursor.Token.Value == "," { advance(cursor)} else { break}
 	}
 	expect(cursor, ")")
 	var results[] text = [] text {}
 	var resultStart int = 0
 	var resultEnd int = 0
-	if value(cursor) == "->" {
+	if cursor.Token.Value == "->" {
 		advance(cursor)
-		resultStart = current(cursor).Start
-		if value(cursor) == "(" {
+		resultStart = cursor.Token.Start
+		if cursor.Token.Value == "(" {
 			advance(cursor)
-			for value(cursor) != ")" && value(cursor) != "eof" && ! cursor.Failed{
+			for cursor.Token.Value != ")" && cursor.Token.Value != "eof" && ! cursor.Failed{
 				results = append(results, parseType(cursor))
-				if value(cursor) == "," { advance(cursor)} else { break}
+				if cursor.Token.Value == "," { advance(cursor)} else { break}
 			}
 			expect(cursor, ")")
-		} else if value(cursor) == "{" {
-			fail(cursor, current(cursor).Start, current(cursor).End, "unexpected '->' outside a function result")
+		} else if cursor.Token.Value == "{" {
+			fail(cursor, cursor.Token.Start, cursor.Token.End, "unexpected '->' outside a function result")
 		} else {
 			results = append(results, parseType(cursor))
 		}
 		resultEnd = previousEnd(cursor)
-	} else if value(cursor) != "{" {
-		fail(cursor, current(cursor).Start, current(cursor).End, "expected '->' before function result type")
+	} else if cursor.Token.Value != "{" {
+		fail(cursor, cursor.Token.Start, cursor.Token.End, "expected '->' before function result type")
 	}
-	let bodyStart int = current(cursor).Start
+	let bodyStart int = cursor.Token.Start
 	let bodyToken int = cursor.Pos
 	let bodyEnd int = skipBlock(cursor)
 	var sourceResults[] text = [] text {}
@@ -1568,22 +1574,22 @@ fn parseType(cursor Cursor) -> text {
 }
 
 fn parseTypeSyntax(cursor Cursor) -> TypeSyntax{
-	if value(cursor) == "*" {
+	if cursor.Token.Value == "*" {
 		advance(cursor)
 		let element TypeSyntax = parseTypeSyntax(cursor)
 		return TypeSyntax{ Kind: "pointer", Canonical: "*" + element.Canonical, Arguments: [] TypeSyntax{ element}}
 	}
-	if value(cursor) == "[" {
+	if cursor.Token.Value == "[" {
 		advance(cursor)
 		var size text = ""
-		if current(cursor).Class == "number" { size = current(cursor).Value; advance(cursor)}
+		if cursor.Token.Class == "number" { size = cursor.Token.Value; advance(cursor)}
 		expect(cursor, "]")
 		let element TypeSyntax = parseTypeSyntax(cursor)
 		var length int =-1
 		if size != "" { length = decimal(size)}
 		return TypeSyntax{ Kind: "slice", Canonical: "[" + size + "]" + element.Canonical, Length: length, Arguments: [] TypeSyntax{ element}}
 	}
-	if value(cursor) == "map" {
+	if cursor.Token.Value == "map" {
 		advance(cursor)
 		expect(cursor, "[")
 		let key TypeSyntax = parseTypeSyntax(cursor)
@@ -1591,23 +1597,23 @@ fn parseTypeSyntax(cursor Cursor) -> TypeSyntax{
 		let element TypeSyntax = parseTypeSyntax(cursor)
 		return TypeSyntax{ Kind: "map", Canonical: "map[" + key.Canonical + "]" + element.Canonical, Arguments: [] TypeSyntax{ key, element}}
 	}
-	if value(cursor) == "fn" {
+	if cursor.Token.Value == "fn" {
 		advance(cursor)
 		expect(cursor, "(")
 		var params[] text = [] text {}
-		for value(cursor) != ")" && value(cursor) != "eof" && ! cursor.Failed{
+		for cursor.Token.Value != ")" && cursor.Token.Value != "eof" && ! cursor.Failed{
 			params = append(params, parseType(cursor))
-			if value(cursor) == "," { advance(cursor)} else { break}
+			if cursor.Token.Value == "," { advance(cursor)} else { break}
 		}
 		expect(cursor, ")")
 		var results[] text = [] text {}
-		if value(cursor) == "->" {
+		if cursor.Token.Value == "->" {
 			advance(cursor)
-			if value(cursor) == "(" {
+			if cursor.Token.Value == "(" {
 				advance(cursor)
-				for value(cursor) != ")" && value(cursor) != "eof" && ! cursor.Failed{
+				for cursor.Token.Value != ")" && cursor.Token.Value != "eof" && ! cursor.Failed{
 					results = append(results, parseType(cursor))
-					if value(cursor) == "," { advance(cursor)} else { break}
+					if cursor.Token.Value == "," { advance(cursor)} else { break}
 				}
 				expect(cursor, ")")
 			} else {
@@ -1617,12 +1623,12 @@ fn parseTypeSyntax(cursor Cursor) -> TypeSyntax{
 		return TypeSyntax{ Kind: "function", Canonical: functionType(params, results)}
 	}
 	var name text = qualified(cursor)
-	if value(cursor) == "<" {
+	if cursor.Token.Value == "<" {
 		advance(cursor)
 		var arguments[] text = [] text {}
-		for value(cursor) != ">" && value(cursor) != ">>" && value(cursor) != "eof" && ! cursor.Failed{
+		for cursor.Token.Value != ">" && cursor.Token.Value != ">>" && cursor.Token.Value != "eof" && ! cursor.Failed{
 			arguments = append(arguments, parseType(cursor))
-			if value(cursor) == "," { advance(cursor)} else { break}
+			if cursor.Token.Value == "," { advance(cursor)} else { break}
 		}
 		expectTypeClose(cursor)
 		name += "<" + join(arguments) + ">"
@@ -1632,13 +1638,22 @@ fn parseTypeSyntax(cursor Cursor) -> TypeSyntax{
 }
 
 fn skipBlock(cursor Cursor) -> int {
-	if ! expect(cursor, "{") { return current(cursor).End}
+	let opening FrontToken = cursor.Token
+	let maximum int = cursor.Nesting + opening.BodyDepth
+	if ! cursor.Failed && opening.BodyClose > cursor.Pos && maximum <= 256 {
+		if maximum > cursor.MaximumNesting{ cursor.MaximumNesting = maximum}
+		let closing FrontToken = cursor.Tokens[opening.BodyClose]
+		cursor.Pos = opening.BodyClose + 1
+		cursor.Token = cursor.Tokens[cursor.Pos]
+		return closing.End
+	}
+	if ! expect(cursor, "{") { return cursor.Token.End}
 	var depth int = 1
 	cursor.Nesting ++
 	if cursor.Nesting > cursor.MaximumNesting{ cursor.MaximumNesting = cursor.Nesting}
 	if cursor.Nesting > 256 {
-		fail(cursor, current(cursor).Start, current(cursor).End, "nesting limit exceeds 256")
-		return current(cursor).End
+		fail(cursor, cursor.Token.Start, cursor.Token.End, "nesting limit exceeds 256")
+		return cursor.Token.End
 	}
 	var end int = previousEnd(cursor)
 	for depth > 0 && ! cursor.Failed{
@@ -1648,13 +1663,13 @@ fn skipBlock(cursor Cursor) -> int {
 			depth ++
 			cursor.Nesting ++
 			if cursor.Nesting > cursor.MaximumNesting{ cursor.MaximumNesting = cursor.Nesting}
-			if cursor.Nesting > 256 { fail(cursor, current(cursor).Start, current(cursor).End, "nesting limit exceeds 256")}
+			if cursor.Nesting > 256 { fail(cursor, cursor.Token.Start, cursor.Token.End, "nesting limit exceeds 256")}
 		}
 		if token.Value == "}" { depth --; cursor.Nesting --}
 		end = token.End
-		cursor.Pos ++
+		advance(cursor)
 	}
-	if depth != 0 && ! cursor.Failed{ fail(cursor, current(cursor).Start, current(cursor).End, "expected }")}
+	if depth != 0 && ! cursor.Failed{ fail(cursor, cursor.Token.Start, cursor.Token.End, "expected }")}
 	return end
 }
 
@@ -1793,6 +1808,8 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 	let length int = len(source)
 	let classes[] byte = lexByteClasses()
 	var nextLimitProbe int = 0
+	var openings[] int = [] int {}
+	var depth int = 0
 	for pos < length {
 		let currentByte byte = source[pos]
 		let byteClass byte = classes[currentByte]
@@ -1812,6 +1829,11 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 			pos ++
 			for pos < length && classes[source[pos]] >= 2 { pos ++}
 			let word text = source[start: pos]
+			if word == "eof" && depth > 0 {
+				var nearest int = depth - 1
+				if nearest > 255 { nearest = 255}
+				tokens[openings[nearest]].BodyDepth = 257
+			}
 			tokens = append(tokens, FrontToken{ Kind: word, Class: "identifier", Value: word, Start: start, End: pos})
 		} else if byteClass == 3 {
 			let start int = pos
@@ -1854,7 +1876,26 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 				pos ++
 			}
 			let symbol text = source[start: pos]
-			tokens = append(tokens, FrontToken{ Kind: symbol, Class: "symbol", Value: symbol, Start: start, End: pos, Precedence: lexPrecedence(currentByte, symbol)})
+			let token FrontToken = FrontToken{ Kind: symbol, Class: "symbol", Value: symbol, Start: start, End: pos, Precedence: lexPrecedence(currentByte, symbol)}
+			if currentByte == '{' {
+				if depth < 256 {
+					if depth == len(openings) { openings = append(openings, len(tokens))
+					} else { openings[depth] = len(tokens)}
+					token.BodyDepth = 1
+				} else if depth == 256 { tokens[openings[255]].BodyDepth = 257}
+				depth ++
+			} else if currentByte == '}' && depth > 0 {
+				depth --
+				if depth < 256 {
+					let opening FrontToken = tokens[openings[depth]]
+					opening.BodyClose = len(tokens)
+					if depth > 0 {
+						let outer FrontToken = tokens[openings[depth - 1]]
+						if opening.BodyDepth + 1 > outer.BodyDepth{ outer.BodyDepth = opening.BodyDepth + 1}
+					}
+				}
+			}
+			tokens = append(tokens, token)
 		}
 		if len(tokens) > 262144 { return tokens, false,-1, pos, "token limit exceeds 262144"}
 	}
@@ -2279,25 +2320,30 @@ fn rejectType(context SemanticContext, info ExpressionInfo, message text, detail
 	reject(context.Program, context.Function.Path, context.Function.Source, info.Start, info.End, "AX102", message, "checker")
 }
 
-fn current(cursor Cursor) -> FrontToken{
-	if cursor.Pos >= len(cursor.Tokens) { return cursor.Tokens[len(cursor.Tokens) - 1]}
-	return cursor.Tokens[cursor.Pos]
+fn newCursor(tokens[] FrontToken, position int, nesting int, maximum int) -> Cursor{
+	let last int = len(tokens) - 1
+	var tokenIndex int = position
+	if tokenIndex > last { tokenIndex = last}
+	return Cursor{ Tokens: tokens, Last: last, Pos: position, Token: tokens[tokenIndex],
+		Nesting: nesting, MaximumNesting: maximum}
 }
 
-fn value(cursor Cursor) -> text { return current(cursor).Value}
-
 fn advance(cursor Cursor) {
-	if cursor.Pos < len(cursor.Tokens) - 1 { cursor.Pos ++}
+	if cursor.Pos < cursor.Last{
+		cursor.Pos ++
+		cursor.Token = cursor.Tokens[cursor.Pos]
+	}
 }
 
 fn previousEnd(cursor Cursor) -> int {
-	if cursor.Pos == 0 { return current(cursor).End}
+	if cursor.Pos == 0 { return cursor.Token.End}
 	return cursor.Tokens[cursor.Pos - 1].End
 }
 
 fn expect(cursor Cursor, expected text) -> bool {
-	if value(cursor) != expected {
-		fail(cursor, current(cursor).Start, current(cursor).End, "expected " + expected)
+	let token FrontToken = cursor.Token
+	if token.Value != expected {
+		fail(cursor, token.Start, token.End, "expected " + expected)
 		return false
 	}
 	advance(cursor)
@@ -2305,18 +2351,18 @@ fn expect(cursor Cursor, expected text) -> bool {
 }
 
 fn identifier(cursor Cursor) -> text {
-	if current(cursor).Class != "identifier" {
-		fail(cursor, current(cursor).Start, current(cursor).End, "expected identifier")
+	let token FrontToken = cursor.Token
+	if token.Class != "identifier" {
+		fail(cursor, token.Start, token.End, "expected identifier")
 		return ""
 	}
-	let result text = value(cursor)
 	advance(cursor)
-	return result
+	return token.Value
 }
 
 fn qualified(cursor Cursor) -> text {
 	var result text = identifier(cursor)
-	for value(cursor) == "." {
+	for cursor.Token.Value == "." {
 		advance(cursor)
 		result += "." + identifier(cursor)
 	}
@@ -2444,10 +2490,10 @@ fn readFunctionBody(parser BodyParser) -> BodyNode{
 
 fn readBody(parser BodyParser) -> BodyNode{
 	let cursor Cursor = parser.Cursor
-	let opening FrontToken = current(cursor)
+	let opening FrontToken = cursor.Token
 	expect(cursor, "{")
 	var statements[] BodyNode = [] BodyNode{}
-	for value(cursor) != "}" && value(cursor) != "eof" && ! cursor.Failed{
+	for cursor.Token.Value != "}" && cursor.Token.Value != "eof" && ! cursor.Failed{
 		let statement BodyNode = readStatement(parser)
 		// A partial control statement can still contain previously parsed
 		// statements whose checker diagnostics precede the syntax error.
@@ -2455,7 +2501,7 @@ fn readBody(parser BodyParser) -> BodyNode{
 		statement.Kind == "for" || statement.Kind == "for-condition" || statement.Kind == "for-clause" {
 			statements = append(statements, statement)
 		}
-		if value(cursor) == ";" { advance(cursor)}
+		if cursor.Token.Value == ";" { advance(cursor)}
 	}
 	expect(cursor, "}")
 	return BodyNode{ Kind: "block", Token: opening, End: previousEnd(cursor), Operands: statements}
@@ -2463,7 +2509,7 @@ fn readBody(parser BodyParser) -> BodyNode{
 
 fn readStatement(parser BodyParser) -> BodyNode{
 	let cursor Cursor = parser.Cursor
-	let token FrontToken = current(cursor)
+	let token FrontToken = cursor.Token
 	if token.Value == "try" && tryStatementAhead(cursor) {
 		parser.Program.HasExceptionSyntax = true
 		return readTryStatement(parser, token)
@@ -2472,8 +2518,8 @@ fn readStatement(parser BodyParser) -> BodyNode{
 		parser.Program.HasExceptionSyntax = true
 		advance(cursor)
 		var values[] BodyNode = [] BodyNode{}
-		if value(cursor) != ";" && value(cursor) != "}" && value(cursor) != "eof" &&
-		! contains(parser.Unit.Source[token.End: current(cursor).Start], "\n") {
+		if cursor.Token.Value != ";" && cursor.Token.Value != "}" && cursor.Token.Value != "eof" &&
+		! contains(parser.Unit.Source[token.End: cursor.Token.Start], "\n") {
 			values = readExpressions(parser)
 		}
 		return BodyNode{ Kind: "throw", Token: token, End: previousEnd(cursor), Operands: values}
@@ -2487,31 +2533,31 @@ fn readStatement(parser BodyParser) -> BodyNode{
 	if token.Value == "return" {
 		advance(cursor)
 		var expressions[] BodyNode = [] BodyNode{}
-		if value(cursor) == "}" || value(cursor) == ";" {
+		if cursor.Token.Value == "}" || cursor.Token.Value == ";" {
 			compatibilityError(parser, "expected expression")
 		} else {
 			expressions = readExpressions(parser)
 		}
-		return BodyNode{ Kind: "return", Token: token, End: current(cursor).Start, Operands: expressions}
+		return BodyNode{ Kind: "return", Token: token, End: cursor.Token.Start, Operands: expressions}
 	}
 	if token.Value == "let" || token.Value == "var" {
 		advance(cursor)
 		diagnoseBindingName(parser, token.Value)
-		var names[] FrontToken = [] FrontToken{ current(cursor)}
+		var names[] FrontToken = [] FrontToken{ cursor.Token}
 		identifier(cursor)
-		for value(cursor) == "," {
+		for cursor.Token.Value == "," {
 			advance(cursor)
-			names = append(names, current(cursor))
+			names = append(names, cursor.Token)
 			identifier(cursor)
 		}
 		var declared TypeSyntax = TypeSyntax{ Kind: "", Canonical: ""}
-		if value(cursor) != "=" && value(cursor) != ";" && value(cursor) != "}" {
+		if cursor.Token.Value != "=" && cursor.Token.Value != ";" && cursor.Token.Value != "}" {
 			declared = parseTypeSyntax(cursor)
-		} else if value(cursor) != "=" {
+		} else if cursor.Token.Value != "=" {
 			compatibilityError(parser, "expected identifier")
 		}
 		var expressions[] BodyNode = [] BodyNode{}
-		if value(cursor) == "=" {
+		if cursor.Token.Value == "=" {
 			advance(cursor)
 			expressions = readExpressions(parser)
 		}
@@ -2522,9 +2568,9 @@ fn readStatement(parser BodyParser) -> BodyNode{
 		let condition BodyNode = readExpression(parser, 1)
 		let body BodyNode = readBody(parser)
 		var parts[] BodyNode = [] BodyNode{ condition, body}
-		if value(cursor) == "else" && ! cursor.Failed{
+		if cursor.Token.Value == "else" && ! cursor.Failed{
 			advance(cursor)
-			if value(cursor) == "if" { parts = append(parts, readStatement(parser))} else { parts = append(parts, readBody(parser))}
+			if cursor.Token.Value == "if" { parts = append(parts, readStatement(parser))} else { parts = append(parts, readBody(parser))}
 		}
 		return BodyNode{ Kind: "if", Token: token, End: previousEnd(cursor), Operands: parts}
 	}
@@ -2556,11 +2602,11 @@ fn switchStatementAhead(cursor Cursor) -> bool {
 
 fn readSwitchArmBody(parser BodyParser) -> BodyNode{
 	let cursor Cursor = parser.Cursor
-	let opening FrontToken = current(cursor)
+	let opening FrontToken = cursor.Token
 	var statements[] BodyNode = [] BodyNode{}
-	for value(cursor) != "case" && value(cursor) != "default" && value(cursor) != "}" && value(cursor) != "eof" && ! cursor.Failed{
+	for cursor.Token.Value != "case" && cursor.Token.Value != "default" && cursor.Token.Value != "}" && cursor.Token.Value != "eof" && ! cursor.Failed{
 		statements = append(statements, readStatement(parser))
-		if value(cursor) == ";" { advance(cursor)}
+		if cursor.Token.Value == ";" { advance(cursor)}
 	}
 	return BodyNode{ Kind: "block", Token: opening, End: previousEnd(cursor), Operands: statements}
 }
@@ -2572,8 +2618,8 @@ fn readSwitchStatement(parser BodyParser, token FrontToken) -> BodyNode{
 	expect(cursor, "{")
 	var cases int = 0
 	var seenDefault bool = false
-	for value(cursor) != "}" && value(cursor) != "eof" && ! cursor.Failed{
-		let label FrontToken = current(cursor)
+	for cursor.Token.Value != "}" && cursor.Token.Value != "eof" && ! cursor.Failed{
+		let label FrontToken = cursor.Token
 		if label.Value == "case" {
 			if seenDefault { fail(cursor, label.Start, label.End, "case cannot follow default"); break}
 			advance(cursor)
@@ -2602,8 +2648,8 @@ fn exceptionArgumentAhead(cursor Cursor, source text, bare bool) -> bool {
 	if cursor.Pos + 1 >= len(cursor.Tokens) { return false}
 	let next FrontToken = cursor.Tokens[cursor.Pos + 1]
 	if bare && (next.Value == ";" || next.Value == "}") { return true}
-	if next.Start == current(cursor).End{ return false}
-	if contains(source[current(cursor).End: next.Start], "\n") { return bare}
+	if next.Start == cursor.Token.End{ return false}
+	if contains(source[cursor.Token.End: next.Start], "\n") { return bare}
 	return next.Class == "identifier" || next.Class == "number" || next.Class == "string" ||
 	next.Class == "char" || next.Value == "fn" ||
 	next.Value == "[" || next.Value == "-" || next.Value == "!"
@@ -2611,13 +2657,13 @@ fn exceptionArgumentAhead(cursor Cursor, source text, bare bool) -> bool {
 
 fn tryStatementAhead(cursor Cursor) -> bool {
 	if cursor.Pos + 1 >= len(cursor.Tokens) || cursor.Tokens[cursor.Pos + 1].Value != "{" { return false}
-	let probe Cursor = Cursor{ Tokens: cursor.Tokens, Pos: cursor.Pos + 1, MaximumNesting: cursor.MaximumNesting}
+	let probe Cursor = newCursor(cursor.Tokens, cursor.Pos + 1, 0, cursor.MaximumNesting)
 	skipBlock(probe)
-	for value(probe) == ";" { advance(probe)}
+	for probe.Token.Value == ";" { advance(probe)}
 	if probe.Pos + 1 >= len(probe.Tokens) { return false}
 	let following FrontToken = probe.Tokens[probe.Pos + 1]
-	return(value(probe) == "catch" && following.Class == "identifier") ||
-	(value(probe) == "finally" && following.Value == "{")
+	return(probe.Token.Value == "catch" && following.Class == "identifier") ||
+	(probe.Token.Value == "finally" && following.Value == "{")
 }
 
 fn readTryStatement(parser BodyParser, token FrontToken) -> BodyNode{
@@ -2625,10 +2671,10 @@ fn readTryStatement(parser BodyParser, token FrontToken) -> BodyNode{
 	advance(cursor)
 	var parts[] BodyNode = [] BodyNode{ readBody(parser)}
 	skipExceptionSeparators(cursor)
-	for ! cursor.Failed && value(cursor) == "catch" {
-		let arm FrontToken = current(cursor)
+	for ! cursor.Failed && cursor.Token.Value == "catch" {
+		let arm FrontToken = cursor.Token
 		advance(cursor)
-		let binding FrontToken = current(cursor)
+		let binding FrontToken = cursor.Token
 		identifier(cursor)
 		var declared TypeSyntax = TypeSyntax{ Kind: "", Canonical: ""}
 		if binding.Value != "_" { declared = parseTypeSyntax(cursor)}
@@ -2637,8 +2683,8 @@ fn readTryStatement(parser BodyParser, token FrontToken) -> BodyNode{
 			Names: [] FrontToken{ binding}, Declared: declared, Operands: [] BodyNode{ body}})
 		skipExceptionSeparators(cursor)
 	}
-	if value(cursor) == "finally" && ! cursor.Failed{
-		let cleanup FrontToken = current(cursor)
+	if cursor.Token.Value == "finally" && ! cursor.Failed{
+		let cleanup FrontToken = cursor.Token
 		advance(cursor)
 		let body BodyNode = readBody(parser)
 		parts = append(parts, BodyNode{ Kind: "finally", Token: cleanup, End: body.End, Operands: [] BodyNode{ body}})
@@ -2648,7 +2694,7 @@ fn readTryStatement(parser BodyParser, token FrontToken) -> BodyNode{
 }
 
 fn skipExceptionSeparators(cursor Cursor) {
-	if value(cursor) == ";" && cursor.Pos + 1 < len(cursor.Tokens) {
+	if cursor.Token.Value == ";" && cursor.Pos + 1 < len(cursor.Tokens) {
 		let next text = cursor.Tokens[cursor.Pos + 1].Value
 		if next == "catch" || next == "finally" { advance(cursor)}
 	}
@@ -2660,8 +2706,8 @@ fn PackageModuleHeader(source text) -> text {
 
 fn diagnoseBindingName(parser BodyParser, keyword text) {
 	let cursor Cursor = parser.Cursor
-	if ! cursor.Failed && current(cursor).Class != "identifier" {
-		let first FrontToken = current(cursor)
+	if ! cursor.Failed && cursor.Token.Class != "identifier" {
+		let first FrontToken = cursor.Token
 		if first.Value == "*" && cursor.Pos + 1 < len(cursor.Tokens) && cursor.Tokens[cursor.Pos + 1].Class == "identifier" {
 			let message text = "Axiom declarations put the binding name before its type; expected a name before the pointer type prefix"
 			fail(cursor, first.Start, first.End, message)
@@ -2671,12 +2717,12 @@ fn diagnoseBindingName(parser BodyParser, keyword text) {
 					ExpectedToken: "identifier", LegacyEnd: first.End}
 			}
 		} else if first.Value == "[" || first.Value == "map" || first.Value == "fn" {
-			let probe Cursor = Cursor{ Tokens: cursor.Tokens, Pos: cursor.Pos, MaximumNesting: cursor.MaximumNesting}
+			let probe Cursor = newCursor(cursor.Tokens, cursor.Pos, 0, cursor.MaximumNesting)
 			let declared TypeSyntax = parseTypeSyntax(probe)
-			if ! probe.Failed && current(probe).Class == "identifier" {
-				let name FrontToken = current(probe)
+			if ! probe.Failed && probe.Token.Class == "identifier" {
+				let name FrontToken = probe.Token
 				advance(probe)
-				if value(probe) == "=" || value(probe) == ";" || value(probe) == "}" {
+				if probe.Token.Value == "=" || probe.Token.Value == ";" || probe.Token.Value == "}" {
 					let message text = "Axiom declarations use name-before-type order; move '" + name.Value + "' before '" + declared.Canonical + "'"
 					let hint text = "write '" + keyword + " " + name.Value + " " + declared.Canonical + " = ...'"
 					fail(cursor, first.Start, name.Start, message)
@@ -2696,16 +2742,16 @@ fn readResultMatch(parser BodyParser, token FrontToken) -> BodyNode{
 	advance(cursor)
 	var parts[] BodyNode = [] BodyNode{ readExpression(parser, 1)}
 	expect(cursor, "{")
-	for value(cursor) != "}" && value(cursor) != "eof" && ! cursor.Failed{
-		let branch FrontToken = current(cursor)
+	for cursor.Token.Value != "}" && cursor.Token.Value != "eof" && ! cursor.Failed{
+		let branch FrontToken = cursor.Token
 		identifier(cursor)
 		expect(cursor, "(")
-		let name FrontToken = current(cursor)
+		let name FrontToken = cursor.Token
 		identifier(cursor)
 		expect(cursor, ")")
 		let body BodyNode = readBody(parser)
 		parts = append(parts, BodyNode{ Kind: "result-arm", Token: branch, End: body.End, Names: [] FrontToken{ name}, Operands: [] BodyNode{ body}})
-		if value(cursor) == ";" { advance(cursor)}
+		if cursor.Token.Value == ";" { advance(cursor)}
 	}
 	expect(cursor, "}")
 	return BodyNode{ Kind: "result-match", Token: token, End: previousEnd(cursor), Operands: parts}
@@ -2714,21 +2760,21 @@ fn readResultMatch(parser BodyParser, token FrontToken) -> BodyNode{
 fn readLoop(parser BodyParser, token FrontToken) -> BodyNode{
 	let cursor Cursor = parser.Cursor
 	advance(cursor)
-	if value(cursor) == "{" {
+	if cursor.Token.Value == "{" {
 		let body BodyNode = readBody(parser)
 		return BodyNode{ Kind: "for", Token: token, End: body.End, Operands: [] BodyNode{ body}}
 	}
 	let first BodyNode = readSimpleStatement(parser)
-	if value(cursor) == ";" && ! cursor.Failed{
+	if cursor.Token.Value == ";" && ! cursor.Failed{
 		advance(cursor)
 		var condition BodyNode = BodyNode{ Kind: "missing"}
-		if value(cursor) != ";" { condition = readExpression(parser, 1)}
+		if cursor.Token.Value != ";" { condition = readExpression(parser, 1)}
 		expect(cursor, ";")
 		let post BodyNode = readSimpleStatement(parser)
 		let body BodyNode = readBody(parser)
 		return BodyNode{ Kind: "for-clause", Token: token, End: body.End, Operands: [] BodyNode{ first, condition, post, body}}
 	}
-	if first.Kind != "expression" || value(cursor) != "{" { compatibilityError(parser, "unsupported for clause")}
+	if first.Kind != "expression" || cursor.Token.Value != "{" { compatibilityError(parser, "unsupported for clause")}
 	let body BodyNode = readBody(parser)
 	return BodyNode{ Kind: "for-condition", Token: token, End: body.End, Operands: [] BodyNode{ first, body}}
 }
@@ -2736,7 +2782,7 @@ fn readLoop(parser BodyParser, token FrontToken) -> BodyNode{
 fn readSimpleStatement(parser BodyParser) -> BodyNode{
 	let cursor Cursor = parser.Cursor
 	let left[] BodyNode = readExpressions(parser)
-	let operator FrontToken = current(cursor)
+	let operator FrontToken = cursor.Token
 	if operator.Value == "++" || operator.Value == "--" {
 		advance(cursor)
 		return BodyNode{ Kind: "incdec", Token: operator, End: previousEnd(cursor), Operands: left}
@@ -2754,7 +2800,7 @@ fn readSimpleStatement(parser BodyParser) -> BodyNode{
 fn readExpressions(parser BodyParser) -> [] BodyNode{
 	let cursor Cursor = parser.Cursor
 	var values[] BodyNode = [] BodyNode{ readExpression(parser, 1)}
-	for value(cursor) == "," && ! cursor.Failed{
+	for cursor.Token.Value == "," && ! cursor.Failed{
 		advance(cursor)
 		values = append(values, readExpression(parser, 1))
 	}
@@ -2765,8 +2811,8 @@ fn readExpression(parser BodyParser, minimum int) -> BodyNode{
 	var input BodyNode = readBinaryExpression(parser, minimum)
 	if minimum != 1 { return input}
 	let cursor Cursor = parser.Cursor
-	for value(cursor) == "|>" && ! cursor.Failed{
-		let pipe FrontToken = current(cursor)
+	for cursor.Token.Value == "|>" && ! cursor.Failed{
+		let pipe FrontToken = cursor.Token
 		advance(cursor)
 		let stage BodyNode = readBinaryExpression(parser, 1)
 		if stage.Kind == "call" {
@@ -2788,11 +2834,11 @@ fn readExpression(parser BodyParser, minimum int) -> BodyNode{
 fn readBinaryExpression(parser BodyParser, minimum int) -> BodyNode{
 	let cursor Cursor = parser.Cursor
 	let left BodyNode = readUnary(parser)
-	if cursor.Failed || current(cursor).Precedence < minimum { return left}
+	if cursor.Failed || cursor.Token.Precedence < minimum { return left}
 	var operands[] BodyNode = [] BodyNode{ left}
 	var operators[] FrontToken = [] FrontToken{}
 	for ! cursor.Failed{
-		let operator FrontToken = current(cursor)
+		let operator FrontToken = cursor.Token
 		if operator.Precedence < minimum { break}
 		advance(cursor)
 		operators = append(operators, operator)
@@ -2803,7 +2849,7 @@ fn readBinaryExpression(parser BodyParser, minimum int) -> BodyNode{
 
 fn readUnary(parser BodyParser) -> BodyNode{
 	let cursor Cursor = parser.Cursor
-	let token FrontToken = current(cursor)
+	let token FrontToken = cursor.Token
 	if token.Value == "!" || token.Value == "-" || token.Value == "+" || token.Value == "&" || token.Value == "*" {
 		advance(cursor)
 		let operand BodyNode = readUnary(parser)
@@ -2814,7 +2860,7 @@ fn readUnary(parser BodyParser) -> BodyNode{
 
 fn readPrimary(parser BodyParser) -> BodyNode{
 	let cursor Cursor = parser.Cursor
-	let token FrontToken = current(cursor)
+	let token FrontToken = cursor.Token
 	if token.Value == "quote" && cursor.Pos + 2 < len(cursor.Tokens) &&
 	cursor.Tokens[cursor.Pos + 1].Value == "!" && cursor.Tokens[cursor.Pos + 1].Start == token.End &&
 	cursor.Tokens[cursor.Pos + 2].Value == "{" {
@@ -2840,7 +2886,7 @@ fn readPrimary(parser BodyParser) -> BodyNode{
 	if token.Value == "[" || token.Value == "map" {
 		let declared TypeSyntax = parseTypeSyntax(cursor)
 		let typeEnd int = previousEnd(cursor)
-		if value(cursor) == "{" { return readComposite(parser, token, typeEnd, declared)}
+		if cursor.Token.Value == "{" { return readComposite(parser, token, typeEnd, declared)}
 		return BodyNode{ Kind: "type", Token: token, End: typeEnd, Declared: declared}
 	}
 	if token.Class == "identifier" {
@@ -2876,13 +2922,13 @@ fn readInterpolationExpression(parser BodyParser, token FrontToken, raw text, st
 		return BodyNode{ Kind: "missing", Token: token, End: token.Start + end}
 	}
 	tokens = shiftedTokens(tokens, token.Start + start)
-	let innerCursor Cursor = Cursor{ Tokens: tokens, Pos: 0, Nesting: cursor.Nesting, MaximumNesting: cursor.MaximumNesting}
+	let innerCursor Cursor = newCursor(tokens, 0, cursor.Nesting, cursor.MaximumNesting)
 	let innerParser BodyParser = BodyParser{ Cursor: innerCursor, Program: parser.Program, Unit: parser.Unit}
 	let expression BodyNode = readExpression(innerParser, 1)
 	if innerCursor.Failed{
 		fail(cursor, innerCursor.Failure, innerCursor.FailureEnd, innerCursor.Message)
-	} else if current(innerCursor).Value != "eof" {
-		fail(cursor, current(innerCursor).Start, current(innerCursor).End, "trailing tokens in interpolation placeholder")
+	} else if innerCursor.Token.Value != "eof" {
+		fail(cursor, innerCursor.Token.Start, innerCursor.Token.End, "trailing tokens in interpolation placeholder")
 	}
 	if innerCursor.MaximumNesting > cursor.MaximumNesting{ cursor.MaximumNesting = innerCursor.MaximumNesting}
 	return expression
@@ -2926,7 +2972,7 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode{
 	let cursor Cursor = parser.Cursor
 	var node BodyNode = initial
 	for ! cursor.Failed{
-		let token FrontToken = current(cursor)
+		let token FrontToken = cursor.Token
 		if token.Value == "?" {
 			advance(cursor)
 			node = BodyNode{ Kind: "propagate", Token: token, End: token.End, Operands: [] BodyNode{ node}}
@@ -2935,9 +2981,9 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode{
 		if token.Value == "<" && token.Start == node.End && (node.Kind == "name" || node.Kind == "select") {
 			advance(cursor)
 			var arguments[] text = [] text {}
-			for value(cursor) != ">" && value(cursor) != ">>" && value(cursor) != "eof" && ! cursor.Failed{
+			for cursor.Token.Value != ">" && cursor.Token.Value != ">>" && cursor.Token.Value != "eof" && ! cursor.Failed{
 				arguments = append(arguments, parseType(cursor))
-				if value(cursor) == "," { advance(cursor)} else { break}
+				if cursor.Token.Value == "," { advance(cursor)} else { break}
 			}
 			expectTypeClose(cursor)
 			if len(arguments) == 0 { fail(cursor, token.Start, previousEnd(cursor), "generic function use requires a type argument")}
@@ -2950,7 +2996,7 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode{
 			if macroCall { advance(cursor)}
 			advance(cursor)
 			var args[] BodyNode = [] BodyNode{ node}
-			if value(cursor) != ")" {
+			if cursor.Token.Value != ")" {
 				let expressions[] BodyNode = readExpressions(parser)
 				for index := 0; index < len(expressions); index ++ { args = append(args, expressions[index])}
 			}
@@ -2960,7 +3006,7 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode{
 			node = BodyNode{ Kind: kind, Token: token, End: previousEnd(cursor), Operands: args}
 		} else if token.Value == "." {
 			advance(cursor)
-			let field FrontToken = current(cursor)
+			let field FrontToken = cursor.Token
 			identifier(cursor)
 			node = BodyNode{ Kind: "select", Token: field, End: field.End, SeparatorEnd: token.End, Operands: [] BodyNode{ node}}
 		} else if token.Value == "[" {
@@ -2996,11 +3042,11 @@ fn readSubscript(parser BodyParser, token FrontToken, base BodyNode) -> BodyNode
 	let cursor Cursor = parser.Cursor
 	advance(cursor)
 	var low BodyNode = BodyNode{ Kind: "missing"}
-	if value(cursor) != ":" && value(cursor) != "]" { low = readExpression(parser, 1)}
-	if value(cursor) == ":" && ! cursor.Failed{
+	if cursor.Token.Value != ":" && cursor.Token.Value != "]" { low = readExpression(parser, 1)}
+	if cursor.Token.Value == ":" && ! cursor.Failed{
 		advance(cursor)
 		var high BodyNode = BodyNode{ Kind: "missing"}
-		if value(cursor) != "]" { high = readExpression(parser, 1)}
+		if cursor.Token.Value != "]" { high = readExpression(parser, 1)}
 		expect(cursor, "]")
 		return BodyNode{ Kind: "slice", Token: token, End: previousEnd(cursor), Operands: [] BodyNode{ base, low, high}}
 	}
@@ -3013,36 +3059,36 @@ fn readFunctionLiteral(parser BodyParser, token FrontToken) -> BodyNode{
 	advance(cursor)
 	expect(cursor, "(")
 	var params[] ParameterInfo = [] ParameterInfo{}
-	for value(cursor) != ")" && value(cursor) != "eof" && ! cursor.Failed{
-		let name FrontToken = current(cursor)
+	for cursor.Token.Value != ")" && cursor.Token.Value != "eof" && ! cursor.Failed{
+		let name FrontToken = cursor.Token
 		identifier(cursor)
 		let paramType text = parseType(cursor)
 		params = append(params, ParameterInfo{ Name: name.Value, Type: paramType, Start: name.Start, End: name.End})
-		if value(cursor) == "," { advance(cursor)} else { break}
+		if cursor.Token.Value == "," { advance(cursor)} else { break}
 	}
 	expect(cursor, ")")
 	var results[] text = [] text {}
-	if value(cursor) == "->" { advance(cursor); results = append(results, parseType(cursor))}
+	if cursor.Token.Value == "->" { advance(cursor); results = append(results, parseType(cursor))}
 	let body BodyNode = readFunctionBody(parser)
 	return BodyNode{ Kind: "function", Token: token, End: body.End, Params: params, Results: results, Operands: [] BodyNode{ body}}
 }
 
 fn readComposite(parser BodyParser, token FrontToken, typeEnd int, declared TypeSyntax) -> BodyNode{
 	let cursor Cursor = parser.Cursor
-	let brace FrontToken = current(cursor)
+	let brace FrontToken = cursor.Token
 	expect(cursor, "{")
 	var items[] BodyNode = [] BodyNode{}
-	for value(cursor) != "}" && value(cursor) != "eof" && ! cursor.Failed{
+	for cursor.Token.Value != "}" && cursor.Token.Value != "eof" && ! cursor.Failed{
 		let first BodyNode = readExpression(parser, 1)
-		if value(cursor) == ":" {
-			let colon FrontToken = current(cursor)
+		if cursor.Token.Value == ":" {
+			let colon FrontToken = cursor.Token
 			advance(cursor)
 			let expression BodyNode = readExpression(parser, 1)
 			items = append(items, BodyNode{ Kind: "keyed", Token: colon, End: expression.End, Operands: [] BodyNode{ first, expression}})
 		} else {
 			items = append(items, first)
 		}
-		if value(cursor) == "," { advance(cursor)} else { break}
+		if cursor.Token.Value == "," { advance(cursor)} else { break}
 	}
 	expect(cursor, "}")
 	let typeNode BodyNode = BodyNode{ Kind: "type", Token: token, End: typeEnd, Declared: declared}
@@ -3053,7 +3099,7 @@ fn readComposite(parser BodyParser, token FrontToken, typeEnd int, declared Type
 
 fn compatibilityError(parser BodyParser, message text) {
 	if parser.CompatibilityMessage == "" {
-		parser.CompatibilityAt = current(parser.Cursor).Start
+		parser.CompatibilityAt = parser.Cursor.Token.Start
 		parser.CompatibilityMessage = message
 	}
 }
@@ -3092,7 +3138,7 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, qui
 				if program.Failed{ return semanticFailure(program, quiet)}
 				continue
 			}
-			let cursor Cursor = Cursor{ Tokens: unit.Tokens, Pos: function.BodyToken}
+			let cursor Cursor = newCursor(unit.Tokens, function.BodyToken, 0, 0)
 			let parser BodyParser = BodyParser{ Cursor: cursor, Program: program, Unit: unit, CompatibilityAt: 0, CompatibilityMessage: ""}
 			var started int = 0
 			if program.Profile{ started = raw.MonotonicMillis()}
@@ -3687,12 +3733,12 @@ fn packageFunctionBinding(unit UnitInfo, resolved ExpressionInfo) -> bool {
 }
 
 fn checkTemplate(program FrontProgram, unit UnitInfo, declared FunctionInfo, depth int) -> BodyNode{
-	let cursor Cursor = Cursor{ Tokens: unit.Tokens, Pos: declared.BodyToken}
+	let cursor Cursor = newCursor(unit.Tokens, declared.BodyToken, 0, 0)
 	let parser BodyParser = BodyParser{ Cursor: cursor, Program: program, Unit: unit}
 	expect(cursor, "{")
 	expect(cursor, "return")
 	let quoted BodyNode = readExpression(parser, 1)
-	if value(cursor) == ";" { advance(cursor)}
+	if cursor.Token.Value == ";" { advance(cursor)}
 	expect(cursor, "}")
 	if cursor.Failed{
 		rejectCursor(program, declared.Path, declared.Source, cursor, "macro")
