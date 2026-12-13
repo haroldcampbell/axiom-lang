@@ -4,9 +4,10 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
-## M47 · Incremental build orchestration · Development
+## M47 · Incremental build orchestration · 2026-12-13
 
-Release qualification is pending.
+Qualified as `m47-ea7e3a5` on Darwin arm64. The three fresh archive
+qualifications each finished in under 282 seconds.
 
 - Added `axiom qualify plan` and content-addressed release qualification with
   exact M18 evidence restoration, forced-clean `--no-cache` replay, inspection,
