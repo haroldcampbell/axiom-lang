@@ -222,6 +222,10 @@ fn FocusedPlanJSON(changed[] text) -> text {
 			selected = addUnique(selected, "TestM36")
 			reasons = addUnique(reasons, path + " -> package-watch ownership")
 			if repeat < 5 { repeat = 5}
+		} else if contains(path, "stdlib.process") || contains(path, "tooling.process") || contains(path, "m29") {
+			selected = addUnique(selected, "TestM29")
+			reasons = addUnique(reasons, path + " -> subprocess ownership")
+			if repeat < 5 { repeat = 5}
 		} else if contains(path, "native.") || contains(path, "rebuild-m62") {
 			selected = addUnique(selected, "TestBootstrapPairDispatch")
 			selected = addUnique(selected, "TestM31Case3106ChildInputAndCancellation")
@@ -229,6 +233,10 @@ fn FocusedPlanJSON(changed[] text) -> text {
 		} else if contains(path, "compiler.") || contains(path, "rebuild-m61") {
 			selected = addUnique(selected, "TestM61")
 			reasons = addUnique(reasons, path + " -> compiler ownership")
+		} else if contains(path, "tooling.qualification") || contains(path, "tooling.verify") {
+			selected = addUnique(selected, "TestM47")
+			selected = addUnique(selected, "TestBootstrapPairDispatch")
+			reasons = addUnique(reasons, path + " -> release-qualification ownership")
 		} else if contains(path, "tooling.testing") || contains(path, "m47") {
 			selected = addUnique(selected, "TestM47")
 			selected = addUnique(selected, "TestInstalledTestDiscovery")
@@ -362,6 +370,7 @@ fn focusedTestPaths(root text, suite text) -> [] text {
 	var files[] text = [] text {}
 	if suite == "TestM43" { files = [] text { "m43_concurrency_test.ax"}
 	} else if suite == "TestM36" { files = [] text { "m36_watch_test.ax"}
+	} else if suite == "TestM29" { files = [] text { "m29_process_test.ax"}
 	} else if suite == "TestBootstrapPairDispatch" { files = [] text { "m18/bootstrap_test.ax"}
 	} else if suite == "TestM31Case3106ChildInputAndCancellation" { files = [] text { "m31_host_slices_test.ax"}
 	} else if suite == "TestM61" { files = [] text { "legacy_compiler_test.ax", "m17/compiler_controls_test.ax"}
@@ -390,18 +399,22 @@ fn checkedPreflight(root text, runner text, evidence text, changed[] text) -> in
 	let before, hashed = preflightInputs(root)
 	let inventory, sourceSHA, frozen = activeInventory(root)
 	let selected, selectedOK = json.StringArray(fieldValue(plan, "selected"))
-	let repeatCount text = fieldValue(plan, "repeat")
 	if ! hashed || ! frozen || ! selectedOK { return common.Operational("qualify", "could not inventory preflight inputs")}
 	cli.Out(plan)
 	let clean, formatReason = formatClean(paths)
 	var reason text = formatReason
 	var passes int = 0
 	var runs int = 0
+	let checkedSuites map[text] bool = make(map[text] bool)
 	let seed text = digestText(common.Join(changed, "\n") + "\n" + before)
 	for index := 0; index < len(selected) && reason == ""; index ++ {
 		var suite text = selected[index]
 		// Unknown ownership still gets a bootstrap check here and the full suite after freeze.
 		if suite == "full-regressions" { suite = "TestBootstrapPairDispatch"}
+		if checkedSuites[suite]{ continue}
+		checkedSuites[suite] = true
+		var repeatCount text = "1"
+		if suite == "TestM29" || suite == "TestM36" || suite == "TestM43" { repeatCount = "5"}
 		var targets[] text = focusedTestPaths(root, suite)
 		var fixtures text = raw.PathJoin(root, "testdata")
 		if suite == "reference-examples" {
@@ -418,7 +431,7 @@ fn checkedPreflight(root text, runner text, evidence text, changed[] text) -> in
 			let base text = raw.PathJoin(evidence, "focused-" + raw.Decimal(runs))
 			let stdout text = text(result.Stdout)
 			if ! publishText(base + ".stdout", stdout) || ! publishText(base + ".stderr", text(result.Stderr)) ||
-			! publishText(base + ".status", "suite=" + suite + "\ntarget=" + target + "\noutcome=" + raw.Decimal(result.Outcome) + "\nexit=" +
+			! publishText(base + ".status", "suite=" + suite + "\ntarget=" + target + "\nrepeat=" + repeatCount + "\noutcome=" + raw.Decimal(result.Outcome) + "\nexit=" +
 			raw.Decimal(result.Status) + "\nelapsedMS=" + raw.Decimal(result.ElapsedMS) + "\npeakRSSBytes=" + raw.Decimal(result.PeakRSSBytes) + "\n") { return 1}
 			if result.Outcome != 3 || result.Status != 0 || ! contains(stdout, "\"event\":\"summary\"") ||
 			contains(stdout, "\"event\":\"summary\",\"tests\":0,") {

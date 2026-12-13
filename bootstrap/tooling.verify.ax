@@ -57,6 +57,8 @@ type ReleaseJob struct {
 	TimeoutMS int
 	Predecessors[] text
 	ExpectedExit[] int
+	ExpectedDiagnostic text
+	AbsentOutput text
 	Compare[] ReleaseComparison
 }
 
@@ -181,6 +183,7 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 	! job(evidence, "clean-source", "/usr/bin/tar", [] text { "-xf", sources, "-C", clean}, env, 120000, 0) {
 		return false
 	}
+	raw.Remove(sources)
 	if ! verifyCleanSource(clean, evidence, "clean-source.inventory") {
 		return false
 	}
@@ -238,7 +241,7 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 		Backend: scratch + "/sentinel-backend.axb", Source: clean, Work: scratch,
 		Report: evidence, SubjectEnv: restricted, HostEnv: env}
 	let scheduled bool = raw.Getenv("AXIOM_M47_PARALLEL") == "1" && raw.CapabilityGranted("process.exec")
-	let checksPassed bool = verifyNative(probe) && verifyCompilerTokenLimit(probe) &&
+	let checksPassed bool = verifyNative(probe) &&
 	verifyCandidateAndNative(probe, release, prefix, root, shipped, scheduled) &&
 	reproduce(probe, release, shipped, scheduled)
 	let calls, logRead = raw.ReadText(scratch + "/forbidden-tool.log", 1048576)
@@ -394,12 +397,20 @@ fn InstalledJobs(axiom text, clean text, prefix text, evidence Evidence, env[] t
 }
 
 fn FileShards(job ReleaseJob) -> [] ReleaseJob {
+	return FileShardsInLanes(job, 2)
+}
+
+fn FileShardsInLanes(job ReleaseJob, count int) -> [] ReleaseJob{
 	var shards[]ReleaseJob = []ReleaseJob{}
-	for index := 1; index <= 2; index++ {
+	let secondLane int = count / 2 + 1
+	let total text = raw.Decimal(count)
+	for index := 1; index <= count; index ++ {
 		let suffix text = raw.Decimal(index)
-		let arguments[]text = append(copyEnvironment(job.Arguments), "--file-shard", suffix + "/2")
+		let arguments[] text = append(copyEnvironment(job.Arguments), "--file-shard", suffix + "/" + total)
+		var dependencies[] text = copyEnvironment(job.Predecessors)
+		if index > 1 && index != secondLane { dependencies = append(dependencies, job.Name + "-" + raw.Decimal(index - 1))}
 		shards = append(shards, ReleaseJob{ Name: job.Name + "-" + suffix, Executable: job.Executable,
-			Arguments: arguments, Environment: job.Environment, TimeoutMS: job.TimeoutMS, Predecessors: job.Predecessors })
+			Arguments: arguments, Environment: job.Environment, TimeoutMS: job.TimeoutMS, Predecessors: dependencies})
 	}
 	return shards
 }
@@ -519,35 +530,17 @@ fn compileProbe(probe NativeProbe, label text, source text, destination text) ->
 	[] text { "run", probe.Compiler, "--", "build", "-o", destination, source}, probe.SubjectEnv, 30000, 0)
 }
 
-fn verifyCompilerTokenLimit(probe NativeProbe) -> bool {
+fn compilerTokenLimitJob(probe NativeProbe) -> (ReleaseJob, bool) {
 	let source text = probe.Work + "/token-limit.ax"
 	let destination text = probe.Work + "/token-limit.axb"
-	let prefix text = "module main\nfn main() -> i32 { "
-	let suffix text = " return 0 }\n"
-	let count int = 262145
-	var bytes[] byte = make([] byte, len(prefix) + count + len(suffix))
-	for i := 0; i < len(prefix); i ++ {
-		bytes[i] = prefix[i]
-	}
-	for i := len(prefix); i < len(prefix) + count; i ++ {
-		bytes[i] = ';'
-	}
-	for i := 0; i < len(suffix); i ++ {
-		bytes[len(prefix) + count + i] = suffix[i]
-	}
-	if ! raw.AtomicWrite(source, bytes) {
-		return failure("could not stage token limit source")
-	}
+	var tokens text = ";"
+	for exponent := 0; exponent < 18; exponent ++ { tokens += tokens}
+	let input text = "module main\nfn main() -> i32 { " + tokens + "; return 0 }\n"
+	if ! raw.AtomicWrite(source, [] byte(input)) { return ReleaseJob{}, failure("could not stage token limit source")}
 	let environment[] text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_DIAGNOSTIC_STAGE=1")
-	if ! jobExpected(probe.Report, "compiler-token-limit", probe.Runner, [] text { "build", "-o", destination, source},
-	environment, 300000, probe.Report.MemoryFloor, 1) ||
-	! evidenceContains(probe.Report, "compiler-token-limit.stderr", "AX105: lexer: token limit exceeds 262144") {
-		return false
-	}
-	if raw.Exists(destination) {
-		return failure("token limit rejection published an artifact")
-	}
-	return true
+	return ReleaseJob{ Name: "compiler-token-limit", Executable: probe.Runner,
+		Arguments: [] text { "build", "-o", destination, source}, Environment: environment, TimeoutMS: 300000,
+		ExpectedExit: [] int { 1}, ExpectedDiagnostic: "AX105: lexer: token limit exceeds 262144", AbsentOutput: destination}, true
 }
 
 fn verifyLoopback(probe NativeProbe) -> bool {
@@ -956,7 +949,8 @@ fn releaseJobPassed(evidence Evidence, work ReleaseWork, terminal process.AsyncP
 	let traced bool = record(evidence, job.Name + ".process", "startedMS=" + raw.Decimal(work.StartedMS) +
 		"\nobservedMS=" + raw.Decimal(raw.MonotonicMillis()) + "\npeakRSSBytes=" + raw.Decimal(terminal.PeakRSSBytes) +
 		"\nprocessOutcome=" + raw.Decimal(terminal.Outcome) + "\nexpectedExit=" + raw.Decimal(expectedExit) + "\n")
-	if !logged || !traced || terminal.Outcome != 3 || terminal.Status != expectedExit { return false }
+	if ! logged || ! traced || terminal.Outcome != 3 || terminal.Status != expectedExit ||
+	! releaseJobAssertions(evidence, job) { return false}
 	if len(job.Compare) > 0 {
 		var proof text = ""
 		var equal bool = true
@@ -974,6 +968,12 @@ fn releaseJobPassed(evidence Evidence, work ReleaseWork, terminal process.AsyncP
 		}
 	}
 	cli.Out("PASS " + job.Name + "\n")
+	return true
+}
+
+fn releaseJobAssertions(evidence Evidence, job ReleaseJob) -> bool {
+	if len(job.ExpectedDiagnostic) > 0 && ! evidenceContains(evidence, job.Name + ".stderr", job.ExpectedDiagnostic) { return false}
+	if len(job.AbsentOutput) > 0 && raw.Exists(job.AbsentOutput) { return failure(job.Name + " published an unexpected artifact")}
 	return true
 }
 
@@ -1125,11 +1125,16 @@ fn recordNativeReproduction(probe NativeProbe, shipped text) -> bool {
 
 fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root text, shipped text, scheduled bool) -> bool {
 	let evidence Evidence = probe.Report
+	let tokenLimit, staged = compilerTokenLimitJob(probe)
+	if ! staged { return false}
 	let candidate[] ReleaseJob = InstalledJobs(probe.Runner, probe.Source, prefix, evidence, probe.SubjectEnv)
 	let nativeJob ReleaseJob = ReleaseJob{ Name: "native-self-rebuild", Executable: release + "/scripts/rebuild-m62.sh",
 		Arguments: [] text { probe.Work + "/t1" }, Environment: nativeRebuildEnvironment(probe), TimeoutMS: 1800000 }
 	if !scheduled {
-		if !record(evidence, "native-rebuild.schedule", "mode=serial\n") { return false }
+		if ! record(evidence, "native-rebuild.schedule", "mode=serial\n") ||
+		! jobExpected(evidence, tokenLimit.Name, tokenLimit.Executable, tokenLimit.Arguments,
+		tokenLimit.Environment, tokenLimit.TimeoutMS, evidence.MemoryFloor, tokenLimit.ExpectedExit[0]) ||
+		! releaseJobAssertions(evidence, tokenLimit) { return false}
 		for index := 0; index < len(candidate); index++ {
 			let check ReleaseJob = candidate[index]
 			if !job(evidence, check.Name, check.Executable, check.Arguments, check.Environment, check.TimeoutMS, evidence.MemoryFloor) { return false }
@@ -1143,16 +1148,22 @@ fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root t
 	let regressions ReleaseJob = candidate[0]
 	let runnerChecks ReleaseJob = candidate[1]
 	let examples ReleaseJob = candidate[3]
-	regressions.Predecessors = []text{"native-r2"}
-	runnerChecks.Predecessors = regressions.Predecessors
-	examples.Predecessors = regressions.Predecessors
-	jobs = append(jobs, candidate[2])
+	runnerChecks.Predecessors = [] text { "native-r2"}
+	examples.Predecessors = runnerChecks.Predecessors
+	jobs = append(jobs, tokenLimit, candidate[2])
 	var shards[]ReleaseJob = []ReleaseJob{}
 	if overlap {
 		mode = "parallel"
-		shards = FileShards(regressions)
-		jobs = append(jobs, shards[0], shards[1])
+		// Each lane covers contiguous files. Shorter jobs let the scheduler
+		// admit a newly ready reproduction stage before the lane's next job.
+		let files int = len(raw.ListFiles(probe.Source + "/test/toolchain", "_test.ax"))
+		var count int = 16
+		if files < count { count = files}
+		if count < 2 { count = 2}
+		shards = FileShardsInLanes(regressions, count)
+		for index := 0; index < len(shards); index ++ { jobs = append(jobs, shards[index])}
 	} else {
+		regressions.Predecessors = [] text { "native-r2"}
 		jobs = append(jobs, regressions)
 	}
 	jobs = append(jobs, runnerChecks, examples)

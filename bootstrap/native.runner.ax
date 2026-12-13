@@ -547,18 +547,18 @@ fn appendByte(value int, byteValue int) -> int {
 }
 
 fn newEnvironment(parent int) -> int {
-	let result int = wrapperCode(9)
-	dictionarySet(result, stringObject("parent"), parent)
-	dictionarySet(result, stringObject("values"), newDictionary())
+	let result int = newDictionary()
+	// Language bindings use string keys. The null object holds the parent.
+	dictionarySet(result, native.GlobalLoad(41), parent)
 	return result
 }
 fn environmentCell(environment int, name int) -> int {
+	if isNull(name) { return native.Null()}
 	var scope int = environment
 	for ! isNull(scope) {
-		let values int = dictionaryGet(scope, native.GlobalLoad(53))
-		let cell int = dictionaryGet(values, name)
+		let cell int = dictionaryGet(scope, name)
 		if cell != native.Null() { return cell}
-		scope = dictionaryGet(scope, native.GlobalLoad(57))
+		scope = dictionaryGet(scope, native.GlobalLoad(41))
 	}
 	return native.Null()
 }
@@ -568,9 +568,10 @@ fn environmentGet(environment int, name int) -> int {
 	return arrayAt(cell, 0)
 }
 fn environmentDefine(environment int, name int, value int) -> int {
+	if isNull(name) { return native.Null()}
 	let cell int = newArray()
 	arrayAdd(cell, value)
-	return dictionarySet(dictionaryGet(environment, native.GlobalLoad(53)), name, cell)
+	return dictionarySet(environment, name, cell)
 }
 fn environmentAssign(environment int, name int, value int) -> bool {
 	let cell int = environmentCell(environment, name)
@@ -991,7 +992,8 @@ fn textData(value int) -> int { return dictionaryGet(value, native.GlobalLoad(13
 fn textLength(value int) -> int { return native.Tag(message0(textData(value), "length"))}
 fn textBytes(value int) -> int { return message0(textData(value), "bytes")}
 fn textToString(value int) -> int {
-	return message2(message0(classNamed("NSString"), "alloc"), "initWithData:encoding:", textData(value), native.Untag(4))
+	let decoded int = message2(message0(native.GlobalLoad(3), "alloc"), "initWithData:encoding:", textData(value), native.Untag(4))
+	return autoreleaseObject(decoded)
 }
 fn equalTextData(left int, right int) -> bool {
 	return native.Tag(message1(textData(left), "isEqualToData:", textData(right))) == 1
@@ -1002,7 +1004,7 @@ fn textEqual(left int, right int) -> bool {
 	return equalTextData(left, right)
 }
 fn textAppend(left int, right int) -> int {
-	let data int = message0(textData(left), "mutableCopy")
+	let data int = message1(native.GlobalLoad(9), "dataWithData:", textData(left))
 	message1(data, "appendData:", textData(right))
 	return textFromData(data)
 }
@@ -1024,7 +1026,7 @@ fn decodeTextLiteral(source int) -> int {
 	if remainder == 3 { padded = appendString(source, stringObject("="))}
 	let data int = message2(message0(classNamed("NSData"), "alloc"), "initWithBase64EncodedString:options:", padded, native.Null())
 	if data == native.Null() { return native.Null()}
-	return textFromData(data)
+	return textFromData(autoreleaseObject(data))
 }
 fn valueMapKey(value int) -> int {
 	let kind int = wrapperKind(value)
@@ -5341,19 +5343,20 @@ fn callFunctionInner(context int, function int, captured int, arguments int) -> 
 	let environment int = newEnvironment(captured)
 	for index := 0; index < arrayCount(params); index ++ { environmentDefine(environment, arrayAt(params, index), arrayAt(arguments, index))}
 	var flow int = native.Null()
+	let module int = stringField(function, "module")
 	if integerValue(stringField(stringField(context, "program"), "hostABI")) >= 8 {
 		let previous int = stringField(context, "defers")
 		retainObject(previous)
 		dictionaryRemove(context, stringObject("defers"))
-		flow = executeStatements(context, body, environment, stringField(function, "module"))
+		if ! isNull(body) { flow = executeStatementsInner(context, body, environment, module)}
 		runDefers(context)
 		if previous != native.Null() { dictionarySet(context, stringObject("defers"), previous)
 		} else { dictionaryRemove(context, stringObject("defers"))}
 		autoreleaseObject(previous)
 		if ! runtimeOK(context) { flow = native.Null()}
 		if stringField(context, "deadlineExpired") != native.Null() { flow = native.Null()}
-	} else {
-		flow = executeStatements(context, body, environment, stringField(function, "module"))
+	} else if ! isNull(body) {
+		flow = executeStatementsInner(context, body, environment, module)
 	}
 	dictionarySet(context, stringObject("depth"), boxedInteger(depth))
 	if flow == native.Null() {
@@ -5690,8 +5693,9 @@ fn fixedWidthAt(node int, environment int) -> int {
 fn evaluate(context int, expression int, environment int, module int) -> int {
 	if isNull(expression) { return runtimeFail(context, stringObject("missing expression"))}
 	let operation int = operationCode(operationField(expression))
-	let primary int = evaluatePrimary(context, expression, environment, module, operation)
-	if primary != native.Null() { return primary}
+	if operation > 0 {
+		if operation <= 4 { return evaluatePrimary(context, expression, environment, module, operation)}
+	}
 	return evaluateOperation(context, expression, environment, module, operation)
 }
 
@@ -5699,8 +5703,10 @@ fn assignTarget(context int, target int, value int, environment int, module int,
 	let operation int = operationCode(operationField(target))
 	if operation == 1 {
 		if define {
-			let current int = dictionaryGet(dictionaryGet(environment, native.GlobalLoad(53)), nameField(target))
-			if current == native.Null() { environmentDefine(environment, nameField(target), value)} else { arraySet(current, 0, value)}
+			let name int = nameField(target)
+			if isNull(name) { return false}
+			let current int = dictionaryGet(environment, name)
+			if current == native.Null() { environmentDefine(environment, name, value)} else { arraySet(current, 0, value)}
 			return true
 		}
 		if environmentAssign(environment, nameField(target), value) { return true}
