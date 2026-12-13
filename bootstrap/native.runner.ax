@@ -2672,7 +2672,11 @@ fn startAsyncProcess(context int, request int, token int) -> int {
 	if allocated {
 		setTestPollDescriptor(storage,-1)
 		setTestPollDescriptor(native.PointerAdd(storage, 8),-1)
-		pid = startProcess(request, argv, envp, storage, native.PointerAdd(signals, 4),-1)
+		var childMask int = native.PointerAdd(signals, 4)
+		if valueTruth(stringField(context, "verifyRelease")) {
+			childMask = releaseChildSignalMask(childMask, native.PointerAdd(signals, 12))
+		}
+		pid = startProcess(request, argv, envp, storage, childMask,-1)
 	}
 	if argv != native.Null() { freeTestArgv(argv)}
 	if envp != native.Null() { freeTestArgv(envp)}
@@ -3188,6 +3192,16 @@ fn blockJobSignals(blocked int, original int) -> bool {
 	return native.Tag(call3(symbol("pthread_sigmask"), native.Untag(1), blocked, original)) == 0
 }
 
+fn releaseChildSignalMask(original int, child int) -> int {
+	// The verifier holds interruption signals until it has retained evidence.
+	// Release children need the normal signal behavior for their own work.
+	call3(symbol("memcpy"), child, original, native.Untag(4))
+	call2(symbol("sigdelset"), child, native.Untag(1))
+	call2(symbol("sigdelset"), child, native.Untag(2))
+	call2(symbol("sigdelset"), child, native.Untag(15))
+	return child
+}
+
 fn captureCommands(executable int, commands int, timeout int, limit int, interruptProbe bool, memoryFloor int, release bool) -> int {
 	let count int = arrayCount(commands)
 	let results int = failedTestCommands(count)
@@ -3222,12 +3236,7 @@ fn captureCommands(executable int, commands int, timeout int, limit int, interru
 				call1(symbol("free"), control)
 				return results
 			}
-			// The release CLI keeps these signals blocked through evidence and cleanup.
-			childMask = native.PointerAdd(control, 16)
-			call3(symbol("memcpy"), childMask, original, native.Untag(4))
-			call2(symbol("sigdelset"), childMask, native.Untag(1))
-			call2(symbol("sigdelset"), childMask, native.Untag(2))
-			call2(symbol("sigdelset"), childMask, native.Untag(15))
+			childMask = releaseChildSignalMask(original, native.PointerAdd(control, 16))
 		}
 		let children int = newArray()
 		var launching bool = true

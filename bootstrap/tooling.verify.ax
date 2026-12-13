@@ -1062,12 +1062,13 @@ fn rebuildJob(probe NativeProbe, name text, runner text, builder text, source te
 		Environment: probe.SubjectEnv, TimeoutMS: 1800000, Predecessors: after}
 }
 
-fn portableJob(probe NativeProbe, name text, source text, runner text, builder text, output text,
-trace text, shipped text, after[] text) -> ReleaseJob{
-	var env[] text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_RUNNER=" + runner, "AXIOM_BUILDER=" + builder)
-	env = append(env, "AXIOM_EXPECTED_RUNNER_SHA256=" + shipped, "AXIOM_REBUILD_TRACE=" + trace)
+fn portableAssemblyJob(probe NativeProbe, name text, source text, builder text, generation text,
+shipped text, after[] text) -> ReleaseJob{
+	let target text = probe.Work + "/" + generation
+	var env[] text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_RUNNER=" + probe.Work + "/axiom-r1", "AXIOM_BUILDER=" + builder)
+	env = append(env, "AXIOM_EXPECTED_RUNNER_SHA256=" + shipped, "AXIOM_REBUILD_TRACE=" + probe.Report.Root + "/" + generation + ".trace")
 	return ReleaseJob{ Name: name, Executable: "/bin/sh",
-		Arguments: [] text { source + "/scripts/rebuild-m61.sh", output}, Environment: env,
+		Arguments: [] text { source + "/scripts/rebuild-m61.sh", "--assemble", target + "-compiler.axb", target + "-toolchain.axb", target}, Environment: env,
 		TimeoutMS: 1800000, Predecessors: after}
 }
 
@@ -1097,16 +1098,27 @@ fn ReproductionJobs(probe NativeProbe, release text, shipped text) -> [] Release
 		ReleaseComparison{ Expected: r1, Actual: r2},
 	}
 	let buildC1 ReleaseJob = rebuildJob(probe, "portable-c1", r1, probe.Compiler, release + "/bootstrap/compiler.ax", c1, selfTest)
-	let t1 ReleaseJob = portableJob(probe, "portable-t1", release, r1, c1, first, probe.Report.Root + "/t1.trace",
-	shipped, [] text { "portable-c1"})
+	let t1Toolchain ReleaseJob = rebuildJob(probe, "portable-t1-toolchain", r1, c1, release + "/bootstrap/toolchain.ax",
+	first + "-toolchain.axb", [] text { "portable-c1"})
+	let t1Compiler ReleaseJob = rebuildJob(probe, "portable-t1-compiler", r1, c1, release + "/bootstrap/compiler.ax",
+	first + "-compiler.axb", [] text { "portable-c1", "native-r2"})
+	let t1 ReleaseJob = portableAssemblyJob(probe, "portable-t1", release, c1, "t1", shipped,
+	[] text { "portable-t1-toolchain", "portable-t1-compiler"})
 	t1.Compare = [] ReleaseComparison{
 		ReleaseComparison{ Expected: release + "/toolchain.axb", Actual: first + "/toolchain.axb"},
 		ReleaseComparison{ Expected: probe.Compiler, Actual: first + "/compiler.axb"},
 	}
-	let t2 ReleaseJob = portableJob(probe, "portable-self-rebuild", first, r1, first + "/compiler.axb", work + "/t2",
-	probe.Report.Root + "/t2.trace", shipped, [] text { "portable-t1", "native-r2"})
+	let t2Builder text = first + "/compiler.axb"
+	let t2Ready[] text = [] text { "portable-t1", "native-r2"}
+	let t2Toolchain ReleaseJob = rebuildJob(probe, "portable-t2-toolchain", r1, t2Builder, first + "/bootstrap/toolchain.ax",
+	work + "/t2-toolchain.axb", t2Ready)
+	let t2Compiler ReleaseJob = rebuildJob(probe, "portable-t2-compiler", r1, t2Builder, first + "/bootstrap/compiler.ax",
+	work + "/t2-compiler.axb", t2Ready)
+	let t2 ReleaseJob = portableAssemblyJob(probe, "portable-self-rebuild", first, t2Builder, "t2", shipped,
+	[] text { "portable-t2-toolchain", "portable-t2-compiler"})
 	// Prefer ready reproduction work over long-running regression shards.
-	return[] ReleaseJob{ t2, buildR2, t1, buildC1, r1Backend, r1Runner, checkR1, buildR1, r0Backend, r0Runner}
+	return[] ReleaseJob{ t2, t2Toolchain, t2Compiler, buildR2, t1, t1Toolchain, t1Compiler, buildC1,
+		r1Backend, r1Runner, checkR1, buildR1, r0Backend, r0Runner}
 }
 
 fn recordNativeReproduction(probe NativeProbe, shipped text) -> bool {
@@ -1161,7 +1173,11 @@ fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root t
 		if files < count { count = files}
 		if count < 2 { count = 2}
 		shards = FileShardsInLanes(regressions, count)
-		for index := 0; index < len(shards); index ++ { jobs = append(jobs, shards[index])}
+		for index := 0; index < len(shards); index ++ {
+			let shard ReleaseJob = shards[index]
+			if index > 0 { shard.Predecessors = append(shard.Predecessors, "native-r1-self-test")}
+			jobs = append(jobs, shard)
+		}
 	} else {
 		regressions.Predecessors = [] text { "native-r2"}
 		jobs = append(jobs, regressions)

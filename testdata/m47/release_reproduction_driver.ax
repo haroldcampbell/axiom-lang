@@ -2,6 +2,12 @@ module main
 use stdlib.cli
 use tooling.verify
 
+fn subjectEnvironment(trace text) -> [] text {
+	var values[] text = [] text { "LC_ALL=C", "LANG=C", "PATH=/usr/bin:/bin", "AXIOM_CAPABILITIES="}
+	if trace != "" { values = append(values, "AXIOM_COMPILER_TRACE=" + trace)}
+	return values
+}
+
 fn main() -> i32 {
 	let args[]text = cli.Args()
 	if len(args) != 6 { cli.Exit(2); return 2 }
@@ -12,8 +18,7 @@ fn main() -> i32 {
 	let runner text = args[4]
 	let shipped text = args[5]
 	let probe verify.NativeProbe = verify.NativeProbe{ Runner: runner, Compiler: release + "/compiler.axb", Work: work, Report: evidence,
-		SubjectEnv: []text{"LC_ALL=C", "LANG=C", "PATH=/usr/bin:/bin", "AXIOM_CAPABILITIES=",
-			"AXIOM_COMPILER_TRACE=" + evidence.Root + "/portable-phase.json"} }
+		SubjectEnv: subjectEnvironment("")}
 	var selected[]verify.ReleaseJob = []verify.ReleaseJob{}
 	let jobs[]verify.ReleaseJob = verify.ReproductionJobs(probe, release, shipped)
 	for index := 0; index < len(jobs); index++ {
@@ -22,13 +27,20 @@ fn main() -> i32 {
 			job.Predecessors = []text{}
 			selected = append(selected, job)
 		}
-		if job.Name == "native-r2" || job.Name == "portable-t1" {
+		if job.Name == "native-r2" || job.Name == "portable-t1-toolchain" {
 			job.Predecessors = []text{"native-r1-self-test"}
+			if job.Name == "portable-t1-toolchain" { job.Environment = subjectEnvironment(evidence.Root + "/toolchain-profile.json")}
 			if mode == "mismatch" && job.Name == "native-r2" {
 				job.Compare[2] = verify.ReleaseComparison{Expected: release + "/compiler.axb", Actual: work + "/axiom-r2"}
 			}
 			selected = append(selected, job)
 		}
+		if job.Name == "portable-t1-compiler" {
+			job.Predecessors = [] text { "native-r2"}
+			job.Environment = subjectEnvironment(evidence.Root + "/compiler-profile.json")
+			selected = append(selected, job)
+		}
+		if job.Name == "portable-t1" { selected = append(selected, job)}
 	}
 	if verify.RunReleaseJobs(release, evidence, selected, true) { return 0 }
 	cli.Exit(1)

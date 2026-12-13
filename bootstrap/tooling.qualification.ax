@@ -237,6 +237,12 @@ fn FocusedPlanJSON(changed[] text) -> text {
 			selected = addUnique(selected, "TestM47")
 			selected = addUnique(selected, "TestBootstrapPairDispatch")
 			reasons = addUnique(reasons, path + " -> release-qualification ownership")
+			if contains(path, "tooling.verify") {
+				selected = addUnique(selected, "TestM29")
+				selected = addUnique(selected, "TestM36")
+				selected = addUnique(selected, "TestM43")
+				if repeat < 5 { repeat = 5}
+			}
 		} else if contains(path, "tooling.testing") || contains(path, "m47") {
 			selected = addUnique(selected, "TestM47")
 			selected = addUnique(selected, "TestInstalledTestDiscovery")
@@ -1503,8 +1509,7 @@ fn releaseBundleRoot(cache text, key text) -> text {
 	return raw.PathJoin(raw.PathJoin(cache, "release-bundles"), key)
 }
 
-fn restoreReleaseBundle(token text, cache text, key text, source text, distribution text, evidence text) -> bool {
-	let root text = releaseBundleRoot(cache, key)
+fn releaseBundleMatches(root text, key text, source text, distribution text) -> bool {
 	let manifest, manifestRead = fs.ReadText(raw.PathJoin(root, "manifest"), 1048576)
 	if manifestRead != fs.ReadStatus.Ok{ return false}
 	let required[] text = [] text { "schema=1\n", "key=" + key + "\n", "source=" + source + "\n",
@@ -1514,22 +1519,30 @@ fn restoreReleaseBundle(token text, cache text, key text, source text, distribut
 	}
 	let archive text = raw.PathJoin(root, "evidence.tar")
 	let archiveSHA, hashed = fileSHA256(archive, 16777216)
-	if ! hashed || ! contains(manifest, "evidence.sha256=" + archiveSHA + "\n") { return false}
+	return hashed && contains(manifest, "evidence.sha256=" + archiveSHA + "\n")
+}
+
+fn restoreReleaseBundle(token text, cache text, key text, source text, distribution text, evidence text) -> bool {
+	let root text = releaseBundleRoot(cache, key)
+	if ! releaseBundleMatches(root, key, source, distribution) { return false}
+	let staging text = evidence + ".restore-" + raw.Decimal(raw.MonotonicMillis())
+	if ! raw.Mkdir(staging) { return false}
 	let extracted process.AsyncPrimitive = qualificationRun(token, "/usr/bin/tar", "/private/tmp",
-	[] text { "-xf", archive, "-C", evidence}, 120000)
-	if extracted.Outcome != 3 || extracted.Status != 0 { return false}
-	let marker, markerRead = fs.ReadText(raw.PathJoin(evidence, "m47-qualification.json"), 1048576)
-	return markerRead == fs.ReadStatus.Ok && contains(marker, "\"key\":" + json.Quote(key)) &&
-	contains(marker, "\"sourceSHA256\":" + json.Quote(source)) &&
-	contains(marker, "\"distributionSHA256\":" + json.Quote(distribution))
+	[] text { "-xf", raw.PathJoin(root, "evidence.tar"), "-C", staging}, 120000)
+	let marker, markerRead = fs.ReadText(raw.PathJoin(staging, "m47-qualification.json"), 1048576)
+	if extracted.Outcome == 3 && extracted.Status == 0 && markerRead == fs.ReadStatus.Ok &&
+	fieldValue(marker, "key") == json.Quote(key) && fieldValue(marker, "sourceSHA256") == json.Quote(source) &&
+	fieldValue(marker, "distributionSHA256") == json.Quote(distribution) && fieldValue(marker, "acceptance") == "\"M18-release\"" &&
+	raw.RenameReplace(staging, evidence) { return true}
+	raw.RemoveAll(staging)
+	return false
 }
 
 fn storeReleaseBundle(token text, cache text, key text, source text, distribution text, evidence text) -> bool {
 	let bundles text = raw.PathJoin(cache, "release-bundles")
 	if fs.MakeDirectories(bundles) != fs.Status.Ok{ return false}
 	let finalPath text = releaseBundleRoot(cache, key)
-	let _, existing = fs.Metadata(finalPath)
-	if existing == fs.Status.Ok{ return true}
+	if releaseBundleMatches(finalPath, key, source, distribution) { return true}
 	let pending text = raw.PathJoin(bundles, ".pending-" + key + "-" + raw.Decimal(raw.MonotonicMillis()))
 	if fs.MakeDirectories(pending) != fs.Status.Ok{ return false}
 	let archive text = raw.PathJoin(pending, "evidence.tar")
@@ -1544,8 +1557,16 @@ fn storeReleaseBundle(token text, cache text, key text, source text, distributio
 	fs.SetMode(archive, 292) != fs.Status.Ok || fs.SetMode(raw.PathJoin(pending, "manifest"), 292) != fs.Status.Ok{
 		fs.SetMode(pending, 448); raw.RemoveAll(pending); return false
 	}
-	if fs.Rename(pending, finalPath) != fs.Status.Ok{ fs.SetMode(pending, 448); raw.RemoveAll(pending); return false}
+	if fs.Rename(pending, finalPath) == fs.Status.Ok{ return fs.SetMode(finalPath, 365) == fs.Status.Ok}
+	let prior, existing = fs.Metadata(finalPath)
+	if existing == fs.Status.Ok && prior.Kind == fs.Kind.Directory && ! releaseBundleMatches(finalPath, key, source, distribution) {
+		if fs.Rename(finalPath, pending + "-corrupt") == fs.Status.Ok && fs.Rename(pending, finalPath) == fs.Status.Ok{
 	return fs.SetMode(finalPath, 365) == fs.Status.Ok
+		}
+	}
+	fs.SetMode(pending, 448)
+	raw.RemoveAll(pending)
+	return releaseBundleMatches(finalPath, key, source, distribution)
 }
 
 fn QualifyRelease(root text, executable text, evidence text, cache text, noCache bool, input verify.ReleaseInput) -> int {
