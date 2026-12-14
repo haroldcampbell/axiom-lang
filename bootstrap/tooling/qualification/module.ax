@@ -69,6 +69,14 @@ fn strings(values[] text) -> text {
 	return result + "]"
 }
 
+fn fixtureInputsJSON(values[] qualificationrecipe.FixtureInput) -> text {
+	var rows[] text = [] text {}
+	for index := 0; index < len(values); index ++ {
+		rows = append(rows, json.Quote(values[index].Name) + ":" + strings(values[index].Paths))
+	}
+	return "{" + common.Join(rows, ",") + "}"
+}
+
 fn stageJSON(value Stage) -> text {
 	var action text = ""
 	if value.Definition.Executable != "" {
@@ -78,6 +86,7 @@ fn stageJSON(value Stage) -> text {
 	return "{\"name\":" + json.Quote(value.Name) +
 	",\"kind\":" + json.Quote(value.Kind) +
 	",\"inputs\":" + strings(value.Inputs) +
+	",\"fixtureInputs\":" + fixtureInputsJSON(value.Definition.FixtureInputs) +
 	",\"predecessors\":" + strings(value.Predecessors) +
 	",\"outputs\":" + strings(value.Outputs) +
 	",\"target\":" + json.Quote(value.Target) +
@@ -599,6 +608,7 @@ type BuildRun struct {
 	Artifacts text
 	Evidence text
 	Cache text
+	FixtureRoots map[text] text
 	Token text
 	Implementation text
 	Manifest text
@@ -652,6 +662,17 @@ fn buildReference(run BuildRun, value text) -> text {
 		if relative == "" { return run.Source}
 		if ! localrunner.RelativeFile(relative) { return ""}
 		return raw.PathJoin(run.Source, relative)
+	}
+	if len(value) >= 8 && value[: 8] == "fixture:" {
+		let reference text = value[8:]
+		let slash int = text.Index(reference, "/")
+		var name text = reference
+		var relative text = ""
+		if slash >= 0 { name = reference[: slash]; relative = reference[slash + 1:]}
+		let root text = run.FixtureRoots[name]
+		if root == "" || relative != "" && ! localrunner.RelativeFile(relative) { return ""}
+		if relative == "" { return root}
+		return raw.PathJoin(root, relative)
 	}
 	return value
 }
@@ -788,7 +809,10 @@ fn buildStageKey(run BuildRun, node Stage) -> (text, bool) {
 		} else if contains(name, "bootstrap/") {
 			hash, valid = fileSHA256(raw.PathJoin(run.Source, name), 1048576)
 		} else {
-			hash, valid = fileSHA256(artifact(run, name), 16777216)
+			let path text = artifact(run, name)
+			let info, read = fs.Metadata(path)
+			if read == fs.Status.Ok && info.Kind == fs.Kind.Directory{ hash, valid = treeIdentity(path)
+			} else { hash, valid = fileSHA256(path, 16777216)}
 		}
 		if ! valid { return "", false}
 		hashes = append(hashes, name + "=" + hash)
@@ -799,8 +823,13 @@ fn buildStageKey(run BuildRun, node Stage) -> (text, bool) {
 	let definition qualificationrecipe.Stage = node.Definition
 	for index := 0; index < len(definition.Arguments); index ++ {
 		let input text = definition.Arguments[index]
-		if len(input) <= 7 || input[: 7] != "source:" { continue}
-		let hash, valid = fileSHA256(buildReference(run, input), 1048576)
+		if len(input) <= 7 || input[: 7] != "source:" && (len(input) <= 8 || input[: 8] != "fixture:") { continue}
+		let resolved text = buildReference(run, input)
+		let info, read = fs.Metadata(resolved)
+		var hash text = ""
+		var valid bool = false
+		if read == fs.Status.Ok && info.Kind == fs.Kind.Directory{ hash, valid = treeIdentity(resolved)
+		} else { hash, valid = fileSHA256(resolved, 16777216)}
 		if ! valid { return "", false}
 		hashes = append(hashes, input + "=" + hash)
 	}
@@ -1070,6 +1099,107 @@ fn snapshotBuildSource(root text, destination text, manifestPath text) -> (text,
 	return inventory, true
 }
 
+type FixtureSelection struct {
+	Names[] text
+	Paths map[text][] text
+}
+
+fn selectedFixtureInputs(nodes[] Stage) -> FixtureSelection{
+	let selected FixtureSelection = FixtureSelection{ Names: [] text {}, Paths: make(map[text][] text)}
+	let named map[text] bool = make(map[text] bool)
+	for nodeIndex := 0; nodeIndex < len(nodes); nodeIndex ++ {
+		let fixtures[] qualificationrecipe.FixtureInput = nodes[nodeIndex].Definition.FixtureInputs
+		for fixtureIndex := 0; fixtureIndex < len(fixtures); fixtureIndex ++ {
+			let fixture qualificationrecipe.FixtureInput = fixtures[fixtureIndex]
+			if ! named[fixture.Name]{
+				selected.Names = append(selected.Names, fixture.Name)
+				named[fixture.Name] = true
+				selected.Paths[fixture.Name] = [] text {}
+			}
+			var existing[] text = selected.Paths[fixture.Name]
+			for pathIndex := 0; pathIndex < len(fixture.Paths); pathIndex ++ {
+				if ! inList(existing, fixture.Paths[pathIndex]) { existing = append(existing, fixture.Paths[pathIndex])}
+			}
+			selected.Paths[fixture.Name] = existing
+		}
+	}
+	return selected
+}
+
+fn fixtureInventory(root text, paths[] text) -> (text, bool) {
+	var inventory text = ""
+	for index := 0; index < len(paths); index ++ {
+		let relative text = paths[index]
+		let resolved, status = fs.ResolvePath(raw.PathJoin(root, relative))
+		let info, read = fs.Metadata(resolved)
+		if status != fs.Status.Ok || read != fs.Status.Ok || ! text.HasPrefix(resolved, root + "/") { return "", false}
+		if info.Kind == fs.Kind.Regular{
+			let hash, hashed = fileSHA256(resolved, 16777216)
+			if ! hashed { return "", false}
+			inventory += relative + "\t" + hash + "\n"
+		} else if info.Kind == fs.Kind.Directory{
+			let files, listed = fs.ListTree(resolved, 4096)
+			if listed != fs.Status.Ok{ return "", false}
+			for fileIndex := 0; fileIndex < len(files); fileIndex ++ {
+				let file text = raw.PathJoin(resolved, files[fileIndex])
+				let hash, hashed = fileSHA256(file, 16777216)
+				if ! hashed { return "", false}
+				inventory += raw.PathJoin(relative, files[fileIndex]) + "\t" + hash + "\n"
+			}
+		} else { return "", false}
+	}
+	return inventory, inventory != ""
+}
+
+fn copyFixturePaths(root text, destination text, paths[] text) -> bool {
+	for index := 0; index < len(paths); index ++ {
+		let relative text = paths[index]
+		let source, status = fs.ResolvePath(raw.PathJoin(root, relative))
+		let info, read = fs.Metadata(source)
+		if status != fs.Status.Ok || read != fs.Status.Ok || ! text.HasPrefix(source, root + "/") { return false}
+		if info.Kind == fs.Kind.Regular{
+			let target text = raw.PathJoin(destination, relative)
+			if fs.MakeDirectories(raw.PathDir(target)) != fs.Status.Ok || ! copyFileMode(source, target, 420) { return false}
+		} else if info.Kind == fs.Kind.Directory{
+			let files, listed = fs.ListTree(source, 4096)
+			if listed != fs.Status.Ok{ return false}
+			for fileIndex := 0; fileIndex < len(files); fileIndex ++ {
+				let target text = raw.PathJoin(destination, raw.PathJoin(relative, files[fileIndex]))
+				if fs.MakeDirectories(raw.PathDir(target)) != fs.Status.Ok ||
+				! copyFileMode(raw.PathJoin(source, files[fileIndex]), target, 420) { return false}
+			}
+		} else { return false}
+	}
+	return true
+}
+
+fn snapshotFixtureInputs(destination text, bindings map[text] text,
+selection FixtureSelection) -> (map[text] text, text, bool) {
+	let roots map[text] text = make(map[text] text)
+	var inventories text = ""
+	for index := 0; index < len(selection.Names); index ++ {
+		let name text = selection.Names[index]
+		let bound text = bindings[name]
+		let root, resolved = fs.ResolvePath(bound)
+		let info, read = fs.Metadata(root)
+		if bound == "" || resolved != fs.Status.Ok || read != fs.Status.Ok || info.Kind != fs.Kind.Directory{
+			return roots, "", false
+		}
+		let paths[] text = selection.Paths[name]
+		let before, beforeOK = fixtureInventory(root, paths)
+		let target text = raw.PathJoin(destination, name)
+		if ! beforeOK || fs.MakeDirectories(target) != fs.Status.Ok || ! copyFixturePaths(root, target, paths) {
+			return roots, "", false
+		}
+		let after, afterOK = fixtureInventory(root, paths)
+		let copied, copiedOK = fixtureInventory(target, paths)
+		if ! afterOK || ! copiedOK || before != after || before != copied { return roots, "", false}
+		roots[name] = target
+		inventories += "fixture=" + name + "\n" + before
+	}
+	return roots, inventories, true
+}
+
 fn writeBuildReport(run BuildRun, generation text, results[] StageResult, failed text) -> bool {
 	var rows[] text = [] text {}
 	for index := 0; index < len(results); index ++ { rows = append(rows, resultJSON(results[index]))}
@@ -1079,12 +1209,19 @@ fn writeBuildReport(run BuildRun, generation text, results[] StageResult, failed
 }
 
 fn prepareBuild(root text, seed text, evidence text, cache text, token text, noCache bool,
-config qualificationrecipe.Graph) -> (BuildRun, text, bool) {
+config qualificationrecipe.Graph, nodes[] Stage, bindings map[text] text) -> (BuildRun, text, bool) {
 	let run BuildRun = BuildRun{ Source: raw.PathJoin(evidence, "source"), Artifacts: raw.PathJoin(evidence, "artifacts"),
-		Evidence: evidence, Cache: cache, Token: token, NoCache: noCache, Manifest: config.Manifest, SourceGroups: config.SourceGroups}
+		Evidence: evidence, Cache: cache, FixtureRoots: make(map[text] text), Token: token, NoCache: noCache,
+		Manifest: config.Manifest, SourceGroups: config.SourceGroups}
 	let inventory, frozen = snapshotBuildSource(root, run.Source, config.Manifest)
-	if ! frozen || fs.MakeDirectories(run.Artifacts) != fs.Status.Ok ||
-	! publishText(raw.PathJoin(evidence, "source.inventory"), inventory) { return run, "", false}
+	let fixtureSelection FixtureSelection = selectedFixtureInputs(nodes)
+	let fixtureDestination text = raw.PathJoin(run.Source, ".qualification-fixtures")
+	let fixtureRoots, fixtureInventoryText, fixturesFrozen = snapshotFixtureInputs(fixtureDestination, bindings, fixtureSelection)
+	run.FixtureRoots = fixtureRoots
+	let completeInventory text = inventory + fixtureInventoryText
+	if ! frozen || ! fixturesFrozen || fs.MakeDirectories(run.Artifacts) != fs.Status.Ok ||
+	! publishText(raw.PathJoin(evidence, "source.inventory"), inventory) ||
+	! publishText(raw.PathJoin(evidence, "fixture.inventory"), fixtureInventoryText) { return run, "", false}
 	var runner text = raw.PathJoin(seed, config.DistributionSeed[0])
 	var compiler text = raw.PathJoin(seed, config.DistributionSeed[1])
 	if ! raw.IsRegular(runner) {
@@ -1097,7 +1234,7 @@ config qualificationrecipe.Graph) -> (BuildRun, text, bool) {
 	let compilerSHA, cOK = fileSHA256(artifact(run, "seed-compiler"), 16777216)
 	let implementation, iOK = fileSHA256(raw.PathJoin(run.Source, "bootstrap/tooling/qualification/module.ax"), 1048576)
 	run.Implementation = digestText(implementation + "\n" + raw.ArtifactFingerprint())
-	return run, digestText(inventory + runnerSHA + compilerSHA + run.Implementation), rOK && cOK && iOK
+	return run, digestText(completeInventory + runnerSHA + compilerSHA + run.Implementation), rOK && cOK && iOK
 }
 
 fn stageClosure(graph[] Stage, roots[] text) -> [] Stage{
@@ -1222,7 +1359,8 @@ fn executeRecipeSchedule(run BuildRun, generation text, nodes[] Stage, slots int
 	return 1
 }
 
-fn runBuildGraph(root text, seed text, evidence text, cache text, noCache bool, resume text, target text, through text) -> int {
+fn runBuildGraph(root text, seed text, evidence text, cache text, noCache bool, resume text,
+target text, through text, fixtureBindings map[text] text) -> int {
 	if ! raw.IsAbs(root) || seed != "" && ! raw.IsAbs(seed) || ! raw.IsAbs(evidence) || ! raw.IsAbs(cache) {
 		return common.Operational("qualify", "build paths must be absolute")
 	}
@@ -1233,6 +1371,7 @@ fn runBuildGraph(root text, seed text, evidence text, cache text, noCache bool, 
 	if readProblem != "" { return common.Operational("qualify", readProblem)}
 	let config, graphProblem = qualificationrecipe.BuildGraph(recipe)
 	if graphProblem != "" { return common.Operational("qualify", graphProblem)}
+	if len(config.Targets[target]) == 0 { return common.Operational("qualify", "unknown qualification target " + target)}
 	let closure[] Stage = stageClosure(recipeStages(config), config.Targets[target])
 	var all[] Stage = [] Stage{}
 	for index := 0; index < len(closure); index ++ {
@@ -1259,6 +1398,11 @@ fn runBuildGraph(root text, seed text, evidence text, cache text, noCache bool, 
 		}
 	}
 	if barrier == "" { return common.Operational("qualify", "build requires a source freeze stage")}
+	let fixtureSelection FixtureSelection = selectedFixtureInputs(nodes)
+	for index := 0; index < len(fixtureSelection.Names); index ++ {
+		let name text = fixtureSelection.Names[index]
+		if fixtureBindings[name] == "" { return common.Operational("qualify", "target requires --fixture-root " + name + "=/absolute/path")}
+	}
 	var effectiveSeed text = seed
 	if effectiveSeed == "" {
 		if config.SeedPolicy == "checkout" { effectiveSeed = raw.PathJoin(root, config.SeedDirectory)
@@ -1266,7 +1410,8 @@ fn runBuildGraph(root text, seed text, evidence text, cache text, noCache bool, 
 		if effectiveSeed == "" { return common.Operational("qualify", "could not validate the matching axiom installation as the bootstrap seed")}
 	}
 	if ! emptyDirectory(evidence) { return common.Operational("qualify", "evidence directory must be empty")}
-	let run, sourceGeneration, ready = prepareBuild(root, effectiveSeed, evidence, cache, raw.CapabilityToken("process.exec"), noCache, config)
+	let run, sourceGeneration, ready = prepareBuild(root, effectiveSeed, evidence, cache,
+	raw.CapabilityToken("process.exec"), noCache, config, nodes, fixtureBindings)
 	let plan text = configuredPlan(selected, recipe.SHA256, config.Slots, selection, config)
 	let planSHA text = digestText(plan)
 	let generation text = digestText(sourceGeneration + "\n" + planSHA)
@@ -1570,7 +1715,7 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	// Keep the candidate archive below, and drop the transport copy here.
 	fs.Remove(archive)
 	let buildEvidence text = raw.PathJoin(evidence, "build")
-	let status int = runBuildGraph(checkout, seed, buildEvidence, cache, noCache, resume, "release", "")
+	let status int = runBuildGraph(checkout, seed, buildEvidence, cache, noCache, resume, "release", "", make(map[text] text))
 	if status != 0 { return status}
 	let distribution text = raw.PathJoin(buildEvidence, "artifacts/distribution")
 	let stock text = raw.PathJoin(checkout, releaseConfig.Distribution)
@@ -2023,16 +2168,20 @@ fn compareBuildEvidence(cached text, uncached text) -> text {
 	let config, invalid = qualificationrecipe.BuildGraph(leftRecipe)
 	if invalid != "" { return invalid}
 	let selection text = caseText(leftPlan, "target")
-	var target text = "build"
-	if selection == "release-build" { target = "release"}
+	var target text = selection
+	var through text = ""
+	if selection == "release-build" { target = "release"
+	} else {
+		let delimiter int = text.Index(selection, ":")
+		if delimiter > 0 { target = selection[: delimiter]; through = selection[delimiter + 1:]}
+	}
+	if len(config.Targets[target]) == 0 { return "invalid frozen build target"}
 	let closure[] Stage = stageClosure(recipeStages(config), config.Targets[target])
 	var nodes[] Stage = [] Stage{}
 	for index := 0; index < len(closure); index ++ {
 		if target != "release" || closure[index].Kind != "release" { nodes = append(nodes, closure[index])}
 	}
-	if len(selection) > 6 && selection[: 6] == "build:" {
-		nodes = stageClosure(nodes, [] text { selection[6:]})
-	} else if selection != "build" && selection != "release-build" { return "invalid frozen build target"}
+	if through != "" { nodes = stageClosure(nodes, [] text { through})}
 	if len(nodes) == 0 || configuredPlan(nodes, leftRecipe.SHA256, config.Slots, selection, config) != leftPlan {
 		return "frozen plan differs from the resolved recipe"
 	}
@@ -2111,10 +2260,13 @@ fn Command(args[] text) -> int {
 		var noCache bool = false
 		var resume text = ""
 		var through text = ""
+		var target text = "build"
+		var targetSet bool = false
 		var root text = ""
 		var seed text = ""
 		var evidence text = ""
 		var cache text = ""
+		let fixtureBindings map[text] text = make(map[text] text)
 		for index := 1; index < len(args); index ++ {
 			if args[index] == "--no-cache" && ! noCache { noCache = true
 			} else if args[index] == "--root" && root == "" && index + 1 < len(args) && args[index + 1] != "" {
@@ -2135,16 +2287,37 @@ fn Command(args[] text) -> int {
 			} else if args[index] == "--through" && through == "" && index + 1 < len(args) && args[index + 1] != "" {
 				index ++
 				through = args[index]
+			} else if args[index] == "--target" && ! targetSet && index + 1 < len(args) && args[index + 1] != "" {
+				index ++
+				target = args[index]
+				targetSet = true
+			} else if args[index] == "--fixture-root" && index + 1 < len(args) {
+				index ++
+				let binding text = args[index]
+				let equal int = text.Index(binding, "=")
+				if equal <= 0 || equal + 1 == len(binding) { return common.Operational("usage", "fixture root binding must be NAME=/absolute/path")}
+				let name text = binding[: equal]
+				let path text = binding[equal + 1:]
+				if ! localrunner.ValidName(name) || ! raw.IsAbs(path) || fixtureBindings[name] != "" {
+					return common.Operational("usage", "invalid or duplicate fixture root binding " + name)
+				}
+				let resolvedPath, resolvedBinding = fs.ResolvePath(path)
+				let info, read = fs.Metadata(resolvedPath)
+				if resolvedBinding != fs.Status.Ok || read != fs.Status.Ok || info.Kind != fs.Kind.Directory{
+					return common.Operational("usage", "fixture root must name an existing directory for " + name)
+				}
+				fixtureBindings[name] = resolvedPath
 			} else { return common.Operational("usage", "unknown qualify build option")}
 		}
 		if noCache && resume != "" { return common.Operational("usage", "--no-cache cannot resume a prior run")}
+		if target == "release" || target == "preflight" { return common.Operational("usage", "use qualify " + target + " for the " + target + " target")}
 		if root == "" { root = "."}
 		let resolvedRoot, resolved = fs.ResolvePath(root)
 		if resolved != fs.Status.Ok || evidence == "" || cache == "" || evidence == cache ||
 		! outsideSource(resolvedRoot, evidence) || ! outsideSource(resolvedRoot, cache) {
 			return common.Operational("qualify", "build requires separate evidence and cache directories outside the checkout")
 		}
-		return runBuildGraph(resolvedRoot, seed, evidence, cache, noCache, resume, "build", through)
+		return runBuildGraph(resolvedRoot, seed, evidence, cache, noCache, resume, target, through, fixtureBindings)
 	}
 	if len(args) >= 9 && args[0] == "release" && args[1] == "--root" &&
 	args[3] == "--seed" && args[5] == "--evidence" && args[7] == "--cache" {

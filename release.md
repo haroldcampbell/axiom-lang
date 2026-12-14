@@ -14,6 +14,10 @@ See [Install and use](README.md#install-and-use) for the current setup.
   compatible `axiom` on PATH.
 - Qualification still records stage dispositions, exact artifact and archive
   equivalence, installed regressions, and elapsed time.
+- The version-2 recipe exposes named `products` and `reference` targets.
+  `qualify build --target` freezes their declared inputs from explicit
+  `--fixture-root NAME=/absolute/path` bindings while preserving unrelated
+  build-stage reuse.
 
 ## M48 · Milestone evidence audit
 

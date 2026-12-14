@@ -45,6 +45,7 @@ type Stage struct {
 	Job localrunner.Job
 	Kind text
 	Builder text
+	FixtureInputs[] FixtureInput
 	Executable text
 	Arguments[] text
 	AcceptedExit int
@@ -54,6 +55,11 @@ type Stage struct {
 	ReceiptFile text
 	ReceiptText text
 	EqualArtifacts[] ArtifactPair
+}
+
+type FixtureInput struct {
+	Name text
+	Paths[] text
 }
 
 type ArtifactPair struct {
@@ -109,6 +115,30 @@ fn strings(value json.Value, key text) -> ([] text, bool) {
 	return result, true
 }
 
+fn fixtureInputs(value json.Value) -> ([] FixtureInput, text) {
+	let configured json.Value = field(value, "fixtureInputs")
+	var result[] FixtureInput = [] FixtureInput{}
+	if configured.Kind == json.Kind.Invalid{ return result, ""}
+	if configured.Kind != json.Kind.Object{ return result, "invalid qualification fixture inputs"}
+	for index := 0; index < len(configured.Names); index ++ {
+		let root text = configured.Names[index]
+		let paths, valid = strings(configured, root)
+		if ! localrunner.ValidName(root) || ! valid || len(paths) == 0 || len(paths) > 32 {
+			return result, "invalid qualification fixture root " + root
+		}
+		let seen map[text] bool = make(map[text] bool)
+		for pathIndex := 0; pathIndex < len(paths); pathIndex ++ {
+			let path text = paths[pathIndex]
+			if path == "." || ! localrunner.RelativeFile(path) || seen[path]{
+				return result, "invalid qualification fixture path for " + root
+			}
+			seen[path] = true
+		}
+		result = append(result, FixtureInput{ Name: root, Paths: paths})
+	}
+	return result, ""
+}
+
 fn BuildGraph(loaded Loaded) -> (Graph, text) {
 	let definition json.Value = field(loaded.Value, "build")
 	let stages json.Value = field(definition, "stages")
@@ -161,12 +191,15 @@ fn BuildGraph(loaded Loaded) -> (Graph, text) {
 		let executable text = name(action, "executable")
 		let arguments, checked = strings(action, "args")
 		let exit int = number(action, "acceptedExit")
-		if kind == "native" || kind == "compiler" || kind == "toolchain" || kind == "package" {
+		if kind == "native" || kind == "compiler" || kind == "toolchain" || kind == "package" || kind == "test" {
 			if ! checked || executable == "" || exit < 0 || exit > 255 ||
-			(kind == "package" && actionType != "assemble") || (kind != "package" && actionType != "process") {
+			(kind == "package" && actionType != "assemble") || (kind == "test" && actionType != "test") ||
+			(kind != "package" && kind != "test" && actionType != "process") {
 				return Graph{}, "unbound qualification action for " + id
 			}
 		}
+		let fixtures, fixtureProblem = fixtureInputs(source)
+		if fixtureProblem != "" { return Graph{}, fixtureProblem + " in " + id}
 		let receipt json.Value = field(source, "receipt")
 		let receiptFile text = name(receipt, "file")
 		if receipt.Kind != json.Kind.Invalid && ! localrunner.RelativeFile(receiptFile) {
@@ -190,7 +223,8 @@ fn BuildGraph(loaded Loaded) -> (Graph, text) {
 			Action: localrunner.Action{ Kind: localrunner.ActionKind.InstalledAdapter, Binding: kind, Arguments: [] text {}},
 			AcceptedExit: [] int {}, TimeoutMS: number(source, "timeoutMs"), MemoryFloorPercent: number(source, "memoryFloorPercent")}
 		jobs = append(jobs, job)
-		authored[id] = Stage{ Job: job, Kind: kind, Builder: builder, Executable: executable, Arguments: arguments, AcceptedExit: exit,
+		authored[id] = Stage{ Job: job, Kind: kind, Builder: builder, FixtureInputs: fixtures,
+			Executable: executable, Arguments: arguments, AcceptedExit: exit,
 			AssemblerRunner: name(action, "runner"), AssemblerCompiler: name(action, "compiler"), ExecutableOutputs: executableOutputs,
 			ReceiptFile: receiptFile, ReceiptText: name(receipt, "contents"), EqualArtifacts: equalArtifacts}
 	}
