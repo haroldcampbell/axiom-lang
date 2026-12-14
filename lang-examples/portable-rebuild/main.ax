@@ -8,138 +8,138 @@ use std.process
 use std.text
 
 type Rebuild struct {
-    Root text
-    Runner text
-    Compiler text
-    Output text
-    Grant authority.Capability
+	Root text
+	Runner text
+	Compiler text
+	Output text
+	Grant authority.Capability
 }
 
 fn failed(reason text) -> bool {
-    cli.Err("rebuild: " + reason + "\n")
-    return false
+	cli.Err("rebuild: " + reason + "\n")
+	return false
 }
 
 fn sourceFile(root text, relative text) -> (text, bool) {
-    let parts, status = text.Split(relative, "/", 32)
-    if status != text.EditStatus.Ok { return "", false }
-    var input text = root
-    for i := 0; i < len(parts); i++ {
-        if parts[i] == "" || parts[i] == "." || parts[i] == ".." { return "", false }
-        input = path.Join(input, parts[i])
-        let info, observed = fs.Metadata(input)
-        if observed != fs.Status.Ok { return "", false }
-        if i + 1 == len(parts) {
-            if info.Kind != fs.Kind.Regular { return "", false }
-        } else if info.Kind != fs.Kind.Directory { return "", false }
-    }
-    return input, true
+	let parts, status = text.Split(relative, "/", 32)
+	if status != text.EditStatus.Ok{ return "", false}
+	var input text = root
+	for i := 0; i < len(parts); i ++ {
+		if parts[i] == "" || parts[i] == "." || parts[i] == ".." { return "", false}
+		input = path.Join(input, parts[i])
+		let info, observed = fs.Metadata(input)
+		if observed != fs.Status.Ok{ return "", false}
+		if i + 1 == len(parts) {
+			if info.Kind != fs.Kind.Regular{ return "", false}
+		} else if info.Kind != fs.Kind.Directory{ return "", false}
+	}
+	return input, true
 }
 
 fn stageFile(input text, output text) -> bool {
-    if fs.MakeDirectories(path.Dir(output)) != fs.Status.Ok { return failed("cannot create " + path.Dir(output)) }
-    if fs.Copy(input, output, 1048576) != fs.Status.Ok { return failed("cannot stage " + input) }
-    let info, status = fs.Metadata(input)
-    if status != fs.Status.Ok || fs.SetMode(output, info.Mode) != fs.Status.Ok {
-        return failed("cannot preserve mode for " + input)
-    }
-    return true
+	if fs.MakeDirectories(path.Dir(output)) != fs.Status.Ok{ return failed("cannot create " + path.Dir(output))}
+	if fs.Copy(input, output, 1048576) != fs.Status.Ok{ return failed("cannot stage " + input)}
+	let info, status = fs.Metadata(input)
+	if status != fs.Status.Ok || fs.SetMode(output, info.Mode) != fs.Status.Ok{
+		return failed("cannot preserve mode for " + input)
+	}
+	return true
 }
 
 fn stageInputs(root text, stage text) -> bool {
-    let manifest, status = fs.ReadText(path.Join(root, "toolchain/active-sources.txt"), 1048576)
-    if status != fs.ReadStatus.Ok { return failed("cannot read active-source manifest") }
-    let lines, split = text.Split(manifest, "\n", 4096)
-    if split != text.EditStatus.Ok { return failed("active-source manifest exceeds limit") }
-    for i := 0; i < len(lines); i++ {
-        let line text = text.Trim(lines[i])
-        if line == "" || text.HasPrefix(line, "#") { continue }
-        let arrow int = text.Index(line, " -> ")
-        if arrow <= 0 { return failed("invalid active-source entry " + line) }
-        let relative text = line[:arrow]
-        let input, valid = sourceFile(root, relative)
-        if !valid { return failed("invalid active-source path " + relative) }
-        if !stageFile(input, path.Join(stage, relative)) { return false }
-        if text.HasPrefix(relative, "bootstrap/stdlib/") && text.HasSuffix(relative, "/module.ax") {
-            let leaf text = relative[len("bootstrap/stdlib/"):len(relative) - len("/module.ax")]
-            if !stageFile(input, path.Join(stage, "src/stdlib/" + leaf + "/module.ax")) { return false }
-        }
-    }
-    let names []text = []text{"toolchain/active-sources.txt", "toolchain/host-abi.json",
-        "toolchain/release/VERSION.json", "toolchain/release/PROVENANCE.md", "toolchain/release/LICENSE-NOTICE"}
-    let aliases []text = []text{"ACTIVE-SOURCES.txt", "HOST-ABI.json", "VERSION.json", "PROVENANCE.md", "LICENSE-NOTICE"}
-    for i := 0; i < len(names); i++ {
-        if !stageFile(path.Join(stage, names[i]), path.Join(stage, aliases[i])) { return false }
-    }
-    return true
+	let manifest, status = fs.ReadText(path.Join(root, "toolchain/active-sources.txt"), 1048576)
+	if status != fs.ReadStatus.Ok{ return failed("cannot read active-source manifest")}
+	let lines, split = text.Split(manifest, "\n", 4096)
+	if split != text.EditStatus.Ok{ return failed("active-source manifest exceeds limit")}
+	for i := 0; i < len(lines); i ++ {
+		let line text = text.Trim(lines[i])
+		if line == "" || text.HasPrefix(line, "#") { continue}
+		let arrow int = text.Index(line, " -> ")
+		if arrow <= 0 { return failed("invalid active-source entry " + line)}
+		let relative text = line[: arrow]
+		let input, valid = sourceFile(root, relative)
+		if ! valid { return failed("invalid active-source path " + relative)}
+		if ! stageFile(input, path.Join(stage, relative)) { return false}
+		if text.HasPrefix(relative, "bootstrap/stdlib/") && text.HasSuffix(relative, "/module.ax") {
+			let leaf text = relative[len("bootstrap/stdlib/"): len(relative) - len("/module.ax")]
+			if ! stageFile(input, path.Join(stage, "src/stdlib/" + leaf + "/module.ax")) { return false}
+		}
+	}
+	let names[] text = [] text { "toolchain/active-sources.txt", "toolchain/host-abi.json",
+		"toolchain/release/VERSION.json", "toolchain/release/PROVENANCE.md", "toolchain/release/LICENSE-NOTICE"}
+	let aliases[] text = [] text { "ACTIVE-SOURCES.txt", "HOST-ABI.json", "VERSION.json", "PROVENANCE.md", "LICENSE-NOTICE"}
+	for i := 0; i < len(names); i ++ {
+		if ! stageFile(path.Join(stage, names[i]), path.Join(stage, aliases[i])) { return false}
+	}
+	return true
 }
 
 fn compile(config Rebuild, stage text) -> bool {
-    let request process.Request = process.Request{Executable: config.Runner, Directory: stage,
-        Args: []text{"run", config.Compiler, "--", "build-pair",
-            path.Join(stage, "bootstrap/compiler.ax"), path.Join(stage, "compiler.axb"),
-            path.Join(stage, "bootstrap/toolchain.ax"), path.Join(stage, "toolchain.axb")},
-        Environment: []text{"LC_ALL=C", "LANG=C"}, TimeoutMS: 300000,
-        Stdout: process.StreamMode.Discard, Stderr: process.StreamMode.Capture, StderrBytes: 8192, StdoutBytes: 0}
-    let result process.Result = process.Run(config.Grant, request)
-    if result.Outcome != process.Outcome.Exited || result.ExitCode != 0 {
-        return failed("compiler did not complete the paired build\n" + text(result.Stderr))
-    }
-    return true
+	let request process.Request = process.Request{ Executable: config.Runner, Directory: stage,
+		Args: [] text { "run", config.Compiler, "--", "build-pair",
+			path.Join(stage, "bootstrap/compiler.ax"), path.Join(stage, "compiler.axb"),
+			path.Join(stage, "bootstrap/toolchain.ax"), path.Join(stage, "toolchain.axb")},
+		Environment: [] text { "LC_ALL=C", "LANG=C"}, TimeoutMS: 300000,
+		Stdout: process.StreamMode.Discard, Stderr: process.StreamMode.Capture, StderrBytes: 8192, StdoutBytes: 0}
+	let result process.Result = process.Run(config.Grant, request)
+	if result.Outcome != process.Outcome.Exited || result.ExitCode != 0 {
+		return failed("compiler did not complete the paired build\n" + text(result.Stderr))
+	}
+	return true
 }
 
 fn checksums(stage text) -> bool {
-    let files, listed = fs.ListTree(stage, 4096)
-    if listed != fs.Status.Ok { return failed("cannot enumerate staged files") }
-    var records []text = []text{}
-    for i := 0; i < len(files); i++ {
-        let digest, hashed = hash.SHA256File(path.Join(stage, files[i]), 16777216)
-        if hashed != fs.ReadStatus.Ok { return failed("cannot hash " + files[i]) }
-        let hex, encoded = hash.LowerHex(digest)
-        if !encoded || text.Index(files[i], "\n") >= 0 { return failed("cannot encode " + files[i]) }
-        records = append(records, hex + "  " + files[i] + "\n")
-    }
-    let report, joined = text.JoinBounded(records, 1048576)
-    if joined != text.JoinStatus.Ok || fs.Publish(path.Join(stage, "SHA256SUMS"), []byte(report), false) != fs.Status.Ok {
-        return failed("cannot write checksums")
-    }
-    return true
+	let files, listed = fs.ListTree(stage, 4096)
+	if listed != fs.Status.Ok{ return failed("cannot enumerate staged files")}
+	var records[] text = [] text {}
+	for i := 0; i < len(files); i ++ {
+		let digest, hashed = hash.SHA256File(path.Join(stage, files[i]), 16777216)
+		if hashed != fs.ReadStatus.Ok{ return failed("cannot hash " + files[i])}
+		let hex, encoded = hash.LowerHex(digest)
+		if ! encoded || text.Index(files[i], "\n") >= 0 { return failed("cannot encode " + files[i])}
+		records = append(records, hex + "  " + files[i] + "\n")
+	}
+	let report, joined = text.JoinBounded(records, 1048576)
+	if joined != text.JoinStatus.Ok || fs.Publish(path.Join(stage, "SHA256SUMS"), [] byte(report), false) != fs.Status.Ok{
+		return failed("cannot write checksums")
+	}
+	return true
 }
 
 fn rebuild(config Rebuild, stage text) -> bool {
-    if !stageInputs(config.Root, stage) || !compile(config, stage) || !checksums(stage) { return false }
-    let status fs.Status = fs.Rename(stage, config.Output)
-    if status != fs.Status.Ok { return failed("cannot publish into " + config.Output) }
-    return true
+	if ! stageInputs(config.Root, stage) || ! compile(config, stage) || ! checksums(stage) { return false}
+	let status fs.Status = fs.Rename(stage, config.Output)
+	if status != fs.Status.Ok{ return failed("cannot publish into " + config.Output)}
+	return true
 }
 
 fn main() -> i32 {
-    let args []text = cli.Args()
-    if len(args) != 4 { cli.Err("usage: RUNNER BUILDER SOURCE_ROOT UNUSED_OUTPUT\n"); cli.Exit(2); return 2 }
-    let grant, allowed = authority.Request("process.exec")
-    if !allowed { cli.Err("rebuild: process authorization denied\n"); cli.Exit(2); return 2 }
-    let destination, available = fs.Metadata(args[3])
-    if available != fs.Status.Missing {
-        cli.Err("rebuild: cannot publish into " + args[3] + "\n")
-        cli.Exit(2)
-        return 2
-    }
-    let runner, foundRunner = fs.ResolvePath(args[0])
-    let compiler, foundCompiler = fs.ResolvePath(args[1])
-    let root, foundRoot = fs.ResolvePath(args[2])
-    if foundRunner != fs.Status.Ok || foundCompiler != fs.Status.Ok || foundRoot != fs.Status.Ok {
-        cli.Err("rebuild: missing runner, compiler or source root\n")
-        cli.Exit(2)
-        return 2
-    }
-    let config Rebuild = Rebuild{Root: root, Runner: runner, Compiler: compiler, Output: args[3], Grant: grant}
-    let status fs.Status = fs.WithTempDir(fn(stage text) -> bool { return rebuild(config, stage) })
-    if status != fs.Status.Ok {
-        if status != fs.Status.CallbackFailed { cli.Err("rebuild: temporary directory failure\n") }
-        cli.Exit(2)
-        return 2
-    }
-    cli.Out("rebuilt portable compiler and tools\n")
-    cli.Exit(0)
-    return 0
+	let args[] text = cli.Args()
+	if len(args) != 4 { cli.Err("usage: RUNNER BUILDER SOURCE_ROOT UNUSED_OUTPUT\n"); cli.Exit(2); return 2}
+	let grant, allowed = authority.Request("process.exec")
+	if ! allowed { cli.Err("rebuild: process authorization denied\n"); cli.Exit(2); return 2}
+	let destination, available = fs.Metadata(args[3])
+	if available != fs.Status.Missing{
+		cli.Err("rebuild: cannot publish into " + args[3] + "\n")
+		cli.Exit(2)
+		return 2
+	}
+	let runner, foundRunner = fs.ResolvePath(args[0])
+	let compiler, foundCompiler = fs.ResolvePath(args[1])
+	let root, foundRoot = fs.ResolvePath(args[2])
+	if foundRunner != fs.Status.Ok || foundCompiler != fs.Status.Ok || foundRoot != fs.Status.Ok{
+		cli.Err("rebuild: missing runner, compiler or source root\n")
+		cli.Exit(2)
+		return 2
+	}
+	let config Rebuild = Rebuild{ Root: root, Runner: runner, Compiler: compiler, Output: args[3], Grant: grant}
+	let status fs.Status = fs.WithTempDir(fn(stage text) -> bool { return rebuild(config, stage)})
+	if status != fs.Status.Ok{
+		if status != fs.Status.CallbackFailed{ cli.Err("rebuild: temporary directory failure\n")}
+		cli.Exit(2)
+		return 2
+	}
+	cli.Out("rebuilt portable compiler and tools\n")
+	cli.Exit(0)
+	return 0
 }
