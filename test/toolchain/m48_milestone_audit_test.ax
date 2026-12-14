@@ -1,0 +1,72 @@
+module m48MilestoneAudit
+use std.test
+use fixture_support
+
+fn invocation() -> [] text {
+	return[] text { "verify", "milestones", "--root", "audit"}
+}
+
+fn TestM48Cases4801And4802DeterministicInventory() {
+	fixture_support.Stage("m48", "audit")
+	let first test.CommandResult = fixture_support.Run(invocation(), 0)
+	let second test.CommandResult = fixture_support.Run(invocation(), 0)
+	fixture_support.Require(first.Stdout == second.Stdout, "inventory changed across identical invocations")
+	fixture_support.RequireText(first.Stdout, "historical single-file conformance catalog")
+	fixture_support.RequireText(first.Stdout, "\"cases\":[\"9901\"]")
+	fixture_support.RequireText(first.Stdout, "\"caseRequirements\":{\"9901\":[\"M99-CHECK-01\",\"M99-CHECK-02\"]}")
+	fixture_support.RequireText(first.Stdout, "\"indexCategory\":\"reopened\"")
+	fixture_support.RequireText(first.Stdout, "missing link: specs/milestones-planned/m98-example/s01-missing.md")
+	fixture_support.RequireText(first.Stdout, "\"currentCompatibility\":\"not-replayed\"")
+}
+
+fn quote(value text) -> text { return raw.JSONQuote(value)}
+
+fn expected(id text) -> text {
+	var requirement text = "M99-CHECK-01"
+	if id == "second" { requirement = "M99-CHECK-02"}
+	return "{\"outcome\":" + quote(id) + ",\"description\":" + quote(id + " error") +
+	",\"case\":\"9901\",\"requirements\":[" + quote(requirement) + "]}"
+}
+
+fn proof(id text, assertion text, revision text, artifact text, digest text) -> text {
+	return "{\"outcome\":" + quote(id) + ",\"revision\":" + quote(revision) + ",\"artifact\":" + quote(artifact) +
+	",\"command\":\"axiom test fixture\",\"evidence\":\"record.txt\",\"evidenceSHA256\":" + quote(digest) +
+	",\"observation\":" + quote(id + " error") + "," + assertion + "}"
+}
+
+fn ledger(revision text, artifact text, proofs text) -> text {
+	return "{\"schema\":1,\"milestone\":\"specs/milestones-completed/m99-example\",\"release\":\"fixture-release\"," +
+	"\"platform\":\"darwin/arm64\",\"revision\":" + quote(revision) + ",\"artifact\":" + quote(artifact) +
+	",\"artifactPath\":\"record.txt\",\"proofs\":[" + proofs + "]}"
+}
+
+fn TestM48Cases4803And4809ProofGate() {
+	fixture_support.Stage("m48", "audit")
+	let artifact text = raw.Hex(raw.SHA256(fixture_support.ReadBytes("audit/record.txt")))
+	let revision text = "0123456789012345678901234567890123456789"
+	let prefix text = "{\"schema\":1,\"milestone\":\"specs/milestones-completed/m99-example\",\"outcomes\":["
+	let outcomes text = prefix + expected("first") + "," + expected("second") + "]}"
+	fixture_support.WriteText("review.json", outcomes)
+	let reviewed text = raw.Hex(raw.SHA256([] byte(outcomes)))
+	let args[] text = append(invocation(), "--milestone", "specs/milestones-completed/m99-example",
+	"--ledger", "ledger.json", "--expectations", "review.json", "--expectations-sha256", reviewed,
+	"--revision", revision, "--artifact", artifact)
+	let assertion text = "\"kind\":\"assertion\",\"assertionPath\":\"assertions.ax\",\"assertionLine\":5,\"assertionText\":" +
+	quote("if actual != \"first error\" { raw.TestFail(\"first outcome\") }")
+	let manual text = "\"kind\":\"manual\",\"owner\":\"maintainer\",\"reason\":\"independent manual replay\",\"reviewDate\":\"2026-12-14\",\"release\":\"fixture-release\""
+	let first text = proof("first", assertion, revision, artifact, artifact)
+	let second text = proof("second", manual, revision, artifact, artifact)
+	fixture_support.WriteText("ledger.json", ledger(revision, artifact, first + "," + second))
+	fixture_support.RequireText(fixture_support.Run(args, 0).Stdout, "\"outcomes\":2")
+	fixture_support.WriteText("ledger.json", ledger(revision, artifact, first))
+	fixture_support.RequireText(fixture_support.Run(args, 1).Stderr, "lack exact proof")
+	fixture_support.WriteText("ledger.json", ledger(revision, artifact, first + "," + proof("second", assertion, revision, artifact, artifact)))
+	fixture_support.RequireText(fixture_support.Run(args, 1).Stderr, "one assertion cannot stand for several")
+	fixture_support.WriteText("ledger.json", ledger("1123456789012345678901234567890123456789", artifact, first + "," + second))
+	fixture_support.RequireText(fixture_support.Run(args, 1).Stderr, "does not identify")
+	fixture_support.WriteText("ledger.json", ledger(revision, artifact, first + "," + proof("second", "\"kind\":\"historical-exception\"", revision, artifact, artifact)))
+	fixture_support.RequireText(fixture_support.Run(args, 1).Stderr, "lacks an owner, reason, release or review date")
+	fixture_support.WriteText("review.json", prefix + expected("first") + "]}")
+	fixture_support.WriteText("ledger.json", ledger(revision, artifact, first))
+	fixture_support.RequireText(fixture_support.Run(args, 1).Stderr, "reviewed outcomes are missing or their SHA-256 does not match")
+}

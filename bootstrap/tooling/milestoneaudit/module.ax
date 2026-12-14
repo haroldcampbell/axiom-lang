@@ -1,0 +1,495 @@
+module tooling.milestoneaudit
+use stdlib.cli
+use stdlib.fs
+use stdlib.text
+use tooling.common
+use tooling.json
+
+type Options struct {
+	Root text
+	Milestone text
+	Ledger text
+	Expectations text
+	ExpectationsSHA text
+	Revision text
+	Artifact text
+}
+
+type Audit struct {
+	Root text
+	Directory text
+	Category text
+	Issues[] text
+	Documents[] text
+	Links[] text
+	Requirements[] text
+	Cases[] text
+	CaseRequirements map[text][] text
+	RequirementSeen map[text] bool
+	CaseSeen map[text] bool
+	LinkSeen map[text] bool
+	Catalog text
+	Status text
+}
+
+fn Command(args[] text) -> int {
+	let options Options = Options{ Root: "", Milestone: "", Ledger: "", Expectations: "", ExpectationsSHA: "", Revision: "", Artifact: ""}
+	if len(args) % 2 != 0 { return usage()}
+	for index := 0; index < len(args); index += 2 {
+		let key text = args[index]
+		let value text = args[index + 1]
+		if value == "" { return usage()}
+		if key == "--root" && options.Root == "" { options.Root = value
+		} else if key == "--milestone" && options.Milestone == "" { options.Milestone = value
+		} else if key == "--ledger" && options.Ledger == "" { options.Ledger = value
+		} else if key == "--expectations" && options.Expectations == "" { options.Expectations = value
+		} else if key == "--expectations-sha256" && options.ExpectationsSHA == "" { options.ExpectationsSHA = value
+		} else if key == "--revision" && options.Revision == "" { options.Revision = value
+		} else if key == "--artifact" && options.Artifact == "" { options.Artifact = value
+		} else { return usage()}
+	}
+	if options.Root == "" { return usage()}
+	let root, status = fs.ResolvePath(options.Root)
+	if status != fs.Status.Ok{ return common.Operational("milestones", "could not resolve the planning root")}
+	if options.Ledger != "" {
+		if ! relativeFile(options.Milestone) || ! hex(options.Revision, 40) || ! hex(options.Artifact, 64) ||
+		options.Expectations == "" || ! hex(options.ExpectationsSHA, 64) { return usage()}
+		return checkLedger(root, options)
+	}
+	if options.Revision != "" || options.Artifact != "" || options.Expectations != "" || options.ExpectationsSHA != "" { return usage()}
+	return inventory(root, options.Milestone)
+}
+
+fn usage() -> int {
+	return common.Operational("usage", "axiom verify milestones --root ROOT [--milestone PATH [--ledger FILE --expectations FILE --expectations-sha256 HASH --revision REV --artifact SHA256]]")
+}
+
+fn hasSuffix(value text, suffix text) -> bool {
+	return len(suffix) <= len(value) && value[len(value) - len(suffix):] == suffix
+}
+
+fn digit(value byte) -> bool { return value >= '0' && value <= '9'}
+
+fn relativeFile(path text) -> bool {
+	return path != "" && lexicalPath(path) == path
+}
+
+fn lexicalPath(path text) -> text {
+	if path == "" || raw.IsAbs(path) || text.Contains(path, "\x00") { return ""}
+	let parts, status = text.Split(path, "/", 1024)
+	if status != text.EditStatus.Ok{ return ""}
+	var kept[] text = [] text {}
+	for index := 0; index < len(parts); index ++ {
+		let part text = parts[index]
+		if part == "" || part == "." { continue}
+		if part == ".." {
+			if len(kept) == 0 { return ""}
+			kept = kept[: len(kept) - 1]
+		} else { kept = append(kept, part)}
+	}
+	return common.Join(kept, "/")
+}
+
+fn containsPath(root text, path text) -> bool { return root != "" && text.HasPrefix(path, root + "/")}
+
+fn verifiedPath(root text, relative text) -> text {
+	if ! relativeFile(relative) { return ""}
+	let physical, status = fs.ResolvePath(raw.PathJoin(root, relative))
+	if status != fs.Status.Ok || ! containsPath(root, physical) { return ""}
+	return physical
+}
+
+fn hex(value text, width int) -> bool {
+	if len(value) != width { return false}
+	for index := 0; index < len(value); index ++ {
+		if ! digit(value[index]) && (value[index] < 'a' || value[index] > 'f') { return false}
+	}
+	return true
+}
+
+fn inventory(root text, selected text) -> int {
+	if selected != "" {
+		if ! relativeFile(selected) { return usage()}
+		let page text = raw.PathJoin(selected, "milestone.md")
+		if verifiedPath(root, page) == "" { return common.Operational("milestones", "could not read " + page)}
+		cli.Out("{\"schema\":1,\"milestones\":[" + encode(inspect(root, selected)) + "]}\n")
+		return 0
+	}
+	let completed, status = fs.ListTree(raw.PathJoin(root, "specs/milestones-completed"), 4096)
+	if status != fs.Status.Ok{ return common.Operational("milestones", "could not inventory completed milestones")}
+	let planned, plannedStatus = fs.ListTree(raw.PathJoin(root, "specs/milestones-planned"), 4096)
+	if plannedStatus != fs.Status.Ok{ return common.Operational("milestones", "could not inventory planned milestones")}
+	var records[] text = [] text {}
+	for index := 0; index < len(completed); index ++ {
+		let path text = completed[index]
+		if hasSuffix(path, "/milestone.md") {
+			records = append(records, encode(inspect(root, "specs/milestones-completed/" + raw.PathDir(path))))
+		}
+	}
+	for index := 0; index < len(planned); index ++ {
+		let path text = planned[index]
+		if ! hasSuffix(path, "/milestone.md") { continue}
+		let directory text = "specs/milestones-planned/" + raw.PathDir(path)
+		let audit Audit = inspect(root, directory)
+		if audit.Category == "reopened" { records = append(records, encode(audit))}
+	}
+	cli.Out("{\"schema\":1,\"milestones\":[" + common.Join(records, ",") + "]}\n")
+	return 0
+}
+
+fn inspect(root text, directory text) -> Audit{
+	let audit Audit = Audit{ Root: root, Directory: directory, Category: "planned", Issues: [] text {},
+		Documents: [] text {}, Links: [] text {}, Requirements: [] text {}, Cases: [] text {},
+		RequirementSeen: make(map[text] bool), CaseSeen: make(map[text] bool), LinkSeen: make(map[text] bool),
+		CaseRequirements: make(map[text][] text), Catalog: "", Status: ""}
+	let path text = raw.PathJoin(directory, "milestone.md")
+	let page, loaded = fs.ReadText(verifiedPath(root, path), 1048576)
+	if loaded != fs.ReadStatus.Ok{ issue(audit, "unreadable milestone page"); return audit}
+	let lines, _ = text.Split(page, "\n", 65536)
+	for index := 0; index < len(lines); index ++ {
+		let line text = text.Trim(lines[index])
+		if text.HasPrefix(line, "**Status") {
+			if audit.Status == "" { audit.Status = line}
+			if text.Contains(line, "Reopened") || text.Contains(line, "reopened") { audit.Category = "reopened"}
+		}
+		if text.HasPrefix(line, "- [ ]") && text.HasPrefix(directory, "specs/milestones-completed/") {
+			issue(audit, "open completed checklist item at line " + raw.Decimal(index + 1))
+		}
+	}
+	if text.HasPrefix(directory, "specs/milestones-completed/") { audit.Category = "completed"}
+	if audit.Status == "" { issue(audit, "missing status line")}
+	let indexPath text = verifiedPath(root, "specs/milestones.md")
+	let indexPage, indexed = fs.ReadText(indexPath, 1048576)
+	if indexed != fs.ReadStatus.Ok{
+		issue(audit, "milestone index is missing or unreadable")
+	} else if text.HasPrefix(directory, "specs/") && ! text.Contains(indexPage, "(" + directory[6:] + "/milestone.md)") {
+		issue(audit, "milestone is absent from the index")
+	}
+	let files, listed = fs.ListTree(raw.PathJoin(root, directory), 4096)
+	if listed != fs.Status.Ok{ issue(audit, "unreadable milestone directory"); return audit}
+	if raw.IsRegular(raw.PathJoin(root, directory + "/conformance/README.md")) {
+		audit.Catalog = "conformance/README.md"
+	} else if raw.IsRegular(raw.PathJoin(root, directory + "/conformance.md")) {
+		audit.Catalog = "conformance.md"
+		issue(audit, "historical single-file conformance catalog")
+	} else { issue(audit, "missing conformance catalog")}
+	for index := 0; index < len(files); index ++ {
+		let file text = files[index]
+		if ! hasSuffix(file, ".md") { continue}
+		let document text = raw.PathJoin(directory, file)
+		audit.Documents = append(audit.Documents, document)
+		let contents, read = fs.ReadText(verifiedPath(root, document), 1048576)
+		if read != fs.ReadStatus.Ok{ issue(audit, "unreadable document: " + document); continue}
+		scanLinks(audit, document, contents)
+		if file == audit.Catalog{ scanCases(audit, contents)}
+		if text.HasPrefix(file, "s") && ! text.Contains(file, "/") { scanRequirements(audit, contents)}
+	}
+	return audit
+}
+
+fn issue(audit Audit, message text) { audit.Issues = append(audit.Issues, message)}
+
+fn scanCases(audit Audit, source text) {
+	let lines, _ = text.Split(source, "\n", 65536)
+	var requirementColumn bool = false
+	for index := 0; index < len(lines); index ++ {
+		let fields, _ = text.Split(lines[index], "|", 256)
+		if len(fields) < 3 || text.Trim(fields[0]) != "" { requirementColumn = false; continue}
+		var label text = text.Trim(fields[1])
+		if label == "Case" {
+			requirementColumn = text.HasPrefix(text.Trim(fields[2]), "Requirement")
+			continue
+		}
+		if text.HasPrefix(label, "[") { label = label[1:]}
+		var end int = 0
+		for end < len(label) && digit(label[end]) { end ++}
+		if end < 3 || end > 5 { continue}
+		let id text = label[: end]
+		if end < len(label) && label[end] != ']' && label[end] != ' ' { continue}
+		if audit.CaseSeen[id]{ issue(audit, "duplicate case " + id); continue}
+		audit.CaseSeen[id] = true
+		audit.Cases = append(audit.Cases, id)
+		if requirementColumn { audit.CaseRequirements[id] = catalogRequirements(fields[2])}
+	}
+}
+
+fn allDigits(value text) -> bool {
+	if value == "" { return false}
+	for index := 0; index < len(value); index ++ { if ! digit(value[index]) { return false}}
+	return true
+}
+
+fn smallDecimal(value text) -> int {
+	var result int = 0
+	for index := 0; index < len(value); index ++ { result = result * 10 + int(value[index] - '0')}
+	return result
+}
+
+fn catalogRequirements(value text) -> [] text {
+	let unified, replaced = text.Replace(value, "/", ",", 64)
+	if replaced != text.EditStatus.Ok{ return[] text {}}
+	let tokens, separated = text.Split(unified, ",", 128)
+	if separated != text.EditStatus.Ok{ return[] text {}}
+	var result[] text = [] text {}
+	var prefix text = ""
+	for index := 0; index < len(tokens); index ++ {
+		let token text = text.Trim(tokens[index])
+		let split int = text.Index(token, "–")
+		var start text = token
+		var bound text = ""
+		if split >= 0 { start = token[: split]; bound = text.Trim(token[split + len("–"):])}
+		let declared text = requirementID(start)
+		if declared != "" {
+			var end int = len(declared)
+			for end > 0 && digit(declared[end - 1]) { end --}
+			prefix = declared[: end]
+			start = declared[end:]
+		}
+		if prefix == "" || ! allDigits(start) { continue}
+		result = append(result, prefix + start)
+		if ! allDigits(bound) || len(start) > 3 || len(bound) != len(start) { continue}
+		let begin int = smallDecimal(start)
+		let last int = smallDecimal(bound)
+		if last < begin || last - begin > 128 { continue}
+		for number := begin + 1; number <= last; number ++ {
+			var suffix text = raw.Decimal(number)
+			for len(suffix) < len(start) { suffix = "0" + suffix}
+			result = append(result, prefix + suffix)
+		}
+	}
+	return result
+}
+
+fn requirementID(value text) -> text {
+	if ! text.HasPrefix(value, "M") || len(value) < 6 || ! digit(value[1]) { return ""}
+	var end int = 0
+	var dashes int = 0
+	for end < len(value) {
+		let current byte = value[end]
+		if current == '-' { dashes ++
+		} else if ! digit(current) && !(current >= 'A' && current <= 'Z') &&
+		!(current == '.' && dashes == 0 && end + 1 < len(value) && digit(value[end + 1])) { break}
+		end ++
+	}
+	if dashes < 2 || ! digit(value[end - 1]) { return ""}
+	return value[: end]
+}
+
+fn scanRequirements(audit Audit, source text) {
+	let lines, _ = text.Split(source, "\n", 65536)
+	var declarationTable bool = false
+	for index := 0; index < len(lines); index ++ {
+		let line text = text.Trim(lines[index])
+		if text.HasPrefix(line, "| ID | Requirement") || text.HasPrefix(line, "| Requirement ID |") {
+			declarationTable = true
+			continue
+		}
+		if ! text.HasPrefix(line, "|") { declarationTable = false}
+		var candidate text = ""
+		if text.HasPrefix(line, "- **") { candidate = line[4:]
+		} else if declarationTable && text.HasPrefix(line, "| ") { candidate = line[2:]}
+		let id text = requirementID(candidate)
+		if id == "" { continue}
+		if audit.RequirementSeen[id]{ issue(audit, "duplicate requirement " + id); continue}
+		audit.RequirementSeen[id] = true
+		audit.Requirements = append(audit.Requirements, id)
+	}
+}
+
+fn scanLinks(audit Audit, document text, source text) {
+	var cursor int = 0
+	for cursor < len(source) {
+		let start, found = text.IndexFrom(source, "](", cursor)
+		if found != text.IndexStatus.Found{ break}
+		cursor = start + 2
+		let end, closed = text.IndexFrom(source, ")", cursor)
+		if closed != text.IndexStatus.Found{ break}
+		let target text = source[cursor: end]
+		cursor = end + 1
+		if target == "" || text.HasPrefix(target, "#") || text.Contains(target, "://") || text.Contains(target, "\n") { continue}
+		let anchor int = text.Index(target, "#")
+		var filename text = target
+		if anchor >= 0 { filename = target[: anchor]}
+		if len(filename) >= 2 && filename[0] == '<' && filename[len(filename) - 1] == '>' { filename = filename[1: len(filename) - 1]}
+		let decoded, _ = text.Replace(filename, "%20", " ", 64)
+		let unresolved text = raw.PathJoin(raw.PathDir(document), decoded)
+		let relative text = lexicalPath(unresolved)
+		if relative == "" { issue(audit, "link outside audit root: " + unresolved); continue}
+		if audit.LinkSeen[relative]{ continue}
+		audit.LinkSeen[relative] = true
+		audit.Links = append(audit.Links, relative)
+		if verifiedPath(audit.Root, relative) == "" { issue(audit, "missing link: " + relative)}
+	}
+}
+
+fn encode(audit Audit) -> text {
+	var relations[] text = [] text {}
+	for index := 0; index < len(audit.Cases); index ++ {
+		let id text = audit.Cases[index]
+		let requirements[] text = audit.CaseRequirements[id]
+		if len(requirements) != 0 { relations = append(relations, json.Quote(id) + ":" + json.RenderStringArray(requirements))}
+	}
+	return "{\"path\":" + json.Quote(audit.Directory) + ",\"indexCategory\":" + json.Quote(audit.Category) +
+	",\"status\":" + json.Quote(audit.Status) + ",\"catalog\":" + json.Quote(audit.Catalog) +
+	",\"documents\":" + json.RenderStringArray(audit.Documents) + ",\"links\":" + json.RenderStringArray(audit.Links) +
+	",\"requirements\":" + json.RenderStringArray(audit.Requirements) + ",\"cases\":" + json.RenderStringArray(audit.Cases) +
+	",\"caseRequirements\":{" + common.Join(relations, ",") + "}" +
+	",\"historicalEvidence\":\"unreviewed\",\"currentCompatibility\":\"not-replayed\",\"issues\":" + json.RenderStringArray(audit.Issues) + "}"
+}
+
+type Coverage struct {
+	Cases map[text] bool
+	Requirements map[text] bool
+	Relationships map[text] bool
+	Outcomes map[text] bool
+	Proofs map[text] bool
+	Assertions map[text] bool
+}
+
+fn value(fields[] text, key text) -> text {
+	let result, _ = json.Field(fields, key)
+	return result
+}
+
+fn stringValue(fields[] text, key text) -> text {
+	let result, _ = json.String(value(fields, key))
+	return result
+}
+
+fn digestMatches(path text, expected text) -> bool {
+	if path == "" || ! hex(expected, 64) { return false}
+	let digest, status = raw.FileSHA256(path, 16777216)
+	return status == 0 && raw.Hex(digest) == expected
+}
+
+fn checkLedger(root text, options Options) -> int {
+	let contents, read = fs.ReadText(options.Ledger, 1048576)
+	let fields, parsed = json.Object(contents)
+	let schema, schemaOK = json.Int(value(fields, "schema"))
+	if read != fs.ReadStatus.Ok || ! parsed || ! schemaOK || schema != 1 {
+		return common.Operational("milestones", "unreadable or unsupported evidence ledger")
+	}
+	let audit Audit = inspect(root, options.Milestone)
+	for index := 0; index < len(audit.Issues); index ++ {
+		let problem text = audit.Issues[index]
+		if problem != "historical single-file conformance catalog" { return rejected(problem)}
+	}
+	let release text = stringValue(fields, "release")
+	if stringValue(fields, "milestone") != options.Milestone || stringValue(fields, "revision") != options.Revision ||
+	stringValue(fields, "artifact") != options.Artifact || stringValue(fields, "platform") == "" || release == "" {
+		return rejected("ledger does not identify the selected milestone and exact release artifact")
+	}
+	if ! digestMatches(verifiedPath(root, stringValue(fields, "artifactPath")), options.Artifact) {
+		return rejected("release artifact is missing or its SHA-256 does not match")
+	}
+	let reviewed, reviewedRead = fs.ReadText(options.Expectations, 1048576)
+	if reviewedRead != fs.ReadStatus.Ok || raw.Hex(raw.SHA256([] byte(reviewed))) != options.ExpectationsSHA{
+		return rejected("reviewed outcomes are missing or their SHA-256 does not match")
+	}
+	let expectationFields, parsedExpectations = json.Object(reviewed)
+	let expectationSchema, expectationSchemaOK = json.Int(value(expectationFields, "schema"))
+	if ! parsedExpectations || ! expectationSchemaOK || expectationSchema != 1 ||
+	stringValue(expectationFields, "milestone") != options.Milestone{
+		return rejected("reviewed outcomes do not identify the selected milestone")
+	}
+	let expected, expectedOK = json.Array(value(expectationFields, "outcomes"))
+	let proofs, proofsOK = json.Array(value(fields, "proofs"))
+	if ! expectedOK || ! proofsOK || len(expected) == 0 {
+		return rejected("explicit outcome mappings and proof records are required")
+	}
+	let coverage Coverage = Coverage{ Cases: make(map[text] bool), Requirements: make(map[text] bool), Relationships: make(map[text] bool),
+		Outcomes: make(map[text] bool), Proofs: make(map[text] bool), Assertions: make(map[text] bool)}
+	for index := 0; index < len(expected); index ++ {
+		let row, ok = json.Object(expected[index])
+		let id text = stringValue(row, "outcome")
+		let caseID text = stringValue(row, "case")
+		let requirements, valid = json.StringArray(value(row, "requirements"))
+		if ! ok || id == "" || coverage.Outcomes[id] || ! audit.CaseSeen[caseID] || ! valid || len(requirements) == 0 ||
+		stringValue(row, "description") == "" { return rejected("missing, duplicate or unrecognized expected outcome")}
+		coverage.Outcomes[id] = true
+		coverage.Cases[caseID] = true
+		for requirement := 0; requirement < len(requirements); requirement ++ {
+			let required text = requirements[requirement]
+			if ! audit.RequirementSeen[required]{ return rejected("unrecognized requirement " + required)}
+			coverage.Requirements[required] = true
+			coverage.Relationships[caseID + ":" + required] = true
+		}
+	}
+	for index := 0; index < len(audit.Cases); index ++ {
+		let caseID text = audit.Cases[index]
+		if ! coverage.Cases[caseID]{ return rejected("unmapped case " + caseID)}
+		let requirements[] text = audit.CaseRequirements[caseID]
+		for requirement := 0; requirement < len(requirements); requirement ++ {
+			let id text = requirements[requirement]
+			if ! coverage.Relationships[caseID + ":" + id]{ return rejected("case " + caseID + " is missing requirement " + id)}
+		}
+	}
+	for index := 0; index < len(audit.Requirements); index ++ {
+		if ! coverage.Requirements[audit.Requirements[index]]{ return rejected("unmapped requirement " + audit.Requirements[index])}
+	}
+	for index := 0; index < len(proofs); index ++ {
+		let row, ok = json.Object(proofs[index])
+		let id text = stringValue(row, "outcome")
+		if ! ok || ! coverage.Outcomes[id] || coverage.Proofs[id]{ return rejected("unrecognized or duplicate proof")}
+		let problem text = proofProblem(root, row, release, options, coverage)
+		if problem != "" { return rejected(id + ": " + problem)}
+		coverage.Proofs[id] = true
+	}
+	if len(proofs) != len(expected) { return rejected("one or more promised outcomes lack exact proof")}
+	cli.Out("{\"schema\":1,\"result\":\"confirmed-complete\",\"milestone\":" + json.Quote(options.Milestone) +
+	",\"release\":" + json.Quote(release) + ",\"revision\":" + json.Quote(options.Revision) +
+	",\"artifact\":" + json.Quote(options.Artifact) + ",\"outcomes\":" + raw.Decimal(len(proofs)) + "}\n")
+	return 0
+}
+
+fn rejected(reason text) -> int {
+	cli.Err("milestones: " + reason + "\n")
+	return 1
+}
+
+fn proofProblem(root text, fields[] text, release text, options Options, coverage Coverage) -> text {
+	let kind text = stringValue(fields, "kind")
+	if kind == "manual" || kind == "historical-exception" {
+		if stringValue(fields, "owner") == "" || stringValue(fields, "reason") == "" ||
+		stringValue(fields, "release") != release || ! date(stringValue(fields, "reviewDate")) {
+			return "manual proof or historical exception lacks an owner, reason, release or review date"
+		}
+		if kind == "historical-exception" { return "historical exception leaves current acceptance open"}
+	} else if kind == "assertion" {
+		let problem text = assertionProblem(root, fields, coverage)
+		if problem != "" { return problem}
+	} else { return "unrecognized proof kind"}
+	let evidence text = verifiedPath(root, stringValue(fields, "evidence"))
+	if stringValue(fields, "revision") != options.Revision || stringValue(fields, "artifact") != options.Artifact ||
+	stringValue(fields, "command") == "" || ! digestMatches(evidence, stringValue(fields, "evidenceSHA256")) {
+		return "recorded command and hashed evidence for the exact candidate are required"
+	}
+	let observed text = stringValue(fields, "observation")
+	let report, read = fs.ReadText(evidence, 1048576)
+	if observed == "" || read != fs.ReadStatus.Ok || ! text.Contains(report, observed) {
+		return "named outcome was not found in the evidence"
+	}
+	return ""
+}
+
+fn assertionProblem(root text, fields[] text, coverage Coverage) -> text {
+	let relative text = stringValue(fields, "assertionPath")
+	let path text = verifiedPath(root, relative)
+	let line, lineOK = json.Int(value(fields, "assertionLine"))
+	let expected text = stringValue(fields, "assertionText")
+	if path == "" || ! lineOK || line < 1 || expected == "" { return "an exact assertion location and text are required"}
+	let contents, read = fs.ReadText(path, 1048576)
+	let lines, _ = text.Split(contents, "\n", 65536)
+	if read != fs.ReadStatus.Ok || line > len(lines) || text.Trim(lines[line - 1]) != expected {
+		return "assertion location or text differs"
+	}
+	let identity text = path + ":" + raw.Decimal(line)
+	if coverage.Assertions[identity]{ return "one assertion cannot stand for several separately promised outcomes"}
+	coverage.Assertions[identity] = true
+	return ""
+}
+
+fn date(value text) -> bool {
+	return len(value) == 10 && digit(value[0]) && digit(value[1]) && digit(value[2]) && digit(value[3]) && value[4] == '-' && digit(value[5]) &&
+	digit(value[6]) && value[7] == '-' && digit(value[8]) && digit(value[9])
+}
