@@ -4,11 +4,15 @@ use stdlib.cli
 use stdlib.fs
 use compiler.frontend
 use tooling.common
+use tooling.localrunner
 use tooling.process
+use tooling.qualificationrecipe
 
 type Evidence struct {
 	Root text
 	MemoryFloor int
+	FromRecipe bool
+	Recipe qualificationrecipe.Verification
 }
 
 type ReleaseInput struct {
@@ -219,6 +223,24 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 	let prefix text = scratch + "/install"
 	let sources text = scratch + "/source.tar"
 	let archive text = scratch + "/release.tar.gz"
+	var exclusions[] text = [] text { ".git", "historical", "bin"}
+	var archiveScript text = "scripts/package-m62.sh"
+	var installScript text = "scripts/install.sh"
+	var stockDirectory text = "darwin-arm64"
+	var recipeSHA text = ""
+	if qualificationrecipe.Declared(root) {
+		let recipe, readProblem = qualificationrecipe.Read(root)
+		if readProblem != "" { return failure(readProblem)}
+		let verified, invalid = qualificationrecipe.VerificationSettings(recipe)
+		if invalid != "" { return failure(invalid)}
+		evidence.FromRecipe = true
+		evidence.Recipe = verified
+		recipeSHA = recipe.SHA256
+		exclusions = verified.VerifierExclusions
+		archiveScript = verified.ArchiveScript
+		installScript = verified.InstallScript
+		stockDirectory = verified.StockDirectory
+	}
 	if input.Archive != "" {
 		let bytes, read = raw.ReadBytes(input.Archive, 16777216)
 		if ! read || raw.Hex(raw.SHA256(bytes)) != input.ArchiveSHA256{
@@ -236,7 +258,12 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 		"AXIOM_NATIVE_LISTING", "AXIOM_DIAGNOSTIC_STAGE", "AXIOM_DIAGNOSTIC_FORMAT", "AXIOM_REPOSITORY_TRACE",
 		"AXIOM_RUNNER", "AXIOM_BUILDER", "AXIOM_EXPECTED_RUNNER_SHA256", "AXIOM_REBUILD_TRACE", "AXIOM_NATIVE_REBUILD_TRACE"}
 	let relativeEvidence, relativeOK = raw.PathRelative(root, evidence.Root)
-	var copy[] text = [] text { "-cf", sources, "--exclude=./.git", "--exclude=./historical", "--exclude=./bin"}
+	var copy[] text = [] text { "-cf", sources}
+	for index := 0; index < len(exclusions); index ++ {
+		let name text = exclusions[index]
+		if name == "" || name == "." || name == ".." || text.Contains(name, "/") { return failure("invalid verifier source exclusion")}
+		copy = append(copy, "--exclude=./" + name)
+	}
 	if relativeOK && relativeEvidence != "." && ! raw.IsAbs(relativeEvidence) && ! text.HasPrefix(relativeEvidence, "..") {
 		copy = append(copy, "--exclude=./" + relativeEvidence)
 	}
@@ -246,15 +273,19 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 		return false
 	}
 	raw.Remove(sources)
+	if evidence.FromRecipe{
+		let frozen, problem = qualificationrecipe.Read(clean)
+		if problem != "" || frozen.SHA256 != recipeSHA { return failure("qualification recipe changed while freezing verification inputs")}
+	}
 	if ! verifyCleanSource(clean, evidence, "clean-source.inventory") {
 		return false
 	}
-	let release text = stock + "/darwin-arm64"
-	if input.Archive == "" && ! job(evidence, "package", clean + "/scripts/package-m62.sh", [] text { archive}, env, 120000, 0) {
+	let release text = raw.PathJoin(stock, stockDirectory)
+	if input.Archive == "" && ! job(evidence, "package", raw.PathJoin(clean, archiveScript), [] text { archive}, env, 120000, 0) {
 		return false
 	}
 	if ! job(evidence, "stock-archive", "/usr/bin/tar", [] text { "-xzf", archive, "-C", stock}, env, 120000, 0) ||
-	! job(evidence, "install", clean + "/scripts/install.sh", [] text { prefix},
+	! job(evidence, "install", raw.PathJoin(clean, installScript), [] text { prefix},
 	append(copyEnvironment(env), "AXIOM_RELEASE_DIR=" + release), 120000, 0) {
 		return false
 	}
@@ -268,7 +299,7 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 		return failure("could not record candidate handoff")
 	}
 	let axiom text = prefix + "/bin/axiom"
-	if ! job(evidence, "distribution", axiom, [] text { "test", "--fixtures", stock, clean + "/test/release"}, env, 120000, 0) ||
+	if ! job(evidence, "distribution", axiom, [] text { "test", "--fixtures", stock, verificationInput(evidence, clean, "distributionTests", "test/release")}, env, 120000, 0) ||
 	! job(evidence, "stock-file-type", "/usr/bin/file", [] text { axiom}, env, 30000, 0) ||
 	! evidenceContains(evidence, "stock-file-type.stdout", "Mach-O 64-bit executable arm64") ||
 	! job(evidence, "signature", "/usr/bin/codesign", [] text { "--verify", "--strict", release + "/axiom"}, env, 30000, 0) ||
@@ -327,8 +358,9 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 			legacy = append(legacy, "child/scripts/" + leaf)
 		}
 	}
-	if raw.Exists(clean + "/lang-examples/verify.sh") {
-		legacy = append(legacy, "child/lang-examples/verify.sh")
+	let oldExampleVerifier text = verificationInput(evidence, clean, "legacyExampleVerifier", "lang-examples/verify.sh")
+	if raw.Exists(oldExampleVerifier) {
+		legacy = append(legacy, "child/" + oldExampleVerifier[len(clean) + 1:])
 	}
 	let shippedVerifiers[] text = [] text { "scripts/verify-m62-native.sh", "scripts/verify-m62-selfhost.sh"}
 	for i := 0; i < len(shippedVerifiers); i ++ {
@@ -445,6 +477,18 @@ fn verifySourceClosure(clean text, release text, prefix text, evidence Evidence)
 fn InstalledJobs(axiom text, clean text, prefix text, evidence Evidence, env[] text) -> [] ReleaseJob{
 	var runnerEnv[] text = append(copyEnvironment(env), "AXIOM_M17_COMPILER_ARTIFACT=" + prefix + "/lib/axiom/compiler.axb")
 	runnerEnv = append(runnerEnv, "AXIOM_M17_EQUIVALENCE_REPORT=" + evidence.Root + "/legacy-equivalence.tsv")
+	if evidence.FromRecipe{
+		let jobs[] qualificationrecipe.InstalledJob = evidence.Recipe.InstalledJobs
+		var configured[] ReleaseJob = [] ReleaseJob{}
+		for index := 0; index < len(jobs); index ++ {
+			let job qualificationrecipe.InstalledJob = jobs[index]
+			var environment[] text = env
+			if job.LegacyCompiler{ environment = runnerEnv}
+			configured = append(configured, ReleaseJob{ Name: job.ID, Executable: axiom, Environment: environment, TimeoutMS: job.TimeoutMS,
+				Arguments: [] text { "test", "--fixtures", raw.PathJoin(clean, job.Fixtures), raw.PathJoin(clean, job.Target)}})
+		}
+		return configured
+	}
 	return[] ReleaseJob{
 		ReleaseJob{ Name: "regression-suite", Executable: axiom, Environment: runnerEnv, TimeoutMS: 1800000,
 			Arguments: [] text { "test", "--fixtures", clean + "/testdata", clean + "/test/toolchain"}},
@@ -513,11 +557,19 @@ fn MergeRegressionEvidence(evidence Evidence, job ReleaseJob, shards[] ReleaseJo
 	return saveJob(evidence, job.Name, stdout, stderr, 0, 0, job.TimeoutMS, evidence.MemoryFloor, elapsed)
 }
 
+fn verificationInput(evidence Evidence, root text, role text, historical text) -> text {
+	if evidence.FromRecipe{ return raw.PathJoin(root, evidence.Recipe.ProbeInputs[role])}
+	return raw.PathJoin(root, historical)
+}
+
+fn probeInput(probe NativeProbe, role text, historical text) -> text {
+	return verificationInput(probe.Report, probe.Source, role, historical)
+}
+
 fn recordLegacyEquivalenceInputs(probe NativeProbe) -> bool {
-	let fixture text = probe.Source + "/testdata/m61/622-equivalence/"
-	let reference, hasReference = raw.ReadText(fixture + "reference.txt", 1048576)
-	let expected, hasExpected = raw.ReadText(fixture + "accepted-positive.tsv", 1048576)
-	let corpus, hasCorpus = digest(fixture + "corpus.txt")
+	let reference, hasReference = raw.ReadText(probeInput(probe, "equivalenceReference", "testdata/m61/622-equivalence/reference.txt"), 1048576)
+	let expected, hasExpected = raw.ReadText(probeInput(probe, "equivalenceExpected", "testdata/m61/622-equivalence/accepted-positive.tsv"), 1048576)
+	let corpus, hasCorpus = digest(probeInput(probe, "equivalenceCorpus", "testdata/m61/622-equivalence/corpus.txt"))
 	let runner, hasRunner = digest(probe.Runner)
 	let compiler, hasCompiler = digest(probe.Compiler)
 	let report, hasReport = digest(probe.Report.Root + "/legacy-equivalence.tsv")
@@ -545,10 +597,12 @@ fn forbiddenToolEnvironment(axiom text, clean text, scratch text, evidence Evide
 		failure("could not create the forbidden-tool control")
 		return env, false
 	}
+	var backendSource text = "bootstrap/native.backend.ax"
+	if evidence.FromRecipe{ backendSource = evidence.Recipe.Reproduction.NativeBackend}
 	if ! job(evidence, "build-sentinel-backend", axiom,
-	[] text { "build", "-o", backend, clean + "/bootstrap/native.backend.ax"}, env, 120000, evidence.MemoryFloor) ||
+	[] text { "build", "-o", backend, raw.PathJoin(clean, backendSource)}, env, 120000, evidence.MemoryFloor) ||
 	! job(evidence, "build-sentinel", axiom,
-	[] text { "build", "-o", artifact, clean + "/test/release/native-forbidden-tool.ax"}, env, 30000, 0) ||
+	[] text { "build", "-o", artifact, verificationInput(evidence, clean, "forbiddenTool", "test/release/native-forbidden-tool.ax")}, env, 30000, 0) ||
 	! job(evidence, "emit-sentinel", axiom,
 	[] text { "run", backend, "--", "build", "-o", sentinel, artifact}, env, 30000, 0) {
 		return env, false
@@ -613,8 +667,8 @@ fn verifyLoopback(probe NativeProbe) -> bool {
 	let clientArtifact text = probe.Work + "/loopback-client.axb"
 	let client text = probe.Work + "/loopback-client"
 	let service text = probe.Work + "/loopback-service.axb"
-	let package text = probe.Source + "/lang-examples/http-json-service"
-	if ! compileProbe(probe, "loopback-client", probe.Source + "/test/release/native-loopback-probe.ax", clientArtifact) ||
+	let package text = probeInput(probe, "loopbackService", "lang-examples/http-json-service")
+	if ! compileProbe(probe, "loopback-client", probeInput(probe, "loopbackClient", "test/release/native-loopback-probe.ax"), clientArtifact) ||
 	! emitProbe(probe, "loopback-client", clientArtifact, client, "", 0) ||
 	! job(probe.Report, "compile-loopback-service", probe.Runner, [] text { "build", "-o", service, package},
 	probe.SubjectEnv, 30000, 0) {
@@ -653,21 +707,22 @@ fn verifyNative(probe NativeProbe) -> bool {
 	if ! raw.Mkdir(probe.Work + "/native-a") || ! raw.Mkdir(probe.Work + "/native-b") {
 		return failure("could not create native probe output roots")
 	}
-	let path text = probe.Source + "/testdata/"
 	let stem text = probe.Work + "/"
-	let arm text = path + "m62/627-aarch64/"
-	let control text = path + "m64/"
 	let encoder text = stem + "encoder.axb"
 	if ! raw.Mkdir(stem + "native") || ! raw.Mkdir(stem + "native/arm64") ||
-	! copyFile(control + "638-aarch64/encoder.ax", stem + "encoder.ax") ||
-	! copyFile(probe.Source + "/bootstrap/native/arm64/module.ax", stem + "native/arm64/module.ax") ||
+	! copyFile(probeInput(probe, "encoder", "testdata/m64/638-aarch64/encoder.ax"), stem + "encoder.ax") ||
+	! copyFile(probeInput(probe, "arm64", "bootstrap/native/arm64/module.ax"), stem + "native/arm64/module.ax") ||
 	! compileProbe(probe, "arm64-encoder", stem + "encoder.ax", encoder) ||
 	! job(probe.Report, "arm64-encoder-run", probe.Runner, [] text { "run", encoder}, probe.SubjectEnv, 30000, 0) ||
 	! evidenceContains(probe.Report, "arm64-encoder-run.stdout", "42\n") {
 		return failure("AArch64 instruction encoder probes failed")
 	}
-	let sources[] text = [] text { control + "638-aarch64/tag.ax", arm + "arithmetic.ax", arm + "calls.ax",
-		arm + "control.ax", arm + "memory.ax", path + "m62/627-native-backend/main.ax"}
+	let sources[] text = [] text { probeInput(probe, "tag", "testdata/m64/638-aarch64/tag.ax"),
+		probeInput(probe, "arithmetic", "testdata/m62/627-aarch64/arithmetic.ax"),
+		probeInput(probe, "calls", "testdata/m62/627-aarch64/calls.ax"),
+		probeInput(probe, "control", "testdata/m62/627-aarch64/control.ax"),
+		probeInput(probe, "memory", "testdata/m62/627-aarch64/memory.ax"),
+		probeInput(probe, "nativeBackend", "testdata/m62/627-native-backend/main.ax")}
 	let labels[] text = [] text { "tag", "arithmetic", "calls", "control", "memory", "native-backend"}
 	var sourceInventory text = ""
 	for i := 0; i < len(sources); i ++ {
@@ -710,7 +765,7 @@ fn verifyNative(probe NativeProbe) -> bool {
 			return false
 		}
 	}
-	return verifyNativeRejections(probe, arm, control) && verifyNativeBranches(probe.Report)
+	return verifyNativeRejections(probe) && verifyNativeBranches(probe.Report)
 }
 
 fn verifyListing(probe NativeProbe, label text, input text) -> bool {
@@ -851,21 +906,21 @@ fn verifyNativeBranches(evidence Evidence) -> bool {
 	return true
 }
 
-fn verifyNativeRejections(probe NativeProbe, arm text, control text) -> bool {
+fn verifyNativeRejections(probe NativeProbe) -> bool {
 	let stem text = probe.Work + "/"
 	// The source checker rejects missing names before lowering. Use a minimal
 	// ABF payload to exercise the independent native fixup check as well.
 	let unresolved text = `{"entry":"main","functions":[{"name":"main","params":[],"body":[{"op":"return","exprs":[{"op":"call","x":{"op":"name","name":"missingBranchTarget"},"args":[]}]}]}]}`
-	if ! compileProbe(probe, "unsupported", arm + "unsupported.ax", stem + "unsupported.axb") ||
+	if ! compileProbe(probe, "unsupported", probeInput(probe, "unsupported", "testdata/m62/627-aarch64/unsupported.ax"), stem + "unsupported.axb") ||
 	! emitProbe(probe, "unsupported", stem + "unsupported.axb", stem + "unsupported", "", 1) ||
 	! jobExpected(probe.Report, "compile-unresolved", probe.Runner,
-	[] text { "run", probe.Compiler, "--", "build", "-o", stem + "unresolved-source.axb", control + "639-fixups/unresolved.ax"},
+	[] text { "run", probe.Compiler, "--", "build", "-o", stem + "unresolved-source.axb", probeInput(probe, "unresolved", "testdata/m64/639-fixups/unresolved.ax")},
 	probe.SubjectEnv, 30000, 0, 1) ||
 	! evidenceContains(probe.Report, "compile-unresolved.stderr", "AX102: unresolved call missingBranchTarget") ||
 	raw.ArtifactPublishJSON(unresolved, stem + "unresolved.axb") != 0 ||
 	! emitProbe(probe, "unresolved", stem + "unresolved.axb", stem + "unresolved", stem + "unresolved.tsv", 1) ||
 	! evidenceContains(probe.Report, "emit-unresolved.stderr", "unresolved branch target missingBranchTarget") ||
-	! compileProbe(probe, "invalid-register", control + "638-aarch64/invalid-register.ax", stem + "invalid-register.axb") ||
+	! compileProbe(probe, "invalid-register", probeInput(probe, "invalidRegister", "testdata/m64/638-aarch64/invalid-register.ax"), stem + "invalid-register.axb") ||
 	! emitProbe(probe, "invalid-register", stem + "invalid-register.axb", stem + "invalid-register", "", 1) ||
 	! evidenceContains(probe.Report, "emit-invalid-register.stderr", "instruction operands do not fit the AArch64 form") {
 		return false
@@ -1054,6 +1109,113 @@ fn startReleaseWork(token text, root text, job ReleaseJob) -> ReleaseWork{
 	return ReleaseWork{ Job: job, Handle: process.Start(token, request), StartedMS: started}
 }
 
+type RecipeRelease struct {
+	Root text
+	Evidence Evidence
+	Token text
+	Prelude text
+	Prepare fn() -> bool
+	Jobs map[text] ReleaseJob
+	Work map[text] ReleaseWork
+	MemoryCheckedMS int
+	MemoryAvailable bool
+}
+
+fn admitRecipeRelease(run RecipeRelease, job localrunner.Job, active int) -> bool {
+	if active == 0 || job.ID == run.Prelude{ return true}
+	let now int = raw.MonotonicMillis()
+	if run.MemoryCheckedMS == 0 || now - run.MemoryCheckedMS >= 1000 {
+		run.MemoryAvailable = releaseMemoryAvailable(run.Token, run.Root, run.Evidence.MemoryFloor)
+		run.MemoryCheckedMS = now
+	}
+	return run.MemoryAvailable
+}
+
+fn startRecipeRelease(run RecipeRelease, job localrunner.Job) -> localrunner.Launch{
+	if job.ID == run.Prelude{
+		let began int = raw.MonotonicMillis()
+		let prepared bool = run.Prepare()
+		var status text = "fail"
+		if prepared { status = "pass"}
+		if ! record(run.Evidence, run.Prelude + ".status", "status=" + status + "\nelapsedMs=" + raw.Decimal(raw.MonotonicMillis() - began) + "\n") || ! prepared {
+			return localrunner.Launch{ Reason: "release fixture preparation failed"}
+		}
+		return localrunner.Launch{ Reused: true, Reason: ""}
+	}
+	let work ReleaseWork = startReleaseWork(run.Token, run.Root, run.Jobs[job.ID])
+	run.Work[job.ID] = work
+	return localrunner.Launch{ Process: work.Handle, Active: work.Handle.State == 0, Reason: ""}
+}
+
+fn finishRecipeRelease(run RecipeRelease, job localrunner.Job, result localrunner.JobResult) -> text {
+	if job.ID == run.Prelude || releaseJobPassed(run.Evidence, run.Work[job.ID], result.Process) { return ""}
+	return "release job failed its recorded checks"
+}
+
+fn releasePlanJob(job ReleaseJob, prelude text, early text) -> localrunner.Job{
+	var dependencies[] text = copyEnvironment(job.Predecessors)
+	if early != "" && job.Name != early { dependencies = append(dependencies, prelude)}
+	return localrunner.Job{ ID: job.Name, Needs: dependencies, Inputs: [] text {}, Outputs: [] text {},
+		Action: localrunner.Action{ Kind: localrunner.ActionKind.InstalledAdapter, Binding: "release", Arguments: [] text {}},
+		AcceptedExit: job.ExpectedExit, TimeoutMS: job.TimeoutMS, MemoryFloorPercent: 0}
+}
+
+fn runRecipeRelease(root text, evidence Evidence, token text, jobs[] ReleaseJob, parallel bool, early text, prepare fn() -> bool) -> bool {
+	let run RecipeRelease = RecipeRelease{ Root: root, Evidence: evidence, Token: token, Prelude: "native-fixture-probes", Prepare: prepare,
+		Jobs: make(map[text] ReleaseJob), Work: make(map[text] ReleaseWork)}
+	var nodes[] localrunner.Job = [] localrunner.Job{}
+	var beganEarly bool = false
+	if early != "" && parallel && releaseMemoryAvailable(token, root, evidence.MemoryFloor) {
+		for index := 0; index < len(jobs); index ++ {
+			let job ReleaseJob = jobs[index]
+			if job.Name != early || len(job.Predecessors) != 0 { continue}
+			nodes = append(nodes, releasePlanJob(job, run.Prelude, early))
+			beganEarly = true
+			break
+		}
+	}
+	if early != "" {
+		nodes = append(nodes, localrunner.Job{ ID: run.Prelude, Needs: [] text {}, Inputs: [] text {}, Outputs: [] text {},
+			Action: localrunner.Action{ Kind: localrunner.ActionKind.InstalledAdapter, Binding: "release", Arguments: [] text {}},
+			AcceptedExit: [] int {}, TimeoutMS: 1800000, MemoryFloorPercent: 0})
+	}
+	for index := 0; index < len(jobs); index ++ {
+		let job ReleaseJob = jobs[index]
+		run.Jobs[job.Name] = job
+		if beganEarly && job.Name == early { continue}
+		nodes = append(nodes, releasePlanJob(job, run.Prelude, early))
+	}
+	var slots int = 1
+	if parallel { slots = 2}
+	let plan, invalid = localrunner.PlanJobs(nodes, slots)
+	if invalid != "" { return failure(invalid)}
+	let adapter localrunner.Adapter = localrunner.Adapter{
+		Admit: fn(job localrunner.Job, active int) -> bool { return admitRecipeRelease(run, job, active)},
+		Start: fn(job localrunner.Job) -> localrunner.Launch{ return startRecipeRelease(run, job)},
+		Poll: process.Poll, Cancel: process.Cancel,
+		Finalize: fn(job localrunner.Job, result localrunner.JobResult) -> text { return finishRecipeRelease(run, job, result)},
+		Checkpoint: fn(report localrunner.Report) -> bool { return true},
+	}
+	let report localrunner.Report = localrunner.Run(plan, adapter)
+	for index := 0; index < len(report.Results); index ++ {
+		let item localrunner.JobResult = report.Results[index]
+		if item.State == localrunner.JobState.Skipped &&
+		! record(evidence, item.ID + ".status", "state=skipped\nreason=release job failed\n") { return false}
+	}
+	var events text = ""
+	for index := 0; index < len(report.Events); index ++ {
+		let event localrunner.Event = report.Events[index]
+		var eventName text = "finish"
+		if event.Transition == localrunner.Transition.Started{ eventName = "start"}
+		events += "{\"schema\":1,\"job\":" + raw.JSONQuote(event.ID) + ",\"event\":" + raw.JSONQuote(eventName) +
+		",\"monotonicMs\":" + raw.Decimal(event.AtMS) + "}\n"
+	}
+	if ! record(evidence, "release-events.jsonl", events) ||
+	! record(evidence, "release-jobs.status", "firstFailingStage=" + report.FirstFailure + "\n") { return false}
+	if report.FirstFailure != "" { return failure(report.FirstFailure + " failed. See " + evidence.Root + "/" + report.FirstFailure + ".status")}
+	return true
+}
+
 fn RunReleaseJobsWithPrelude(root text, evidence Evidence, jobs[] ReleaseJob, parallel bool, early text, prepare fn() -> bool) -> bool {
 	let token text = raw.CapabilityToken("process.exec")
 	if token == "" { return failure("could not acquire process capability for release jobs")}
@@ -1074,6 +1236,7 @@ fn RunReleaseJobsWithPrelude(root text, evidence Evidence, jobs[] ReleaseJob, pa
 		plan += job.Name + "\t" + common.Join(dependencies, ",") + "\n"
 	}
 	if ! record(evidence, "release-jobs.plan.tsv", plan) { return false}
+	if evidence.FromRecipe{ return runRecipeRelease(root, evidence, token, jobs, parallel, early, prepare)}
 	// Native fixture probes already supervise one child at a time. One
 	// independent reproduction job may run beside them under the same limit.
 	if early != "" && parallel {
@@ -1175,8 +1338,10 @@ shipped text, after[] text) -> ReleaseJob{
 	let target text = probe.Work + "/" + generation
 	var env[] text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_RUNNER=" + probe.Work + "/axiom-r1", "AXIOM_BUILDER=" + builder)
 	env = append(env, "AXIOM_EXPECTED_RUNNER_SHA256=" + shipped, "AXIOM_REBUILD_TRACE=" + probe.Report.Root + "/" + generation + ".trace")
+	var script text = "scripts/rebuild-m61.sh"
+	if probe.Report.FromRecipe{ script = probe.Report.Recipe.Reproduction.AssemblyScript}
 	return ReleaseJob{ Name: name, Executable: "/bin/sh",
-		Arguments: [] text { source + "/scripts/rebuild-m61.sh", "--assemble", target + "-compiler.axb", target + "-toolchain.axb", target}, Environment: env,
+		Arguments: [] text { raw.PathJoin(source, script), "--assemble", target + "-compiler.axb", target + "-toolchain.axb", target}, Environment: env,
 		TimeoutMS: 1800000, Predecessors: after}
 }
 
@@ -1186,8 +1351,13 @@ fn ReproductionJobs(probe NativeProbe, release text, shipped text) -> [] Release
 	let r2 text = work + "/axiom-r2"
 	let c1 text = work + "/compiler-c1.axb"
 	let first text = work + "/t1"
-	let backend text = release + "/bootstrap/native.backend.ax"
-	let runner text = release + "/bootstrap/native.runner.ax"
+	var sources qualificationrecipe.ReproductionPaths = qualificationrecipe.ReproductionPaths{ NativeBackend: "bootstrap/native.backend.ax",
+		NativeRunner: "bootstrap/native.runner.ax", Compiler: "bootstrap/compiler.ax", Toolchain: "bootstrap/toolchain.ax"}
+	if probe.Report.FromRecipe{ sources = probe.Report.Recipe.Reproduction}
+	let backend text = raw.PathJoin(release, sources.NativeBackend)
+	let runner text = raw.PathJoin(release, sources.NativeRunner)
+	let compilerSource text = raw.PathJoin(release, sources.Compiler)
+	let toolchainSource text = raw.PathJoin(release, sources.Toolchain)
 	let selfTest[] text = [] text { "native-r1-self-test"}
 	let r0Backend ReleaseJob = rebuildJob(probe, "native-r0-backend", probe.Runner, probe.Compiler, backend, work + "/backend-r0.axb", [] text {})
 	let r0Runner ReleaseJob = rebuildJob(probe, "native-r0-runner", probe.Runner, probe.Compiler, runner, work + "/runner-r0.axb", [] text {})
@@ -1205,10 +1375,10 @@ fn ReproductionJobs(probe NativeProbe, release text, shipped text) -> [] Release
 		ReleaseComparison{ Expected: work + "/runner-r0.axb", Actual: work + "/runner-r1.axb"},
 		ReleaseComparison{ Expected: r1, Actual: r2},
 	}
-	let buildC1 ReleaseJob = rebuildJob(probe, "portable-c1", r1, probe.Compiler, release + "/bootstrap/compiler.ax", c1, selfTest)
-	let t1Toolchain ReleaseJob = rebuildJob(probe, "portable-t1-toolchain", r1, c1, release + "/bootstrap/toolchain.ax",
+	let buildC1 ReleaseJob = rebuildJob(probe, "portable-c1", r1, probe.Compiler, compilerSource, c1, selfTest)
+	let t1Toolchain ReleaseJob = rebuildJob(probe, "portable-t1-toolchain", r1, c1, toolchainSource,
 	first + "-toolchain.axb", [] text { "portable-c1"})
-	let t1Compiler ReleaseJob = rebuildJob(probe, "portable-t1-compiler", r1, c1, release + "/bootstrap/compiler.ax",
+	let t1Compiler ReleaseJob = rebuildJob(probe, "portable-t1-compiler", r1, c1, compilerSource,
 	first + "-compiler.axb", [] text { "portable-c1", "native-r2"})
 	let t1 ReleaseJob = portableAssemblyJob(probe, "portable-t1", release, c1, "t1", shipped,
 	[] text { "portable-t1-toolchain", "portable-t1-compiler"})
@@ -1218,9 +1388,9 @@ fn ReproductionJobs(probe NativeProbe, release text, shipped text) -> [] Release
 	}
 	let t2Builder text = first + "/compiler.axb"
 	let t2Ready[] text = [] text { "portable-t1", "native-r2"}
-	let t2Toolchain ReleaseJob = rebuildJob(probe, "portable-t2-toolchain", r1, t2Builder, first + "/bootstrap/toolchain.ax",
+	let t2Toolchain ReleaseJob = rebuildJob(probe, "portable-t2-toolchain", r1, t2Builder, raw.PathJoin(first, sources.Toolchain),
 	work + "/t2-toolchain.axb", t2Ready)
-	let t2Compiler ReleaseJob = rebuildJob(probe, "portable-t2-compiler", r1, t2Builder, first + "/bootstrap/compiler.ax",
+	let t2Compiler ReleaseJob = rebuildJob(probe, "portable-t2-compiler", r1, t2Builder, raw.PathJoin(first, sources.Compiler),
 	work + "/t2-compiler.axb", t2Ready)
 	let t2 ReleaseJob = portableAssemblyJob(probe, "portable-self-rebuild", first, t2Builder, "t2", shipped,
 	[] text { "portable-t2-toolchain", "portable-t2-compiler"})
@@ -1248,7 +1418,9 @@ fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root t
 	let tokenLimit, staged = compilerTokenLimitJob(probe)
 	if ! staged { return false}
 	let candidate[] ReleaseJob = InstalledJobs(probe.Runner, probe.Source, prefix, evidence, probe.SubjectEnv)
-	let nativeJob ReleaseJob = ReleaseJob{ Name: "native-self-rebuild", Executable: release + "/scripts/rebuild-m62.sh",
+	var nativeScript text = "scripts/rebuild-m62.sh"
+	if evidence.FromRecipe{ nativeScript = evidence.Recipe.Reproduction.NativeScript}
+	let nativeJob ReleaseJob = ReleaseJob{ Name: "native-self-rebuild", Executable: raw.PathJoin(release, nativeScript),
 		Arguments: [] text { probe.Work + "/t1"}, Environment: nativeRebuildEnvironment(probe), TimeoutMS: 1800000}
 	if ! scheduled {
 		if ! verifyNative(probe) || ! record(evidence, "native-rebuild.schedule", "mode=serial\n") ||
@@ -1276,7 +1448,7 @@ fn verifyCandidateAndNative(probe NativeProbe, release text, prefix text, root t
 		mode = "parallel"
 		// Each lane covers contiguous files. Shorter jobs let the scheduler
 		// admit a newly ready reproduction stage before the lane's next job.
-		let files int = len(raw.ListFiles(probe.Source + "/test/toolchain", "_test.ax"))
+		let files int = len(raw.ListFiles(regressions.Arguments[len(regressions.Arguments) - 1], "_test.ax"))
 		var count int = 16
 		if files < count { count = files}
 		if count < 2 { count = 2}
@@ -1334,7 +1506,9 @@ fn reproduce(probe NativeProbe, release text, shipped text, scheduled bool) -> b
 		var next[] text = append(copyEnvironment(env), "AXIOM_RUNNER=" + runner)
 		next = append(next, "AXIOM_BUILDER=" + first + "/compiler.axb")
 		next = append(next, "AXIOM_REBUILD_TRACE=" + secondTrace)
-		if ! job(evidence, "portable-self-rebuild", first + "/scripts/rebuild-m61.sh",
+		var assemblyScript text = "scripts/rebuild-m61.sh"
+		if evidence.FromRecipe{ assemblyScript = evidence.Recipe.Reproduction.AssemblyScript}
+		if ! job(evidence, "portable-self-rebuild", raw.PathJoin(first, assemblyScript),
 		[] text { second}, next, 1800000, evidence.MemoryFloor) { return false}
 	}
 	let a, listedA = portableInventory(first)
@@ -1366,7 +1540,7 @@ fn reproduce(probe NativeProbe, release text, shipped text, scheduled bool) -> b
 }
 
 fn verifyRebuiltCompiler(probe NativeProbe, first text, second text) -> bool {
-	let fixture text = probe.Source + "/testdata/m6/602-language/main.ax"
+	let fixture text = probeInput(probe, "compilerProbe", "testdata/m6/602-language/main.ax")
 	let stockOutput text = probe.Work + "/stock-program.axb"
 	let a text = probe.Work + "/t1-program.axb"
 	let b text = probe.Work + "/t2-program.axb"

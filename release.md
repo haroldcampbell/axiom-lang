@@ -4,6 +4,22 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M52 · Local YAML build runner
+
+- Use `axiom pipeline plan` and `axiom pipeline run` to validate and run
+  version-1 recipes with explicitly bound local tools.
+- Checkout qualification loads `toolchain/qualification.yml` at invocation
+  time. Edit the build graph, focused tests, or conformance scenarios without
+  rebuilding an installed toolchain. A fresh checkout can build with a
+  compatible `axiom` on PATH.
+- Qualification still records stage dispositions, exact artifact and archive
+  equivalence, installed regressions, and elapsed time.
+
+## M48 · Milestone evidence audit
+
+- `axiom verify milestones` inventories milestone evidence and can check a
+  completion ledger against a separately pinned outcome map and release.
+
 ## M46 · Filesystem module enforcement follow-up · 2026-12-13
 
 Qualified with M43 S07 as `m43-m46-cb423a8` on Darwin arm64.

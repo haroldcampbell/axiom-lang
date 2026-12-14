@@ -1,10 +1,13 @@
 module tooling.qualification
 use stdlib.cli
 use stdlib.fs
+use stdlib.text
 use tooling.common
 use tooling.format
 use tooling.json
+use tooling.localrunner
 use tooling.process
+use tooling.qualificationrecipe
 use tooling.verify
 
 type Stage struct {
@@ -20,6 +23,8 @@ type Stage struct {
 	MemoryFloorPercent int
 	FailurePolicy text
 	CancellationPolicy text
+	FromRecipe bool
+	Definition qualificationrecipe.Stage
 }
 
 type StageResult struct {
@@ -145,6 +150,11 @@ fn strings(values[] text) -> text {
 }
 
 fn stageJSON(value Stage) -> text {
+	var action text = ""
+	if value.FromRecipe && value.Definition.Executable != "" {
+		action = ",\"action\":{\"executable\":" + json.Quote(value.Definition.Executable) +
+		",\"args\":" + strings(value.Definition.Arguments) + ",\"acceptedExit\":" + raw.Decimal(value.Definition.AcceptedExit) + "}"
+	}
 	return "{\"name\":" + json.Quote(value.Name) +
 	",\"kind\":" + json.Quote(value.Kind) +
 	",\"inputs\":" + strings(value.Inputs) +
@@ -156,7 +166,7 @@ fn stageJSON(value Stage) -> text {
 	",\"timeoutMS\":" + raw.Decimal(value.TimeoutMS) +
 	",\"memoryFloorPercent\":" + raw.Decimal(value.MemoryFloorPercent) +
 	",\"failurePolicy\":" + json.Quote(value.FailurePolicy) +
-	",\"cancellationPolicy\":" + json.Quote(value.CancellationPolicy) + "}"
+	",\"cancellationPolicy\":" + json.Quote(value.CancellationPolicy) + action + "}"
 }
 
 fn PlanJSON() -> text {
@@ -167,6 +177,35 @@ fn PlanJSON() -> text {
 		result += stageJSON(graph[index])
 	}
 	return result + "]}\n"
+}
+
+fn recipeStages(graph qualificationrecipe.Graph) -> [] Stage{
+	var stages[] Stage = [] Stage{}
+	for index := 0; index < len(graph.Stages); index ++ {
+		let entry qualificationrecipe.Stage = graph.Stages[index]
+		let job localrunner.Job = entry.Job
+		let item Stage = Stage{ Name: job.ID, Kind: entry.Kind, Inputs: job.Inputs, Predecessors: job.Needs, Outputs: job.Outputs,
+			Target: graph.Target, Builder: entry.Builder, Environment: graph.Environment, TimeoutMS: job.TimeoutMS,
+			MemoryFloorPercent: job.MemoryFloorPercent, FailurePolicy: "stop-new-work-and-retain-evidence",
+			CancellationPolicy: "terminate-and-reap-owned-process-group", FromRecipe: true, Definition: entry}
+		stages = append(stages, item)
+	}
+	return stages
+}
+
+fn configuredPlan(stages[] Stage, digest text, slots int) -> text {
+	var rows[] text = [] text {}
+	for index := 0; index < len(stages); index ++ { rows = append(rows, stageJSON(stages[index]))}
+	return "{\"schema\":2,\"graph\":\"qualification-recipe-v1\",\"recipeSHA256\":" + json.Quote(digest) +
+	",\"slots\":" + raw.Decimal(slots) + ",\"stages\":[" + common.Join(rows, ",") + "]}\n"
+}
+
+fn recipePlan(root text) -> (text, text) {
+	let recipe, readProblem = qualificationrecipe.Read(root)
+	if readProblem != "" { return "", readProblem}
+	let graph, graphProblem = qualificationrecipe.BuildGraph(recipe)
+	if graphProblem != "" { return "", graphProblem}
+	return configuredPlan(recipeStages(graph), recipe.SHA256, graph.Slots), ""
 }
 
 fn digestText(value text) -> text {
@@ -298,14 +337,18 @@ fn formatClean(paths[] text) -> (bool, text) {
 }
 
 fn activeInventory(root text) -> (text, text, bool) {
-	let manifestPath text = raw.PathJoin(root, "toolchain/active-sources.txt")
-	let manifest, status = fs.ReadText(manifestPath, 1048576)
+	return activeInventoryAt(root, "toolchain/active-sources.txt")
+}
+
+fn activeInventoryAt(root text, manifest text) -> (text, text, bool) {
+	let manifestPath text = raw.PathJoin(root, manifest)
+	let contents, status = fs.ReadText(manifestPath, 1048576)
 	if status != fs.ReadStatus.Ok{ return "", "", false}
 	var inventory text = ""
 	var start int = 0
-	for offset := 0; offset <= len(manifest); offset ++ {
-		if offset == len(manifest) || manifest[offset] == '\n' {
-			let row text = manifest[start: offset]
+	for offset := 0; offset <= len(contents); offset ++ {
+		if offset == len(contents) || contents[offset] == '\n' {
+			let row text = contents[start: offset]
 			start = offset + 1
 			if row != "" && row[0] != '#' {
 				var split int =-1
@@ -339,10 +382,13 @@ inventory text, sourceDigest text, focusedPasses int, distributionBuilds int, fu
 
 fn ConformancePreflight(root text, evidence text, changed[] text, formatted[] text,
 timingOutcomes[] text, generation int) -> bool {
+	return fixturePreflight(root, evidence, FocusedPlanJSON(changed), formatted, timingOutcomes, generation)
+}
+
+fn fixturePreflight(root text, evidence text, plan text, formatted[] text, timingOutcomes[] text, generation int) -> bool {
 	if fs.MakeDirectories(evidence) != fs.Status.Ok{ return false}
 	let existing, listed = fs.ListTree(evidence, 64)
 	if listed != fs.Status.Ok || len(existing) != 0 { return false}
-	let plan text = FocusedPlanJSON(changed)
 	let clean, formatReason = formatClean(formatted)
 	if ! clean {
 		return writePreflightReport(evidence, generation, "failed", formatReason, plan, "", "", 0, 0, 0)
@@ -360,14 +406,31 @@ timingOutcomes[] text, generation int) -> bool {
 }
 
 fn preflightInputs(root text) -> (text, bool) {
-	let groups[] text = [] text { "bootstrap", "scripts", "toolchain", "test", "testdata", "lang-examples", "products"}
+	var groups[] text = [] text { "bootstrap", "scripts", "toolchain", "test", "testdata", "lang-examples", "products"}
 	var inputs text = "m47-focused-preflight-v1\n"
+	if qualificationrecipe.Declared(root) {
+		let loaded, readProblem = qualificationrecipe.Read(root)
+		if readProblem != "" { return "", false}
+		let inputsPolicy, policyProblem = qualificationrecipe.PreflightInputs(loaded)
+		if policyProblem != "" { return "", false}
+		for index := 0; index < len(inputsPolicy.Groups); index ++ {
+			if ! inList(groups, inputsPolicy.Groups[index]) { groups = append(groups, inputsPolicy.Groups[index])}
+		}
+		inputs = "m52-focused-preflight-v1\nrecipe " + loaded.SHA256 + "\n"
+	}
 	for index := 0; index < len(groups); index ++ {
 		let digest, ok = treeIdentity(raw.PathJoin(root, groups[index]))
 		if ! ok { return "", false}
 		inputs += groups[index] + " " + digest + "\n"
 	}
 	return digestText(inputs), true
+}
+
+fn inList(values[] text, target text) -> bool {
+	for index := 0; index < len(values); index ++ {
+		if values[index] == target { return true}
+	}
+	return false
 }
 
 fn changedSourcePaths(root text, changed[] text) -> ([] text, bool) {
@@ -409,6 +472,53 @@ fn focusedTestPaths(root text, suite text) -> [] text {
 	return files
 }
 
+fn fromRecipePath(root text, value text) -> text {
+	if len(value) > 7 && value[: 7] == "parent:" {
+		let relative text = value[7:]
+		if ! localrunner.RelativeFile(relative) { return ""}
+		return raw.PathJoin(raw.PathDir(root), relative)
+	}
+	if ! localrunner.RelativeFile(value) { return ""}
+	return raw.PathJoin(root, value)
+}
+
+fn recipeFocusedJSON(changed[] text, focus qualificationrecipe.Focus, recipeSHA text) -> text {
+	var selected[] text = [] text {}
+	for index := 0; index < len(focus.Selected); index ++ { selected = append(selected, focus.Selected[index].Label)}
+	return "{\"schema\":2,\"recipeSHA256\":" + json.Quote(recipeSHA) + ",\"changed\":" + strings(changed) +
+	",\"selected\":" + strings(selected) + ",\"omitted\":" + strings(focus.Omitted) +
+	",\"mandatory\":" + strings(focus.Mandatory) + ",\"reasons\":" + strings(focus.Reasons) +
+	",\"repeat\":" + raw.Decimal(focus.Repeat) + ",\"schedule\":" + json.Quote(focus.Schedule) +
+	",\"seed\":" + json.Quote(focus.Seed) + ",\"conservative\":" + boolJSON(focus.Conservative) + "}\n"
+}
+
+fn recipeSuiteTargets(root text, suite qualificationrecipe.Suite, fallback text) -> [] text {
+	var targets[] text = [] text {}
+	for index := 0; index < len(suite.Targets); index ++ {
+		let target text = fromRecipePath(root, suite.Targets[index])
+		if target == "" { return[] text { ""}}
+		if ! raw.IsRegular(target) && ! raw.IsDir(target) { return[] text { fromRecipePath(root, fallback)}}
+		targets = append(targets, target)
+	}
+	return targets
+}
+
+fn recipeSuiteArguments(root text, suite qualificationrecipe.Suite, seed text, target text) -> [] text {
+	let fixtures text = fromRecipePath(root, suite.Fixtures)
+	if fixtures == "" || target == "" { return[] text {}}
+	var arguments[] text = [] text {}
+	for index := 0; index < len(suite.Arguments); index ++ {
+		var value text = suite.Arguments[index]
+		if value == "suite:filter" { value = suite.Filter
+		} else if value == "suite:repeat" { value = raw.Decimal(suite.Repeat)
+		} else if value == "preflight:seed" { value = seed
+		} else if value == "suite:fixtures" { value = fixtures
+		} else if value == "suite:target" { value = target}
+		arguments = append(arguments, value)
+	}
+	return arguments
+}
+
 fn checkedPreflight(root text, runner text, evidence text, changed[] text) -> int {
 	if ! raw.IsAbs(root) || ! raw.IsAbs(runner) || ! raw.IsRegular(runner) || ! raw.IsAbs(evidence) || ! outsideSource(root, evidence) {
 		return common.Operational("qualify", "preflight requires an absolute root and installed runner, and evidence outside the source")
@@ -418,29 +528,55 @@ fn checkedPreflight(root text, runner text, evidence text, changed[] text) -> in
 	let paths, valid = changedSourcePaths(root, changed)
 	if ! valid { return common.Operational("qualify", "changed paths must be checkout-relative")}
 	if ! emptyDirectory(evidence) { return common.Operational("qualify", "evidence directory must be empty")}
-	let plan text = FocusedPlanJSON(changed)
+	var plan text = ""
+	let usesRecipe bool = qualificationrecipe.Declared(root)
+	var focus qualificationrecipe.Focus
+	var sourceManifest text = "toolchain/active-sources.txt"
+	var hygieneFirst bool = false
+	if usesRecipe {
+		let recipe, readProblem = qualificationrecipe.Read(root)
+		if readProblem != "" { return common.Operational("qualify", readProblem)}
+		let selected, focusProblem = qualificationrecipe.Focused(recipe, changed)
+		if focusProblem != "" { return common.Operational("qualify", focusProblem)}
+		let inputsPolicy, policyProblem = qualificationrecipe.PreflightInputs(recipe)
+		if policyProblem != "" { return common.Operational("qualify", policyProblem)}
+		sourceManifest = inputsPolicy.Manifest
+		hygieneFirst = inputsPolicy.HygieneFirst
+		focus = selected
+		plan = recipeFocusedJSON(changed, focus, recipe.SHA256)
+	} else { plan = FocusedPlanJSON(changed)}
 	let before, hashed = preflightInputs(root)
-	let inventory, sourceSHA, frozen = activeInventory(root)
+	var clean bool = true
+	var reason text = ""
+	if hygieneFirst { clean, reason = formatClean(paths)}
+	let inventory, sourceSHA, frozen = activeInventoryAt(root, sourceManifest)
 	let selected, selectedOK = json.StringArray(fieldValue(plan, "selected"))
 	if ! hashed || ! frozen || ! selectedOK { return common.Operational("qualify", "could not inventory preflight inputs")}
 	cli.Out(plan)
-	let clean, formatReason = formatClean(paths)
-	var reason text = formatReason
+	if ! hygieneFirst { clean, reason = formatClean(paths)}
 	var passes int = 0
 	var runs int = 0
 	let checkedSuites map[text] bool = make(map[text] bool)
 	let seed text = digestText(common.Join(changed, "\n") + "\n" + before)
 	for index := 0; index < len(selected) && reason == ""; index ++ {
 		var suite text = selected[index]
-		// Unknown ownership still gets a bootstrap check here and the full suite after freeze.
-		if suite == "full-regressions" { suite = "TestBootstrapPairDispatch"}
+		if usesRecipe { suite = focus.Selected[index].Filter
+		} else if suite == "full-regressions" { suite = "TestBootstrapPairDispatch"}
 		if checkedSuites[suite]{ continue}
 		checkedSuites[suite] = true
 		var repeatCount text = "1"
 		if suite == "TestM29" || suite == "TestM36" || suite == "TestM43" { repeatCount = "5"}
 		var targets[] text = focusedTestPaths(root, suite)
 		var fixtures text = raw.PathJoin(root, "testdata")
-		if suite == "reference-examples" {
+		var timeout int = 300000
+		var prefix text = "focused-"
+		if usesRecipe {
+			let recipeSuite qualificationrecipe.Suite = focus.Selected[index]
+			targets = recipeSuiteTargets(root, recipeSuite, focus.FallbackTarget)
+			repeatCount = raw.Decimal(recipeSuite.Repeat)
+			timeout = focus.TimeoutMS
+			prefix = focus.EvidencePrefix
+		} else if suite == "reference-examples" {
 			fixtures = raw.PathJoin(raw.PathDir(root), "docs-generated/language-reference")
 			targets = [] text { raw.PathJoin(fixtures, "verify_examples_test.ax")}
 		}
@@ -448,10 +584,12 @@ fn checkedPreflight(root text, runner text, evidence text, changed[] text) -> in
 			let target text = targets[targetIndex]
 			var args[] text = [] text { "test", "--run", suite, "--repeat", repeatCount, "--seed", seed, "--fail-fast",
 				"--json", "--fixtures", fixtures, target}
-			if suite == "reference-examples" { args = [] text { "test", "--json", "--fixtures", fixtures, target}}
-			let result process.AsyncPrimitive = qualificationRun(token, runner, root, args, 300000)
+			if usesRecipe { args = recipeSuiteArguments(root, focus.Selected[index], seed, target)
+			} else if suite == "reference-examples" { args = [] text { "test", "--json", "--fixtures", fixtures, target}}
+			if len(args) == 0 { reason = "invalid inputs for focused suite " + suite; continue}
+			let result process.AsyncPrimitive = qualificationRun(token, runner, root, args, timeout)
 			runs ++
-			let base text = raw.PathJoin(evidence, "focused-" + raw.Decimal(runs))
+			let base text = raw.PathJoin(evidence, prefix + raw.Decimal(runs))
 			let stdout text = text(result.Stdout)
 			if ! publishText(base + ".stdout", stdout) || ! publishText(base + ".stderr", text(result.Stderr)) ||
 			! publishText(base + ".status", "suite=" + suite + "\ntarget=" + target + "\nrepeat=" + repeatCount + "\noutcome=" + raw.Decimal(result.Outcome) + "\nexit=" +
@@ -832,6 +970,9 @@ type BuildRun struct {
 	Cache text
 	Token text
 	Implementation text
+	Manifest text
+	SourceGroups map[text] text
+	FromRecipe bool
 	NoCache bool
 }
 
@@ -866,6 +1007,14 @@ fn compileJob(executable text, compiler text, source text, output text) -> Build
 }
 
 fn buildJob(run BuildRun, node Stage) -> BuildJob{
+	if node.FromRecipe{
+		let definition qualificationrecipe.Stage = node.Definition
+		var arguments[] text = [] text {}
+		for index := 0; index < len(definition.Arguments); index ++ {
+			arguments = append(arguments, buildReference(run, definition.Arguments[index]))
+		}
+		return BuildJob{ Executable: buildReference(run, definition.Executable), Arguments: arguments, Expected: definition.AcceptedExit}
+	}
 	let seedRunner text = artifact(run, "seed-runner")
 	let seedCompiler text = artifact(run, "seed-compiler")
 	let layoutCompiler text = artifact(run, "layout-compiler.axb")
@@ -902,12 +1051,32 @@ fn buildJob(run BuildRun, node Stage) -> BuildJob{
 	return BuildJob{}
 }
 
+fn buildReference(run BuildRun, value text) -> text {
+	if len(value) >= 9 && value[: 9] == "artifact:" {
+		let relative text = value[9:]
+		if ! localrunner.RelativeFile(relative) { return ""}
+		return artifact(run, relative)
+	}
+	if len(value) >= 7 && value[: 7] == "source:" {
+		let relative text = value[7:]
+		if relative == "" { return run.Source}
+		if ! localrunner.RelativeFile(relative) { return ""}
+		return raw.PathJoin(run.Source, relative)
+	}
+	return value
+}
+
 fn copyFileMode(source text, destination text, mode int) -> bool {
 	let data, read = raw.ReadBytes(source, 16777216)
 	return read && raw.WriteExclusive(destination, data, mode)
 }
 
-fn outputMode(name text) -> int {
+fn outputMode(node Stage, name text) -> int {
+	if node.FromRecipe{
+		let files[] text = node.Definition.ExecutableOutputs
+		for index := 0; index < len(files); index ++ { if files[index] == name { return 493}}
+		return 420
+	}
 	if name == "axiom-r1" || name == "axiom-r2" { return 493}
 	return 420
 }
@@ -919,15 +1088,26 @@ fn exactFiles(left text, right text) -> bool {
 }
 
 fn assembleBuild(run BuildRun, node Stage, logs text) -> process.AsyncPrimitive{
-	let runner text = artifact(run, "axiom-r1")
+	var runner text = artifact(run, "axiom-r1")
+	var compiler text = artifact(run, "compiler-c1.axb")
+	if node.FromRecipe{
+		runner = buildReference(run, node.Definition.AssemblerRunner)
+		compiler = buildReference(run, node.Definition.AssemblerCompiler)
+	}
 	let hash, hashed = fileSHA256(runner, 16777216)
 	if ! hashed { return process.AsyncPrimitive{ State: 1, Outcome: 0, Status: 0, Stdout: [] byte {}, Stderr: [] byte {}, PeakRSSBytes: 0}}
 	let request process.Request = qualificationRequest("/bin/sh", run.Source,
 	[] text { raw.PathJoin(run.Source, "scripts/rebuild-m61.sh"), "--assemble",
 		artifact(run, "compiler.axb"), artifact(run, "toolchain-t1.axb"), artifact(run, "distribution")},
 	node.TimeoutMS)
+	if node.FromRecipe{
+		let job BuildJob = buildJob(run, node)
+		request.Executable = job.Executable
+		request.Args = job.Arguments
+		request.Environment = node.Environment
+	}
 	request.Environment = append(request.Environment, "AXIOM_RUNNER=" + runner)
-	request.Environment = append(request.Environment, "AXIOM_BUILDER=" + artifact(run, "compiler-c1.axb"))
+	request.Environment = append(request.Environment, "AXIOM_BUILDER=" + compiler)
 	request.Environment = append(request.Environment, "AXIOM_EXPECTED_RUNNER_SHA256=" + hash)
 	request.Environment = append(request.Environment, "AXIOM_REBUILD_TRACE=" + raw.PathJoin(logs, "trace"))
 	let handle process.AsyncPrimitive = process.Start(run.Token, request)
@@ -974,6 +1154,15 @@ fn executePackage(run BuildRun, node Stage) -> StageResult{
 }
 
 fn finalizeBuildStage(run BuildRun, node Stage) -> bool {
+	if node.FromRecipe{
+		let pairs[] qualificationrecipe.ArtifactPair = node.Definition.EqualArtifacts
+		for index := 0; index < len(pairs); index ++ {
+			let pair qualificationrecipe.ArtifactPair = pairs[index]
+			if ! exactFiles(artifact(run, pair.Left), artifact(run, pair.Right)) { return false}
+		}
+		if node.Definition.ReceiptFile != "" { return publishText(artifact(run, node.Definition.ReceiptFile), node.Definition.ReceiptText)}
+		return true
+	}
 	if node.Name == "native-r1-self-test" {
 		return publishText(artifact(run, node.Outputs[0]), "exit=42\n")
 	}
@@ -996,8 +1185,8 @@ fn sourceGroup(input text) -> text {
 	return ""
 }
 
-fn groupHash(source text, group text) -> (text, bool) {
-	let manifest, read = fs.ReadText(raw.PathJoin(source, "toolchain/active-sources.txt"), 1048576)
+fn groupHash(source text, manifestPath text, group text) -> (text, bool) {
+	let manifest, read = fs.ReadText(raw.PathJoin(source, manifestPath), 1048576)
 	if read != fs.ReadStatus.Ok{ return "", false}
 	let rows[] text = splitLines(manifest)
 	var inventory text = ""
@@ -1037,11 +1226,12 @@ fn buildStageKey(run BuildRun, node Stage) -> (text, bool) {
 	var hashes[] text = [] text {}
 	for index := 0; index < len(node.Inputs); index ++ {
 		let name text = node.Inputs[index]
-		let group text = sourceGroup(name)
+		var group text = ""
+		if run.FromRecipe{ group = run.SourceGroups[name]} else { group = sourceGroup(name)}
 		var hash text = ""
 		var valid bool = false
 		if group != "" {
-			hash, valid = groupHash(run.Source, group)
+			hash, valid = groupHash(run.Source, run.Manifest, group)
 		} else if name == "source-inventory" {
 			hash, valid = fileSHA256(raw.PathJoin(run.Evidence, "source.inventory"), 1048576)
 		} else if contains(name, "bootstrap/") {
@@ -1053,9 +1243,29 @@ fn buildStageKey(run BuildRun, node Stage) -> (text, bool) {
 		hashes = append(hashes, name + "=" + hash)
 	}
 	var executable text = "/bin/sh"
-	if node.Kind != "package" { executable = buildJob(run, node).Executable}
+	if node.FromRecipe || node.Kind != "package" { executable = buildJob(run, node).Executable}
 	let builderSHA, available = fileSHA256(executable, 16777216)
 	if ! available { return "", false}
+	if node.FromRecipe{
+		let definition qualificationrecipe.Stage = node.Definition
+		for index := 0; index < len(definition.Arguments); index ++ {
+			let input text = definition.Arguments[index]
+			if len(input) <= 7 || input[: 7] != "source:" { continue}
+			let hash, valid = fileSHA256(buildReference(run, input), 1048576)
+			if ! valid { return "", false}
+			hashes = append(hashes, input + "=" + hash)
+		}
+		let policy text = stageJSON(node) + "\n" + definition.Executable + "\n" + strings(definition.Arguments) +
+		"\n" + raw.Decimal(definition.AcceptedExit) + "\n" + definition.ReceiptFile + "\n" + definition.ReceiptText +
+		"\n" + definition.AssemblerRunner + "\n" + definition.AssemblerCompiler + "\n" + strings(definition.ExecutableOutputs)
+		var compared[] text = [] text {}
+		for index := 0; index < len(definition.EqualArtifacts); index ++ {
+			let pair qualificationrecipe.ArtifactPair = definition.EqualArtifacts[index]
+			compared = append(compared, strings([] text { pair.Left, pair.Right}))
+		}
+		return StageKey(node.Name, node.Target, builderSHA, node.Environment, run.Implementation,
+		hashes, node.Predecessors, "bootstrap-recipe-stage-v1:" + digestText(policy + common.Join(compared, ","))), true
+	}
 	return StageKey(node.Name, node.Target, builderSHA, node.Environment, run.Implementation,
 	hashes, [] text {}, "bootstrap-stage-v1"), true
 }
@@ -1080,7 +1290,7 @@ fn buildCacheInventory(node Stage, key text, outputs text, logs text) -> (text, 
 fn copyStageFiles(node Stage, fromOutputs text, fromLogs text, toOutputs text, toLogs text) -> bool {
 	for index := 0; index < len(node.Outputs); index ++ {
 		let name text = node.Outputs[index]
-		if ! copyFileMode(raw.PathJoin(fromOutputs, name), raw.PathJoin(toOutputs, name), outputMode(name)) {
+		if ! copyFileMode(raw.PathJoin(fromOutputs, name), raw.PathJoin(toOutputs, name), outputMode(node, name)) {
 			return false
 		}
 	}
@@ -1266,7 +1476,9 @@ fn startBuildStage(run BuildRun, node Stage) -> BuildWork{
 		if restored < 0 { result.Reason = "validated cache entry could not be restored"; return work}
 	}
 	let job BuildJob = buildJob(run, node)
-	work.Handle = process.Start(run.Token, qualificationRequest(job.Executable, run.Source, job.Arguments, node.TimeoutMS))
+	let request process.Request = qualificationRequest(job.Executable, run.Source, job.Arguments, node.TimeoutMS)
+	if node.FromRecipe{ request.Environment = node.Environment}
+	work.Handle = process.Start(run.Token, request)
 	work.Active = work.Handle.State == 0
 	return work
 }
@@ -1291,10 +1503,10 @@ fn freeMemoryPercent(run BuildRun) -> int {
 	return 0
 }
 
-fn snapshotBuildSource(root text, destination text) -> (text, bool) {
-	let manifest, read = fs.ReadText(raw.PathJoin(root, "toolchain/active-sources.txt"), 1048576)
+fn snapshotBuildSource(root text, destination text, manifestPath text) -> (text, bool) {
+	let manifest, read = fs.ReadText(raw.PathJoin(root, manifestPath), 1048576)
 	if read != fs.ReadStatus.Ok || fs.MakeDirectories(destination) != fs.Status.Ok{ return "", false}
-	let baselineInventory, baseline, inventoried = activeInventory(root)
+	let baselineInventory, baseline, inventoried = activeInventoryAt(root, manifestPath)
 	if ! inventoried { return "", false}
 	let rows[] text = splitLines(manifest)
 	for index := 0; index < len(rows); index ++ {
@@ -1306,8 +1518,8 @@ fn snapshotBuildSource(root text, destination text) -> (text, bool) {
 		if fs.MakeDirectories(raw.PathDir(file)) != fs.Status.Ok ||
 		! copyFileMode(raw.PathJoin(root, relative), file, 420) { return "", false}
 	}
-	let inventory, copied, verified = activeInventory(destination)
-	let finalInventory, after, stable = activeInventory(root)
+	let inventory, copied, verified = activeInventoryAt(destination, manifestPath)
+	let finalInventory, after, stable = activeInventoryAt(root, manifestPath)
 	if ! verified || ! stable || baseline != copied || baseline != after ||
 	baselineInventory != inventory || finalInventory != inventory { return "", false}
 	return inventory, true
@@ -1321,17 +1533,26 @@ fn writeBuildReport(run BuildRun, generation text, results[] StageResult, failed
 	return fs.Publish(raw.PathJoin(run.Evidence, "build-report.json"), [] byte(report), true) == fs.Status.Ok
 }
 
-fn prepareBuild(root text, seed text, evidence text, cache text, token text, noCache bool) -> (BuildRun, text, bool) {
+fn prepareBuild(root text, seed text, evidence text, cache text, token text, noCache bool,
+config qualificationrecipe.Graph, fromRecipe bool) -> (BuildRun, text, bool) {
+	var manifest text = "toolchain/active-sources.txt"
+	var distributionSeed[] text = [] text { "axiom", "compiler.axb"}
+	var installedSeed[] text = [] text { "bin/axiom", "lib/axiom/compiler.axb"}
+	if fromRecipe {
+		manifest = config.Manifest
+		distributionSeed = config.DistributionSeed
+		installedSeed = config.InstalledSeed
+	}
 	let run BuildRun = BuildRun{ Source: raw.PathJoin(evidence, "source"), Artifacts: raw.PathJoin(evidence, "artifacts"),
-		Evidence: evidence, Cache: cache, Token: token, NoCache: noCache}
-	let inventory, frozen = snapshotBuildSource(root, run.Source)
+		Evidence: evidence, Cache: cache, Token: token, NoCache: noCache, Manifest: manifest, SourceGroups: config.SourceGroups, FromRecipe: fromRecipe}
+	let inventory, frozen = snapshotBuildSource(root, run.Source, manifest)
 	if ! frozen || fs.MakeDirectories(run.Artifacts) != fs.Status.Ok ||
 	! publishText(raw.PathJoin(evidence, "source.inventory"), inventory) { return run, "", false}
-	var runner text = raw.PathJoin(seed, "axiom")
-	var compiler text = raw.PathJoin(seed, "compiler.axb")
+	var runner text = raw.PathJoin(seed, distributionSeed[0])
+	var compiler text = raw.PathJoin(seed, distributionSeed[1])
 	if ! raw.IsRegular(runner) {
-		runner = raw.PathJoin(seed, "bin/axiom")
-		compiler = raw.PathJoin(seed, "lib/axiom/compiler.axb")
+		runner = raw.PathJoin(seed, installedSeed[0])
+		compiler = raw.PathJoin(seed, installedSeed[1])
 	}
 	if ! copyFileMode(runner, artifact(run, "seed-runner"), 493) ||
 	! copyFileMode(compiler, artifact(run, "seed-compiler"), 420) { return run, "", false}
@@ -1342,8 +1563,7 @@ fn prepareBuild(root text, seed text, evidence text, cache text, token text, noC
 	return run, digestText(inventory + runnerSHA + compilerSHA + run.Implementation), rOK && cOK && iOK
 }
 
-fn buildStages(through text) -> [] Stage{
-	let graph[] Stage = Graph()
+fn selectBuildStages(graph[] Stage, through text) -> [] Stage{
 	var selected map[text] bool = make(map[text] bool)
 	selected[through] = true
 	for index := len(graph) - 1; index >= 0; index -- {
@@ -1362,21 +1582,160 @@ fn buildStages(through text) -> [] Stage{
 	return stages
 }
 
+fn buildStages(through text) -> [] Stage{ return selectBuildStages(Graph(), through)}
+
+type RecipeExecution struct {
+	Run BuildRun
+	Generation text
+	Nodes map[text] Stage
+	Work map[text] BuildWork
+	Results map[text] StageResult
+	Terminal map[text] bool
+	MemoryPercent int
+	MemoryCheckedMS int
+}
+
+fn admitRecipeStage(execution RecipeExecution, job localrunner.Job, active int) -> bool {
+	if active == 0 { return true}
+	let now int = raw.MonotonicMillis()
+	if execution.MemoryCheckedMS == 0 || now - execution.MemoryCheckedMS >= 1000 {
+		execution.MemoryPercent = localrunner.FreeMemoryPercent(execution.Run.Token, execution.Run.Source)
+		execution.MemoryCheckedMS = now
+	}
+	return execution.MemoryPercent >= job.MemoryFloorPercent
+}
+
+fn startRecipeStage(execution RecipeExecution, job localrunner.Job) -> localrunner.Launch{
+	let node Stage = execution.Nodes[job.ID]
+	if node.Kind == "package" {
+		let packaged StageResult = executePackage(execution.Run, node)
+		execution.Results[job.ID] = packaged
+		execution.Terminal[job.ID] = true
+		if packaged.Status != "completed" { return localrunner.Launch{ Reason: packaged.Reason}}
+		return localrunner.Launch{ Reused: true, Reason: ""}
+	}
+	let work BuildWork = startBuildStage(execution.Run, node)
+	execution.Work[job.ID] = work
+	if work.Active{ cli.Out(job.ID + " started\n")}
+	return localrunner.Launch{ Process: work.Handle, Active: work.Active, Reused: work.Result.Cache == "hit", Reason: work.Result.Reason}
+}
+
+fn finishRecipeStage(execution RecipeExecution, job localrunner.Job, state localrunner.JobResult) -> text {
+	var result StageResult
+	if execution.Terminal[job.ID]{ result = execution.Results[job.ID]
+	} else { result = finishBuildStage(execution.Run, execution.Work[job.ID], state.Process)}
+	execution.Results[job.ID] = result
+	execution.Terminal[job.ID] = true
+	cli.Out(result.Name + " " + result.Status + " " + result.Cache + "\n")
+	if result.Status != "completed" { return result.Reason}
+	return ""
+}
+
+fn checkpointRecipeStages(execution RecipeExecution, report localrunner.Report) -> bool {
+	let preflight StageResult = buildResult("preflight", "completed", "not-applicable")
+	preflight.OutputSHA256 = execution.Generation
+	var results[] StageResult = [] StageResult{ preflight}
+	for index := 0; index < len(report.Results); index ++ {
+		let lane localrunner.JobResult = report.Results[index]
+		if execution.Terminal[lane.ID]{ results = append(results, execution.Results[lane.ID])
+		} else if lane.State == localrunner.JobState.Skipped{
+			let skipped StageResult = buildResult(lane.ID, "skipped", "not-applicable")
+			skipped.Reason = lane.Reason
+			results = append(results, skipped)
+		}
+	}
+	return writeBuildReport(execution.Run, execution.Generation, results, report.FirstFailure)
+}
+
+fn executeRecipeSchedule(run BuildRun, generation text, nodes[] Stage, slots int) -> int {
+	let execution RecipeExecution = RecipeExecution{ Run: run, Generation: generation, Nodes: make(map[text] Stage),
+		Work: make(map[text] BuildWork), Results: make(map[text] StageResult), Terminal: make(map[text] bool)}
+	var jobs[] localrunner.Job = [] localrunner.Job{}
+	for index := 0; index < len(nodes); index ++ {
+		let node Stage = nodes[index]
+		let job localrunner.Job = node.Definition.Job
+		var dependencies[] text = [] text {}
+		for predecessor := 0; predecessor < len(job.Needs); predecessor ++ {
+			if job.Needs[predecessor] != "preflight" { dependencies = append(dependencies, job.Needs[predecessor])}
+		}
+		job.Needs = dependencies
+		job.AcceptedExit = [] int { node.Definition.AcceptedExit}
+		jobs = append(jobs, job)
+		execution.Nodes[job.ID] = node
+	}
+	let plan, invalid = localrunner.PlanJobs(jobs, slots)
+	if invalid != "" { return common.Operational("qualify", invalid)}
+	let adapter localrunner.Adapter = localrunner.Adapter{
+		Admit: fn(job localrunner.Job, active int) -> bool { return admitRecipeStage(execution, job, active)},
+		Start: fn(job localrunner.Job) -> localrunner.Launch{ return startRecipeStage(execution, job)},
+		Poll: process.Poll, Cancel: process.Cancel,
+		Finalize: fn(job localrunner.Job, state localrunner.JobResult) -> text { return finishRecipeStage(execution, job, state)},
+		Checkpoint: fn(report localrunner.Report) -> bool { return checkpointRecipeStages(execution, report)},
+	}
+	let report localrunner.Report = localrunner.Run(plan, adapter)
+	var events[] text = [] text {}
+	for index := 0; index < len(report.Events); index ++ {
+		let event localrunner.Event = report.Events[index]
+		var transition text = "finish"
+		if event.Transition == localrunner.Transition.Started{ transition = "start"}
+		events = append(events, "{\"name\":" + json.Quote(event.ID) + ",\"event\":" + json.Quote(transition) +
+		",\"monotonicMs\":" + raw.Decimal(event.AtMS) + "}")
+	}
+	if ! publishText(raw.PathJoin(run.Evidence, "stage-events.json"), "[" + common.Join(events, ",") + "]\n") {
+		return common.Operational("qualify", "could not retain build stage events")
+	}
+	if report.FirstFailure == "" { return 0}
+	cli.Err("qualify: first failing stage: " + report.FirstFailure + "\n")
+	return 1
+}
+
 fn runBuildGraph(root text, seed text, evidence text, cache text, noCache bool, resume text, through text) -> int {
-	if ! raw.IsAbs(root) || ! raw.IsAbs(seed) || ! raw.IsAbs(evidence) || ! raw.IsAbs(cache) {
+	if ! raw.IsAbs(root) || seed != "" && ! raw.IsAbs(seed) || ! raw.IsAbs(evidence) || ! raw.IsAbs(cache) {
 		return common.Operational("qualify", "build paths must be absolute")
 	}
 	if ! raw.CapabilityGranted("process.exec") {
 		return common.Operational("qualify", "process.exec capability is required")
 	}
-	let nodes[] Stage = buildStages(through)
+	var graph[] Stage = [] Stage{}
+	var plan text = ""
+	var recipeSHA text = ""
+	var slots int = 2
+	var config qualificationrecipe.Graph
+	var effectiveSeed text = seed
+	if qualificationrecipe.Declared(root) {
+		let recipe, readProblem = qualificationrecipe.Read(root)
+		if readProblem != "" { return common.Operational("qualify", readProblem)}
+		let loaded, graphProblem = qualificationrecipe.BuildGraph(recipe)
+		if graphProblem != "" { return common.Operational("qualify", graphProblem)}
+		graph = recipeStages(loaded)
+		config = loaded
+		if effectiveSeed == "" {
+			if config.SeedPolicy == "checkout" { effectiveSeed = raw.PathJoin(root, config.SeedDirectory)
+			} else { effectiveSeed = matchingPathSeed(config)}
+			if effectiveSeed == "" { return common.Operational("qualify", "could not validate the matching axiom installation as the bootstrap seed")}
+		}
+		slots = loaded.Slots
+		recipeSHA = recipe.SHA256
+		plan = configuredPlan(graph, recipeSHA, slots)
+	} else {
+		if effectiveSeed == "" { return common.Operational("qualify", "a bootstrap seed or checkout qualification recipe is required")}
+		graph = Graph()
+		plan = PlanJSON()
+	}
+	let nodes[] Stage = selectBuildStages(graph, through)
 	if len(nodes) == 0 || through != "" && nodes[len(nodes) - 1].Name != through {
 		return common.Operational("qualify", "unknown build stage: " + through)
 	}
 	if ! emptyDirectory(evidence) { return common.Operational("qualify", "evidence directory must be empty")}
-	let run, generation, ready = prepareBuild(root, seed, evidence, cache, raw.CapabilityToken("process.exec"), noCache)
-	if ! ready || ! publishText(raw.PathJoin(evidence, "plan.json"), PlanJSON()) {
+	let run, generation, ready = prepareBuild(root, effectiveSeed, evidence, cache, raw.CapabilityToken("process.exec"), noCache, config, recipeSHA != "")
+	if ! ready || ! publishText(raw.PathJoin(evidence, "plan.json"), plan) {
 		return common.Operational("qualify", "could not freeze source and seed")
+	}
+	if recipeSHA != "" {
+		let frozen, readProblem = qualificationrecipe.Read(run.Source)
+		if readProblem != "" || frozen.SHA256 != recipeSHA {
+			return common.Operational("qualify", "qualification recipe changed while freezing build inputs")
+		}
 	}
 	if resume != "" {
 		let previous, read = fs.ReadText(raw.PathJoin(resume, "build-report.json"), 1048576)
@@ -1385,6 +1744,7 @@ fn runBuildGraph(root text, seed text, evidence text, cache text, noCache bool, 
 			return common.Operational("qualify", "resume requires the same frozen source, seed, and executor")
 		}
 	}
+	if recipeSHA != "" { return executeRecipeSchedule(run, generation, nodes, slots)}
 	let preflight StageResult = buildResult("preflight", "completed", "not-applicable")
 	preflight.OutputSHA256 = generation
 	var results[] StageResult = [] StageResult{ preflight}
@@ -1416,7 +1776,7 @@ fn runBuildGraph(root text, seed text, evidence text, cache text, noCache bool, 
 			cli.Out(result.Name + " " + result.Status + " " + result.Cache + "\n")
 		}
 		active = remaining
-		for index := 0; index < len(nodes) && len(active) < 2 && firstFailure == ""; index ++ {
+		for index := 0; index < len(nodes) && len(active) < slots && firstFailure == ""; index ++ {
 			if ! queued[index]{ continue}
 			let node Stage = nodes[index]
 			var runnable bool = true
@@ -1598,6 +1958,12 @@ fn QualifyRelease(root text, executable text, evidence text, cache text, noCache
 	if ! frozen { return common.Operational("qualify", "could not freeze the active source inventory")}
 	let inputsSHA, inputsOK = releaseInputIdentity(root, sourceSHA, input.Archive == "")
 	if ! inputsOK { return common.Operational("qualify", "could not hash the release inputs")}
+	var recipeSHA text = ""
+	if qualificationrecipe.Declared(root) {
+		let recipe, readProblem = qualificationrecipe.Read(root)
+		if readProblem != "" { return common.Operational("qualify", readProblem)}
+		recipeSHA = recipe.SHA256
+	}
 	let distributionSHA text = input.CandidateSHA256
 	var arguments[] text = [] text { "verify", "release", "--evidence", evidence, "--candidate-sha256", distributionSHA}
 	if input.Archive != "" {
@@ -1651,6 +2017,7 @@ fn QualifyRelease(root text, executable text, evidence text, cache text, noCache
 	let marker text = "{\"schema\":1,\"key\":" + json.Quote(key) +
 	",\"sourceSHA256\":" + json.Quote(sourceSHA) + ",\"distributionSHA256\":" + json.Quote(distributionSHA) +
 	",\"archiveSHA256\":" + json.Quote(archiveReceipt[: 64]) +
+	",\"recipeSHA256\":" + json.Quote(recipeSHA) +
 	",\"acceptance\":\"M18-release\",\"inputClosureSHA256\":" + json.Quote(inputsSHA) +
 	",\"sourceInventorySHA256\":" + json.Quote(digestText(inventory)) + "}\n"
 	if ! publishText(raw.PathJoin(evidence, "m47-qualification.json"), marker) { return 1}
@@ -1701,6 +2068,19 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	if preflight != "" && (!raw.IsAbs(preflight) || ! outsideSource(root, preflight)) {
 		return common.Operational("qualify", "preflight evidence must be an absolute path outside the source root")
 	}
+	var releaseConfig qualificationrecipe.Verification = qualificationrecipe.Verification{
+		ArchiveScript: "scripts/package-m62.sh", Distribution: "release/darwin-arm64", StageMetadata: "toolchain/stage0.json",
+		CandidateArchive: "candidate.tar.gz", SourceExclusions: [] text { ".git", "release", "historical", "bin"}}
+	var recipeSHA text = ""
+	if qualificationrecipe.Declared(root) {
+		let recipe, readProblem = qualificationrecipe.Read(root)
+		if readProblem != "" { return common.Operational("qualify", readProblem)}
+		let settings, invalid = qualificationrecipe.VerificationSettings(recipe)
+		if invalid != "" { return common.Operational("qualify", invalid)}
+		if preflight == "" { return common.Operational("qualify", "recipe release qualification requires installed preflight evidence")}
+		releaseConfig = settings
+		recipeSHA = recipe.SHA256
+	}
 	if ! emptyDirectory(evidence) {
 		return common.Operational("qualify", "evidence directory must be empty")
 	}
@@ -1708,11 +2088,23 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	let archive text = raw.PathJoin(evidence, "source.tar")
 	let token text = raw.CapabilityToken("process.exec")
 	// Anchor exclusions to keep nested release metadata and test fixtures.
+	var archived[] text = [] text { "-cf", archive}
+	for index := 0; index < len(releaseConfig.SourceExclusions); index ++ {
+		let path text = releaseConfig.SourceExclusions[index]
+		if ! localrunner.RelativeFile(path) || contains(path, "/") { return common.Operational("qualify", "invalid source exclusion " + path)}
+		archived = append(archived, "--exclude=^./" + path)
+	}
+	archived = append(archived, ".")
 	if fs.MakeDirectories(checkout) != fs.Status.Ok ||
-	! releasePreparation(token, root, evidence, "source-archive", "/usr/bin/tar",
-	[] text { "-cf", archive, "--exclude=^./.git", "--exclude=^./release", "--exclude=^./historical", "--exclude=^./bin", "."}, [] text {}) ||
+	! releasePreparation(token, root, evidence, "source-archive", "/usr/bin/tar", archived, [] text {}) ||
 	! releasePreparation(token, root, evidence, "source-unpack", "/usr/bin/tar", [] text { "-xf", archive, "-C", checkout}, [] text {}) {
 		return common.Operational("qualify", "could not freeze the clean release source")
+	}
+	if recipeSHA != "" {
+		let frozen, readProblem = qualificationrecipe.Read(checkout)
+		if readProblem != "" || frozen.SHA256 != recipeSHA {
+			return common.Operational("qualify", "qualification recipe changed while freezing release inputs")
+		}
 	}
 	if preflight != "" {
 		if ! matchesPreflight(checkout, preflight) {
@@ -1730,19 +2122,19 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	let status int = runBuildGraph(checkout, seed, buildEvidence, cache, noCache, resume, "")
 	if status != 0 { return status}
 	let distribution text = raw.PathJoin(buildEvidence, "artifacts/distribution")
-	let releaseParent text = raw.PathJoin(checkout, "release")
-	let stock text = raw.PathJoin(releaseParent, "darwin-arm64")
+	let stock text = raw.PathJoin(checkout, releaseConfig.Distribution)
+	let releaseParent text = raw.PathDir(stock)
 	if fs.MakeDirectories(releaseParent) != fs.Status.Ok ||
 	! releasePreparation(token, checkout, evidence, "stage-distribution", "/bin/cp",
 	[] text { "-R", distribution, stock}, [] text {}) {
 		return common.Operational("qualify", "could not stage the graph distribution")
 	}
-	let stage0, read = fs.ReadBytes(raw.PathJoin(stock, "toolchain/stage0.json"), 1048576)
-	let candidateArchive text = raw.PathJoin(evidence, "candidate.tar.gz")
+	let stage0, read = fs.ReadBytes(raw.PathJoin(stock, releaseConfig.StageMetadata), 1048576)
+	let candidateArchive text = raw.PathJoin(evidence, releaseConfig.CandidateArchive)
 	if read != fs.ReadStatus.Ok ||
-	fs.Publish(raw.PathJoin(checkout, "toolchain/stage0.json"), stage0, true) != fs.Status.Ok ||
+	fs.Publish(raw.PathJoin(checkout, releaseConfig.StageMetadata), stage0, true) != fs.Status.Ok ||
 	! releasePreparation(token, checkout, evidence, "package-distribution", "/bin/sh",
-	[] text { raw.PathJoin(checkout, "scripts/package-m62.sh"), candidateArchive}, [] text {}) {
+	[] text { raw.PathJoin(checkout, releaseConfig.ArchiveScript), candidateArchive}, [] text {}) {
 		return common.Operational("qualify", "could not package the graph distribution")
 	}
 	let archiveSHA, hashed = fileSHA256(candidateArchive, 16777216)
@@ -1770,6 +2162,377 @@ fn fieldValue(object text, field text) -> text {
 	let value, present = json.Field(values, field)
 	if ! present { return ""}
 	return value
+}
+
+fn caseText(object text, key text) -> text {
+	let value, valid = json.String(fieldValue(object, key))
+	if ! valid { return ""}
+	return value
+}
+
+fn cacheScenario(definition text, steps[] text, directory text) -> (text, text) {
+	let acceptance text = caseText(definition, "acceptance")
+	let stage text = caseText(definition, "stage")
+	let target text = caseText(definition, "target")
+	let before text = digestText(caseText(definition, "predecessor"))
+	let environment, environmentOK = json.StringArray(fieldValue(definition, "environment"))
+	let inputs, inputsOK = json.StringArray(fieldValue(definition, "inputs"))
+	if ! localrunner.ValidName(stage) || target == "" || acceptance == "" || ! environmentOK || ! inputsOK {
+		return "", "invalid conformance cache entry"
+	}
+	let key text = StageKey(stage, target, digestText(caseText(definition, "builder")), environment,
+	digestText(caseText(definition, "implementation")), inputs, [] text { before}, acceptance)
+	let entry CacheEntry = CacheEntry{ Stage: stage, Key: key, SourceSHA256: digestText(caseText(definition, "source")),
+		PredecessorSHA256: before, Acceptance: acceptance, Output: caseText(definition, "output"),
+		Stdout: caseText(definition, "stdout"), Stderr: caseText(definition, "stderr"), Trace: caseText(definition, "trace")}
+	var fields[] text = [] text { "\"interruptedAfter\":" + json.Quote(stage),
+		"\"artifactSHA256\":" + json.Quote(digestText(entry.Output)),
+		"\"evidenceSHA256\":" + json.Quote(digestText(entry.Stdout + entry.Stderr + entry.Trace))}
+	for index := 0; index < len(steps); index ++ {
+		let step text = steps[index]
+		let operation text = caseText(step, "op")
+		let field text = caseText(step, "field")
+		if operation == "store" {
+			let stored, disposition = CacheStoreText(directory, entry)
+			if ! stored { return "", "cache store failed: " + disposition}
+			if field != "" { fields = append(fields, json.Quote(field) + ":" + json.Quote(disposition))}
+			continue
+		}
+		if operation == "corrupt" {
+			let member text = caseText(step, "member")
+			if member != "output" && member != "stdout" && member != "stderr" && member != "trace" && member != "manifest" {
+				return "", "unknown cache fixture member"
+			}
+			let entryRoot text = cacheEntryPath(directory, key)
+			let target text = raw.PathJoin(entryRoot, member)
+			if fs.SetMode(entryRoot, 448) != fs.Status.Ok || fs.SetMode(target, 384) != fs.Status.Ok ||
+			fs.Remove(target) != fs.Status.Ok || ! publishText(target, caseText(step, "contents")) {
+				return "", "could not write the isolated corrupt cache fixture"
+			}
+			continue
+		}
+		if field == "" { return "", "a conformance cache observation requires a report field"}
+		var observed text = ""
+		if operation == "restore" {
+			let result CacheRestore = CacheRestoreText(directory, key, digestText(caseText(step, "source")), before, acceptance)
+			var disposition text = result.Reason
+			if result.Hit{ disposition = "hit"}
+			if disposition != caseText(step, "expect") { return "", "restore observed " + disposition}
+			observed = json.Quote(disposition)
+		} else if operation == "inspect" {
+			observed = json.Quote(CacheInspectJSON(directory))
+		} else if operation == "evict" {
+			let maximum, valid = json.Int(fieldValue(step, "maximum"))
+			let expected, expectedOK = json.Int(fieldValue(step, "expect"))
+			if ! valid || ! expectedOK || maximum < 0 { return "", "invalid cache eviction expectation"}
+			let removed, evicted = CacheEvictTo(directory, maximum)
+			if ! evicted || removed != expected { return "", "cache eviction count differed"}
+			observed = raw.Decimal(removed)
+		} else { return "", "unknown cache operation " + operation}
+		fields = append(fields, json.Quote(field) + ":" + observed)
+	}
+	return common.Join(fields, ","), ""
+}
+
+fn terminateScenario(ids[] text, active map[text] bool, processes map[text] process.AsyncPrimitive) {
+	for index := 0; index < len(ids); index ++ {
+		let id text = ids[index]
+		if active[id]{ let terminated process.AsyncPrimitive = process.Cancel(processes[id])}
+	}
+}
+
+fn processScenario(definition text, steps[] text, evidence text, token text) -> (text, text) {
+	var ids[] text = [] text {}
+	let used map[text] bool = make(map[text] bool)
+	let active map[text] bool = make(map[text] bool)
+	let processes map[text] process.AsyncPrimitive = make(map[text] process.AsyncPrimitive)
+	var rows[] text = [] text {}
+	var firstFailure text = ""
+	for index := 0; index < len(steps); index ++ {
+		let step text = steps[index]
+		let id text = caseText(step, "id")
+		let operation text = caseText(step, "op")
+		if ! localrunner.ValidName(id) {
+			terminateScenario(ids, active, processes)
+			return "", "invalid conformance process ID"
+		}
+		if operation == "start" {
+			let timeout, valid = json.Int(fieldValue(step, "timeoutMs"))
+			let args, argsOK = json.StringArray(fieldValue(step, "args"))
+			let executable text = caseText(step, "executable")
+			if used[id] || ! raw.IsAbs(executable) || ! valid || timeout < 1 || timeout > 30000 || ! argsOK {
+				terminateScenario(ids, active, processes)
+				return "", "invalid conformance process start " + id
+			}
+			let started process.AsyncPrimitive = process.Start(token, qualificationRequest(executable, evidence, args, timeout))
+			if started.State != 0 {
+				terminateScenario(ids, active, processes)
+				return "", "could not start conformance process " + id
+			}
+			ids = append(ids, id)
+			used[id] = true
+			active[id] = true
+			processes[id] = started
+			continue
+		}
+		if ! active[id] || (operation != "wait" && operation != "cancel") {
+			terminateScenario(ids, active, processes)
+			return "", "invalid conformance process operation " + operation + " for " + id
+		}
+		var observed process.AsyncPrimitive
+		if operation == "cancel" { observed = process.Cancel(processes[id])
+		} else { observed = process.Wait(processes[id])}
+		active[id] = false
+		let outcome, outcomeOK = json.Int(fieldValue(step, "outcome"))
+		let exit, checkExit = json.Int(fieldValue(step, "exit"))
+		let stderr, checkStderr = json.String(fieldValue(step, "stderr"))
+		if ! recordPrimitive(evidence, id, observed) || ! outcomeOK || observed.Outcome != outcome ||
+		fieldValue(step, "exit") != "" && ! checkExit || fieldValue(step, "stderr") != "" && ! checkStderr ||
+		checkExit && observed.Status != exit || checkStderr && text(observed.Stderr) != stderr {
+			terminateScenario(ids, active, processes)
+			return "", "process assertion failed for " + id
+		}
+		if observed.Outcome == 3 && observed.Status != 0 && firstFailure == "" { firstFailure = id}
+		rows = append(rows, "{\"id\":" + json.Quote(id) + ",\"outcome\":" + raw.Decimal(observed.Outcome) +
+		",\"exit\":" + raw.Decimal(observed.Status) + ",\"elapsedMs\":" + raw.Decimal(observed.ElapsedMS) + "}")
+	}
+	for index := 0; index < len(ids); index ++ {
+		if ! active[ids[index]]{ continue}
+		terminateScenario(ids, active, processes)
+		return "", "conformance recipe left a process active"
+	}
+	return "\"archiveSHA256\":" + json.Quote(digestText(caseText(definition, "archive"))) +
+	",\"firstFailingStage\":" + json.Quote(firstFailure) + ",\"published\":false,\"cleanup\":\"complete\",\"results\":[" + common.Join(rows, ",") + "]", ""
+}
+
+fn fixtureState(value localrunner.JobState) -> text {
+	if value == localrunner.JobState.Completed{ return "completed"}
+	if value == localrunner.JobState.Failed{ return "failed"}
+	if value == localrunner.JobState.Cancelled{ return "cancelled"}
+	if value == localrunner.JobState.Skipped{ return "skipped"}
+	return "invalid"
+}
+
+fn graphScenario(definition text, steps[] text, evidence text, token text) -> (text, text) {
+	let slots, slotsOK = json.Int(fieldValue(definition, "slots"))
+	if ! slotsOK { return "", "invalid fixture job limit"}
+	let expectations map[text] text = make(map[text] text)
+	var jobs[] localrunner.Job = [] localrunner.Job{}
+	for index := 0; index < len(steps); index ++ {
+		let step text = steps[index]
+		let id text = caseText(step, "id")
+		let needs, needsOK = json.StringArray(fieldValue(step, "needs"))
+		let args, argsOK = json.StringArray(fieldValue(step, "args"))
+		let timeout, timeoutOK = json.Int(fieldValue(step, "timeoutMs"))
+		if ! needsOK || ! argsOK || ! timeoutOK || timeout < 1 || timeout > 30000 || caseText(step, "expect") == "" {
+			return "", "invalid fixture job at index " + raw.Decimal(index)
+		}
+		expectations[id] = step
+		jobs = append(jobs, localrunner.Job{ ID: id, Needs: needs, Inputs: [] text {}, Outputs: [] text {},
+			Action: localrunner.Action{ Kind: localrunner.ActionKind.LocalTool, Binding: "fixture",
+				Executable: caseText(step, "executable"), Arguments: args}, AcceptedExit: [] int { 0}, TimeoutMS: timeout})
+	}
+	let plan, invalid = localrunner.PlanJobs(jobs, slots)
+	if invalid != "" { return "", invalid}
+	let adapter localrunner.Adapter = localrunner.Adapter{
+		Admit: fn(job localrunner.Job, active int) -> bool { return true},
+		Start: fn(job localrunner.Job) -> localrunner.Launch{
+			let child process.AsyncPrimitive = process.Start(token, qualificationRequest(job.Action.Executable, evidence,
+			job.Action.Arguments, job.TimeoutMS))
+			return localrunner.Launch{ Active: child.State == 0, Process: child}
+		},
+		Poll: process.Poll, Cancel: process.Cancel,
+		Finalize: fn(job localrunner.Job, result localrunner.JobResult) -> text {
+			if ! recordPrimitive(evidence, job.ID, result.Process) { return "could not retain fixture job evidence"}
+			return ""
+		},
+		Checkpoint: fn(report localrunner.Report) -> bool { return true},
+	}
+	let report localrunner.Report = localrunner.Run(plan, adapter)
+	if report.FirstFailure != caseText(definition, "firstFailure") || len(report.Results) != len(steps) {
+		return "", "unexpected first fixture job failure " + report.FirstFailure
+	}
+	var rows[] text = [] text {}
+	for index := 0; index < len(report.Results); index ++ {
+		let result localrunner.JobResult = report.Results[index]
+		let state text = fixtureState(result.State)
+		let step text = expectations[result.ID]
+		let stdout, checkStdout = json.String(fieldValue(step, "stdout"))
+		let stderr, checkStderr = json.String(fieldValue(step, "stderr"))
+		if result.State != localrunner.JobState.Skipped && ! raw.IsRegular(raw.PathJoin(evidence, result.ID + ".trace")) {
+			return "", "missing fixture job evidence for " + result.ID
+		}
+		if state != caseText(step, "expect") || fieldValue(step, "stdout") != "" && (!checkStdout || stdout != text(result.Process.Stdout)) ||
+		fieldValue(step, "stderr") != "" && (!checkStderr || stderr != text(result.Process.Stderr)) {
+			return "", "fixture job assertion failed for " + result.ID
+		}
+		rows = append(rows, "{\"id\":" + json.Quote(result.ID) + ",\"state\":" + json.Quote(state) + "}")
+	}
+	return "\"firstFailingStage\":" + json.Quote(report.FirstFailure) + ",\"results\":[" + common.Join(rows, ",") + "]", ""
+}
+
+fn preflightScenario(recipe qualificationrecipe.Loaded, root text, definition text, steps[] text, evidence text) -> (text, text) {
+	let input text = caseText(definition, "sourceFixture")
+	if ! localrunner.RelativeFile(input) { return "", "invalid preflight source fixture"}
+	let source text = raw.PathJoin(root, input)
+	let seen map[text] bool = make(map[text] bool)
+	var rows[] text = [] text {}
+	for index := 0; index < len(steps); index ++ {
+		let step text = steps[index]
+		let id text = caseText(step, "id")
+		let changed, changedOK = json.StringArray(fieldValue(step, "changed"))
+		let outcomes, outcomesOK = json.StringArray(fieldValue(step, "outcomes"))
+		let fixture text = caseText(step, "formatFixture")
+		if ! localrunner.ValidName(id) || seen[id] || ! changedOK || ! outcomesOK || len(outcomes) > 32 || ! localrunner.RelativeFile(fixture) {
+			return "", "invalid preflight fixture step " + id
+		}
+		seen[id] = true
+		let focus, problem = qualificationrecipe.Focused(recipe, changed)
+		if problem != "" { return "", problem}
+		let destination text = raw.PathJoin(evidence, id)
+		let plan text = recipeFocusedJSON(changed, focus, recipe.SHA256)
+		if ! fixturePreflight(source, destination, plan, [] text { raw.PathJoin(root, fixture)}, outcomes, index + 1) {
+			return "", "could not retain preflight fixture " + id
+		}
+		let report, read = fs.ReadText(raw.PathJoin(destination, "preflight-report.json"), 1048576)
+		let passes, passesOK = json.Int(fieldValue(step, "focusedPasses"))
+		let replayCount, replayOK = json.Int(fieldValue(step, "fullReplays"))
+		let expectedRepeat, repeatOK = json.Int(fieldValue(step, "repeat"))
+		let selected text = caseText(step, "selected")
+		let expectedReason text = caseText(step, "reasonContains")
+		if read != fs.ReadStatus.Ok || caseText(report, "status") != caseText(step, "status") || ! passesOK ||
+		fieldValue(report, "focusedPasses") != raw.Decimal(passes) ||
+		! replayOK || fieldValue(report, "fullReplays") != raw.Decimal(replayCount) ||
+		fieldValue(report, "sourceFrozen") != boolJSON(replayCount == 1) ||
+		(repeatOK && focus.Repeat != expectedRepeat) ||
+		(expectedReason != "" && ! contains(caseText(report, "reason"), expectedReason)) {
+			return "", "preflight assertion failed for " + id
+		}
+		if selected != "" {
+			var found bool = false
+			for suite := 0; suite < len(focus.Selected); suite ++ {
+				if focus.Selected[suite].Label == selected { found = true}
+			}
+			if ! found { return "", "preflight did not select " + selected}
+		}
+		rows = append(rows, "{\"id\":" + json.Quote(id) + ",\"status\":" + json.Quote(caseText(report, "status")) + "}")
+	}
+	return "\"results\":[" + common.Join(rows, ",") + "]", ""
+}
+
+fn recipeConformance(requestedRoot text, selected text, evidence text) -> int {
+	let root, resolved = fs.ResolvePath(requestedRoot)
+	if resolved != fs.Status.Ok || ! raw.IsAbs(evidence) || ! outsideSource(root, evidence) {
+		return common.Operational("qualify", "conformance requires a checkout root and separate absolute evidence directory")
+	}
+	let recipe, problem = qualificationrecipe.Read(root)
+	if problem != "" { return common.Operational("qualify", problem)}
+	let cases text = fieldValue(fieldValue(recipe.Document, "conformance"), "cases")
+	let definition text = fieldValue(cases, selected)
+	let steps, valid = json.Array(fieldValue(definition, "steps"))
+	let reportName text = caseText(definition, "report")
+	let kind text = caseText(definition, "kind")
+	if kind == "release-evidence" { return common.Operational("qualify", "case " + selected + " requires " + caseText(definition, "required"))}
+	let configured text = fieldValue(definition, "configured")
+	let fieldsValue, configuredOK = json.Object(configured)
+	if(kind != "observations" && (!valid || len(steps) == 0 || len(steps) > 32)) || ! localrunner.RelativeFile(reportName) ||
+	contains(reportName, "/") || (kind != "cache" && kind != "process" && kind != "observations" && kind != "graph" && kind != "preflight") ||
+	(configured != "" && ! configuredOK) || (kind == "observations" && ! configuredOK) {
+		return common.Operational("qualify", "unknown or invalid recipe conformance case " + selected)
+	}
+	let token text = raw.CapabilityToken("process.exec")
+	if(kind == "process" || kind == "graph") && token == "" { return common.Operational("qualify", "process.exec capability is required")}
+	if ! emptyDirectory(evidence) { return common.Operational("qualify", "conformance evidence directory must be empty")}
+	var fields text = ""
+	var failure text = ""
+	if kind == "cache" {
+		let cache text = raw.PathJoin(evidence, "fixture-cache")
+		if ! emptyDirectory(cache) { return common.Operational("qualify", "could not reserve isolated fixture cache")}
+		fields, failure = cacheScenario(definition, steps, cache)
+	} else if kind == "process" { fields, failure = processScenario(definition, steps, evidence, token)
+	} else if kind == "graph" { fields, failure = graphScenario(definition, steps, evidence, token)
+	} else if kind == "preflight" { fields, failure = preflightScenario(recipe, root, definition, steps, evidence)}
+	var header text = "{\"schema\":1,\"kind\":\"fixture\",\"case\":" + json.Quote(selected) +
+	",\"recipeSHA256\":" + json.Quote(recipe.SHA256)
+	if failure != "" {
+		let retained bool = publishText(raw.PathJoin(evidence, reportName), header + ",\"failure\":" + json.Quote(failure) + "}\n")
+		cli.Err("qualify: " + failure + "\n")
+		return 1
+	}
+	if fields != "" { header += "," + fields}
+	if configuredOK { header += ",\"configured\":" + configured}
+	if ! publishText(raw.PathJoin(evidence, reportName), header + "}\n") {
+		return common.Operational("qualify", "could not retain conformance observations")
+	}
+	return 0
+}
+
+fn matchingPathRunner() -> text {
+	let directories, parsed = text.Split(raw.Getenv("PATH"), ":", 1024)
+	if parsed != text.EditStatus.Ok{ return ""}
+	for index := 0; index < len(directories); index ++ {
+		let file text = raw.PathJoin(directories[index], "axiom")
+		let executable, resolved = fs.ResolvePath(file)
+		let info, read = fs.Metadata(executable)
+		if resolved != fs.Status.Ok || read != fs.Status.Ok || info.Kind != fs.Kind.Regular || ! info.Executable{ continue}
+		let bin text = raw.PathDir(executable)
+		let sidecars[] text = [] text { raw.PathJoin(bin, "toolchain.axb"), raw.PathJoin(raw.PathDir(bin), "lib/axiom/toolchain.axb")}
+		for candidate := 0; candidate < len(sidecars); candidate ++ {
+			let data, loaded = raw.ReadBytes(sidecars[candidate], 16777216)
+			if loaded && len(data) >= 52 && raw.Hex(data[20: 52]) == raw.ArtifactFingerprint() { return executable}
+		}
+		return ""
+	}
+	return ""
+}
+
+fn matchingPathSeed(config qualificationrecipe.Graph) -> text {
+	let runner text = matchingPathRunner()
+	if runner == "" { return ""}
+	let bin text = raw.PathDir(runner)
+	var root text = raw.PathDir(bin)
+	var files[] text = config.InstalledSeed
+	var manifest text = config.InstalledProvenance
+	if raw.PathJoin(bin, config.DistributionSeed[0]) == runner && raw.IsRegular(raw.PathJoin(bin, config.DistributionSeed[1])) {
+		root = bin
+		files = config.DistributionSeed
+		manifest = config.DistributionProvenance
+	}
+	if raw.PathJoin(root, files[0]) != runner { return ""}
+	let metadata, read = fs.ReadText(raw.PathJoin(root, manifest), 1048576)
+	if read != fs.ReadStatus.Ok{ return ""}
+	let runnerSHA, runnerRead = fileSHA256(runner, 16777216)
+	let compilerSHA, compilerRead = fileSHA256(raw.PathJoin(root, files[1]), 16777216)
+	let expectedRunner text = caseText(fieldValue(metadata, "runner"), "sha256")
+	let expectedCompiler text = caseText(fieldValue(fieldValue(metadata, "payloads"), "compiler.axb"), "sha256")
+	if ! runnerRead || ! compilerRead || runnerSHA != expectedRunner || compilerSHA != expectedCompiler { return ""}
+	return root
+}
+
+fn configuredPreflight(args[] text) -> int {
+	var root text = ""
+	var runner text = ""
+	var evidence text = ""
+	var changed text = ""
+	if len(args) % 2 != 0 { return common.Operational("usage", "preflight options require a value")}
+	for index := 0; index < len(args); index += 2 {
+		let key text = args[index]
+		let value text = args[index + 1]
+		if value == "" { return common.Operational("usage", "missing value for " + key)}
+		if key == "--root" && root == "" { root = value
+		} else if key == "--runner" && runner == "" { runner = value
+		} else if key == "--evidence" && evidence == "" { evidence = value
+		} else if key == "--changed" && changed == "" { changed = value
+		} else { return common.Operational("usage", "unknown or duplicate preflight option " + key)}
+	}
+	if root == "" { root = "."}
+	if runner == "" { runner = matchingPathRunner()}
+	if runner == "" { return common.Operational("qualify", "could not identify a matching axiom on PATH; supply --runner")}
+	let physical, resolved = fs.ResolvePath(root)
+	if resolved != fs.Status.Ok || evidence == "" { return common.Operational("qualify", "preflight requires a checkout and an evidence directory")}
+	var paths[] text = [] text {}
+	if changed != "" { paths = splitComma(changed)}
+	return checkedPreflight(physical, runner, evidence, paths)
 }
 
 fn stageDisposition(stages[] text, name text, disposition text) -> bool {
@@ -1853,19 +2616,25 @@ fn ControlledFailure(evidence text) -> bool {
 }
 
 fn Command(args[] text) -> int {
-	if len(args) == 1 && args[0] == "plan" {
-		cli.Out(PlanJSON())
+	if len(args) == 7 && args[0] == "conformance" && args[1] == "--root" && args[3] == "--case" && args[5] == "--evidence" {
+		return recipeConformance(args[2], args[4], args[6])
+	}
+	if len(args) > 0 && args[0] == "plan" {
+		var requested text = "."
+		if len(args) == 3 && args[1] == "--root" && args[2] != "" { requested = args[2]
+		} else if len(args) != 1 { return common.Operational("usage", "qualify plan [--root ROOT]")}
+		let root, resolved = fs.ResolvePath(requested)
+		if resolved != fs.Status.Ok{ return common.Operational("qualify", "could not resolve the checkout root")}
+		if len(args) == 1 && ! qualificationrecipe.Declared(root) {
+			cli.Out(PlanJSON())
+			return 0
+		}
+		let plan, problem = recipePlan(root)
+		if problem != "" { return common.Operational("qualify", problem)}
+		cli.Out(plan)
 		return 0
 	}
-	if(len(args) == 7 || len(args) == 9) && args[0] == "preflight" && args[1] == "--root" &&
-	args[3] == "--runner" && args[5] == "--evidence" {
-		var changed[] text = [] text {}
-		if len(args) == 9 {
-			if args[7] != "--changed" || args[8] == "" { return common.Operational("usage", "preflight accepts --changed CSV")}
-			changed = splitComma(args[8])
-		}
-		return checkedPreflight(args[2], args[4], args[6], changed)
-	}
+	if len(args) > 0 && args[0] == "preflight" { return configuredPreflight(args[1:])}
 	if len(args) == 5 && args[0] == "compare-build" && args[1] == "--cached" && args[3] == "--uncached" {
 		if ! compareBuildEvidence(args[2], args[4]) {
 			return common.Operational("qualify", "build evidence differs or does not show native and compiler cache hits")
@@ -1873,13 +2642,28 @@ fn Command(args[] text) -> int {
 		cli.Out("PASS identical build artifacts and stage evidence\n")
 		return 0
 	}
-	if len(args) >= 9 && args[0] == "build" && args[1] == "--root" &&
-	args[3] == "--seed" && args[5] == "--evidence" && args[7] == "--cache" {
+	if len(args) > 0 && args[0] == "build" {
 		var noCache bool = false
 		var resume text = ""
 		var through text = ""
-		for index := 9; index < len(args); index ++ {
+		var root text = ""
+		var seed text = ""
+		var evidence text = ""
+		var cache text = ""
+		for index := 1; index < len(args); index ++ {
 			if args[index] == "--no-cache" && ! noCache { noCache = true
+			} else if args[index] == "--root" && root == "" && index + 1 < len(args) && args[index + 1] != "" {
+				index ++
+				root = args[index]
+			} else if args[index] == "--seed" && seed == "" && index + 1 < len(args) && raw.IsAbs(args[index + 1]) {
+				index ++
+				seed = args[index]
+			} else if args[index] == "--evidence" && evidence == "" && index + 1 < len(args) && raw.IsAbs(args[index + 1]) {
+				index ++
+				evidence = args[index]
+			} else if args[index] == "--cache" && cache == "" && index + 1 < len(args) && raw.IsAbs(args[index + 1]) {
+				index ++
+				cache = args[index]
 			} else if args[index] == "--resume" && resume == "" && index + 1 < len(args) && raw.IsAbs(args[index + 1]) {
 				index ++
 				resume = args[index]
@@ -1889,7 +2673,13 @@ fn Command(args[] text) -> int {
 			} else { return common.Operational("usage", "unknown qualify build option")}
 		}
 		if noCache && resume != "" { return common.Operational("usage", "--no-cache cannot resume a prior run")}
-		return runBuildGraph(args[2], args[4], args[6], args[8], noCache, resume, through)
+		if root == "" { root = "."}
+		let resolvedRoot, resolved = fs.ResolvePath(root)
+		if resolved != fs.Status.Ok || evidence == "" || cache == "" || evidence == cache ||
+		! outsideSource(resolvedRoot, evidence) || ! outsideSource(resolvedRoot, cache) {
+			return common.Operational("qualify", "build requires separate evidence and cache directories outside the checkout")
+		}
+		return runBuildGraph(resolvedRoot, seed, evidence, cache, noCache, resume, through)
 	}
 	if len(args) >= 9 && args[0] == "release" && args[1] == "--root" &&
 	args[3] == "--seed" && args[5] == "--evidence" && args[7] == "--cache" {

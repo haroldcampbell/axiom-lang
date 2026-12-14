@@ -17,6 +17,7 @@ fn Command(route[] text) -> text {
 	if name == "semantic" { return semanticHelp(route[1:])}
 	if name == "verify" { return verifyHelp(route[1:])}
 	if name == "qualify" { return qualifyHelp(route[1:])}
+	if name == "pipeline" { return pipelineHelp(route[1:])}
 	if len(route) == 1 {
 		return help.Menu("pkg", "Resolve dependencies and edit package manifests.", [] help.Detail{
 			help.Row("resolve", "Resolve dependencies and write axiom.lock."),
@@ -27,6 +28,31 @@ fn Command(route[] text) -> text {
 	return resolveHelp()
 }
 
+fn pipelineHelp(route[] text) -> text {
+	if len(route) == 0 {
+		return help.Menu("pipeline", "Validate and execute a local YAML recipe.", [] help.Detail{
+			help.Row("plan", "Validate the recipe and print the resolved plan."),
+			help.Row("run", "Run the validated recipe and preserve evidence."),
+		})
+	}
+	var details[] help.Detail = [] help.Detail{
+		help.Row("--recipe FILE", "Version-1 YAML recipe containing jobs and their declared files."),
+		help.Row("--root ROOT", "Directory containing the recipe's input files."),
+		help.Row("--tool NAME=/absolute/path", "Bind a recipe tool to an executable. Repeat for additional tools."),
+		help.Row("--jobs N", "Maximum active jobs, either 1 or 2. Defaults to 1."),
+	}
+	var usage text = "axiom pipeline " + route[0] + " --recipe FILE --root ROOT"
+	var purpose text = "Validate the recipe and print a resolved JSON plan."
+	if route[0] == "run" {
+		usage += " --evidence DIR"
+		purpose = "Run a local recipe and retain the plan, logs, report and declared outputs."
+		details = append(details, help.Row("--evidence DIR", "New or empty directory outside the input root."))
+	}
+	return help.Page(usage + " [--tool NAME=/absolute/path]... [--jobs N]", purpose, details,
+	[] help.Detail{ help.Row("0", "Planning or execution completed."), help.Row("1", "A job or its output validation failed."),
+		help.Row("2", "Invalid input or operational setup failure."), help.Row("130", "Execution was interrupted.")})
+}
+
 fn qualifyHelp(route[] text) -> text {
 	if len(route) == 0 {
 		return help.Menu("qualify", "Plan, resume, and audit incremental release qualification.", [] help.Detail{
@@ -35,11 +61,13 @@ fn qualifyHelp(route[] text) -> text {
 			help.Row("release", "Build from a seed and qualify the resulting installation, or verify an existing installation."),
 			help.Row("compare-build", "Compare a cached repair with its uncached rebuild."),
 			help.Row("cache", "Inspect or evict immutable stage-cache entries."),
+			help.Row("conformance", "Replay a fixture scenario from the checkout recipe."),
 		})
 	}
 	if route[0] == "plan" {
-		return help.Page("axiom qualify plan", "Print the versioned qualification graph as JSON.", [] help.Detail{
+		return help.Page("axiom qualify plan [--root ROOT]", "Print the versioned qualification graph as JSON.", [] help.Detail{
 			help.Row("plan", "No stage executes and no evidence path is required."),
+			help.Row("--root ROOT", "Checkout containing the qualification recipe. Defaults to the current directory."),
 		}, [] help.Detail{ help.Row("0", "Graph emitted."), help.Row("2", "Invalid invocation.")})
 	}
 	if route[0] == "cache" {
@@ -51,19 +79,30 @@ fn qualifyHelp(route[] text) -> text {
 		}, [] help.Detail{ help.Row("0", "Cache operation completed."), help.Row("2", "Invalid invocation or cache failure.")})
 	}
 	if route[0] == "build" {
-		return help.Page("axiom qualify build --root ROOT --seed DIR --evidence EMPTY_DIR --cache DIR [--no-cache | --resume PRIOR_EVIDENCE] [--through STAGE]",
+		return help.Page("axiom qualify build --evidence EMPTY_DIR --cache DIR [--root ROOT] [--seed DIR] [--no-cache | --resume PRIOR_EVIDENCE] [--through STAGE]",
 		"Execute the native, compiler, portable and assembly stages.", [] help.Detail{
-			help.Row("--seed DIR", "Bootstrap distribution or installation with a runner and compiler."),
+			help.Row("--root ROOT", "Checkout containing the qualification recipe. Defaults to the current directory."),
+			help.Row("--seed DIR", "Bootstrap distribution or installation with a runner and compiler. Defaults to the seed policy in the checkout recipe."),
 			help.Row("--resume PRIOR_EVIDENCE", "Reuse validated stages for the same frozen source, seed, and executor."),
 			help.Row("--through STAGE", "Run one stage and its prerequisites."),
 		}, [] help.Detail{ help.Row("0", "Distribution assembled."), help.Row("1", "A build stage failed."), help.Row("2", "Invalid invocation or operational failure.")})
 	}
 	if route[0] == "preflight" {
-		return help.Page("axiom qualify preflight --root ROOT --runner AXIOM --evidence EMPTY_DIR [--changed CSV]",
+		return help.Page("axiom qualify preflight --evidence EMPTY_DIR [--root ROOT] [--runner AXIOM] [--changed CSV]",
 		"Run formatting and selected installed checks and record the source and test input identity.", [] help.Detail{
-			help.Row("--runner AXIOM", "Absolute path to the installed CLI used for focused checks."),
+			help.Row("--root ROOT", "Checkout containing the qualification recipe. Defaults to the current directory."),
+			help.Row("--runner AXIOM", "Absolute path to the installed CLI used for focused checks. Defaults to the matching axiom on PATH."),
 			help.Row("--changed CSV", "Checkout-relative changed paths for test ownership and format checks."),
 		}, [] help.Detail{ help.Row("0", "Focused checks passed."), help.Row("1", "A focused check failed."), help.Row("2", "Invalid invocation or operational failure.")})
+	}
+	if route[0] == "conformance" {
+		return help.Page("axiom qualify conformance --root ROOT --case ID --evidence EMPTY_DIR",
+		"Replay a bounded fixture scenario and retain its observed outcomes.", [] help.Detail{
+			help.Row("--root ROOT", "Checkout containing the qualification recipe."),
+			help.Row("--case ID", "Scenario ID defined in the recipe."),
+			help.Row("--evidence EMPTY_DIR", "New or empty evidence directory outside the checkout."),
+		}, [] help.Detail{ help.Row("0", "Fixture observations matched."), help.Row("1", "A fixture assertion failed."),
+			help.Row("2", "Invalid invocation or operational failure.")})
 	}
 	if route[0] == "compare-build" {
 		return help.Page("axiom qualify compare-build --cached DIR --uncached DIR",

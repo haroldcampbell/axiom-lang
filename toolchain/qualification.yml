@@ -1,0 +1,687 @@
+version: 1
+build:
+  target: "darwin/arm64"
+  slots: 2
+  environment: ["LC_ALL=C", "LANG=C", "COPYFILE_DISABLE=1"]
+  sourceManifest: "toolchain/active-sources.txt"
+  seedDirectory: "release/darwin-arm64"
+  seedPolicy: "installed"
+  seedFiles:
+    distribution: ["axiom", "compiler.axb"]
+    installed: ["bin/axiom", "lib/axiom/compiler.axb"]
+    distributionProvenance: "PROVENANCE.json"
+    installedProvenance: "share/axiom/PROVENANCE.json"
+  sourceGroups:
+    native-active-sources: "axiom"
+    compiler-active-sources: "compiler.axb"
+    toolchain-active-sources: "toolchain.axb"
+  stages:
+    - id: "preflight"
+      kind: "preflight"
+      needs: []
+      inputs: ["working-source","ownership-map","changed-inputs"]
+      outputs: ["source-inventory","focused-test-plan"]
+      builder: "qualified-toolchain"
+      timeoutMs: 900000
+      memoryFloorPercent: 25
+    - id: "compiler-layout-bridge"
+      kind: "compiler"
+      needs: ["preflight"]
+      inputs: ["seed-runner","seed-compiler","compiler-active-sources"]
+      outputs: ["layout-compiler.axb"]
+      builder: "bootstrap-m46-bridge.sh"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "/bin/sh"
+        args: ["source:scripts/bootstrap-m46-bridge.sh","artifact:seed-runner","artifact:seed-compiler","source:","artifact:layout-compiler.axb"]
+        acceptedExit: 0
+    - id: "native-r0-backend"
+      kind: "native"
+      needs: ["compiler-layout-bridge"]
+      inputs: ["seed-runner","layout-compiler.axb","native-active-sources"]
+      outputs: ["backend-r0.axb"]
+      builder: "layout-compiler.axb"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "artifact:seed-runner"
+        args: ["run","artifact:layout-compiler.axb","--","build","-o","artifact:backend-r0.axb","source:bootstrap/native.backend.ax"]
+        acceptedExit: 0
+    - id: "native-r0-runner"
+      kind: "native"
+      needs: ["compiler-layout-bridge"]
+      inputs: ["seed-runner","layout-compiler.axb","native-active-sources"]
+      outputs: ["runner-r0.axb"]
+      builder: "layout-compiler.axb"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "artifact:seed-runner"
+        args: ["run","artifact:layout-compiler.axb","--","build","-o","artifact:runner-r0.axb","source:bootstrap/native.runner.ax"]
+        acceptedExit: 0
+    - id: "native-r1"
+      kind: "native"
+      needs: ["native-r0-backend","native-r0-runner"]
+      inputs: ["seed-runner","backend-r0.axb","runner-r0.axb"]
+      outputs: ["axiom-r1"]
+      executableOutputs: ["axiom-r1"]
+      builder: "backend-r0.axb"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "artifact:seed-runner"
+        args: ["run","artifact:backend-r0.axb","--","build","-o","artifact:axiom-r1","artifact:runner-r0.axb"]
+        acceptedExit: 0
+    - id: "native-r1-self-test"
+      kind: "native"
+      needs: ["native-r1"]
+      inputs: ["axiom-r1"]
+      outputs: ["native-self-test.status"]
+      builder: "axiom-r1"
+      timeoutMs: 30000
+      memoryFloorPercent: 10
+      action:
+        type: "process"
+        executable: "artifact:axiom-r1"
+        args: ["--native-self-test"]
+        acceptedExit: 42
+      receipt:
+        file: "native-self-test.status"
+        contents: "exit=42\n"
+    - id: "native-r1-backend"
+      kind: "native"
+      needs: ["native-r1-self-test"]
+      inputs: ["axiom-r1","layout-compiler.axb","native-active-sources"]
+      outputs: ["backend-r1.axb"]
+      builder: "layout-compiler.axb"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "artifact:axiom-r1"
+        args: ["run","artifact:layout-compiler.axb","--","build","-o","artifact:backend-r1.axb","source:bootstrap/native.backend.ax"]
+        acceptedExit: 0
+    - id: "native-r1-runner"
+      kind: "native"
+      needs: ["native-r1-self-test"]
+      inputs: ["axiom-r1","layout-compiler.axb","native-active-sources"]
+      outputs: ["runner-r1.axb"]
+      builder: "layout-compiler.axb"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "artifact:axiom-r1"
+        args: ["run","artifact:layout-compiler.axb","--","build","-o","artifact:runner-r1.axb","source:bootstrap/native.runner.ax"]
+        acceptedExit: 0
+    - id: "native-r2"
+      kind: "native"
+      needs: ["native-r1-backend","native-r1-runner"]
+      inputs: ["axiom-r1","backend-r0.axb","runner-r0.axb","backend-r1.axb","runner-r1.axb"]
+      outputs: ["axiom-r2","native-equivalence"]
+      executableOutputs: ["axiom-r2"]
+      builder: "backend-r1.axb"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "artifact:axiom-r1"
+        args: ["run","artifact:backend-r1.axb","--","build","-o","artifact:axiom-r2","artifact:runner-r1.axb"]
+        acceptedExit: 0
+      equalArtifacts: [["backend-r0.axb", "backend-r1.axb"], ["runner-r0.axb", "runner-r1.axb"], ["axiom-r1", "axiom-r2"]]
+      receipt:
+        file: "native-equivalence"
+        contents: "R0 backend and runner payloads match R1\nR1=R2\n"
+    - id: "compiler-bootstrap"
+      kind: "compiler"
+      needs: ["native-r1-self-test"]
+      inputs: ["axiom-r1","layout-compiler.axb","compiler-active-sources"]
+      outputs: ["compiler-c1.axb"]
+      builder: "layout-compiler.axb"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "artifact:axiom-r1"
+        args: ["run","artifact:layout-compiler.axb","--","build","-o","artifact:compiler-c1.axb","source:bootstrap/compiler.ax"]
+        acceptedExit: 0
+    - id: "compiler"
+      kind: "compiler"
+      needs: ["compiler-bootstrap"]
+      inputs: ["axiom-r1","compiler-c1.axb","compiler-active-sources"]
+      outputs: ["compiler.axb"]
+      builder: "compiler-c1.axb"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "artifact:axiom-r1"
+        args: ["run","artifact:compiler-c1.axb","--","build","-o","artifact:compiler.axb","source:bootstrap/compiler.ax"]
+        acceptedExit: 0
+    - id: "toolchain-t1"
+      kind: "toolchain"
+      needs: ["compiler-bootstrap"]
+      inputs: ["axiom-r1","compiler-c1.axb","toolchain-active-sources"]
+      outputs: ["toolchain-t1.axb"]
+      builder: "compiler-c1.axb"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "artifact:axiom-r1"
+        args: ["run","artifact:compiler-c1.axb","--","build","-o","artifact:toolchain-t1.axb","source:bootstrap/toolchain.ax"]
+        acceptedExit: 0
+    - id: "toolchain-t2"
+      kind: "toolchain"
+      needs: ["compiler"]
+      inputs: ["axiom-r1","compiler.axb","toolchain-active-sources"]
+      outputs: ["toolchain-t2.axb"]
+      builder: "compiler.axb"
+      timeoutMs: 300000
+      memoryFloorPercent: 25
+      action:
+        type: "process"
+        executable: "artifact:axiom-r1"
+        args: ["run","artifact:compiler.axb","--","build","-o","artifact:toolchain-t2.axb","source:bootstrap/toolchain.ax"]
+        acceptedExit: 0
+    - id: "portable-equivalence"
+      kind: "toolchain"
+      needs: ["toolchain-t1","toolchain-t2"]
+      inputs: ["toolchain-t1.axb","toolchain-t2.axb"]
+      outputs: ["portable-equivalence"]
+      builder: "/usr/bin/cmp"
+      timeoutMs: 30000
+      memoryFloorPercent: 10
+      action:
+        type: "process"
+        executable: "/usr/bin/cmp"
+        args: ["artifact:toolchain-t1.axb","artifact:toolchain-t2.axb"]
+        acceptedExit: 0
+      receipt:
+        file: "portable-equivalence"
+        contents: "T1=T2\n"
+    - id: "package"
+      kind: "package"
+      needs: ["native-r2","portable-equivalence"]
+      inputs: ["source-inventory","axiom-r1","compiler-c1.axb","compiler.axb","toolchain-t1.axb"]
+      outputs: ["distribution","SHA256SUMS","PROVENANCE.json"]
+      builder: "qualification-orchestrator"
+      timeoutMs: 120000
+      memoryFloorPercent: 10
+      action:
+        type: "assemble"
+        executable: "/bin/sh"
+        args: ["source:scripts/rebuild-m61.sh","--assemble","artifact:compiler.axb","artifact:toolchain-t1.axb","artifact:distribution"]
+        acceptedExit: 0
+        runner: "artifact:axiom-r1"
+        compiler: "artifact:compiler-c1.axb"
+    - id: "focused-tests"
+      kind: "test"
+      needs: ["toolchain-t2"]
+      inputs: ["focused-test-plan","toolchain-t2.axb"]
+      outputs: ["focused-results.jsonl"]
+      builder: "toolchain-t2.axb"
+      timeoutMs: 900000
+      memoryFloorPercent: 25
+    - id: "full-regressions"
+      kind: "test"
+      needs: ["package","focused-tests"]
+      inputs: ["distribution","frozen-source-inventory"]
+      outputs: ["regression-results.jsonl"]
+      builder: "qualified-distribution"
+      timeoutMs: 1800000
+      memoryFloorPercent: 25
+    - id: "products"
+      kind: "test"
+      needs: ["package"]
+      inputs: ["distribution","product-sources"]
+      outputs: ["products.jsonl"]
+      builder: "qualified-distribution"
+      timeoutMs: 600000
+      memoryFloorPercent: 20
+    - id: "examples"
+      kind: "test"
+      needs: ["package"]
+      inputs: ["distribution","maintained-examples"]
+      outputs: ["examples.jsonl"]
+      builder: "qualified-distribution"
+      timeoutMs: 600000
+      memoryFloorPercent: 20
+    - id: "reference-syntax"
+      kind: "test"
+      needs: ["package"]
+      inputs: ["distribution","language-reference","syntax-inventory"]
+      outputs: ["reference.jsonl","syntax.json"]
+      builder: "qualified-distribution"
+      timeoutMs: 600000
+      memoryFloorPercent: 20
+    - id: "release-verification"
+      kind: "release"
+      needs: ["full-regressions","products","examples","reference-syntax"]
+      inputs: ["distribution","frozen-source-inventory"]
+      outputs: ["release-evidence","equivalence-report"]
+      builder: "qualification-orchestrator"
+      timeoutMs: 1800000
+      memoryFloorPercent: 25
+    - id: "retention"
+      kind: "release"
+      needs: ["release-verification"]
+      inputs: ["distribution","release-evidence"]
+      outputs: ["retained-release","activation-audit"]
+      builder: "scripts/local-release.sh"
+      timeoutMs: 120000
+      memoryFloorPercent: 10
+preflight:
+  mandatory: ["source-hygiene", "active-source-closure", "one-post-freeze-full-replay"]
+  omitted: ["products", "examples", "reference-syntax"]
+  schedule: "serial-source-order-v1"
+  seed: "sha256:changed-inputs"
+  defaultSuite: "full-regressions"
+  defaultReason: "unknown input; conservative expansion"
+  emptyReason: "no changed inputs declared; conservative expansion"
+  checkOrder: ["source-hygiene", "active-source-closure", "selected-suites", "verify-stable-inputs"]
+  sourceManifest: "toolchain/active-sources.txt"
+  inputGroups: ["bootstrap", "scripts", "toolchain", "test", "testdata", "lang-examples", "products"]
+  testArguments: ["test", "--run", "suite:filter", "--repeat", "suite:repeat", "--seed", "preflight:seed", "--fail-fast", "--json", "--fixtures", "suite:fixtures", "suite:target"]
+  fixtures: "testdata"
+  fallbackTarget: "test/toolchain"
+  testTimeoutMs: 300000
+  evidencePattern: "focused-"
+  suites:
+    TestM43:
+      repeat: 5
+      targets: ["test/toolchain/m43_concurrency_test.ax"]
+    TestM42:
+      repeat: 1
+      targets: ["test/toolchain/m42_launch_test.ax"]
+    TestM36:
+      repeat: 5
+      targets: ["test/toolchain/m36_watch_test.ax"]
+    TestM29:
+      repeat: 5
+      targets: ["test/toolchain/m29_process_test.ax"]
+    TestBootstrapPairDispatch:
+      repeat: 1
+      targets: ["test/toolchain/m18/bootstrap_test.ax"]
+    TestM31Case3106ChildInputAndCancellation:
+      repeat: 1
+      targets: ["test/toolchain/m31_host_slices_test.ax"]
+    TestM61:
+      repeat: 1
+      targets: ["test/toolchain/legacy_compiler_test.ax","test/toolchain/m17/compiler_controls_test.ax"]
+    TestM47:
+      repeat: 1
+      targets: ["test/toolchain/m47_orchestration_test.ax"]
+    TestM48:
+      repeat: 1
+      targets: ["test/toolchain/m48_milestone_audit_test.ax"]
+    TestM52:
+      repeat: 1
+      targets: ["test/toolchain/m52_pipeline_test.ax"]
+    TestM40:
+      repeat: 1
+      targets: ["test/toolchain/m40_help_test.ax"]
+    TestInstalledTestDiscovery:
+      repeat: 1
+      targets: ["test/toolchain/project_tools_test.ax"]
+    full-regressions:
+      use: "TestBootstrapPairDispatch"
+    reference-examples:
+      repeat: 1
+      fixtures: "parent:docs-generated/language-reference"
+      targets: ["parent:docs-generated/language-reference/verify_examples_test.ax"]
+      args: ["test", "--json", "--fixtures", "suite:fixtures", "suite:target"]
+  ownership:
+    - contains: ["stdlib/task/","stdlib/channel/","stdlib/actor/","m43"]
+      select: ["TestM43"]
+      reason: "cooperative-concurrency ownership"
+    - contains: ["tooling/package/","m36","watch"]
+      select: ["TestM36"]
+      reason: "package-watch ownership"
+    - contains: ["stdlib/process/","tooling/process/","m29"]
+      select: ["TestM29"]
+      reason: "subprocess ownership"
+    - contains: ["m42"]
+      select: ["TestM42"]
+      reason: "manifest-launch ownership"
+    - contains: ["native.","native/","rebuild-m62"]
+      select: ["TestBootstrapPairDispatch","TestM31Case3106ChildInputAndCancellation"]
+      reason: "native/bootstrap ownership"
+    - contains: ["compiler.ax","compiler/","rebuild-m61"]
+      select: ["TestM61"]
+      reason: "compiler ownership"
+    - contains: ["tooling/verify/"]
+      select: ["TestM47","TestBootstrapPairDispatch","TestM29","TestM36","TestM43","TestM42","TestM61"]
+      reason: "release-qualification ownership"
+    - contains: ["tooling/qualification/"]
+      select: ["TestM47","TestBootstrapPairDispatch"]
+      reason: "release-qualification ownership"
+    - contains: ["tooling/testing/","m47"]
+      select: ["TestM47","TestInstalledTestDiscovery"]
+      reason: "test-orchestration ownership"
+    - contains: ["tooling/milestoneaudit/","m48_","testdata/m48/"]
+      select: ["TestM48"]
+      reason: "milestone evidence ownership"
+    - contains: ["tooling/localrunner/", "tooling/pipeline/", "tooling/qualificationrecipe/", "toolchain/qualification.yml", "m52_"]
+      select: ["TestM52", "TestM47"]
+      reason: "local runner and qualification recipe ownership"
+    - contains: ["tooling/help/","m40_help"]
+      select: ["TestM40"]
+      reason: "installed help ownership"
+    - contains: ["docs-generated/"]
+      select: ["reference-examples"]
+      reason: "documentation example ownership"
+verification:
+  archiveScript: "scripts/package-m62.sh"
+  installScript: "scripts/install.sh"
+  distribution: "release/darwin-arm64"
+  stockDirectory: "darwin-arm64"
+  stageMetadata: "toolchain/stage0.json"
+  sourceExclusions: [".git", "release", "historical", "bin"]
+  verifierExclusions: [".git", "historical", "bin"]
+  candidateArchive: "candidate.tar.gz"
+  proofs: ["installed-preflight", "bootstrap-bridge", "archive-handoff", "native-reproduction", "portable-reproduction", "M18-release", "regressions"]
+  reproduction:
+    nativeBackend: "bootstrap/native.backend.ax"
+    nativeRunner: "bootstrap/native.runner.ax"
+    compiler: "bootstrap/compiler.ax"
+    toolchain: "bootstrap/toolchain.ax"
+    assemblyScript: "scripts/rebuild-m61.sh"
+    nativeScript: "scripts/rebuild-m62.sh"
+  probeInputs:
+    distributionTests: "test/release"
+    equivalenceReference: "testdata/m61/622-equivalence/reference.txt"
+    equivalenceExpected: "testdata/m61/622-equivalence/accepted-positive.tsv"
+    equivalenceCorpus: "testdata/m61/622-equivalence/corpus.txt"
+    forbiddenTool: "test/release/native-forbidden-tool.ax"
+    loopbackClient: "test/release/native-loopback-probe.ax"
+    loopbackService: "lang-examples/http-json-service"
+    encoder: "testdata/m64/638-aarch64/encoder.ax"
+    arm64: "bootstrap/native/arm64/module.ax"
+    tag: "testdata/m64/638-aarch64/tag.ax"
+    arithmetic: "testdata/m62/627-aarch64/arithmetic.ax"
+    calls: "testdata/m62/627-aarch64/calls.ax"
+    control: "testdata/m62/627-aarch64/control.ax"
+    memory: "testdata/m62/627-aarch64/memory.ax"
+    nativeBackend: "testdata/m62/627-native-backend/main.ax"
+    unsupported: "testdata/m62/627-aarch64/unsupported.ax"
+    unresolved: "testdata/m64/639-fixups/unresolved.ax"
+    invalidRegister: "testdata/m64/638-aarch64/invalid-register.ax"
+    compilerProbe: "testdata/m6/602-language/main.ax"
+    legacyExampleVerifier: "lang-examples/verify.sh"
+  installedJobs:
+    - id: "regression-suite"
+      fixtures: "testdata"
+      target: "test/toolchain"
+      timeoutMs: 1800000
+      legacyCompiler: true
+    - id: "runner-regressions"
+      fixtures: "testdata"
+      target: "testdata/m17/runner"
+      timeoutMs: 1800000
+      legacyCompiler: true
+    - id: "native-abi-source"
+      fixtures: "."
+      target: "testdata/m17/release"
+      timeoutMs: 180000
+      legacyCompiler: false
+    - id: "maintained-examples"
+      fixtures: "."
+      target: "test/examples"
+      timeoutMs: 1800000
+      legacyCompiler: false
+conformance:
+  cases:
+    "4702":
+      kind: graph
+      report: "report.json"
+      slots: 2
+      firstFailure: "controlled-failure"
+      steps:
+        - id: "preflight"
+          needs: []
+          executable: "/bin/sh"
+          args: ["-c", "printf preflight"]
+          timeoutMs: 5000
+          expect: "completed"
+          stdout: "preflight"
+        - id: "controlled-failure"
+          needs: ["preflight"]
+          executable: "/bin/sh"
+          args: ["-c", "sleep 0.12; printf 'controlled failure' >&2; exit 7"]
+          timeoutMs: 5000
+          expect: "failed"
+          stderr: "controlled failure"
+        - id: "owned-child"
+          needs: ["preflight"]
+          executable: "/bin/sh"
+          args: ["-c", "sleep 10 & wait"]
+          timeoutMs: 5000
+          expect: "cancelled"
+        - id: "retention"
+          needs: ["controlled-failure"]
+          executable: "/bin/sh"
+          args: ["-c", "exit 0"]
+          timeoutMs: 5000
+          expect: "skipped"
+    "4703":
+      kind: preflight
+      report: "preflight-fixture.json"
+      sourceFixture: "testdata/m47/freeze-root"
+      steps:
+        - id: "format-failure"
+          changed: ["bootstrap/tooling/qualification/module.ax"]
+          formatFixture: "testdata/m47/preflight-bad.ax"
+          outcomes: ["pass"]
+          status: "failed"
+          focusedPasses: 0
+          fullReplays: 0
+          reasonContains: "noncanonical"
+        - id: "format-repaired"
+          changed: ["bootstrap/tooling/qualification/module.ax"]
+          formatFixture: "testdata/m47/preflight-good.ax"
+          outcomes: ["pass"]
+          status: "passed"
+          focusedPasses: 1
+          fullReplays: 1
+          selected: "TestM47"
+    "4704":
+      kind: preflight
+      report: "preflight-fixture.json"
+      sourceFixture: "testdata/m47/freeze-root"
+      steps:
+        - id: "timing-failure"
+          changed: ["bootstrap/stdlib/task/module.ax"]
+          formatFixture: "testdata/m47/preflight-good.ax"
+          outcomes: ["pass", "fail", "pass", "pass", "pass"]
+          status: "failed"
+          focusedPasses: 1
+          fullReplays: 0
+          repeat: 5
+          selected: "TestM43"
+          reasonContains: "focused repetition failed at pass 2"
+        - id: "subprocess-plan"
+          changed: ["test/toolchain/m29_process_test.ax", "bootstrap/tooling/verify/module.ax"]
+          formatFixture: "testdata/m47/preflight-good.ax"
+          outcomes: ["pass", "pass", "pass", "pass", "pass"]
+          status: "passed"
+          focusedPasses: 5
+          fullReplays: 1
+          repeat: 5
+          selected: "TestM29"
+    "4705":
+      kind: cache
+      report: "cache-4705.json"
+      stage: "toolchain"
+      target: "darwin/arm64"
+      source: "source-generation-a"
+      predecessor: "compiler-stage"
+      builder: "compiler"
+      implementation: "stage-v1"
+      acceptance: "release"
+      environment: ["LC_ALL=C"]
+      inputs: ["toolchain-source=alpha"]
+      output: "artifact:alpha\n"
+      stdout: "built toolchain\n"
+      stderr: ""
+      trace: "input alpha\noutput artifact\n"
+      steps:
+        - op: store
+          field: "first"
+        - op: restore
+          source: "source-generation-a"
+          expect: "hit"
+          field: "second"
+        - op: corrupt
+          member: "output"
+          contents: "corrupt\n"
+        - op: restore
+          source: "source-generation-a"
+          expect: "cached output hash mismatch"
+          field: "corruption"
+        - op: store
+          field: "repair"
+        - op: restore
+          source: "source-generation-a"
+          expect: "hit"
+          field: "restored"
+    "4706":
+      kind: cache
+      report: "cache-4706.json"
+      stage: "compiler"
+      target: "darwin/arm64"
+      source: "frozen-generation"
+      predecessor: "native"
+      builder: "runner"
+      implementation: "stage-v1"
+      acceptance: "focused"
+      environment: ["LC_ALL=C"]
+      inputs: ["compiler-source"]
+      output: "compiler-bytes"
+      stdout: "compiler complete\n"
+      stderr: ""
+      trace: "compiler trace\n"
+      steps:
+        - op: store
+        - op: restore
+          source: "frozen-generation"
+          expect: "hit"
+          field: "sameGenerationResume"
+        - op: restore
+          source: "different-generation"
+          expect: "manifest identity mismatch"
+          field: "differentGenerationResume"
+        - op: inspect
+          field: "inspection"
+        - op: evict
+          maximum: 0
+          expect: 1
+          field: "evicted"
+    "4707":
+      kind: observations
+      report: "cache-4707.json"
+      configured:
+        matrix:
+          native: ["native", "compiler", "toolchain", "package", "focused-tests", "full-regressions", "release"]
+          compiler: ["compiler", "toolchain", "package", "focused-tests", "full-regressions", "release"]
+          toolchain: ["toolchain", "package", "focused-tests", "full-regressions", "release"]
+          package: ["package", "full-regressions", "release"]
+          fixture: ["focused-tests", "full-regressions", "release"]
+          target: ["native", "compiler", "toolchain", "package", "focused-tests", "full-regressions", "release"]
+          environment: ["native", "compiler", "toolchain", "package", "focused-tests", "full-regressions", "release"]
+    "4711":
+      kind: process
+      report: "qualification-4711.json"
+      archive: "frozen-archive-4711"
+      configured:
+        overlap: ["candidate-checks", "native-r2", "portable-t1"]
+        memoryPressure: "serialized"
+        concurrency: "operating-system-processes"
+        cooperativeThreadsClaimed: false
+      steps:
+        - op: start
+          id: "candidate-checks"
+          executable: "/bin/sh"
+          args: ["-c", "sleep 0.08; printf candidate"]
+          timeoutMs: 5000
+        - op: start
+          id: "native-r2"
+          executable: "/bin/sh"
+          args: ["-c", "sleep 0.18; printf r2"]
+          timeoutMs: 5000
+        - op: start
+          id: "portable-t1"
+          executable: "/bin/sh"
+          args: ["-c", "sleep 0.10; printf t1"]
+          timeoutMs: 5000
+        - op: wait
+          id: "candidate-checks"
+          outcome: 3
+          exit: 0
+        - op: wait
+          id: "portable-t1"
+          outcome: 3
+          exit: 0
+        - op: wait
+          id: "native-r2"
+          outcome: 3
+          exit: 0
+        - op: start
+          id: "pressure-a"
+          executable: "/bin/sh"
+          args: ["-c", "sleep 0.04; printf pressure-a"]
+          timeoutMs: 5000
+        - op: wait
+          id: "pressure-a"
+          outcome: 3
+          exit: 0
+        - op: start
+          id: "pressure-b"
+          executable: "/bin/sh"
+          args: ["-c", "sleep 0.04; printf pressure-b"]
+          timeoutMs: 5000
+        - op: wait
+          id: "pressure-b"
+          outcome: 3
+          exit: 0
+    "4712":
+      kind: process
+      report: "qualification-4712.json"
+      archive: "frozen-archive-4712"
+      steps:
+        - op: start
+          id: "native-r2"
+          executable: "/bin/sh"
+          args: ["-c", "sleep 0.08; printf r2-failed >&2; exit 7"]
+          timeoutMs: 5000
+        - op: start
+          id: "portable-t1"
+          executable: "/bin/sh"
+          args: ["-c", "sleep 10 & wait"]
+          timeoutMs: 5000
+        - op: wait
+          id: "native-r2"
+          outcome: 3
+          exit: 7
+          stderr: "r2-failed"
+        - op: cancel
+          id: "portable-t1"
+          outcome: 8
+    "4713":
+      kind: release-evidence
+      required: "real cached and uncached build evidence"
+    "4714":
+      kind: release-evidence
+      required: "wall-clock measurements from the full workflow"
+    "4715":
+      kind: observations
+      report: "close-4715.json"
+      configured:
+        documentedCommands: ["axiom qualify plan", "axiom qualify release --root ROOT --distribution DIR --evidence EMPTY_DIR --cache DIR", "axiom qualify release --root ROOT --distribution DIR --evidence EMPTY_DIR --cache DIR --no-cache", "axiom qualify cache inspect --cache DIR", "axiom qualify cache evict --cache DIR --maximum N"]
+        retention: "explicit"
+        activation: "explicit"

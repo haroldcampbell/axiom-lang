@@ -1,0 +1,64 @@
+module m52Pipeline
+use std.fs
+use std.test
+use fixture_support
+
+fn runRecipe(recipe text, evidence text) -> test.CommandResult{
+	return test.RunAxiomWith(test.Command{ Args: [] text { "pipeline", "run", "--recipe", recipe, "--root", "inputs",
+			"--tool", "shell=/bin/sh", "--evidence", evidence, "--jobs", "2"}, Environment: [] text { "AXIOM_CAPABILITIES=process.exec"}})
+}
+
+fn TestM52PipelineArtifactHandoffAndLiteralArguments() {
+	test.Assert(fs.MakeDirectories("inputs") == fs.Status.Ok)
+	fixture_support.WriteText("handoff.yml", "version: 1\njobs:\n" +
+	"  - id: consumer\n    tool: shell\n    needs: [\"producer\"]\n    inputs: [\"out.txt\"]\n    args: [\"-c\", \"/bin/cat out.txt\"]\n" +
+	"  - id: producer\n    tool: shell\n    outputs: [\"out.txt\"]\n" +
+	"    args: [\"-c\", \"printf '%s|%s' \\\"$1\\\" \\\"$2\\\" > out.txt\", \"shell\", \"\", \"two words\"]\n")
+	let result test.CommandResult = runRecipe("handoff.yml", "handoff-evidence")
+	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 0,
+	"pipeline failed\n" + result.Stdout + result.Stderr)
+	let output text = fixture_support.ReadFixtureText("handoff-evidence/logs/consumer/stdout")
+	fixture_support.Require(output == "|two words", "literal arguments or artifact handoff changed: " + output)
+	fixture_support.EqualFiles("handoff-evidence/artifacts/producer/out.txt", "handoff-evidence/logs/consumer/stdout")
+	fixture_support.Require(!test.WorkspaceExists("handoff-evidence/private"), "private staging was retained")
+	let report text = fixture_support.ReadFixtureText("handoff-evidence/run-report.json")
+	fixture_support.RequireText(report, "\"firstFailure\":\"\"")
+	fixture_support.RequireText(report, "\"id\":\"producer\",\"event\":\"finish\"")
+	fixture_support.RequireText(report, "\"id\":\"consumer\",\"event\":\"start\"")
+}
+
+fn TestM52PipelineValidatesBeforeExecutionAndRequiresOutputs() {
+	test.Assert(fs.MakeDirectories("inputs") == fs.Status.Ok)
+	let first text = "jobs:\n  - id: produce\n    tool: shell\n    args: [\"-c\", \"exit 0\"]\n    outputs: [\"required.txt\"]\nversion: 1\n"
+	let equivalent text = "# same recipe\nversion: 1\njobs:\n  - tool: shell\n    outputs: [\"required.txt\"]\n    id: produce\n    args: [\"-c\", \"exit 0\"]\n"
+	fixture_support.WriteText("first.yml", first)
+	fixture_support.WriteText("equivalent.yml", equivalent)
+	let left test.CommandResult = fixture_support.Run([] text { "pipeline", "plan", "--root", "inputs", "--recipe", "first.yml", "--tool", "shell=/bin/sh"}, 0)
+	let right test.CommandResult = fixture_support.Run([] text { "pipeline", "plan", "--root", "inputs", "--recipe", "equivalent.yml", "--tool", "shell=/bin/sh"}, 0)
+	fixture_support.Require(fixture_support.JSONTextField(left.Stdout, "planSHA256") == fixture_support.JSONTextField(right.Stdout, "planSHA256"),
+	"equivalent recipe changed the semantic identity")
+	fixture_support.Require(fixture_support.JSONTextField(left.Stdout, "recipeSHA256") != fixture_support.JSONTextField(right.Stdout, "recipeSHA256"),
+	"recipe source provenance was lost")
+	fixture_support.WriteText("invalid.yml", first + "version: 1\n")
+	let invalid test.CommandResult = runRecipe("invalid.yml", "invalid-evidence")
+	fixture_support.Require(invalid.Outcome == test.CommandOutcome.Exited && invalid.ExitStatus == 2,
+	"invalid YAML reached execution: " + invalid.Stdout + invalid.Stderr)
+	fixture_support.Require(!test.WorkspaceExists("invalid-evidence"), "invalid recipe reserved execution evidence")
+	let missing test.CommandResult = runRecipe("first.yml", "missing-evidence")
+	fixture_support.Require(missing.Outcome == test.CommandOutcome.Exited && missing.ExitStatus == 1,
+	"a zero-exit command published a missing output: " + missing.Stdout + missing.Stderr)
+	fixture_support.RequireText(fixture_support.ReadFixtureText("missing-evidence/run-report.json"), "missing or invalid output required.txt")
+	fixture_support.Require(!test.WorkspaceExists("missing-evidence/artifacts/produce/required.txt"), "missing result was published")
+}
+
+fn TestM52PipelineReportsSkippedJobsAsValidJSON() {
+	test.Assert(fs.MakeDirectories("inputs") == fs.Status.Ok)
+	fixture_support.WriteText("failure.yml", "version: 1\njobs:\n" +
+	"  - id: check\n    tool: shell\n    args: [\"-c\", \"exit 7\"]\n" +
+	"  - id: after\n    tool: shell\n    needs: [\"check\"]\n    args: [\"-c\", \"exit 0\"]\n")
+	let failed test.CommandResult = runRecipe("failure.yml", "failure-evidence")
+	fixture_support.Require(failed.Outcome == test.CommandOutcome.Exited && failed.ExitStatus == 1, failed.Stderr)
+	let report text = fixture_support.ReadFixtureText("failure-evidence/run-report.json")
+	fixture_support.Require(raw.JSONValid([] byte(report)), "run report must be valid JSON: " + report)
+	fixture_support.RequireText(report, "\"id\":\"after\",\"state\":\"skipped\"")
+}

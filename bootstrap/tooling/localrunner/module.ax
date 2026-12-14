@@ -1,0 +1,365 @@
+module tooling.localrunner
+use std.text
+use tooling.process
+
+type ActionKind enum {
+	LocalTool
+	InstalledAdapter
+}
+
+type Action struct {
+	Kind ActionKind
+	Binding text
+	Executable text
+	Digest text
+	Arguments[] text
+}
+
+type Job struct {
+	ID text
+	Needs[] text
+	Inputs[] text
+	Outputs[] text
+	Action Action
+	AcceptedExit[] int
+	TimeoutMS int
+	MemoryFloorPercent int
+}
+
+type Plan struct {
+	Jobs[] Job
+	Slots int
+}
+
+fn ValidName(value text) -> bool {
+	if len(value) == 0 || len(value) > 64 || value[0] < 'a' || value[0] > 'z' { return false}
+	for index := 1; index < len(value); index ++ {
+		let current byte = value[index]
+		if !(current >= 'a' && current <= 'z') && !(current >= '0' && current <= '9') && current != '-' { return false}
+	}
+	return true
+}
+
+fn RelativeFile(value text) -> bool {
+	if value == "" || len(value) > 1024 || raw.IsAbs(value) || text.Contains(value, "\x00") { return false}
+	let components, split = text.Split(value, "/", 1024)
+	if split != text.EditStatus.Ok{ return false}
+	for index := 0; index < len(components); index ++ {
+		let component text = components[index]
+		if component == "" || component == "." || component == ".." { return false}
+	}
+	return true
+}
+
+fn MaximumTimeoutMS() -> int { return 1800000}
+
+fn FreeMemoryPercent(token text, directory text) -> int {
+	let started process.AsyncPrimitive = process.Start(token, process.Request{
+		Executable: "/usr/bin/memory_pressure", Directory: directory, Args: [] text { "-Q"},
+		Environment: [] text { "LC_ALL=C", "LANG=C", "COPYFILE_DISABLE=1"}, TimeoutMS: 4000,
+		Stdout: process.StreamMode.Capture, Stderr: process.StreamMode.Capture, StdoutBytes: 1048576, StderrBytes: 1048576})
+	if started.State != 0 { return 0}
+	let sampled process.AsyncPrimitive = process.Wait(started)
+	if sampled.Outcome != 3 || sampled.Status != 0 { return 0}
+	let report text = text(sampled.Stdout)
+	let marker text = "free percentage: "
+	let markerAt int = text.Index(report, marker)
+	if markerAt < 0 { return 0}
+	var value int = 0
+	for index := markerAt + len(marker); index < len(report); index ++ {
+		let digit byte = report[index]
+		if digit == '%' { return value}
+		if digit < '0' || digit > '9' { return 0}
+		value = value * 10 + int(digit - '0')
+		if value > 100 { return 0}
+	}
+	return 0
+}
+
+fn problem(job Job, message text) -> text { return "job " + job.ID + ": " + message}
+
+fn validAction(action Action) -> bool {
+	if ! ValidName(action.Binding) || len(action.Arguments) > 256 { return false}
+	for index := 0; index < len(action.Arguments); index ++ {
+		let value text = action.Arguments[index]
+		if len(value) > 8192 || text.Contains(value, "\x00") { return false}
+	}
+	if action.Kind == ActionKind.LocalTool{
+		return raw.IsAbs(action.Executable) && ! text.Contains(action.Executable, "\x00")
+	}
+	return action.Kind == ActionKind.InstalledAdapter
+}
+
+fn validPaths(paths[] text) -> text {
+	if len(paths) > 128 { return "too many file declarations"}
+	let seen map[text] bool = make(map[text] bool)
+	for index := 0; index < len(paths); index ++ {
+		let path text = paths[index]
+		if ! RelativeFile(path) { return "invalid relative file path " + path}
+		if seen[path]{ return "duplicate file path " + path}
+		seen[path] = true
+	}
+	return ""
+}
+
+fn PlanJobs(jobs[] Job, slots int) -> (Plan, text) {
+	let plan Plan = Plan{ Jobs: [] Job{}, Slots: slots}
+	if slots < 1 || slots > 2 { return plan, "job slots must be 1 or 2"}
+	if len(jobs) == 0 || len(jobs) > 256 { return plan, "plan must contain between 1 and 256 jobs"}
+	let known map[text] bool = make(map[text] bool)
+	let owners map[text] text = make(map[text] text)
+	let descendants map[text] text = make(map[text] text)
+	for index := 0; index < len(jobs); index ++ {
+		let job Job = jobs[index]
+		if ! ValidName(job.ID) { return plan, problem(job, "invalid job ID")}
+		if known[job.ID]{ return plan, problem(job, "duplicate job ID")}
+		if ! validAction(job.Action) { return plan, problem(job, "unbound action")}
+		let accepted map[int] bool = make(map[int] bool)
+		for status := 0; status < len(job.AcceptedExit); status ++ {
+			let code int = job.AcceptedExit[status]
+			if code < 0 || code > 255 || accepted[code]{ return plan, problem(job, "invalid accepted exit status")}
+			accepted[code] = true
+		}
+		if job.TimeoutMS < 1 || job.TimeoutMS > MaximumTimeoutMS() || job.MemoryFloorPercent < 0 || job.MemoryFloorPercent > 100 {
+			return plan, problem(job, "invalid resource limit")
+		}
+		let inputsProblem text = validPaths(job.Inputs)
+		if inputsProblem != "" { return plan, problem(job, "inputs: " + inputsProblem)}
+		let outputsProblem text = validPaths(job.Outputs)
+		if outputsProblem != "" { return plan, problem(job, "outputs: " + outputsProblem)}
+		known[job.ID] = true
+		for output := 0; output < len(job.Outputs); output ++ {
+			let path text = job.Outputs[output]
+			if owners[path] != "" { return plan, problem(job, "output conflicts with " + path + " owned by " + owners[path])}
+			if descendants[path] != "" { return plan, problem(job, "output conflicts with " + descendants[path])}
+			var parent text = raw.PathDir(path)
+			for parent != "" && parent != "." {
+				if owners[parent] != "" { return plan, problem(job, "output conflicts with " + parent + " owned by " + owners[parent])}
+				if descendants[parent] == "" { descendants[parent] = path}
+				parent = raw.PathDir(parent)
+			}
+			owners[path] = job.ID
+		}
+	}
+	for index := 0; index < len(jobs); index ++ {
+		let job Job = jobs[index]
+		let dependencies map[text] bool = make(map[text] bool)
+		for predecessor := 0; predecessor < len(job.Needs); predecessor ++ {
+			let id text = job.Needs[predecessor]
+			if ! known[id]{ return plan, problem(job, "unknown dependency " + id)}
+			if dependencies[id]{ return plan, problem(job, "repeated dependency " + id)}
+			dependencies[id] = true
+		}
+	}
+	let ordered, orderProblem = topological(jobs, slots)
+	if orderProblem != "" { return plan, orderProblem}
+	let ancestors map[text] bool = make(map[text] bool)
+	for index := 0; index < len(ordered.Jobs); index ++ {
+		let job Job = ordered.Jobs[index]
+		for predecessor := 0; predecessor < len(job.Needs); predecessor ++ {
+			let id text = job.Needs[predecessor]
+			ancestors[job.ID + ":" + id] = true
+			if job.Action.Kind == ActionKind.LocalTool{ continue}
+			for previous := 0; previous < index; previous ++ {
+				let ancestor text = ordered.Jobs[previous].ID
+				if ancestors[id + ":" + ancestor]{ ancestors[job.ID + ":" + ancestor] = true}
+			}
+		}
+		for input := 0; input < len(job.Inputs); input ++ {
+			let path text = job.Inputs[input]
+			let owner text = owners[path]
+			if owner != "" && ! ancestors[job.ID + ":" + owner]{
+				return plan, problem(job, "input " + path + " requires dependency " + owner)
+			}
+		}
+	}
+	return ordered, ""
+}
+
+fn ready(needs[] text, completed map[text] bool) -> bool {
+	for index := 0; index < len(needs); index ++ {
+		if ! completed[needs[index]]{ return false}
+	}
+	return true
+}
+
+fn topological(jobs[] Job, slots int) -> (Plan, text) {
+	let plan Plan = Plan{ Jobs: [] Job{}, Slots: slots}
+	let ordered map[text] bool = make(map[text] bool)
+	for len(plan.Jobs) < len(jobs) {
+		var next int =-1
+		for index := 0; index < len(jobs); index ++ {
+			let job Job = jobs[index]
+			if ! ordered[job.ID] && ready(job.Needs, ordered) { next = index; break}
+		}
+		if next < 0 { return plan, "dependency cycle"}
+		let job Job = jobs[next]
+		ordered[job.ID] = true
+		plan.Jobs = append(plan.Jobs, job)
+	}
+	return plan, ""
+}
+
+type JobState enum {
+	Queued
+	Running
+	Completed
+	Failed
+	Cancelled
+	Skipped
+}
+
+type Transition enum {
+	Started
+	Finished
+}
+
+type Event struct {
+	ID text
+	Transition Transition
+	AtMS int
+}
+
+type JobResult struct {
+	ID text
+	State JobState
+	Reason text
+	StartedMS int
+	EndedMS int
+	Process process.AsyncPrimitive
+}
+
+type Report struct {
+	Results[] JobResult
+	Events[] Event
+	FirstFailure text
+	Reason text
+}
+
+type Launch struct {
+	Process process.AsyncPrimitive
+	Active bool
+	Reused bool
+	Reason text
+}
+
+type Adapter struct {
+	Admit fn(Job, int) -> bool
+	Start fn(Job) -> Launch
+	Poll fn(process.AsyncPrimitive) -> process.AsyncPrimitive
+	Cancel fn(process.AsyncPrimitive) -> process.AsyncPrimitive
+	Finalize fn(Job, JobResult) -> text
+	Checkpoint fn(Report) -> bool
+}
+
+type Running struct {
+	Index int
+	Process process.AsyncPrimitive
+}
+
+fn acceptedExit(job Job, code int) -> bool {
+	if len(job.AcceptedExit) == 0 { return code == 0}
+	for index := 0; index < len(job.AcceptedExit); index ++ {
+		if code == job.AcceptedExit[index]{ return true}
+	}
+	return false
+}
+
+fn complete(report Report, adapter Adapter, job Job, result JobResult, launch Launch, cancelled bool) -> JobResult{
+	if ! launch.Reused && (launch.Reason == "" || cancelled) { result.Process = launch.Process}
+	result.State = JobState.Completed
+	result.Reason = launch.Reason
+	if result.Process.Outcome == 8 || cancelled && result.Process.Outcome != 3 {
+		result.State = JobState.Cancelled
+		if result.Reason == "" { result.Reason = "job cancelled"}
+	} else if launch.Reason != "" || ! launch.Reused && (result.Process.Outcome != 3 || ! acceptedExit(job, result.Process.Status)) {
+		result.State = JobState.Failed
+		if result.Reason == "" { result.Reason = "job outcome was not accepted"}
+	}
+	let problem text = adapter.Finalize(job, result)
+	if problem != "" && result.State == JobState.Completed{
+		result.State = JobState.Failed
+		result.Reason = problem
+	}
+	result.EndedMS = raw.MonotonicMillis()
+	report.Events = append(report.Events, Event{ ID: job.ID, Transition: Transition.Finished, AtMS: result.EndedMS})
+	if result.State != JobState.Completed && report.FirstFailure == "" {
+		report.FirstFailure = job.ID
+		report.Reason = result.Reason
+	}
+	return result
+}
+
+fn Run(plan Plan, adapter Adapter) -> Report{
+	let report Report = Report{ Results: [] JobResult{}, Events: [] Event{}, FirstFailure: "", Reason: ""}
+	let finished map[text] bool = make(map[text] bool)
+	var active[] Running = [] Running{}
+	var completed int = 0
+	for index := 0; index < len(plan.Jobs); index ++ {
+		report.Results = append(report.Results, JobResult{ ID: plan.Jobs[index].ID, State: JobState.Queued, Reason: "",
+			Process: process.AsyncPrimitive{ State: 1, Outcome: 0, Status: 0, Stdout: [] byte {}, Stderr: [] byte {}, ElapsedMS: 0, PeakRSSBytes: 0}})
+	}
+	for completed < len(plan.Jobs) && report.FirstFailure == "" {
+		var changed bool = false
+		var pending[] Running = [] Running{}
+		for index := 0; index < len(active); index ++ {
+			let work Running = active[index]
+			if report.FirstFailure != "" { pending = append(pending, work); continue}
+			let terminal process.AsyncPrimitive = adapter.Poll(work.Process)
+			if terminal.State == 0 { pending = append(pending, work); continue}
+			let job Job = plan.Jobs[work.Index]
+			let result JobResult = complete(report, adapter, job, report.Results[work.Index], Launch{ Process: terminal, Reason: ""}, false)
+			report.Results[work.Index] = result
+			finished[job.ID] = result.State == JobState.Completed
+			completed ++
+			changed = true
+		}
+		active = pending
+		for index := 0; index < len(plan.Jobs) && len(active) < plan.Slots && report.FirstFailure == ""; index ++ {
+			let job Job = plan.Jobs[index]
+			let result JobResult = report.Results[index]
+			if result.State != JobState.Queued || ! ready(job.Needs, finished) { continue}
+			if ! adapter.Admit(job, len(active)) { break}
+			result.State = JobState.Running
+			result.StartedMS = raw.MonotonicMillis()
+			report.Events = append(report.Events, Event{ ID: job.ID, Transition: Transition.Started, AtMS: result.StartedMS})
+			changed = true
+			let launch Launch = adapter.Start(job)
+			if launch.Active{
+				report.Results[index] = result
+				active = append(active, Running{ Index: index, Process: launch.Process})
+				continue
+			}
+			let terminal JobResult = complete(report, adapter, job, result, launch, false)
+			report.Results[index] = terminal
+			finished[job.ID] = terminal.State == JobState.Completed
+			completed ++
+		}
+		if changed && ! adapter.Checkpoint(report) && report.FirstFailure == "" {
+			report.FirstFailure = "runner"
+			report.Reason = "could not persist the run report"
+		}
+		if ! changed && len(active) == 0 {
+			report.FirstFailure = "runner"
+			report.Reason = "no ready job was admitted"
+		}
+		if len(active) > 0 && report.FirstFailure == "" { raw.TransportWait(0, 20)}
+	}
+	if report.FirstFailure == "" { return report}
+	for index := 0; index < len(active); index ++ {
+		let work Running = active[index]
+		let terminal process.AsyncPrimitive = adapter.Cancel(work.Process)
+		report.Results[work.Index] = complete(report, adapter, plan.Jobs[work.Index], report.Results[work.Index], Launch{ Process: terminal, Reason: ""}, true)
+	}
+	for index := 0; index < len(report.Results); index ++ {
+		let result JobResult = report.Results[index]
+		if result.State != JobState.Queued{ continue}
+		result.State = JobState.Skipped
+		result.Reason = "run stopped"
+		result.EndedMS = raw.MonotonicMillis()
+		report.Events = append(report.Events, Event{ ID: result.ID, Transition: Transition.Finished, AtMS: result.EndedMS})
+		report.Results[index] = result
+	}
+	let persisted bool = adapter.Checkpoint(report)
+	return report
+}
