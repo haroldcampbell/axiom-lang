@@ -13,12 +13,6 @@ type Loaded struct {
 
 fn Path(root text) -> text { return raw.PathJoin(root, "toolchain/qualification.yml")}
 
-fn Declared(root text) -> bool {
-	if raw.Exists(Path(root)) { return true}
-	let manifest, read = fs.ReadText(raw.PathJoin(root, "toolchain/active-sources.txt"), 1048576)
-	return read == fs.ReadStatus.Ok && text.Contains("\n" + manifest, "\ntoolchain/qualification.yml -> ")
-}
-
 fn Read(root text) -> (Loaded, text) {
 	let canonical, canonicalStatus = fs.ResolvePath(root)
 	if canonicalStatus != fs.Status.Ok{ return Loaded{}, "could not resolve recipe checkout"}
@@ -33,12 +27,12 @@ fn Read(root text) -> (Loaded, text) {
 	let document, diagnostic = yaml.Parse(source, limits)
 	if diagnostic.Status != yaml.Status.Ok{ return Loaded{}, "invalid qualification YAML at byte " + raw.Decimal(diagnostic.Offset)}
 	let version, versionStatus = json.Field(document, "version")
-	if versionStatus != json.Status.Ok || version.Kind != json.Kind.Number || version.Scalar != "1" {
-		return Loaded{}, "qualification recipe version must be 1"
+	if versionStatus != json.Status.Ok || version.Kind != json.Kind.Number || version.Scalar != "2" {
+		return Loaded{}, "qualification recipe version must be 2; use the retained toolchain for older recipes"
 	}
 	for index := 0; index < len(document.Names); index ++ {
 		let field text = document.Names[index]
-		if field != "version" && field != "build" && field != "preflight" && field != "verification" && field != "conformance" {
+		if field != "version" && field != "build" && field != "preflight" && field != "verification" && field != "conformance" && field != "targets" {
 			return Loaded{}, "unknown qualification recipe section " + field
 		}
 	}
@@ -69,6 +63,8 @@ type ArtifactPair struct {
 
 type Graph struct {
 	Stages[] Stage
+	Targets map[text][] text
+	TargetNames[] text
 	Target text
 	Environment[] text
 	Slots int
@@ -202,7 +198,27 @@ fn BuildGraph(loaded Loaded) -> (Graph, text) {
 	if invalid != "" { return Graph{}, invalid}
 	var ordered[] Stage = [] Stage{}
 	for index := 0; index < len(plan.Jobs); index ++ { ordered = append(ordered, authored[plan.Jobs[index].ID])}
-	return Graph{ Stages: ordered, Target: target, Environment: environment, Slots: slots, Manifest: manifest, SeedDirectory: seedDirectory,
+	let targetDefinitions json.Value = field(loaded.Value, "targets")
+	let targets map[text][] text = make(map[text][] text)
+	if targetDefinitions.Kind != json.Kind.Object{ return Graph{}, "qualification recipe targets are required"}
+	for index := 0; index < len(targetDefinitions.Names); index ++ {
+		let label text = targetDefinitions.Names[index]
+		let roots, valid = strings(targetDefinitions, label)
+		if ! localrunner.ValidName(label) || ! valid || len(roots) == 0 {
+			return Graph{}, "invalid qualification target " + label
+		}
+		let seen map[text] bool = make(map[text] bool)
+		for rootIndex := 0; rootIndex < len(roots); rootIndex ++ {
+			let id text = roots[rootIndex]
+			if seen[id] || authored[id].Job.ID == "" { return Graph{}, "invalid stage " + id + " in target " + label}
+			seen[id] = true
+		}
+		targets[label] = roots
+	}
+	if len(targets["build"]) == 0 || len(targets["preflight"]) == 0 || len(targets["release"]) == 0 {
+		return Graph{}, "qualification requires build, preflight, and release targets"
+	}
+	return Graph{ Stages: ordered, Targets: targets, TargetNames: targetDefinitions.Names, Target: target, Environment: environment, Slots: slots, Manifest: manifest, SeedDirectory: seedDirectory,
 		SeedPolicy: seedPolicy, DistributionSeed: distributionSeed, InstalledSeed: installedSeed,
 		DistributionProvenance: distributionProvenance, InstalledProvenance: installedProvenance, SourceGroups: sourceGroups}, ""
 }
@@ -275,6 +291,8 @@ type Verification struct {
 	VerifierExclusions[] text
 	InstalledJobs[] InstalledJob
 	Reproduction ReproductionPaths
+	ReproductionJobs[] ReproductionJob
+	ReproductionIDs map[text] text
 	ProbeInputs map[text] text
 }
 
@@ -284,7 +302,43 @@ type ReproductionPaths struct {
 	Compiler text
 	Toolchain text
 	AssemblyScript text
-	NativeScript text
+}
+
+type ReproductionJob struct {
+	Job localrunner.Job
+	Role text
+}
+
+fn reproductionJobs(definition json.Value) -> ([] ReproductionJob, map[text] text, text) {
+	let authored json.Value = field(definition, "jobs")
+	let roles[] text = [] text { "native-r0-backend", "native-r0-runner", "native-r1", "native-r1-self-test",
+		"native-r1-backend", "native-r1-runner", "native-r2", "portable-c1", "portable-t1-toolchain",
+		"portable-t1-compiler", "portable-t1", "portable-t2-toolchain", "portable-t2-compiler", "portable-self-rebuild"}
+	var result[] ReproductionJob = [] ReproductionJob{}
+	var jobs[] localrunner.Job = [] localrunner.Job{}
+	let ids map[text] text = make(map[text] text)
+	let known map[text] bool = make(map[text] bool)
+	for index := 0; index < len(roles); index ++ { known[roles[index]] = true}
+	if authored.Kind != json.Kind.Array || len(authored.Values) != len(roles) {
+		return result, ids, "qualification requires every independent reproduction proof role"
+	}
+	for index := 0; index < len(authored.Values); index ++ {
+		let entry json.Value = authored.Values[index]
+		let id text = name(entry, "id")
+		let role text = name(entry, "role")
+		let needs, valid = strings(entry, "needs")
+		if ! valid || ! known[role] || ids[role] != "" || field(entry, "action").Kind != json.Kind.Invalid{
+			return result, ids, "invalid or duplicate reproduction proof role " + role
+		}
+		let job localrunner.Job = localrunner.Job{ ID: id, Needs: needs, Inputs: [] text {}, Outputs: [] text {},
+			Action: localrunner.Action{ Kind: localrunner.ActionKind.InstalledAdapter, Binding: role, Arguments: [] text {}},
+			AcceptedExit: [] int {}, TimeoutMS: number(entry, "timeoutMs")}
+		result = append(result, ReproductionJob{ Job: job, Role: role})
+		jobs = append(jobs, job)
+		ids[role] = id
+	}
+	let plan, invalid = localrunner.PlanJobs(jobs, 2)
+	return result, ids, invalid
 }
 
 fn VerificationSettings(loaded Loaded) -> (Verification, text) {
@@ -305,13 +359,13 @@ fn VerificationSettings(loaded Loaded) -> (Verification, text) {
 	}
 	let reproduction json.Value = field(definition, "reproduction")
 	let paths ReproductionPaths = ReproductionPaths{ NativeBackend: name(reproduction, "nativeBackend"), NativeRunner: name(reproduction, "nativeRunner"),
-		Compiler: name(reproduction, "compiler"), Toolchain: name(reproduction, "toolchain"), AssemblyScript: name(reproduction, "assemblyScript"),
-		NativeScript: name(reproduction, "nativeScript")}
+		Compiler: name(reproduction, "compiler"), Toolchain: name(reproduction, "toolchain"), AssemblyScript: name(reproduction, "assemblyScript")}
 	if ! localrunner.RelativeFile(paths.NativeBackend) || ! localrunner.RelativeFile(paths.NativeRunner) ||
-	! localrunner.RelativeFile(paths.Compiler) || ! localrunner.RelativeFile(paths.Toolchain) || ! localrunner.RelativeFile(paths.AssemblyScript) ||
-	! localrunner.RelativeFile(paths.NativeScript) {
+	! localrunner.RelativeFile(paths.Compiler) || ! localrunner.RelativeFile(paths.Toolchain) || ! localrunner.RelativeFile(paths.AssemblyScript) {
 		return Verification{}, "invalid native or portable reproduction source path"
 	}
+	let reproductionPlan, reproductionIDs, planProblem = reproductionJobs(reproduction)
+	if planProblem != "" { return Verification{}, planProblem}
 	let probes json.Value = field(definition, "probeInputs")
 	let requiredProbes[] text = [] text { "distributionTests", "equivalenceReference", "equivalenceExpected", "equivalenceCorpus",
 		"forbiddenTool", "loopbackClient", "loopbackService", "encoder", "arm64", "tag", "arithmetic", "calls", "control", "memory",
@@ -327,9 +381,14 @@ fn VerificationSettings(loaded Loaded) -> (Verification, text) {
 		probeInputs[role] = value
 	}
 	let declared map[text] bool = make(map[text] bool)
-	for index := 0; index < len(proofs); index ++ { declared[proofs[index]] = true}
+	for index := 0; index < len(proofs); index ++ {
+		let proof text = proofs[index]
+		if declared[proof]{ return Verification{}, "duplicate required proof " + proof}
+		declared[proof] = true
+	}
 	let required[] text = [] text { "installed-preflight", "bootstrap-bridge", "archive-handoff", "native-reproduction",
 		"portable-reproduction", "M18-release", "regressions"}
+	if len(proofs) != len(required) { return Verification{}, "qualification requires the complete release proof contract"}
 	for index := 0; index < len(required); index ++ {
 		if ! declared[required[index]]{ return Verification{}, "qualification recipe omits required proof " + required[index]}
 	}
@@ -360,7 +419,7 @@ fn VerificationSettings(loaded Loaded) -> (Verification, text) {
 	}
 	return Verification{ ArchiveScript: archiveScript, InstallScript: installScript, Distribution: distribution, StockDirectory: stockDirectory,
 		StageMetadata: stageMetadata, CandidateArchive: candidateArchive, SourceExclusions: exclusions, VerifierExclusions: verifierExclusions,
-		InstalledJobs: ordered, Reproduction: paths, ProbeInputs: probeInputs}, ""
+		InstalledJobs: ordered, Reproduction: paths, ReproductionJobs: reproductionPlan, ReproductionIDs: reproductionIDs, ProbeInputs: probeInputs}, ""
 }
 
 fn focusSuite(definition json.Value, suites json.Value, label text) -> (Suite, text) {

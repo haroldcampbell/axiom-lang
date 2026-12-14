@@ -1,6 +1,7 @@
 module m52Pipeline
 use std.fs
 use std.test
+use std.text
 use fixture_support
 
 fn runRecipe(recipe text, evidence text) -> test.CommandResult{
@@ -61,4 +62,16 @@ fn TestM52PipelineReportsSkippedJobsAsValidJSON() {
 	let report text = fixture_support.ReadFixtureText("failure-evidence/run-report.json")
 	fixture_support.Require(raw.JSONValid([] byte(report)), "run report must be valid JSON: " + report)
 	fixture_support.RequireText(report, "\"id\":\"after\",\"state\":\"skipped\"")
+}
+
+fn TestM52QualificationResolvesNamedTargetInDependencyOrder() {
+	fixture_support.Stage("m52/qualification-targets", "checkout")
+	let plan test.CommandResult = fixture_support.Run([] text { "qualify", "plan", "--target", "build", "--root", "checkout"}, 0)
+	fixture_support.RequireText(plan.Stdout, "\"target\":\"build\"")
+	let freeze int = text.Index(plan.Stdout, "\"name\":\"freeze\"")
+	let work int = text.Index(plan.Stdout, "\"name\":\"renamed-job\"")
+	fixture_support.Require(freeze >= 0 && work > freeze &&
+	! text.Contains(plan.Stdout, "\"name\":\"manual-retention\""), "plan did not select only the build dependency closure")
+	let invalid test.CommandResult = fixture_support.Run([] text { "qualify", "plan", "--root", "checkout", "--target", "missing"}, 2)
+	fixture_support.RequireText(invalid.Stderr, "unknown qualification target missing")
 }

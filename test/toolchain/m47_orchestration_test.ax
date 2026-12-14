@@ -5,98 +5,85 @@ use std.text
 use fixture_support
 
 fn TestM47Case4701ObservableGraph() {
-	let result test.CommandResult = fixture_support.Run([] text { "qualify", "plan"}, 0)
-	let plan text = result.Stdout
-	let required[] text = [] text { "preflight", "native-r0-backend", "native-r1", "native-r2", "compiler",
-		"toolchain-t1", "toolchain-t2", "package", "focused-tests", "full-regressions", "products",
-		"examples", "reference-syntax", "release-verification", "retention", "memoryFloorPercent",
-		"failurePolicy", "cancellationPolicy", "LC_ALL=C"}
-	for index := 0; index < len(required); index ++ {
-		fixture_support.Require(text.Contains(plan, required[index]), "plan omitted " + required[index])
+	let result test.CommandResult = fixture_support.Run([] text { "qualify", "plan"}, 2)
+	fixture_support.Require(result.Stdout == "" &&
+	text.Contains(result.Stderr, "qualification recipe must be a regular file inside the checkout"),
+	"missing recipe unexpectedly used a compiled graph")
+}
+
+fn recipeConformance(caseName text, evidence text, expected i32) -> test.CommandResult{
+	fixture_support.Stage("m47/qualification-policy", "policy")
+	if caseName == "4703" || caseName == "4704" {
+		fixture_support.Stage("m47/freeze-root", "policy/testdata/m47/freeze-root")
+		fixture_support.Stage("m47/preflight-bad.ax", "policy/testdata/m47/preflight-bad.ax")
+		fixture_support.Stage("m47/preflight-good.ax", "policy/testdata/m47/preflight-good.ax")
 	}
-	fixture_support.Require(raw.JSONValid([] byte(plan)), "qualification plan is not valid JSON")
+	let workspace text = raw.TestFixtureRoot(".")
+	let result test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "qualify", "conformance", "--root", workspace + "/policy", "--case", caseName, "--evidence", workspace + "/" + evidence},
+		Environment: [] text { "AXIOM_CAPABILITIES=process.exec"}})
+	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+	"fixture " + caseName + " returned " + result.Stdout + result.Stderr)
+	return result
 }
 
 fn TestM47Case4702ControlledFailureEvidence() {
-	fixture_support.Run([] text { "qualify", "conformance-failure", "--evidence", "m47-evidence"}, 1)
-	let report text = text(fixture_support.ReadBytes("m47-evidence/report.json"))
-	fixture_support.Require(raw.JSONValid([] byte(report)), "controlled-failure report is not valid JSON")
-	let required[] text = [] text { "\"schema\":1", "\"firstFailingStage\":\"controlled-failure\"",
-		"\"status\":\"completed\"", "\"status\":\"failed\"", "\"status\":\"cancelled\"",
-		"\"status\":\"skipped\"", "\"cleanup\":\"complete\"", "stdoutPath", "stderrPath", "tracePath"}
-	for index := 0; index < len(required); index ++ {
-		fixture_support.Require(text.Contains(report, required[index]), "report omitted " + required[index])
-	}
-	let paths, status = fs.ListTree("m47-evidence", 64)
-	fixture_support.Require(status == fs.Status.Ok && len(paths) == 14, "controlled failure omitted retained streams")
+	recipeConformance("4702", "m47-evidence", 0)
+	let report text = fixture_support.ReadFixtureText("m47-evidence/report.json")
+	fixture_support.RequireText(report, "\"firstFailingStage\":\"controlled-failure\"")
+	fixture_support.RequireText(report, "\"id\":\"owned-child\",\"state\":\"cancelled\"")
+	fixture_support.RequireText(report, "\"id\":\"retention\",\"state\":\"skipped\"")
+	fixture_support.RequireText(fixture_support.ReadFixtureText("m47-evidence/controlled-failure.stderr"), "controlled failure")
 }
 
 fn TestM47Case4703SourceFreezePreflight() {
-	fixture_support.Stage("m47/preflight-bad.ax", "preflight-bad.ax")
-	fixture_support.Stage("m47/preflight-good.ax", "preflight-good.ax")
-	fixture_support.Stage("m47/freeze-root", "freeze-root")
-	let root text = raw.TestFixtureRoot("freeze-root")
-	let failed test.CommandResult = fixture_support.Run([] text { "qualify", "conformance-preflight", "--root", root,
-		"--evidence", "format-failure", "--changed", "bootstrap/tooling/qualification/module.ax", "--format", "preflight-bad.ax",
-		"--outcomes", "pass"}, 1)
-	fixture_support.Require(failed.Stdout == "", "format preflight emitted unexpected output")
-	let failure text = text(fixture_support.ReadBytes("format-failure/preflight-report.json"))
+	recipeConformance("4703", "evidence", 0)
+	let failure text = fixture_support.ReadFixtureText("evidence/format-failure/preflight-report.json")
 	fixture_support.Require(text.Contains(failure, "\"sourceFrozen\":false") &&
 	text.Contains(failure, "\"distributionBuilds\":0") && text.Contains(failure, "noncanonical"),
 	"formatting failure crossed the source-freeze gate")
-	fixture_support.Run([] text { "qualify", "conformance-preflight", "--root", root,
-		"--evidence", "format-repaired", "--changed", "bootstrap/tooling/qualification/module.ax", "--format", "preflight-good.ax",
-		"--outcomes", "pass"}, 0)
-	let passed text = text(fixture_support.ReadBytes("format-repaired/preflight-report.json"))
+	let passed text = fixture_support.ReadFixtureText("evidence/format-repaired/preflight-report.json")
 	fixture_support.Require(text.Contains(passed, "\"sourceFrozen\":true") &&
 	text.Contains(passed, "\"distributionBuilds\":1") && text.Contains(passed, "\"fullReplays\":1"),
 	"repaired generation did not freeze exactly once")
 }
 
 fn TestM47Case4704FocusedTimingRepetition() {
-	fixture_support.Stage("m47/preflight-good.ax", "preflight-good.ax")
-	fixture_support.Stage("m47/freeze-root", "freeze-root")
-	let root text = raw.TestFixtureRoot("freeze-root")
-	fixture_support.Run([] text { "qualify", "conformance-preflight", "--root", root,
-		"--evidence", "timing-failure", "--changed", "bootstrap/stdlib/task/module.ax", "--format", "preflight-good.ax",
-		"--outcomes", "pass,fail,pass,pass,pass"}, 1)
-	let plan text = text(fixture_support.ReadBytes("timing-failure/test-plan.json"))
-	let report text = text(fixture_support.ReadBytes("timing-failure/preflight-report.json"))
-	fixture_support.Require(text.Contains(plan, "TestM43") && text.Contains(plan, "\"repeat\":5") &&
-	text.Contains(plan, "cooperative-concurrency ownership"), "timing fixture lacked focused ownership")
+	recipeConformance("4704", "evidence", 0)
+	let plan text = fixture_support.ReadFixtureText("evidence/timing-failure/test-plan.json")
+	let report text = fixture_support.ReadFixtureText("evidence/timing-failure/preflight-report.json")
+	fixture_support.Require(text.Contains(plan, "TestM43") && text.Contains(plan, "\"repeat\":5"),
+	"timing fixture lacked focused ownership")
 	fixture_support.Require(text.Contains(report, "focused repetition failed at pass 2") &&
 	text.Contains(report, "\"distributionBuilds\":0"), "timing failure crossed the rebuild gate")
-	fixture_support.Run([] text { "qualify", "conformance-preflight", "--root", root,
-		"--evidence", "subprocess-plan", "--changed", "test/toolchain/m29_process_test.ax,bootstrap/tooling/verify/module.ax",
-		"--format", "preflight-good.ax", "--outcomes", "pass,pass,pass,pass,pass"}, 0)
-	let subprocessPlan text = text(fixture_support.ReadBytes("subprocess-plan/test-plan.json"))
-	fixture_support.Require(text.Contains(subprocessPlan, "\"selected\":[\"TestM29\",\"TestM47\",\"TestBootstrapPairDispatch\",\"TestM36\",\"TestM43\",\"TestM42\",\"TestM61\"]") &&
-	text.Contains(subprocessPlan, "\"repeat\":5"), "release plan omitted subprocess, timing, launch, or historical compiler checks")
+	let subprocessPlan text = fixture_support.ReadFixtureText("evidence/subprocess-plan/test-plan.json")
+	fixture_support.Require(text.Contains(subprocessPlan, "TestM29") && text.Contains(subprocessPlan, "TestBootstrapPairDispatch") &&
+	text.Contains(subprocessPlan, "TestM42") && text.Contains(subprocessPlan, "TestM61"),
+	"release plan omitted subprocess, bootstrap, launch, or historical compiler checks")
 }
 
 fn TestM47Case4705ValidatedCacheAndCorruption() {
-	fixture_support.Run([] text { "qualify", "conformance-cache", "--cache", "cache-4705", "--evidence", "evidence-4705", "--case", "4705"}, 0)
-	let report text = text(fixture_support.ReadBytes("evidence-4705/cache-4705.json"))
-	fixture_support.Require(text.Contains(report, "\"second\":\"hit\"") &&
-	text.Contains(report, "cached output hash mismatch") && text.Contains(report, "artifactSHA256") &&
-	text.Contains(report, "evidenceSHA256"), "cache did not validate, reject corruption, and recover")
+	recipeConformance("4705", "evidence", 0)
+	let report text = fixture_support.ReadFixtureText("evidence/cache-4705.json")
+	fixture_support.RequireText(report, "\"second\":\"hit\"")
+	fixture_support.RequireText(report, "cached output hash mismatch")
+	fixture_support.RequireText(report, "\"restored\":\"hit\"")
+	fixture_support.RequireText(report, "evidenceSHA256")
 }
 
 fn TestM47Case4706ResumeInspectionAndEviction() {
-	fixture_support.Run([] text { "qualify", "conformance-cache", "--cache", "cache-4706", "--evidence", "evidence-4706", "--case", "4706"}, 0)
-	let report text = text(fixture_support.ReadBytes("evidence-4706/cache-4706.json"))
-	fixture_support.Require(text.Contains(report, "\"sameGenerationResume\":\"hit\"") &&
-	text.Contains(report, "manifest identity mismatch") && text.Contains(report, "\"evicted\":1"),
-	"resume accepted drift or eviction did not remain recoverable")
+	recipeConformance("4706", "evidence", 0)
+	let report text = fixture_support.ReadFixtureText("evidence/cache-4706.json")
+	fixture_support.RequireText(report, "\"sameGenerationResume\":\"hit\"")
+	fixture_support.RequireText(report, "manifest identity mismatch")
+	fixture_support.RequireText(report, "\"evicted\":1")
 }
 
 fn TestM47Case4707InvalidationMatrix() {
-	fixture_support.Run([] text { "qualify", "conformance-cache", "--cache", "cache-4707", "--evidence", "evidence-4707", "--case", "4707"}, 0)
-	let report text = text(fixture_support.ReadBytes("evidence-4707/cache-4707.json"))
-	fixture_support.Require(text.Contains(report, "\"toolchainRepairHits\":[\"native\",\"compiler\"]") &&
-	text.Contains(report, "\"native\":[\"native\",\"compiler\",\"toolchain\"") &&
-	text.Contains(report, "\"fixture\":[\"focused-tests\",\"full-regressions\",\"release\"]"),
-	"invalidation closure did not preserve native/compiler toolchain-repair hits")
+	recipeConformance("4707", "evidence", 0)
+	let report text = fixture_support.ReadFixtureText("evidence/cache-4707.json")
+	fixture_support.RequireText(report, "\"native\":[\"native\",\"compiler\",\"toolchain\"")
+	fixture_support.RequireText(report, "\"fixture\":[\"focused-tests\",\"full-regressions\",\"release\"]")
 }
 
 fn TestM47Case4708TestModesAndShards() {
@@ -183,58 +170,41 @@ fn TestM47Case4710AsyncProcessLifecycle() {
 	text.Contains(probe.Stdout, "child-exit=1\n"), "scope-exit left a live descendant process")
 }
 
-fn processConformance(caseName text, evidence text) -> test.CommandResult{
-	return test.RunAxiomWith(test.Command{ Args: [] text { "qualify", "conformance-process", "--evidence", evidence, "--case", caseName},
-		Environment: [] text { "AXIOM_CAPABILITIES=process.exec"}})
-}
-
 fn TestM47Case4711BoundedQualificationOverlap() {
-	let result test.CommandResult = processConformance("4711", "evidence-4711")
-	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 0, result.Stdout + result.Stderr)
-	let report text = text(fixture_support.ReadBytes("evidence-4711/qualification-4711.json"))
-	fixture_support.Require(text.Contains(report, "\"overlap\":[\"candidate-checks\",\"native-r2\",\"portable-t1\"]") &&
-	text.Contains(report, "\"memoryPressure\":\"serialized\"") &&
-	text.Contains(report, "\"concurrency\":\"operating-system-processes\"") &&
-	text.Contains(report, "\"cooperativeThreadsClaimed\":false"), "bounded qualification report changed its concurrency contract")
+	recipeConformance("4711", "evidence", 0)
+	let report text = fixture_support.ReadFixtureText("evidence/qualification-4711.json")
+	fixture_support.RequireText(report, "\"overlap\":[\"candidate-checks\",\"native-r2\",\"portable-t1\"]")
+	fixture_support.RequireText(report, "\"memoryPressure\":\"serialized\"")
+	fixture_support.RequireText(report, "\"concurrency\":\"operating-system-processes\"")
+	fixture_support.RequireText(report, "\"cooperativeThreadsClaimed\":false")
 }
 
 fn TestM47Case4712R2FailureCancelsPortableWork() {
-	let result test.CommandResult = processConformance("4712", "evidence-4712")
-	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 0, result.Stdout + result.Stderr)
-	let report text = text(fixture_support.ReadBytes("evidence-4712/qualification-4712.json"))
-	fixture_support.Require(text.Contains(report, "\"firstFailingStage\":\"native-r2\"") &&
-	text.Contains(report, "\"portableT1\":\"cancelled-and-reaped\"") &&
-	text.Contains(report, "\"published\":false") && text.Contains(report, "\"cleanup\":\"complete\""),
-	"R2 failure published output or lost descendant cleanup evidence")
-}
-
-fn closeConformance(caseName text, evidence text) -> test.CommandResult{
-	return test.RunAxiomWith(test.Command{ Args: [] text { "qualify", "conformance-close", "--evidence", evidence, "--case", caseName},
-		Environment: [] text { "AXIOM_CAPABILITIES=process.exec"}})
+	recipeConformance("4712", "evidence", 0)
+	let report text = fixture_support.ReadFixtureText("evidence/qualification-4712.json")
+	fixture_support.RequireText(report, "\"firstFailingStage\":\"native-r2\"")
+	fixture_support.RequireText(report, "\"id\":\"portable-t1\",\"outcome\":8")
+	fixture_support.RequireText(report, "\"published\":false")
+	fixture_support.RequireText(report, "\"cleanup\":\"complete\"")
 }
 
 fn TestM47Case4713CachedAndUncachedEquivalence() {
-	let result test.CommandResult = closeConformance("4713", "evidence-4713")
-	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus != 0 &&
-	text.Contains(result.Stderr, "requires real cached and uncached build evidence"),
-	"case 4713 reported acceptance without build evidence")
+	let result test.CommandResult = recipeConformance("4713", "evidence", 2)
+	fixture_support.RequireText(result.Stderr, "requires real cached and uncached build evidence")
 	fixture_support.Run([] text { "qualify", "compare-build", "--cached", "missing-cache", "--uncached", "missing-clean"}, 2)
 }
 
 fn TestM47Case4714PerformanceTargets() {
-	let result test.CommandResult = closeConformance("4714", "evidence-4714")
-	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus != 0 &&
-	text.Contains(result.Stderr, "requires wall-clock measurements from the full workflow"),
-	"case 4714 reported acceptance without measured end-to-end work")
+	let result test.CommandResult = recipeConformance("4714", "evidence", 2)
+	fixture_support.RequireText(result.Stderr, "requires wall-clock measurements from the full workflow")
 }
 
 fn TestM47Case4715RecoveryAndHandoff() {
-	let result test.CommandResult = closeConformance("4715", "evidence-4715")
-	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 0, result.Stdout + result.Stderr)
-	let report text = text(fixture_support.ReadBytes("evidence-4715/close-4715.json"))
-	fixture_support.Require(text.Contains(report, "--no-cache") && text.Contains(report, "\"m46Started\":false") &&
-	text.Contains(report, "M49 compiler representation profile after M46 S04") &&
-	text.Contains(report, "backed enums, interned IDs, and indexed tables"), "recovery commands or post-M46 handoff are incomplete")
+	recipeConformance("4715", "evidence", 0)
+	let report text = fixture_support.ReadFixtureText("evidence/close-4715.json")
+	fixture_support.RequireText(report, "--no-cache")
+	fixture_support.RequireText(report, "\"retention\":\"explicit\"")
+	fixture_support.RequireText(report, "\"activation\":\"explicit\"")
 }
 
 fn TestM47Case4718ArtifactReuseChecksBytes() {

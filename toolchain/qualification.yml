@@ -1,4 +1,8 @@
-version: 1
+version: 2
+targets:
+  build: ["package"]
+  preflight: ["preflight"]
+  release: ["release-verification"]
 build:
   target: "darwin/arm64"
   slots: 2
@@ -220,62 +224,14 @@ build:
         acceptedExit: 0
         runner: "artifact:axiom-r1"
         compiler: "artifact:compiler-c1.axb"
-    - id: "focused-tests"
-      kind: "test"
-      needs: ["toolchain-t2"]
-      inputs: ["focused-test-plan","toolchain-t2.axb"]
-      outputs: ["focused-results.jsonl"]
-      builder: "toolchain-t2.axb"
-      timeoutMs: 900000
-      memoryFloorPercent: 25
-    - id: "full-regressions"
-      kind: "test"
-      needs: ["package","focused-tests"]
-      inputs: ["distribution","frozen-source-inventory"]
-      outputs: ["regression-results.jsonl"]
-      builder: "qualified-distribution"
-      timeoutMs: 1800000
-      memoryFloorPercent: 25
-    - id: "products"
-      kind: "test"
-      needs: ["package"]
-      inputs: ["distribution","product-sources"]
-      outputs: ["products.jsonl"]
-      builder: "qualified-distribution"
-      timeoutMs: 600000
-      memoryFloorPercent: 20
-    - id: "examples"
-      kind: "test"
-      needs: ["package"]
-      inputs: ["distribution","maintained-examples"]
-      outputs: ["examples.jsonl"]
-      builder: "qualified-distribution"
-      timeoutMs: 600000
-      memoryFloorPercent: 20
-    - id: "reference-syntax"
-      kind: "test"
-      needs: ["package"]
-      inputs: ["distribution","language-reference","syntax-inventory"]
-      outputs: ["reference.jsonl","syntax.json"]
-      builder: "qualified-distribution"
-      timeoutMs: 600000
-      memoryFloorPercent: 20
     - id: "release-verification"
       kind: "release"
-      needs: ["full-regressions","products","examples","reference-syntax"]
-      inputs: ["distribution","frozen-source-inventory"]
+      needs: ["package"]
+      inputs: ["distribution","source-inventory"]
       outputs: ["release-evidence","equivalence-report"]
-      builder: "qualification-orchestrator"
+      builder: "installed-verifier"
       timeoutMs: 1800000
       memoryFloorPercent: 25
-    - id: "retention"
-      kind: "release"
-      needs: ["release-verification"]
-      inputs: ["distribution","release-evidence"]
-      outputs: ["retained-release","activation-audit"]
-      builder: "scripts/local-release.sh"
-      timeoutMs: 120000
-      memoryFloorPercent: 10
 preflight:
   mandatory: ["source-hygiene", "active-source-closure", "one-post-freeze-full-replay"]
   omitted: ["products", "examples", "reference-syntax"]
@@ -392,7 +348,63 @@ verification:
     compiler: "bootstrap/compiler.ax"
     toolchain: "bootstrap/toolchain.ax"
     assemblyScript: "scripts/rebuild-m61.sh"
-    nativeScript: "scripts/rebuild-m62.sh"
+    jobs:
+      - id: "portable-self-rebuild"
+        role: "portable-self-rebuild"
+        needs: ["portable-t2-toolchain", "portable-t2-compiler"]
+        timeoutMs: 1800000
+      - id: "portable-t2-toolchain"
+        role: "portable-t2-toolchain"
+        needs: ["portable-t1", "native-r2"]
+        timeoutMs: 1800000
+      - id: "portable-t2-compiler"
+        role: "portable-t2-compiler"
+        needs: ["portable-t1", "native-r2"]
+        timeoutMs: 1800000
+      - id: "native-r2"
+        role: "native-r2"
+        needs: ["native-r1-backend", "native-r1-runner"]
+        timeoutMs: 1800000
+      - id: "portable-t1"
+        role: "portable-t1"
+        needs: ["portable-t1-toolchain", "portable-t1-compiler"]
+        timeoutMs: 1800000
+      - id: "portable-t1-toolchain"
+        role: "portable-t1-toolchain"
+        needs: ["portable-c1"]
+        timeoutMs: 1800000
+      - id: "portable-t1-compiler"
+        role: "portable-t1-compiler"
+        needs: ["portable-c1", "native-r2"]
+        timeoutMs: 1800000
+      - id: "portable-c1"
+        role: "portable-c1"
+        needs: ["native-r1-self-test"]
+        timeoutMs: 1800000
+      - id: "native-r1-backend"
+        role: "native-r1-backend"
+        needs: ["native-r1-self-test"]
+        timeoutMs: 1800000
+      - id: "native-r1-runner"
+        role: "native-r1-runner"
+        needs: ["native-r1-self-test"]
+        timeoutMs: 1800000
+      - id: "native-r1-self-test"
+        role: "native-r1-self-test"
+        needs: ["native-r1"]
+        timeoutMs: 30000
+      - id: "native-r1"
+        role: "native-r1"
+        needs: ["native-r0-backend", "native-r0-runner"]
+        timeoutMs: 1800000
+      - id: "native-r0-backend"
+        role: "native-r0-backend"
+        needs: []
+        timeoutMs: 1800000
+      - id: "native-r0-runner"
+        role: "native-r0-runner"
+        needs: []
+        timeoutMs: 1800000
   probeInputs:
     distributionTests: "test/release"
     equivalenceReference: "testdata/m61/622-equivalence/reference.txt"
