@@ -1,0 +1,68 @@
+module main
+use std.actor
+use std.channel
+use std.task
+
+fn mark(cell actor.Cell) { let value, updated = actor.Increment(cell, 1)}
+
+@complexity("constant") {
+	fn markDeadline(cleaned[] int) { cleaned[0] ++}
+}
+
+fn deadlineExpired() -> i32 { return-1}
+
+@deadline(milliseconds: 1, handler: deadlineExpired)
+fn expires(cleaned[] int) -> i32 {
+	defer markDeadline(cleaned)
+	for {}
+	return 0
+}
+
+fn main() -> i32 {
+	let queue, created = channel.NewI32(1)
+	if created != channel.Status.Ok || channel.Send(queue, 1) != channel.Status.Ok{ return 1}
+	let first, firstStatus = channel.Receive(queue)
+	if firstStatus != channel.Status.Ok || first != 1 || channel.Send(queue, 2) != channel.Status.Ok ||
+	channel.Close(queue) != channel.Status.Ok || channel.Close(queue) != channel.Status.Closed{ return 2}
+	let queued, queuedStatus = channel.Receive(queue)
+	let closedValue, closedStatus = channel.Receive(queue)
+	if queued != 2 || queuedStatus != channel.Status.Ok || closedValue != 0 || closedStatus != channel.Status.Closed{ return 3}
+
+	let full, fullCreated = channel.NewI32(1)
+	if fullCreated != channel.Status.Ok || channel.Send(full, 3) != channel.Status.Ok{ return 4}
+	let closeProgress fn() -> bool = fn() -> bool { return channel.Close(full) == channel.Status.Ok}
+	let neverCancelled fn() -> bool = fn() -> bool { return false}
+	let closing channel.ScheduledI32Channel = channel.ScheduledI32Channel{
+		Queue: full, Progress: closeProgress, Cancelled: neverCancelled}
+	if channel.SendWait(closing, 4) != channel.Status.Closed{ return 5}
+
+	let empty, emptyCreated = channel.NewScheduledI32(1, fn() -> bool { return false}, fn() -> bool { return true})
+	let emptyValue, cancelled = channel.ReceiveWait(empty)
+	if emptyCreated != channel.Status.Ok || emptyValue != 0 || cancelled != channel.Status.Cancelled{ return 6}
+
+	let original[] byte = [] byte { 1, 2, 3}
+	let copied, copiedOK = actor.CopyBytes(original, 3)
+	if ! copiedOK { return 7}
+	original[0] = 9
+	if copied[0] != 1 { return 8}
+	let cell actor.Cell = actor.NewCell(0)
+	let one, oneOK = actor.Increment(cell, 1)
+	let three, twoOK = actor.Increment(cell, 2)
+	if ! oneOK || ! twoOK || one != 1 || three != 3 || actor.Read(cell) != 3 { return 9}
+
+	let cleaned[] int = [] int { 0}
+	let deadlineScope, deadlineCreated = task.NewScope(2)
+	let expiring, expiringStarted = task.StartSteppedI32(deadlineScope, fn() -> task.I32Step{
+		if expires(cleaned) == - 1 { return task.I32Step{ Next: task.Step.Failed}}
+		return task.I32Step{ Next: task.Step.Complete}
+	})
+	let blocked, blockedStarted = task.StartSteppedI32(deadlineScope, fn() -> task.I32Step{
+		return task.I32Step{ Next: task.Step.Waiting}
+	})
+	if deadlineCreated != task.Status.Ok || expiringStarted != task.Status.Ok || blockedStarted != task.Status.Ok ||
+	task.Run(deadlineScope) != task.Status.Failed || cleaned[0] != 1 { return 10}
+	let expiringValue, expiringJoin = task.JoinI32(expiring)
+	let blockedValue, blockedJoin = task.JoinI32(blocked)
+	if expiringJoin != task.Status.Failed || blockedJoin != task.Status.Cancelled{ return 11}
+	return 0
+}

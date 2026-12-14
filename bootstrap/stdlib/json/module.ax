@@ -1,0 +1,324 @@
+module stdlib.json
+use std.text
+
+type Kind enum {
+    Invalid
+    Null
+    Boolean
+    Number
+    String
+    Array
+    Object
+}
+
+type Status enum {
+    Ok
+    Syntax
+    Encoding
+    Limit
+    Missing
+    WrongType
+}
+
+type Limits struct {
+    InputBytes int
+    OutputBytes int
+    Depth int
+}
+
+type Value struct {
+    Kind Kind
+    Scalar text
+    Truth bool
+    Values []Value
+    Names []text
+}
+
+type Parser struct {
+    Source text
+    Offset int
+    Depth int
+    Status Status
+}
+
+type Writer struct {
+    Bytes []byte
+    Ceiling int
+    Depth int
+    Status Status
+}
+
+fn DefaultLimits() -> Limits {
+    return Limits{InputBytes: 65536, OutputBytes: 65536, Depth: 32}
+}
+
+fn validLimits(limits Limits) -> bool {
+    return limits.InputBytes >= 0 && limits.InputBytes <= 1048576 &&
+        limits.OutputBytes >= 0 && limits.OutputBytes <= 1048576 &&
+        limits.Depth >= 0 && limits.Depth <= 64
+}
+
+fn Parse(source text, limits Limits) -> (Value, Status) {
+    if !validLimits(limits) || len(source) > limits.InputBytes { return Value{Kind: Kind.Invalid}, Status.Limit }
+    if !text.ValidUTF8(source) { return Value{Kind: Kind.Invalid}, Status.Encoding }
+    let parser Parser = Parser{Source: source, Offset: 0, Depth: limits.Depth, Status: Status.Ok}
+    let value Value = readValue(parser, 0)
+    if parser.Status != Status.Ok { return Value{Kind: Kind.Invalid}, parser.Status }
+    skipSpace(parser)
+    if parser.Offset != len(source) { return Value{Kind: Kind.Invalid}, Status.Syntax }
+    return value, Status.Ok
+}
+
+fn Field(value Value, name text) -> (Value, Status) {
+    if value.Kind != Kind.Object || len(value.Names) != len(value.Values) {
+        return Value{Kind: Kind.Invalid}, Status.WrongType
+    }
+    for index := 0; index < len(value.Names); index++ {
+        if value.Names[index] == name { return value.Values[index], Status.Ok }
+    }
+    return Value{Kind: Kind.Invalid}, Status.Missing
+}
+
+fn Item(value Value, index int) -> (Value, Status) {
+    if value.Kind != Kind.Array { return Value{Kind: Kind.Invalid}, Status.WrongType }
+    if index < 0 || index >= len(value.Values) { return Value{Kind: Kind.Invalid}, Status.Missing }
+    return value.Values[index], Status.Ok
+}
+
+fn take(parser Parser, expected byte) -> bool {
+    if parser.Offset >= len(parser.Source) || parser.Source[parser.Offset] != expected { return false }
+    parser.Offset++
+    return true
+}
+
+fn skipSpace(parser Parser) {
+    for parser.Offset < len(parser.Source) {
+        let next byte = parser.Source[parser.Offset]
+        if next != ' ' && next != '\t' && next != '\r' && next != '\n' { break }
+        parser.Offset++
+    }
+}
+
+fn readValue(parser Parser, depth int) -> Value {
+    skipSpace(parser)
+    if parser.Offset == len(parser.Source) {
+        parser.Status = Status.Syntax
+        return Value{}
+    }
+    let next byte = parser.Source[parser.Offset]
+    if next == '[' || next == '{' { return readContainer(parser, depth + 1, next == '{') }
+    if next == '"' { return Value{Kind: Kind.String, Scalar: readString(parser)} }
+    if next == 'n' && matchWord(parser, "null") { return Value{Kind: Kind.Null} }
+    if next == 't' && matchWord(parser, "true") { return Value{Kind: Kind.Boolean, Truth: true} }
+    if next == 'f' && matchWord(parser, "false") { return Value{Kind: Kind.Boolean, Truth: false} }
+    let end int = numberEnd(parser.Source, parser.Offset)
+    if end < 0 {
+        parser.Status = Status.Syntax
+        return Value{}
+    }
+    let token text = parser.Source[parser.Offset:end]
+    parser.Offset = end
+    return Value{Kind: Kind.Number, Scalar: token}
+}
+
+fn matchWord(parser Parser, word text) -> bool {
+    let end int = parser.Offset + len(word)
+    if end > len(parser.Source) || parser.Source[parser.Offset:end] != word { return false }
+    parser.Offset = end
+    return true
+}
+
+fn readContainer(parser Parser, depth int, object bool) -> Value {
+    if depth > parser.Depth {
+        parser.Status = Status.Limit
+        return Value{}
+    }
+    var result Value = Value{Kind: Kind.Array, Values: []Value{}, Names: []text{}}
+    var closing byte = ']'
+    if object { result.Kind = Kind.Object; closing = '}' }
+    parser.Offset++
+    skipSpace(parser)
+    if take(parser, closing) { return result }
+    var seen map[text]bool = make(map[text]bool)
+    for parser.Status == Status.Ok {
+        if object {
+            let name text = readString(parser)
+            if parser.Status != Status.Ok { return Value{} }
+            skipSpace(parser)
+            if seen[name] || !take(parser, ':') { break }
+            seen[name] = true
+            result.Names = append(result.Names, name)
+        }
+        let child Value = readValue(parser, depth)
+        if parser.Status != Status.Ok { return Value{} }
+        result.Values = append(result.Values, child)
+        skipSpace(parser)
+        if take(parser, closing) { return result }
+        if !take(parser, ',') { break }
+        skipSpace(parser)
+    }
+    parser.Status = Status.Syntax
+    return Value{}
+}
+
+fn readString(parser Parser) -> text {
+    let start int = parser.Offset
+    if take(parser, '"') {
+        for parser.Offset < len(parser.Source) {
+            let next byte = parser.Source[parser.Offset]
+            parser.Offset++
+            if next == '"' {
+                let decoded, ok = raw.JSONString(parser.Source[start:parser.Offset])
+                if ok { return decoded }
+                break
+            }
+            if next < 32 { break }
+            if next == '\\' && !readEscape(parser) { break }
+        }
+    }
+    parser.Status = Status.Syntax
+    return ""
+}
+
+fn readEscape(parser Parser) -> bool {
+    if parser.Offset >= len(parser.Source) { return false }
+    let next byte = parser.Source[parser.Offset]
+    parser.Offset++
+    if next == 'u' {
+        let code int = readHexCode(parser)
+        if code >= 55296 && code <= 56319 {
+            if !take(parser, '\\') || !take(parser, 'u') { return false }
+            let low int = readHexCode(parser)
+            return low >= 56320 && low <= 57343
+        }
+        return code >= 0 && (code < 56320 || code > 57343)
+    }
+    return next == '"' || next == '\\' || next == '/' || next == 'b' || next == 'f' ||
+        next == 'n' || next == 'r' || next == 't'
+}
+
+fn readHexCode(parser Parser) -> int {
+    if len(parser.Source) - parser.Offset < 4 { return -1 }
+    var code int = 0
+    for count := 0; count < 4; count++ {
+        let digit byte = parser.Source[parser.Offset]
+        parser.Offset++
+        if digit >= '0' && digit <= '9' {
+            code = code * 16 + int(digit - '0')
+        } else if digit >= 'a' && digit <= 'f' {
+            code = code * 16 + 10 + int(digit - 'a')
+        } else if digit >= 'A' && digit <= 'F' {
+            code = code * 16 + 10 + int(digit - 'A')
+        } else { return -1 }
+    }
+    return code
+}
+
+fn digitEnd(source text, start int) -> int {
+    var index int = start
+    for index < len(source) && source[index] >= '0' && source[index] <= '9' { index++ }
+    return index
+}
+
+fn numberEnd(source text, start int) -> int {
+    var index int = start
+    if index < len(source) && source[index] == '-' { index++ }
+    if index == len(source) { return -1 }
+    if source[index] == '0' { index++ } else {
+        let end int = digitEnd(source, index)
+        if end == index { return -1 }
+        index = end
+    }
+    if index < len(source) && source[index] == '.' {
+        index++
+        let end int = digitEnd(source, index)
+        if end == index { return -1 }
+        index = end
+    }
+    if index < len(source) && (source[index] == 'e' || source[index] == 'E') {
+        index++
+        if index < len(source) && (source[index] == '+' || source[index] == '-') { index++ }
+        let end int = digitEnd(source, index)
+        if end == index { return -1 }
+        index = end
+    }
+    return index
+}
+
+fn Emit(value Value, limits Limits) -> (text, Status) {
+    if !validLimits(limits) { return "", Status.Limit }
+    let writer Writer = Writer{Bytes: []byte{}, Ceiling: limits.OutputBytes, Depth: limits.Depth, Status: Status.Ok}
+    writeValue(writer, value, 0)
+    if writer.Status != Status.Ok { return "", writer.Status }
+    return text(writer.Bytes), Status.Ok
+}
+
+fn writeByte(writer Writer, value byte) -> bool {
+    if writer.Status != Status.Ok { return false }
+    if len(writer.Bytes) == writer.Ceiling { writer.Status = Status.Limit; return false }
+    writer.Bytes = append(writer.Bytes, value)
+    return true
+}
+
+fn writeText(writer Writer, value text) -> bool {
+    if writer.Status != Status.Ok { return false }
+    if len(value) > writer.Ceiling - len(writer.Bytes) { writer.Status = Status.Limit; return false }
+    for index := 0; index < len(value); index++ { writer.Bytes = append(writer.Bytes, value[index]) }
+    return true
+}
+
+fn writeString(writer Writer, value text) -> bool {
+    if len(value) > writer.Ceiling - len(writer.Bytes) - 2 { writer.Status = Status.Limit; return false }
+    if !text.ValidUTF8(value) { writer.Status = Status.Encoding; return false }
+    let hex text = "0123456789abcdef"
+    writeByte(writer, '"')
+    for index := 0; index < len(value) && writer.Status == Status.Ok; index++ {
+        let next byte = value[index]
+        if next < 32 {
+            writeText(writer, "\\u00")
+            writeByte(writer, hex[int(next) / 16])
+            writeByte(writer, hex[int(next) % 16])
+        } else {
+            if next == '"' || next == '\\' { writeByte(writer, '\\') }
+            writeByte(writer, next)
+        }
+    }
+    return writeByte(writer, '"')
+}
+
+fn writeValue(writer Writer, value Value, depth int) -> bool {
+    if writer.Status != Status.Ok { return false }
+    if value.Kind == Kind.Null { writeText(writer, "null") } else if value.Kind == Kind.Boolean {
+        if value.Truth { writeText(writer, "true") } else { writeText(writer, "false") }
+    } else if value.Kind == Kind.String { writeString(writer, value.Scalar) } else if value.Kind == Kind.Number {
+        if len(value.Scalar) > writer.Ceiling - len(writer.Bytes) { writer.Status = Status.Limit; return false }
+        if len(value.Scalar) == 0 || numberEnd(value.Scalar, 0) != len(value.Scalar) {
+            writer.Status = Status.Syntax
+        } else { writeText(writer, value.Scalar) }
+    } else if value.Kind == Kind.Array || value.Kind == Kind.Object {
+        writeContainer(writer, value, depth + 1)
+    } else { writer.Status = Status.WrongType }
+    return writer.Status == Status.Ok
+}
+
+fn writeContainer(writer Writer, value Value, depth int) -> bool {
+    if depth > writer.Depth { writer.Status = Status.Limit; return false }
+    let object bool = value.Kind == Kind.Object
+    if object && len(value.Names) != len(value.Values) { writer.Status = Status.WrongType; return false }
+    if object { writeByte(writer, '{') } else { writeByte(writer, '[') }
+    var seen map[text]bool = make(map[text]bool)
+    for index := 0; index < len(value.Values) && writer.Status == Status.Ok; index++ {
+        if index > 0 { writeByte(writer, ',') }
+        if object && writer.Status == Status.Ok {
+            let name text = value.Names[index]
+            writeString(writer, name)
+            if writer.Status != Status.Ok { return false }
+            if seen[name] { writer.Status = Status.Syntax; return false }
+            seen[name] = true
+            writeByte(writer, ':')
+        }
+        writeValue(writer, value.Values[index], depth)
+    }
+    if object { return writeByte(writer, '}') }
+    return writeByte(writer, ']')
+}

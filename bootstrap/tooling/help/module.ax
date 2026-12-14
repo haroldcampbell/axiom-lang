@@ -1,0 +1,324 @@
+module tooling.help
+use compiler.help
+use tooling.manifest
+use tooling.package
+
+fn Command(route[] text) -> text {
+	let name text = route[0]
+	if name == "build" { return buildHelp()}
+	if name == "check" { return help.Check()}
+	if name == "inspect" { return help.Inspect()}
+	if name == "run" { return runHelp()}
+	if name == "fmt" { return formatHelp()}
+	if name == "test" { return testHelp()}
+	if name == "init" { return initHelp()}
+	if name == "cost" { return costHelp()}
+	if name == "api" { return apiHelp(route[1:])}
+	if name == "semantic" { return semanticHelp(route[1:])}
+	if name == "verify" { return verifyHelp(route[1:])}
+	if name == "qualify" { return qualifyHelp(route[1:])}
+	if len(route) == 1 {
+		return help.Menu("pkg", "Resolve dependencies and edit package manifests.", [] help.Detail{
+			help.Row("resolve", "Resolve dependencies and write axiom.lock."),
+			help.Row("manifest", "Show, validate, or edit axiom.json."),
+		})
+	}
+	if route[1] == "manifest" { return manifest.CommandHelp(route[2:])}
+	return resolveHelp()
+}
+
+fn qualifyHelp(route[] text) -> text {
+	if len(route) == 0 {
+		return help.Menu("qualify", "Plan, resume, and audit incremental release qualification.", [] help.Detail{
+			help.Row("plan", "Print the explicit M47 stage graph without executing it."),
+			help.Row("build", "Build a distribution from a frozen source and bootstrap seed."),
+			help.Row("release", "Build from a seed and qualify the resulting installation, or verify an existing installation."),
+			help.Row("compare-build", "Compare a cached repair with its uncached rebuild."),
+			help.Row("cache", "Inspect or evict immutable stage-cache entries."),
+		})
+	}
+	if route[0] == "plan" {
+		return help.Page("axiom qualify plan", "Print the versioned qualification graph as JSON.", [] help.Detail{
+			help.Row("plan", "No stage executes and no evidence path is required."),
+		}, [] help.Detail{ help.Row("0", "Graph emitted."), help.Row("2", "Invalid invocation.")})
+	}
+	if route[0] == "cache" {
+		return help.Page("axiom qualify cache inspect --cache DIR\n       axiom qualify cache evict --cache DIR --maximum N", "Inspect or evict validated stage entries.", [] help.Detail{
+			help.Row("inspect", "List text entries, real build stage keys, and release evidence bundles."),
+			help.Row("evict", "Remove recoverable entries while preserving the configured bound."),
+			help.Row("--cache DIR", "Content-addressed cache root."),
+			help.Row("--maximum N", "Retain at most N ordinary stage entries. Exact release-evidence bundles remain separately addressable."),
+		}, [] help.Detail{ help.Row("0", "Cache operation completed."), help.Row("2", "Invalid invocation or cache failure.")})
+	}
+	if route[0] == "build" {
+		return help.Page("axiom qualify build --root ROOT --seed DIR --evidence EMPTY_DIR --cache DIR [--no-cache | --resume PRIOR_EVIDENCE] [--through STAGE]",
+		"Execute the native, compiler, portable and assembly stages.", [] help.Detail{
+			help.Row("--seed DIR", "Bootstrap distribution or installation with a runner and compiler."),
+			help.Row("--resume PRIOR_EVIDENCE", "Reuse validated stages for the same frozen source, seed, and executor."),
+			help.Row("--through STAGE", "Run one stage and its prerequisites."),
+		}, [] help.Detail{ help.Row("0", "Distribution assembled."), help.Row("1", "A build stage failed."), help.Row("2", "Invalid invocation or operational failure.")})
+	}
+	if route[0] == "preflight" {
+		return help.Page("axiom qualify preflight --root ROOT --runner AXIOM --evidence EMPTY_DIR [--changed CSV]",
+			"Run formatting and selected installed checks and record the source and test input identity.", []help.Detail{
+				help.Row("--runner AXIOM", "Absolute path to the installed CLI used for focused checks."),
+				help.Row("--changed CSV", "Checkout-relative changed paths for test ownership and format checks."),
+			}, []help.Detail{help.Row("0", "Focused checks passed."), help.Row("1", "A focused check failed."), help.Row("2", "Invalid invocation or operational failure.")})
+	}
+	if route[0] == "compare-build" {
+		return help.Page("axiom qualify compare-build --cached DIR --uncached DIR",
+		"Compare same-generation artifacts and stage evidence and require native and compiler cache hits.", [] help.Detail{},
+		[] help.Detail{ help.Row("0", "Build evidence matches."), help.Row("2", "Build evidence differs or is incomplete.")})
+	}
+	return help.Page("axiom qualify release --root ROOT --seed DIR --evidence EMPTY_DIR --cache DIR [--no-cache | --resume PRIOR_BUILD_EVIDENCE] [--preflight DIR]\n       axiom qualify release --root ROOT --distribution DIR --evidence EMPTY_DIR --cache DIR [--no-cache] [--archive FILE --sha256 HASH] [--handoff-only]",
+	"Build and qualify a source generation or verify an existing installation.", [] help.Detail{
+		help.Row("--root ROOT", "Clean child checkout."),
+		help.Row("--seed DIR", "Run the build graph from this bootstrap distribution or installation."),
+		help.Row("--preflight DIR", "With --seed, retain a successful focused preflight for the exact frozen source and test inputs."),
+		help.Row("--distribution DIR", "Require the verified archive installation to match this installation's shipped files."),
+		help.Row("--archive FILE --sha256 HASH", "With --distribution, verify the given archive by its SHA-256."),
+		help.Row("--handoff-only", "Check archive identity and installation with no release qualification or cache entry. Requires --archive."),
+		help.Row("--evidence DIR", "New directory for the report, separate streams, traces, hashes, and cleanup outcome."),
+		help.Row("--cache DIR", "Content-addressed stage and exact release-evidence cache."),
+		help.Row("--no-cache", "Bypass stage and release-evidence restoration."),
+	}, [] help.Detail{
+		help.Row("0", "Qualification or explicitly requested handoff passed."), help.Row("1", "A qualification stage failed."),
+		help.Row("2", "Invalid invocation or operational failure."), help.Row("130", "Qualification was interrupted after owned children were reaped."),
+	})
+}
+
+fn buildHelp() -> text {
+	return help.Page(package.BuildSynopsis(),
+	"Compile source or a package to an .axb artifact runnable with axiom run.", [] help.Detail{
+		help.Row("--watch", "Rebuild one dependency-free local package after stable edits. Requires -o with a fresh output path. Rejected edits leave the last good artifact in place."),
+		help.Row("--locked", "Require a valid, current axiom.lock for a package, including a dependency-free package."),
+		help.Row("--offline", "Require the lock and read dependencies from the local cache without fetching packages. Resolve missing payloads with axiom pkg resolve first."),
+		help.Row("--cache DIR", "Use this package cache instead of .axiom/cache under the package root."),
+		help.Row("--scope-policy FILE", "Check reachable effects against the executable scope allowlist in this JSON file."),
+		help.Row("--hints on|off", "Enable or suppress nonfatal build guidance. Default: on."),
+		help.Row("-o OUTPUT", "Select an exact output path. Defaults: build/FILE.axb for a file, build/DIR.axb for a named package, build/out.axb for the current package. Paths are relative to the invocation directory. Eligible Axiom-owned files directly in build/ can be replaced. Other paths must be unused."),
+		help.Row("[INPUT]", "Source .ax file or package directory. Omit to build the current package."),
+	}, [] help.Detail{
+		help.Row("0", "Built and published the artifact."),
+		help.Row("1", "Rejected source, scope policy, or package inputs such as a stale lock or missing payload."),
+		help.Row("2", "Invalid invocation or operational failure, such as an occupied output or lost watch ownership."),
+		help.Row("130", "Publication or the watch session was interrupted."),
+	})
+}
+
+fn initHelp() -> text {
+	return help.Page("axiom init --package PACKAGE [--release RELEASE] ROOT",
+	"Create axiom.json and a src/main.ax entry file.", [] help.Detail{
+		help.Row("--package PACKAGE", "Package identity in namespace/name form, for example example.com/hello."),
+		help.Row("--release RELEASE", "Initial release with three decimal components. Default: 0.1.0."),
+		help.Row("ROOT", "Destination directory. The manifest and entry file must be absent."),
+	}, [] help.Detail{ help.Row("0", "Package created."), help.Row("2", "Invalid invocation or destination could not be initialized.")})
+}
+
+fn runHelp() -> text {
+	return help.Page("axiom run [--manifest FILE] ARTIFACT [-- ARGS...]",
+	"Run a portable Axiom artifact.", [] help.Detail{
+		help.Row("--manifest FILE", "Use runtime capabilities and an FFI policy from this operator-selected schema-1 manifest."),
+		help.Row("ARTIFACT", "Path to the .axb artifact produced by axiom build."),
+		help.Row("--", "Optional separator between the artifact and its arguments."),
+		help.Row("ARGS...", "Arguments passed to the program, including --help or --version."),
+	}, [] help.Detail{
+		help.Row("Program status", "The status selected by the program. Printing the value returned by main exits 0."),
+		help.Row("2", "Invalid invocation, unusable artifact, or runner failure. A program can also exit with this status."),
+	})
+}
+
+fn formatHelp() -> text {
+	return help.Page("axiom fmt [--check] PATH ...\n       axiom fmt --stdout FILE.ax",
+	"Format Axiom source. The default mode updates changed files in place.", [] help.Detail{
+		help.Row("--check", "List files that would change without writing them."),
+		help.Row("--stdout", "Print formatted source for one .ax file without writing it. Use separately from --check."),
+		help.Row("PATH ...", "One or more .ax files or directories. Directories are scanned recursively."),
+		help.Row("FILE.ax", "Single regular source file for --stdout."),
+	}, [] help.Detail{
+		help.Row("0", "Formatting, preview, or clean check completed."),
+		help.Row("1", "At least one file needs formatting in --check mode."),
+		help.Row("2", "Invalid input, source diagnostics, or a read or write failure."),
+	})
+}
+
+fn testHelp() -> text {
+	return help.Page("axiom test [--fixtures ROOT] [--run PREFIX] [--repeat N] [--fail-fast] [--seed VALUE]\n" +
+	"       [--list] [--shard INDEX/COUNT | --file-shard INDEX/COUNT] [--cache DIR] [--worker-experiment REPORT] [--json] [PATH]",
+	"Discover and run Axiom test functions.", [] help.Detail{
+		help.Row("--fixtures ROOT", "Directory from which tests can stage fixtures into their isolated workspaces."),
+		help.Row("--run PREFIX", "Run only test functions whose names begin with PREFIX."),
+		help.Row("--repeat N", "Run each selected case N times in deterministic source order. Range: 1 through 100."),
+		help.Row("--fail-fast", "Stop after the first failed iteration and still emit a final summary."),
+		help.Row("--seed VALUE", "Record the explicit deterministic schedule seed. A stable source/toolchain seed is derived when omitted."),
+		help.Row("--list", "Print the selected inventory without compiling or running tests."),
+		help.Row("--shard INDEX/COUNT", "Select one deterministic 1-based shard. Range: at most 64 shards."),
+		help.Row("--file-shard INDEX/COUNT", "Select one contiguous shard of whole test files, keeping the suite-relative test names. Range: at most 64 shards."),
+		help.Row("--cache DIR", "Reuse validated exact compiled-suite artifacts keyed by toolchain, source, fixtures, environment, and runner."),
+		help.Row("--worker-experiment REPORT", "Measure cold and same-process warm compilation, byte equality, memory evidence, and the adopt/defer decision."),
+		help.Row("--json", "Write JSON Lines with one result per test and a final summary."),
+		help.Row("[PATH]", "Directory to search recursively or one existing _test.ax file. Default: the current directory. ./... is also accepted."),
+	}, [] help.Detail{
+		help.Row("0", "No selected test failed. The summary includes the number run."),
+		help.Row("1", "At least one test failed."),
+		help.Row("2", "Invalid invocation, fixture or test discovery failure, or test compilation failure."),
+	})
+}
+
+fn costHelp() -> text {
+	return help.Page("axiom cost FILE MODULE.FUNCTION [--size PARAMETER] [--depth N] [--before REPORT]",
+	"Report a function's estimated work as JSON and optionally compare it with a baseline.", [] help.Detail{
+		help.Row("FILE", "Source file containing or importing the function."),
+		help.Row("MODULE.FUNCTION", "Qualified name of a declared function in the checked source graph."),
+		help.Row("--size PARAMETER", "Name the parameter whose collection length represents input size. Omit to analyze without a named size."),
+		help.Row("--depth N", "Maximum call depth to analyze, a nonnegative integer. Default: 3."),
+		help.Row("--before REPORT", "Compare with a prior JSON cost report for the same function, signature, and size parameter."),
+	}, [] help.Detail{
+		help.Row("0", "Report emitted. Inspect its class and regression fields for advisory findings."),
+		help.Row("1", "Source was rejected or the declared cost bound could not be proved or met."),
+		help.Row("2", "Invalid invocation, unavailable input or function, or incomparable report."),
+	})
+}
+
+fn resolveHelp() -> text {
+	return help.Page("axiom pkg resolve [--repo DIR] [--cache DIR] ROOT",
+	"Resolve exact package releases and API views, stage verified payloads, and write axiom.lock.", [] help.Detail{
+		help.Row("--repo DIR", "Local repository directory with snapshot.json and payloads. Without it, resolve against an empty repository."),
+		help.Row("--cache DIR", "Destination for verified dependency payloads. Default: .axiom/cache under ROOT."),
+		help.Row("ROOT", "Package directory containing axiom.json."),
+	}, [] help.Detail{
+		help.Row("0", "Lock written after successful resolution."),
+		help.Row("1", "Resolution rejected package data, dependency selection, or repository or cache inputs."),
+		help.Row("2", "Invalid invocation."),
+	})
+}
+
+fn apiHelp(route[] text) -> text {
+	if len(route) == 0 {
+		return help.Menu("api", "Inspect and compare published package views.", [] help.Detail{
+			help.Row("emit", "Print the selected view's interface as JSON."),
+			help.Row("check", "Compare a package with a pinned interface baseline."),
+		})
+	}
+	let root help.Detail = help.Row("ROOT", "Package directory containing axiom.json and its source tree.")
+	let cache help.Detail = help.Row("--cache DIR", "Accepted compatibility option. API inspection reads local package source.")
+	if route[0] == "emit" {
+		return help.Page("axiom api emit --view VIEW [--cache DIR] ROOT",
+		"Print the selected API view as a JSON interface snapshot.", [] help.Detail{
+			help.Row("--view VIEW", "Positive decimal label of an existing API view."), cache, root,
+		}, [] help.Detail{
+			help.Row("0", "Interface emitted."),
+			help.Row("1", "Package or selected view could not be accepted."),
+			help.Row("2", "Invalid invocation."),
+		})
+	}
+	return help.Page("axiom api check --baseline FILE --digest SHA256 [--cache DIR] ROOT",
+	"Compare a candidate package with a pinned, published API view.", [] help.Detail{
+		help.Row("--baseline FILE", "Approved JSON interface emitted by axiom api emit. Its view selects the candidate view to check."),
+		help.Row("--digest SHA256", "Trusted lowercase SHA-256 hex digest of the exact baseline bytes."), cache, root,
+	}, [] help.Detail{
+		help.Row("0", "Candidate view is compatible."),
+		help.Row("1", "Incompatible candidate view or rejected candidate package."),
+		help.Row("2", "Invalid invocation, unusable baseline, digest mismatch, or package identity mismatch."),
+	})
+}
+
+fn semanticHelp(route[] text) -> text {
+	if len(route) == 0 {
+		return help.Menu("semantic", "Review package snapshots and preserve declaration contracts.", [] help.Detail{
+			help.Row("identity", "Apply reviewed rename or move mappings."),
+			help.Row("diff", "Compare implementations and direct callers."),
+			help.Row("freeze", "Emit or check a baseline for one declaration."),
+		})
+	}
+	let before help.Detail = help.Row("--before REPORT", "Earlier JSON package snapshot from axiom inspect --workspace.")
+	let after help.Detail = help.Row("--after REPORT", "Later JSON snapshot of the same package.")
+	let api help.Detail = help.Row("--api-report REPORT", "Attach an axiom api check JSON report as separate API evidence.")
+	if route[0] == "identity" {
+		return help.Page("axiom semantic identity --before REPORT --after REPORT --sidecar FILE",
+		"Match declarations across revisions using reviewed identity mappings.", [] help.Detail{
+			before, after, help.Row("--sidecar FILE", "Reviewed JSON rename or move mappings pinned to the two snapshot IDs."),
+		}, [] help.Detail{
+			help.Row("0", "Identity report emitted."),
+			help.Row("1", "Incomplete declaration coverage prevents a complete identity report."),
+			help.Row("2", "Invalid invocation, unusable inputs, or stale snapshot IDs."),
+		})
+	}
+	if route[0] == "diff" {
+		return help.Page("axiom semantic diff --before REPORT --after REPORT [--mapping REPORT]\n" +
+		"       [--api-report REPORT] [--format json|pretty] [--declaration PACKAGE NAMESPACE KIND NAME]",
+		"Compare declarations and their direct callers across two snapshots.", [] help.Detail{
+			before, after, help.Row("--mapping REPORT", "Use a matching axiom semantic identity report to follow reviewed renames or moves."), api,
+			help.Row("--format json|pretty", "Emit compact JSON (default) or a terminal-readable report."),
+			help.Row("--declaration", "Select one change by its exact PACKAGE NAMESPACE KIND NAME key, passed as four arguments."),
+		}, [] help.Detail{
+			help.Row("0", "Diff emitted. Inspect the report for changes and API compatibility."),
+			help.Row("1", "The requested declaration has no matching change entry."),
+			help.Row("2", "Invalid invocation, unusable reports, ambiguous declaration, or output failure."),
+		})
+	}
+	if len(route) == 1 {
+		return help.Menu("semantic freeze", "Capture and enforce a declaration baseline.", [] help.Detail{
+			help.Row("emit", "Emit a freeze baseline from a snapshot."),
+			help.Row("check", "Compare a candidate with the pinned baseline."),
+		})
+	}
+	if route[1] == "emit" {
+		return help.Page("axiom semantic freeze emit --snapshot REPORT --key KEY-JSON",
+		"Emit a JSON baseline for the checked body and signature of one declaration.", [] help.Detail{
+			help.Row("--snapshot REPORT", "JSON package snapshot with a complete fingerprint for the declaration."),
+			help.Row("--key KEY-JSON", "Declaration key as one JSON array: [package, namespace, kind, name]."),
+		}, [] help.Detail{ help.Row("0", "Baseline emitted."), help.Row("2", "Invalid invocation, missing fingerprint, or unusable snapshot.")})
+	}
+	return help.Page("axiom semantic freeze check --candidate REPORT --baseline FILE --digest SHA256 [--api-report REPORT]",
+	"Check a declaration's body and signature against a pinned freeze baseline.", [] help.Detail{
+		help.Row("--candidate REPORT", "JSON package snapshot to check against the freeze."),
+		help.Row("--baseline FILE", "JSON baseline produced by axiom semantic freeze emit."),
+		help.Row("--digest SHA256", "Trusted lowercase SHA-256 hex digest of the exact baseline bytes."), api,
+	}, [] help.Detail{
+		help.Row("0", "Freeze satisfied."),
+		help.Row("1", "Freeze violated or candidate evidence is incomplete."),
+		help.Row("2", "Invalid invocation, unusable inputs, or untrusted baseline."),
+	})
+}
+
+fn verifyHelp(route[] text) -> text {
+	if len(route) == 0 {
+		return help.Menu("verify", "Verify release builds, filesystem modules, and syntax conformance evidence.", [] help.Detail{
+			help.Row("release", "Qualify and retain evidence for a release from its source checkout."),
+			help.Row("modules", "Audit active Axiom sources against directory-owned module identity."),
+			help.Row("syntax", "Check installed test evidence against a syntax inventory."),
+		})
+	}
+	if route[0] == "modules" {
+		return help.Page("axiom verify modules [--root ROOT]", "Audit the active-source inventory for canonical filesystem-module ownership.", [] help.Detail{
+			help.Row("--root ROOT", "Checkout or retained distribution root. Defaults to the current directory."),
+		}, [] help.Detail{help.Row("0", "Every active Axiom source conforms."), help.Row("1", "A layout mismatch was found."), help.Row("2", "The inventory could not be audited.")})
+	}
+	if route[0] == "release" {
+		return help.Page("axiom verify release --evidence DIR [--archive FILE --sha256 HASH] [--candidate-sha256 HASH] [--handoff-only]",
+		"Run the release qualification from the matching toolchain checkout root.", [] help.Detail{
+			help.Row("--evidence DIR", "New or empty directory for the tested archive, checksums, and job evidence."),
+			help.Row("--archive FILE --sha256 HASH", "Verify the specified absolute archive path and digest."),
+			help.Row("--candidate-sha256 HASH", "Check the installed candidate against the expected shipped-file identity."),
+			help.Row("--handoff-only", "Stop after archive and installation checks. Requires both hashes."),
+		}, [] help.Detail{
+			help.Row("0", "Release qualification passed."),
+			help.Row("1", "A qualification step failed."),
+			help.Row("2", "Invalid invocation or operational failure setting up or cleaning the verification."),
+			help.Row("130", "Release verification was interrupted."),
+		})
+	}
+	return help.Page("axiom verify syntax --inventory FILE --inventory-revision REV\n" +
+	"       --toolchain-revision REV --results JSONL [--results JSONL ...]",
+	"Match syntax inventory rules to installed test results and report coverage as JSON.", [] help.Detail{
+		help.Row("--inventory FILE", "Versioned JSON syntax inventory with stable rule IDs and mapped test names."),
+		help.Row("--inventory-revision REV", "Source revision identifying the inventory."),
+		help.Row("--toolchain-revision REV", "Source revision of the installed toolchain used to run the tests."),
+		help.Row("--results JSONL", "Complete axiom test --json output, including the final summary. Repeat for additional streams."),
+	}, [] help.Detail{
+		help.Row("0", "Mapped evidence passed. Declared gaps can still appear in the report."),
+		help.Row("1", "A supplied test failed or a mapped test was missing, skipped, or failed."),
+		help.Row("2", "Invalid invocation, inventory, or result stream."),
+	})
+}

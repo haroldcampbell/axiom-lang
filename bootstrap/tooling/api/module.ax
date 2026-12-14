@@ -1,0 +1,621 @@
+module tooling.api
+use stdlib.cli
+use stdlib.collections
+use stdlib.text
+use compiler.contracts
+use compiler.frontend
+use tooling.common
+use tooling.json
+use tooling.package
+
+type Symbol struct {
+    Package text
+    Module text
+    Kind text
+    Name text
+    Signature text
+    ExceptionSummary text
+}
+
+type Baseline struct {
+    Package text
+    Release text
+    View text
+    PayloadDigest text
+    Symbols []Symbol
+}
+
+fn Command(args []text) -> int {
+    if len(args) == 0 || args[0] != "emit" && args[0] != "check" { return usage() }
+    let operation text = args[0]
+    var view text = ""
+    var cache text = ""
+    var baselinePath text = ""
+    var digest text = ""
+    var root text = ""
+    var index int = 1
+    for index < len(args) {
+        if args[index] == "--view" && index+1 < len(args) && view == "" {
+            view = args[index+1]
+            index += 2
+        } else if args[index] == "--cache" && index+1 < len(args) && cache == "" {
+            cache = args[index+1]
+            index += 2
+        } else if args[index] == "--baseline" && index+1 < len(args) && baselinePath == "" {
+            baselinePath = args[index+1]
+            index += 2
+        } else if args[index] == "--digest" && index+1 < len(args) && digest == "" {
+            digest = args[index+1]
+            index += 2
+        } else if root == "" && args[index] != "" && args[index][0] != '-' {
+            root = args[index]
+            index++
+        } else {
+            return usage()
+        }
+    }
+    if root == "" { return usage() }
+    if operation == "emit" {
+        if !validView(view) || baselinePath != "" || digest != "" { return usage() }
+        return emit(root, view)
+    }
+    if view != "" || baselinePath == "" || !validDigest(digest) { return usage() }
+    return check(root, baselinePath, digest)
+}
+
+fn emit(root text, view text) -> int {
+    var packageData package.PackageData = package.PackageData{}
+    var ok bool = false
+    var message text = ""
+    packageData, ok, message = package.Read(root)
+    if !ok { return reject(message) }
+    var output text = ""
+    output, ok, message = interfaceJSON(packageData, view)
+    if !ok { return reject(message) }
+    cli.Out(output)
+    return 0
+}
+
+fn check(root text, baselinePath text, digest text) -> int {
+    var baselineSource text = ""
+    var ok bool = false
+    baselineSource, ok = raw.ReadText(baselinePath, 1048576)
+    if !ok { return common.Operational("API baseline", "unavailable") }
+    let observed text = common.DigestText(baselineSource)
+    if observed != digest {
+        var report text = ""
+        report, ok = json.Canonical("{\"checked\":[],\"expectedDigest\":" + json.Quote(digest) + ",\"observedDigest\":" + json.Quote(observed) + ",\"schema\":1,\"status\":\"baseline-untrusted\"}")
+        if !ok { return common.Operational("API report", "could not render report") }
+        cli.Out(report)
+        return 2
+    }
+    var baseline Baseline = Baseline{}
+    baseline, ok = parseBaseline(baselineSource)
+    if !ok { return common.Operational("API baseline", "invalid baseline interface") }
+    var packageData package.PackageData = package.PackageData{}
+    var message text = ""
+    packageData, ok, message = package.Read(root)
+    if !ok { return reject(message) }
+    if packageData.Manifest.Package != baseline.Package {
+        return common.Operational("API comparison", "baseline package " + baseline.Package + " does not match " + packageData.Manifest.Package)
+    }
+    var exports []text = []text{}
+    exports, ok = package.Exports(packageData.Manifest, baseline.View)
+    var candidate []Symbol = []Symbol{}
+    var changes []text = []text{}
+    if !ok {
+        changes = append(changes, "{\"change\":\"view-removed\",\"view\":" + json.Quote(baseline.View) + "}")
+    } else {
+        candidate, ok, message = symbolsFor(packageData, exports)
+        if !ok { return reject(message) }
+        annotateExceptions(packageData, candidate)
+        changes = compareSymbols(baseline.Symbols, candidate, baseline.View)
+    }
+    var candidateViews []text = package.ViewNames(packageData.Manifest)
+    var candidateOnly []text = []text{}
+    for index := 0; index < len(candidateViews); index++ {
+        if candidateViews[index] != baseline.View { candidateOnly = append(candidateOnly, candidateViews[index]) }
+    }
+    candidateOnly = raw.SortText(candidateOnly)
+    let statusText text = compatibilityStatus(changes)
+    let source text = "{\"baselineDigest\":" + json.Quote(digest) + ",\"candidateOnlyViews\":" + json.RenderStringArray(candidateOnly) + ",\"changes\":" + renderRawArray(changes) + ",\"checked\":[\"presence\",\"kind\",\"source-signature\"],\"schema\":1,\"status\":" + json.Quote(statusText) + ",\"unchecked\":[\"effects\",\"ABI\",\"behavior\",\"layout\",\"frozen-closure\"],\"view\":" + json.Quote(baseline.View) + "}"
+    var report text = ""
+    report, ok = json.Canonical(source)
+    if !ok { return common.Operational("API report", "could not render report") }
+    cli.Out(report)
+    if len(changes) > 0 { return 1 }
+    return 0
+}
+
+fn interfaceJSON(packageData package.PackageData, view text) -> (text, bool, text) {
+    var exports []text = []text{}
+    var ok bool = false
+    exports, ok = package.Exports(packageData.Manifest, view)
+    if !ok { return "", false, packageData.Manifest.Package + "@" + packageData.Manifest.Release + " has no API view " + view }
+    var symbols []Symbol = []Symbol{}
+    var message text = ""
+    symbols, ok, message = symbolsFor(packageData, exports)
+    if !ok { return "", false, message }
+    annotateExceptions(packageData, symbols)
+    var encoded []text = []text{}
+    for index := 0; index < len(symbols); index++ { encoded = append(encoded, renderSymbol(symbols[index])) }
+    let source text = "{\"package\":" + json.Quote(packageData.Manifest.Package) + ",\"payloadDigest\":" + json.Quote(packageData.Digest) + ",\"release\":" + json.Quote(packageData.Manifest.Release) + ",\"schema\":1,\"symbols\":" + renderRawArray(encoded) + ",\"view\":" + json.Quote(view) + "}"
+    var canonical text = ""
+    canonical, ok = json.Canonical(source)
+    if !ok { return "", false, "could not render interface" }
+    return canonical, true, ""
+}
+
+fn ValidateExports(packageData package.PackageData, exports []text) -> (bool, text) {
+    let symbols, ok, message = symbolsFor(packageData, exports)
+    return ok, message
+}
+
+fn annotateExceptions(packageData package.PackageData, symbols []Symbol) {
+    let root text = raw.PathJoin(packageData.Root, packageData.Manifest.Source)
+    let files, listed = raw.ListTree(root)
+    if listed {
+        var enabled bool = false
+        for index := 0; index < len(files); index++ {
+            if !text.HasSuffix(files[index], ".ax") { continue }
+            let source, read = raw.ReadText(raw.PathJoin(root, files[index]), 1048576)
+            if read && (text.Contains(source, "throw") || text.Contains(source, "finally") || text.Contains(source, "defer")) {
+                enabled = true
+            }
+        }
+        if enabled {
+            for index := 0; index < len(files); index++ {
+                if !text.HasSuffix(files[index], ".ax") { continue }
+                let path text = raw.PathJoin(root, files[index])
+                let source, read = raw.ReadText(path, 1048576)
+                if !read { continue }
+                let moduleName text = declaredModule(source)
+                if moduleName == "" { continue }
+                let policy frontend.PackagePolicy = frontend.PackagePolicy{SourceRoot: root,
+                    Package: packageData.Manifest.Package, Release: packageData.Manifest.Release, Files: files}
+                let program, status = frontend.PreparePackageSnapshot(path, source, []frontend.PackagePolicy{policy})
+                for item := 0; item < len(symbols); item++ {
+                    if symbols[item].Kind != "function" || symbols[item].Module != moduleName ||
+                        len(symbols[item].ExceptionSummary) > 0 { continue }
+                    if status == 0 {
+                        symbols[item].ExceptionSummary = contracts.ExceptionJSONFor(program, moduleName + "." + symbols[item].Name)
+                    }
+                    if len(symbols[item].ExceptionSummary) == 0 && raw.TextContains(source, "fn " + symbols[item].Name + "(") {
+                        symbols[item].ExceptionSummary = "{\"types\":[],\"unknown\":true}"
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn symbolsFor(packageData package.PackageData, exports []text) -> ([]Symbol, bool, text) {
+    let sourceRoot text = raw.PathJoin(packageData.Root, packageData.Manifest.Source)
+    var files []text = []text{}
+    var ok bool = false
+    files, ok = raw.ListTree(sourceRoot)
+    if !ok { return []Symbol{}, false, "could not inspect package source" }
+    var sources []text = []text{}
+    var modules []text = []text{}
+    var paths []text = []text{}
+    for index := 0; index < len(files); index++ {
+        if !text.HasSuffix(files[index], ".ax") { continue }
+        var source text = ""
+        source, ok = raw.ReadText(raw.PathJoin(sourceRoot, files[index]), 1048576)
+        if !ok { return []Symbol{}, false, files[index] + ": unavailable" }
+        sources = append(sources, source)
+        modules = append(modules, declaredModule(source))
+        paths = append(paths, files[index])
+    }
+    let parsed map[int][]frontend.FunctionInfo = make(map[int][]frontend.FunctionInfo)
+	let parsedConstraints map[int][]frontend.ConstraintInfo = make(map[int][]frontend.ConstraintInfo)
+    let parsedSources map[int]bool = make(map[int]bool)
+    var symbols []Symbol = []Symbol{}
+    for exportIndex := 0; exportIndex < len(exports); exportIndex++ {
+        let full text = exports[exportIndex]
+        let dot int = text.LastIndexByte(full, '.')
+        let moduleName text = full[0:dot]
+        let name text = full[dot+1:]
+        var found bool = false
+        for sourceIndex := 0; sourceIndex < len(sources); sourceIndex++ {
+            if modules[sourceIndex] != moduleName { continue }
+            var symbol Symbol = Symbol{}
+            var message text = ""
+            if !parsedSources[sourceIndex] {
+                let functions, diagnostic = frontend.PublishedFunctions(paths[sourceIndex], sources[sourceIndex])
+                if diagnostic != "" { return []Symbol{}, false, paths[sourceIndex] + ": " + diagnostic }
+				let constraints, constraintDiagnostic = frontend.PublishedConstraints(paths[sourceIndex], sources[sourceIndex])
+				if constraintDiagnostic != "" { return []Symbol{}, false, paths[sourceIndex] + ": " + constraintDiagnostic }
+                parsed[sourceIndex] = functions
+				parsedConstraints[sourceIndex] = constraints
+                parsedSources[sourceIndex] = true
+            }
+            symbol, ok, message = declarationSymbol(packageData.Manifest.Package, moduleName, name, sources[sourceIndex], exports,
+				parsed[sourceIndex], parsedConstraints[sourceIndex])
+            if message != "" { return []Symbol{}, false, "view " + full + ": " + message }
+            if ok {
+                if found { return []Symbol{}, false, "duplicate declaration " + full }
+                symbols = append(symbols, symbol)
+                found = true
+            }
+        }
+        if !found { return []Symbol{}, false, packageData.Manifest.Package + "@" + packageData.Manifest.Release + " view exports missing " + full }
+    }
+    return symbols, true, ""
+}
+
+fn declarationSymbol(packageName text, moduleName text, name text, source text, visible []text, functions []frontend.FunctionInfo,
+	constraints []frontend.ConstraintInfo) -> (Symbol, bool, text) {
+	for constraintIndex := 0; constraintIndex < len(constraints); constraintIndex++ {
+		let declared frontend.ConstraintInfo = constraints[constraintIndex]
+		if declared.Name != name { continue }
+		let members[] text = apiConstraintMembers(constraints, declared.Arms, make(map[text]bool))
+		return Symbol{Package: packageName, Module: moduleName, Kind: "constraint", Name: name,
+			Signature: "{\"members\":" + json.RenderStringArray(members) + "}"}, true, ""
+	}
+    for functionIndex := 0; functionIndex < len(functions); functionIndex++ {
+        let declared frontend.FunctionInfo = functions[functionIndex]
+        if declared.Macro || declared.Name != name { continue }
+		var genericNames[] text = []text{}
+		for index := 0; index < len(declared.TypeParameters); index++ { genericNames = append(genericNames, declared.TypeParameters[index].Name) }
+        var parameters []text = []text{}
+        for index := 0; index < len(declared.Params); index++ {
+			var normalized text = declared.Params[index].Type
+			var ok bool = true
+			var message text = ""
+			if !collections.ContainsText(genericNames, normalized) { normalized, ok, message = signatureType(normalized, moduleName, packageName, visible) }
+            if !ok { return Symbol{}, false, message }
+            parameters = append(parameters, normalized)
+        }
+        var results []text = []text{}
+        for index := 0; index < len(declared.Results); index++ {
+			var normalized text = declared.Results[index]
+			var ok bool = true
+			var message text = ""
+			if !collections.ContainsText(genericNames, normalized) { normalized, ok, message = signatureType(normalized, moduleName, packageName, visible) }
+            if !ok { return Symbol{}, false, message }
+            results = append(results, normalized)
+        }
+		var generics text = ""
+		if len(declared.TypeParameters) > 0 {
+			var rows[] text = []text{}
+			for index := 0; index < len(declared.TypeParameters); index++ {
+				let parameter frontend.TypeParameterInfo = declared.TypeParameters[index]
+				let members[] text = apiConstraintSpelling(constraints, parameter.Constraint)
+				rows = append(rows, "{\"members\":" + json.RenderStringArray(members) + ",\"name\":" + json.Quote(parameter.Name) + "}")
+			}
+			generics = ",\"typeParameters\":" + renderRawArray(rows)
+		}
+		let signature text = "{\"params\":" + json.RenderStringArray(parameters) + ",\"results\":" + json.RenderStringArray(results) + generics + apiRequirements(declared) + "}"
+        return Symbol{Package: packageName, Module: moduleName, Kind: "function", Name: name, Signature: signature}, true, ""
+    }
+    let typeNeedle text = "type " + name + " struct"
+    let typeAt int = text.Index(source, typeNeedle)
+    if typeAt < 0 {
+        var declared frontend.EnumInfo
+        var message text = ""
+        declared, message = frontend.PublishedEnum(source, moduleName, name)
+        if message != "" || declared.Name == "" { return Symbol{}, false, message }
+        var variants []text = []text{}
+        for index := 0; index < len(declared.Variants); index++ {
+            let variant frontend.VariantInfo = declared.Variants[index]
+            variants = append(variants, "{\"name\":" + json.Quote(variant.Name) + ",\"value\":" + json.Quote(variant.Value) + "}")
+        }
+        let signature text = "{\"backing\":" + json.Quote(declared.Backing) + ",\"variants\":" + renderRawArray(variants) + "}"
+        return Symbol{Package: packageName, Module: moduleName, Kind: "enum", Name: name, Signature: signature}, true, ""
+    }
+    var brace int = typeAt + len(typeNeedle)
+    for brace < len(source) && source[brace] != '{' { brace++ }
+    if brace >= len(source) { return Symbol{}, false, "invalid record signature" }
+    let end int = closing(source, brace+1, '{', '}')
+    if end < 0 { return Symbol{}, false, "invalid record signature" }
+    let body text = source[brace+1:end]
+    var fields []text = []text{}
+    var lineStart int = 0
+    for cursor := 0; cursor <= len(body); cursor++ {
+        if cursor == len(body) || body[cursor] == '\n' || body[cursor] == ';' {
+            let line text = text.Trim(body[lineStart:cursor])
+            lineStart = cursor+1
+            if line == "" { continue }
+            let split int = firstSpace(line)
+            if split <= 0 { return Symbol{}, false, "unsupported record field" }
+            let fieldName text = text.Trim(line[0:split])
+            var fieldType text = ""
+            var ok bool = false
+            var message text = ""
+            fieldType, ok, message = signatureType(text.Trim(line[split:]), moduleName, packageName, visible)
+            if !ok { return Symbol{}, false, message }
+            fields = append(fields, "{\"name\":" + json.Quote(fieldName) + ",\"type\":" + json.Quote(fieldType) + "}")
+        }
+    }
+    return Symbol{Package: packageName, Module: moduleName, Kind: "record", Name: name, Signature: "{\"fields\":" + renderRawArray(fields) + "}"}, true, ""
+}
+
+fn apiConstraintSpelling(constraints []frontend.ConstraintInfo, spelling text) -> []text {
+	var arms[] text = []text{}
+	var start int = 0
+	for index := 0; index <= len(spelling); index++ {
+		if index == len(spelling) || spelling[index] == '|' {
+			arms = append(arms, spelling[start:index])
+			start = index + 1
+		}
+	}
+	return apiConstraintMembers(constraints, arms, make(map[text]bool))
+}
+
+fn apiConstraintMembers(constraints []frontend.ConstraintInfo, arms []text, visiting map[text]bool) -> []text {
+	var members[] text = []text{}
+	for index := 0; index < len(arms); index++ {
+		let arm text = arms[index]
+		if arm == "Integer" { members = append(members, "I32", "I64", "Int"); continue }
+		var nested int = -1
+		for candidate := 0; candidate < len(constraints); candidate++ { if constraints[candidate].Name == arm { nested = candidate; break } }
+		if nested >= 0 && !visiting[arm] {
+			visiting[arm] = true
+			let expanded[] text = apiConstraintMembers(constraints, constraints[nested].Arms, visiting)
+			for member := 0; member < len(expanded); member++ { if !collections.ContainsText(members, expanded[member]) { members = append(members, expanded[member]) } }
+			visiting[arm] = false
+			continue
+		}
+		var normalized text = arm
+		if arm == "byte" { normalized = "Byte" }
+		if arm == "i32" { normalized = "I32" }
+		if arm == "i64" { normalized = "I64" }
+		if arm == "int" { normalized = "Int" }
+		if arm == "text" { normalized = "Text" }
+		if arm == "bool" { normalized = "Bool" }
+		if !collections.ContainsText(members, normalized) { members = append(members, normalized) }
+	}
+	return raw.SortText(members)
+}
+
+fn apiRequirements(function frontend.FunctionInfo) -> text {
+    if len(function.RequiredScopes) == 0 { return "" }
+    var values []text = []text{}
+    for index := 0; index < len(function.RequiredScopes); index++ {
+        values = append(values, "{\"parameter\":" + json.Quote(function.RequiredParameters[index]) +
+            ",\"scope\":" + json.Quote(function.RequiredScopes[index]) + "}")
+    }
+    return ",\"requires\":" + renderRawArray(values)
+}
+
+fn signatureType(source text, moduleName text, packageName text, visible []text) -> (text, bool, text) {
+    let value text = text.Trim(source)
+	if value == "authority.Capability" { return "std.authority.Capability", true, "" }
+    if value == "i32" { return "I32", true, "" }
+    if value == "i64" { return "I64", true, "" }
+    if value == "int" { return "Int", true, "" }
+    if value == "text" { return "Text", true, "" }
+    if value == "bool" { return "Bool", true, "" }
+    if value == "byte" { return "Byte", true, "" }
+    if value == "char" { return "Char", true, "" }
+    if value == "any" { return "Any", true, "" }
+    let resultArguments []text = frontend.ResultTypeArguments(value)
+    if len(resultArguments) == 2 {
+        let success, successOK, successError = signatureType(resultArguments[0], moduleName, packageName, visible)
+        if !successOK { return "", false, successError }
+        let failure, failureOK, failureError = signatureType(resultArguments[1], moduleName, packageName, visible)
+        if !failureOK { return "", false, failureError }
+        return "Result<" + success + "," + failure + ">", true, ""
+    }
+    if text.HasPrefix(value, "*") {
+        var nested text = ""
+        var ok bool = false
+        var message text = ""
+        nested, ok, message = signatureType(value[1:], moduleName, packageName, visible)
+        return "*" + nested, ok, message
+    }
+    if text.HasPrefix(value, "[]") {
+        var nested text = ""
+        var ok bool = false
+        var message text = ""
+        nested, ok, message = signatureType(value[2:], moduleName, packageName, visible)
+        return "[]" + nested, ok, message
+    }
+    var full text = moduleName + "." + value
+    if collections.ContainsText(visible, value) { full = value }
+    if collections.ContainsText(visible, full) { return packageName + ":" + full, true, "" }
+    return "", false, "type " + full + " hidden from the view"
+}
+
+fn parseBaseline(source text) -> (Baseline, bool) {
+    var fields []text = []text{}
+    var ok bool = false
+    fields, ok = json.Object(source)
+    if !ok { return Baseline{}, false }
+    var rawValue text = ""
+    var present bool = false
+    var schema int = 0
+    rawValue, present = json.Field(fields, "schema")
+    if present { schema, ok = json.Int(rawValue) }
+    if !present || !ok || schema != 1 { return Baseline{}, false }
+    var packageName text = ""
+    var release text = ""
+    var view text = ""
+    var payloadDigest text = ""
+    rawValue, present = json.Field(fields, "package")
+    if present { packageName, ok = json.String(rawValue) }
+    if !present || !ok { return Baseline{}, false }
+    rawValue, present = json.Field(fields, "release")
+    if present { release, ok = json.String(rawValue) }
+    if !present || !ok { return Baseline{}, false }
+    rawValue, present = json.Field(fields, "view")
+    if present { view, ok = json.String(rawValue) }
+    if !present || !ok { return Baseline{}, false }
+    rawValue, present = json.Field(fields, "payloadDigest")
+    if present { payloadDigest, ok = json.String(rawValue) }
+    if !present || !ok || !validDigest(payloadDigest) { return Baseline{}, false }
+    rawValue, present = json.Field(fields, "symbols")
+    if !present { return Baseline{}, false }
+    var encoded []text = []text{}
+    encoded, ok = json.Array(rawValue)
+    if !ok { return Baseline{}, false }
+    var symbols []Symbol = []Symbol{}
+    for index := 0; index < len(encoded); index++ {
+        var symbolFields []text = []text{}
+        symbolFields, ok = json.Object(encoded[index])
+        if !ok { return Baseline{}, false }
+        rawValue, present = json.Field(symbolFields, "id")
+        var id []text = []text{}
+        if present { id, ok = json.StringArray(rawValue) }
+        if !present || !ok || len(id) != 4 { return Baseline{}, false }
+        var kind text = ""
+        rawValue, present = json.Field(symbolFields, "kind")
+        if present { kind, ok = json.String(rawValue) }
+        if !present || !ok || kind != id[2] { return Baseline{}, false }
+        var signature text = ""
+        signature, present = json.Field(symbolFields, "signature")
+        if !present { return Baseline{}, false }
+        var canonical text = ""
+        canonical, ok = json.Canonical(signature)
+        if !ok { return Baseline{}, false }
+        let summary, attested = json.Field(symbolFields, "exceptions")
+        var evidence text = ""
+        if attested {
+            let data, valid = json.Object(summary)
+            let types, hasTypes = json.Field(data, "types")
+            let unseen, hasUnknown = json.Field(data, "unknown")
+            let rows, known = json.StringArray(types)
+            if !valid || !hasTypes || !hasUnknown || !known || (unseen != "true" && unseen != "false") { return Baseline{}, false }
+            evidence = "{\"types\":" + json.RenderStringArray(rows) + ",\"unknown\":" + unseen + "}"
+        }
+        symbols = append(symbols, Symbol{Package: id[0], Module: id[1], Kind: kind, Name: id[3],
+            Signature: text.Trim(canonical), ExceptionSummary: evidence})
+    }
+    return Baseline{Package: packageName, Release: release, View: view, PayloadDigest: payloadDigest, Symbols: symbols}, true
+}
+
+fn compareSymbols(before []Symbol, after []Symbol, view text) -> []text {
+    var keys []text = []text{}
+    for index := 0; index < len(before); index++ { keys = append(keys, before[index].Module + "." + before[index].Name) }
+    for index := 0; index < len(after); index++ {
+        let key text = after[index].Module + "." + after[index].Name
+        if !collections.ContainsText(keys, key) { keys = append(keys, key) }
+    }
+    keys = raw.SortText(keys)
+    var changes []text = []text{}
+    for keyIndex := 0; keyIndex < len(keys); keyIndex++ {
+        let left int = symbolIndex(before, keys[keyIndex])
+        let right int = symbolIndex(after, keys[keyIndex])
+        if left < 0 {
+            changes = append(changes, renderChange(view, "added", after[right], "", after[right].Signature))
+        } else if right < 0 {
+            changes = append(changes, renderChange(view, "removed", before[left], before[left].Signature, ""))
+        } else if before[left].Kind != after[right].Kind {
+            changes = append(changes, renderChange(view, "kind-changed", before[left], before[left].Signature, after[right].Signature))
+        } else {
+            var leftCanonical text = ""
+            var rightCanonical text = ""
+            var ok bool = false
+            leftCanonical, ok = json.Canonical(before[left].Signature)
+            rightCanonical, ok = json.Canonical(after[right].Signature)
+            if text.Trim(leftCanonical) != text.Trim(rightCanonical) {
+                changes = append(changes, renderChange(view, "signature-changed", before[left], before[left].Signature, after[right].Signature))
+            }
+            if worsenedExceptions(before[left].ExceptionSummary, after[right].ExceptionSummary) {
+                changes = append(changes, renderChange(view, "escaping-exceptions-changed", after[right],
+                    before[left].ExceptionSummary, after[right].ExceptionSummary))
+            }
+        }
+    }
+    return changes
+}
+
+fn worsenedExceptions(before text, after text) -> bool {
+    if len(after) == 0 { return len(before) > 0 }
+    let oldFields, oldKnown = json.Object(before)
+    let fields, known = json.Object(after)
+    let oldUnknown, hasOld = json.Field(oldFields, "unknown")
+    let unseen, hasUnknown = json.Field(fields, "unknown")
+    if unseen == "true" && (hasOld && oldUnknown == "false" || !oldKnown) { return true }
+    let oldTypes, oldPresent = json.Field(oldFields, "types")
+    let types, present = json.Field(fields, "types")
+    let previous, previousValid = json.StringArray(oldTypes)
+    let current, currentValid = json.StringArray(types)
+    for index := 0; index < len(current); index++ {
+        if !collections.ContainsText(previous, current[index]) { return true }
+    }
+    return false
+}
+
+fn renderChange(view text, change text, symbol Symbol, before text, after text) -> text {
+    var result text = "{\"change\":" + json.Quote(change) + ",\"id\":[" + json.Quote(symbol.Package) + "," + json.Quote(symbol.Module) + "," + json.Quote(symbol.Kind) + "," + json.Quote(symbol.Name) + "]"
+    if before != "" { result += ",\"before\":" + before }
+    if after != "" { result += ",\"after\":" + after }
+    return result + ",\"view\":" + json.Quote(view) + "}"
+}
+
+fn renderSymbol(symbol Symbol) -> text {
+    var evidence text = ""
+    if len(symbol.ExceptionSummary) > 0 { evidence = ",\"exceptions\":" + symbol.ExceptionSummary }
+    return "{\"effects\":\"untracked\",\"id\":[" + json.Quote(symbol.Package) + "," + json.Quote(symbol.Module) + "," + json.Quote(symbol.Kind) + "," + json.Quote(symbol.Name) + "],\"kind\":" + json.Quote(symbol.Kind) + ",\"signature\":" + symbol.Signature + evidence + "}"
+}
+
+fn renderRawArray(values []text) -> text {
+    var result text = "["
+    for index := 0; index < len(values); index++ {
+        if index > 0 { result += "," }
+        result += values[index]
+    }
+    return result + "]"
+}
+
+fn closing(source text, start int, opening byte, closingByte byte) -> int {
+    var depth int = 1
+    for index := start; index < len(source); index++ {
+        if source[index] == opening { depth++ }
+        if source[index] == closingByte {
+            depth--
+            if depth == 0 { return index }
+        }
+    }
+    return -1
+}
+
+fn firstSpace(value text) -> int {
+    for index := 0; index < len(value); index++ { if text.IsASCIISpace(value[index]) { return index } }
+    return -1
+}
+
+fn declaredModule(source text) -> text {
+    if !text.HasPrefix(source, "module ") { return "" }
+    var end int = 7
+    for end < len(source) && !text.IsASCIISpace(source[end]) { end++ }
+    return source[7:end]
+}
+
+fn symbolIndex(symbols []Symbol, key text) -> int {
+    for index := 0; index < len(symbols); index++ {
+        if symbols[index].Module + "." + symbols[index].Name == key { return index }
+    }
+    return -1
+}
+
+fn compatibilityStatus(changes []text) -> text {
+    if len(changes) == 0 { return "compatible" }
+    return "incompatible"
+}
+
+fn validView(value text) -> bool {
+    if value == "" || value[0] == '0' { return false }
+    for index := 0; index < len(value); index++ { if !text.IsASCIIDigit(value[index]) { return false } }
+    return true
+}
+
+fn validDigest(value text) -> bool {
+    if len(value) != 64 { return false }
+    for index := 0; index < len(value); index++ {
+        if !text.IsASCIIDigit(value[index]) && !(value[index] >= 'a' && value[index] <= 'f') { return false }
+    }
+    return true
+}
+
+fn reject(message text) -> int {
+    cli.Err(message + "\n")
+    return 1
+}
+
+fn usage() -> int {
+    cli.Err("usage: axiom api emit --view VIEW [--cache DIR] ROOT or axiom api check --baseline FILE --digest SHA256 [--cache DIR] ROOT\n")
+    return 2
+}

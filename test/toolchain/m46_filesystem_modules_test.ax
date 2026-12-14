@@ -1,5 +1,6 @@
 module m46FilesystemModules
 use std.test
+use std.text
 use fixture_support
 
 fn TestM46DirectoryOwnedModule() {
@@ -16,4 +17,38 @@ fn TestM46RejectsMixedRootBeforePublication() {
 	fixture_support.RequireText(result.Stderr, "declared views; expected main")
 	fixture_support.RequireText(result.Stderr, "src/views/")
 	fixture_support.Require(!test.WorkspaceExists("mixed.axb"), "invalid module layout published an artifact")
+}
+
+fn TestM46DirectEntryUsesDirectoryOwnedModules() {
+	fixture_support.Stage("m46-bootstrap/direct-standalone", "direct-standalone")
+	fixture_support.Stage("m46-bootstrap/direct-child", "direct-child")
+	fixture_support.Stage("m46-bootstrap/direct-flat", "direct-flat")
+	fixture_support.Stage("m46-bootstrap/direct-dotted", "direct-dotted")
+	fixture_support.Stage("m46-bootstrap/direct-wrong", "direct-wrong")
+	fixture_support.Run([] text { "build", "-o", "standalone.axb", "direct-standalone/main.ax"}, 0)
+	let standalone test.CommandResult = fixture_support.Run([] text { "run", "standalone.axb"}, 0)
+	fixture_support.Require(standalone.Stdout == "7\n", "standalone direct entry changed")
+	fixture_support.Run([] text { "build", "-o", "child.axb", "direct-child/main.ax"}, 0)
+	let child test.CommandResult = fixture_support.Run([] text { "run", "child.axb"}, 0)
+	fixture_support.Require(child.Stdout == "42\n", "directory-owned direct child changed")
+	let flat test.CommandResult = fixture_support.Run([] text { "build", "-o", "flat.axb", "direct-flat/main.ax"}, 1)
+	fixture_support.Require(text.Contains(flat.Stderr, "missing or invalid module helpers") && ! raw.Exists("flat.axb"),
+	"flat sibling import was not rejected before publication")
+	let dotted test.CommandResult = fixture_support.Run([] text { "build", "-o", "dotted.axb", "direct-dotted/main.ax"}, 1)
+	fixture_support.Require(text.Contains(dotted.Stderr, "missing or invalid module compiler.frontend") && ! raw.Exists("dotted.axb"),
+	"dotted filename import was not rejected before publication")
+	let wrong test.CommandResult = fixture_support.Run([] text { "build", "-o", "wrong.axb", "direct-wrong/main.ax"}, 1)
+	fixture_support.Require(text.Contains(wrong.Stderr, "module layout mismatch: declared wrong; expected helpers") && ! raw.Exists("wrong.axb"),
+	"wrong-directory child did not report its expected module")
+}
+
+fn TestM46MaintainedSourceAuditRejectsFlatBootstrap() {
+	fixture_support.Stage("m46-bootstrap/audit-canonical", "audit-canonical")
+	fixture_support.Stage("m46-bootstrap/audit-flat", "audit-flat")
+	let accepted test.CommandResult = fixture_support.Run([] text { "verify", "modules", "--root", "audit-canonical"}, 0)
+	fixture_support.Require(accepted.Stdout == "filesystem-module audit: 3 active Axiom sources conform\n",
+	"canonical source audit changed: " + accepted.Stdout)
+	let rejected test.CommandResult = fixture_support.Run([] text { "verify", "modules", "--root", "audit-flat"}, 1)
+	fixture_support.Require(text.Contains(rejected.Stderr, "declared compiler.frontend; expected main"),
+	"flat bootstrap audit did not identify filename-derived ownership")
 }

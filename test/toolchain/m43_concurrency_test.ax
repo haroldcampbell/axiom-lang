@@ -2,6 +2,13 @@ module m43Concurrency
 use std.test
 use fixture_support
 
+fn rejected(path text, diagnostic text) {
+	let result test.CommandResult = test.RunAxiom([] text { "check", path})
+	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 1,
+	path + ": expected compile rejection, got " + raw.Decimal(result.ExitStatus) + "\n" + result.Stdout + result.Stderr)
+	fixture_support.RequireText(result.Stderr, diagnostic)
+}
+
 fn TestM43CooperativeTasksChannelsAndRestartBudget() {
 	fixture_support.Stage("m43-concurrency/main.ax", "main.ax")
 	fixture_support.Run([] text { "check", "main.ax"}, 0)
@@ -37,4 +44,47 @@ fn TestM43SerializedProcessBoundaryOutcomes() {
 	fixture_support.Require(ran.Outcome == test.CommandOutcome.Exited && ran.ExitStatus == 0,
 	"process boundary failed: " + ran.Stdout + ran.Stderr)
 	fixture_support.Require(ran.Stdout == "0\n", "unexpected process result: " + ran.Stdout)
+}
+
+fn TestM43Case4311TaskLifetimeFailureAndResultConformance() {
+	fixture_support.Stage("m43-concurrency/task_lifetime.ax", "task_lifetime.ax")
+	fixture_support.Run([] text { "check", "task_lifetime.ax"}, 0)
+	fixture_support.Run([] text { "build", "-o", "task_lifetime.axb", "task_lifetime.ax"}, 0)
+	let ran test.CommandResult = fixture_support.Run([] text { "run", "task_lifetime.axb"}, 0)
+	fixture_support.Require(ran.Stdout == "0\n", "task lifetime conformance changed: " + ran.Stdout + ran.Stderr)
+}
+
+fn TestM43Case4312ChannelTransferEffectAndDeadlineConformance() {
+	fixture_support.Stage("m43-concurrency/channel_transfer.ax", "channel_transfer.ax")
+	fixture_support.Stage("m43-concurrency/invalid_channel_type.ax", "invalid_channel_type.ax")
+	fixture_support.Stage("m43-concurrency/writable_capture.ax", "writable_capture.ax")
+	fixture_support.Stage("m43-concurrency/opaque_capture.ax", "opaque_capture.ax")
+	fixture_support.Stage("m43-concurrency/capability_capture.ax", "capability_capture.ax")
+	fixture_support.Stage("m43-concurrency/scope_widening.ax", "scope_widening.ax")
+	fixture_support.Run([] text { "build", "-o", "channel_transfer.axb", "channel_transfer.ax"}, 0)
+	let ran test.CommandResult = fixture_support.Run([] text { "run", "channel_transfer.axb"}, 0)
+	fixture_support.Require(ran.Stdout == "0\n", "channel/transfer conformance changed: " + ran.Stdout + ran.Stderr)
+	rejected("invalid_channel_type.ax", "cannot use text as i32 argument")
+	rejected("writable_capture.ax", "closure cannot capture a mutable binding")
+	rejected("opaque_capture.ax", "closure cannot capture a mutable binding")
+	rejected("capability_capture.ax", "closure cannot capture a mutable binding")
+	rejected("scope_widening.ax", "scope gate rejects process.exec")
+}
+
+fn TestM43Case4313HealthyActorIsolationAndControlledEscalation() {
+	fixture_support.Stage("m43-concurrency/supervisor.ax", "case4313.ax")
+	fixture_support.Run([] text { "build", "-o", "case4313.axb", "case4313.ax"}, 0)
+	let ran test.CommandResult = fixture_support.Run([] text { "run", "case4313.axb"}, 0)
+	fixture_support.Require(ran.Stdout == "0\n", "actor isolation conformance changed: " + ran.Stdout + ran.Stderr)
+}
+
+fn TestM43Case4314JobIdentityRetryAndTerminalProcessCleanup() {
+	fixture_support.Stage("m43-concurrency/process_boundary.ax", "case4314.ax")
+	fixture_support.Run([] text { "build", "-o", "case4314.axb", "case4314.ax"}, 0)
+	let workspace text = raw.TestFixtureRoot(".")
+	let ran test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "run", "case4314.axb", "--", workspace},
+		Environment: [] text { "AXIOM_CAPABILITIES=process.exec"}})
+	fixture_support.Require(ran.Outcome == test.CommandOutcome.Exited && ran.ExitStatus == 0 && ran.Stdout == "0\n",
+	"process protocol conformance changed: " + ran.Stdout + ran.Stderr)
 }

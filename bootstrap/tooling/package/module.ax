@@ -1,0 +1,1099 @@
+module tooling.package
+use stdlib.cli
+use stdlib.collections
+use stdlib.fs
+use stdlib.path
+use stdlib.text
+use compiler.diagnostics
+use compiler.frontend
+use tooling.common
+use tooling.json
+
+type Dependency struct {
+	Alias text
+	Package text
+	Release text
+	API text
+}
+
+type View struct {
+	Name text
+	Exports[] text
+}
+
+type Manifest struct {
+	Package text
+	Release text
+	Source text
+	Dependencies[] Dependency
+	Views[] View
+	RuntimeCapabilities[] text
+	RuntimeFFIPolicy text
+	Fingerprint text
+}
+
+type PackageData struct {
+	Root text
+	Manifest Manifest
+	Digest text
+	Files[] text
+}
+
+type SnapshotRecord struct {
+	Package text
+	Release text
+	Digest text
+}
+
+type LockedRecord struct {
+	Package text
+	Release text
+	Digest text
+	API text
+}
+
+type Pending struct {
+	Dependency Dependency
+	Via text
+}
+
+type CompileSource = fn(text, text, [] frontend.PackagePolicy, text, frontend.BuildOptions) -> int
+
+fn BuildCommand(args[] text, compileSource CompileSource) -> int {
+	var output text = ""
+	var input text = ""
+	var cache text = ""
+	var locked bool = false
+	var offline bool = false
+	var hints text = ""
+	var watch bool = false
+	var scopePolicy text = ""
+	var index int = 0
+	for index < len(args) {
+		if args[index] == "-o" && index + 1 < len(args) && output == "" {
+			output = args[index + 1]
+			index += 2
+		} else if args[index] == "--locked" {
+			locked = true
+			index ++
+		} else if args[index] == "--offline" {
+			offline = true
+			index ++
+		} else if args[index] == "--watch" {
+			watch = true
+			index ++
+		} else if args[index] == "--hints" && index + 1 < len(args) && hints == "" {
+			hints = args[index + 1]
+			if hints != "on" && hints != "off" { return buildUsage()}
+			index += 2
+		} else if args[index] == "--cache" && index + 1 < len(args) && cache == "" {
+			cache = args[index + 1]
+			index += 2
+		} else if args[index] == "--scope-policy" && index + 1 < len(args) && scopePolicy == "" {
+			scopePolicy = args[index + 1]
+			index += 2
+		} else if input == "" && args[index] != "" && args[index][0] != '-' {
+			input = args[index]
+			index ++
+		} else {
+			return buildUsage()
+		}
+	}
+	if input == "" { input = "."}
+	if watch && output == "" { return common.Operational("usage", "axiom build --watch requires -o OUTPUT")}
+	if output == "" {
+		output = inferredOutput(input)
+		if output == "" { return common.Operational("build", "cannot infer an output name; use -o OUTPUT")}
+	}
+	if watch {
+		if ! raw.IsDir(input) { return common.Operational("watch", "the first release watches one local package directory")}
+		return watchPackage(input, output, cache, locked || offline, scopePolicy, hints != "off", compileSource)
+	}
+	let options frontend.BuildOptions = frontend.BuildOptions{ Managed: managedOutput(output), Hints: hints != "off"}
+	var status int = 0
+	if ! raw.IsDir(input) {
+		status = compileSource(input, output, [] frontend.PackagePolicy{}, scopePolicy, options)
+	} else { status = buildLockedPackageWithOptions(input, output, cache, locked || offline, scopePolicy, options, compileSource)}
+	if status == 0 { emitBuildAdvice(options)}
+	return status
+}
+
+fn emitBuildAdvice(options frontend.BuildOptions) {
+	for index := 0; index < len(options.Advice); index ++ {
+		let advice diagnostics.Advisory = options.Advice[index]
+		if len(options.StagedRoot) > 0 {
+			let relative, related = raw.PathRelative(options.StagedRoot, advice.Path)
+			if ! related || relative == ".." || text.HasPrefix(relative, "../") || raw.IsAbs(relative) { continue}
+			advice.Path = raw.PathJoin(options.SourceRoot, relative)
+		}
+		diagnostics.InterpolationPrefix(advice)
+	}
+}
+
+fn managedOutput(output text) -> bool {
+	if text.HasSuffix(output, "/") || text.HasPrefix(output, "~") || text.Contains("/" + output + "/", "/../") {
+		return false
+	}
+	let clean text = raw.PathClean(output)
+	if ! text.HasSuffix(path.Base(clean), ".axb") { return false}
+	let parent text = raw.PathDir(clean)
+	if parent == "build" { return true}
+	if ! raw.IsAbs(parent) { return false}
+	let current, resolved = raw.PhysicalPath(".")
+	return resolved == 0 && parent == raw.PathJoin(current, "build")
+}
+
+fn inferredOutput(input text) -> text {
+	let clean text = raw.PathClean(input)
+	if raw.IsDir(clean) {
+		if clean == "." { return "build/out.axb"}
+		let relative, related = raw.PathRelative("/", clean)
+		let current, currentRelated = raw.PathRelative("/", ".")
+		if related && currentRelated && relative == current { return "build/out.axb"}
+		let directory text = path.Base(relative)
+		if directory == "" { return ""}
+		return "build/" + directory + ".axb"
+	}
+	let file text = path.Base(clean)
+	if file == "" { return ""}
+	if text.HasSuffix(file, ".ax") { return "build/" + file[: len(file) - 3] + ".axb"}
+	return "build/" + file + ".axb"
+}
+
+fn watchFileDigest(path text) -> (text, bool) {
+	var value[] byte = [] byte {}
+	var ok bool = false
+	value, ok = raw.ReadBytes(path, 16777216)
+	if ! ok { return "", false}
+	return raw.Hex(raw.SHA256(value)), true
+}
+
+fn watchFingerprint(root text) -> (text, bool, text) {
+	let clean text = raw.PathClean(root)
+	var manifest[] byte = [] byte {}
+	var ok bool = false
+	manifest, ok = raw.ReadBytes(raw.PathJoin(clean, "axiom.json"), 1048576)
+	if ! ok { return "", false, "cannot observe " + raw.PathJoin(clean, "axiom.json")}
+	let files, listed = fs.ListTree(clean, 4096)
+	// An enumerated path can vanish before the walker reads its metadata.
+	if listed == fs.Status.Missing{ return "", false, ""}
+	if listed == fs.Status.LimitExceeded{ return "", false, "package observation exceeds the 4096-entry scan limit"}
+	if listed != fs.Status.Ok{ return "", false, "package observation rejected a symlink or unreadable path"}
+	var input text = "axiom-watch-v1\naxiom.json\x00" + raw.Decimal(len(manifest)) + "\n" + text(manifest)
+	var total int = len(manifest)
+	for index := 0; index < len(files); index ++ {
+		let relative text = files[index]
+		if ! text.HasPrefix(relative, "src/") || ! text.HasSuffix(relative, ".ax") ||
+		text.Index(relative, "/.axiom-format-") >= 0 { continue}
+		let sourcePath text = raw.PathJoin(clean, relative)
+		var source[] byte = [] byte {}
+		var status fs.ReadStatus = fs.ReadStatus.IOFailure
+		for attempt := 0; attempt < 3 && status == fs.ReadStatus.IOFailure; attempt ++ {
+			source, status = fs.ReadBytes(sourcePath, 1048576)
+		}
+		if status == fs.ReadStatus.Missing || status == fs.ReadStatus.IOFailure{ return "", false, ""}
+		if status != fs.ReadStatus.Ok{
+			// A file can be replaced between enumeration and the descriptor read.
+			let current, observed = fs.Metadata(sourcePath)
+			if observed == fs.Status.Missing ||
+			(status == fs.ReadStatus.NotRegular && observed == fs.Status.Ok && current.Kind == fs.Kind.Regular) {
+				return "", false, ""
+			}
+			return "", false, "cannot observe " + relative
+		}
+		total += len(source)
+		if total > 16777216 { return "", false, "watched package exceeds the 16777216-byte scan limit"}
+		input += "\n" + relative + "\x00" + raw.Decimal(len(source)) + "\n" + text(source)
+	}
+	return common.DigestText(input), true, ""
+}
+
+fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolicy text, options frontend.BuildOptions, compileSource CompileSource) -> int {
+	var data PackageData = PackageData{}
+	var ok bool = false
+	var message text = ""
+	data, ok, message = readPackage(root)
+	if ok && len(data.Manifest.Dependencies) != 0 {
+		return common.Operational("watch", "the first release supports dependency-free local packages")
+	}
+	return buildLockedPackageWithOptions(root, output, cache, mandatory, scopePolicy, options, compileSource)
+}
+
+fn watchOwnsOutput(output text, expected text) -> bool {
+	if raw.PathKind(output) != "file" { return false}
+	var digest text = ""
+	var read bool = false
+	digest, read = watchFileDigest(output)
+	return read && digest == expected
+}
+
+fn cleanupWatch(lock text, marker text, candidate text, token text) -> bool {
+	var observed text = ""
+	var read bool = false
+	observed, read = raw.ReadText(marker, 1024)
+	if ! read || observed != token { return false}
+	var files[] text = [] text {}
+	var listed bool = false
+	files, listed = raw.ListTree(lock)
+	if ! listed { return false}
+	for index := 0; index < len(files); index ++ {
+		if files[index] != "owner" && files[index] != "candidate.axb" { return false}
+	}
+	if raw.PathKind(candidate) != "missing" { raw.Remove(candidate)}
+	if ! raw.Remove(marker) { return false}
+	return raw.Remove(lock)
+}
+
+fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, scopePolicy text, hints bool, compileSource CompileSource) -> int {
+	let root text = raw.PathClean(rootValue)
+	let output text = raw.PathClean(outputValue)
+	var fingerprint text = ""
+	var observed bool = false
+	var observation text = ""
+	for attempt := 0; attempt < 3 && ! observed && observation == ""; attempt ++ {
+		fingerprint, observed, observation = watchFingerprint(root)
+	}
+	if ! observed {
+		if observation == "" { observation = "source membership changed during startup observation"}
+		return common.Operational("watch", observation)
+	}
+	let initialKind text = raw.PathKind(output)
+	if initialKind != "missing" { return common.Operational("watch", "output path is occupied by " + initialKind + ": " + output)}
+	let lock text = output + ".axiom-watch.lock"
+	if ! raw.Mkdir(lock) { return common.Operational("watch", "another session owns " + output)}
+	let marker text = raw.PathJoin(lock, "owner")
+	let candidate text = raw.PathJoin(lock, "candidate.axb")
+	let token text = common.DigestText(output + "\n" + raw.Decimal(raw.MonotonicMillis())) + "\n"
+	if ! raw.WriteExclusive(marker, token, 384) {
+		raw.Remove(lock)
+		return common.Operational("watch", "could not record output ownership")
+	}
+	if ! raw.WatchBegin() {
+		cleanupWatch(lock, marker, candidate, token)
+		return common.Operational("watch", "could not establish interrupt handling")
+	}
+	var expected text = ""
+	var attempted text = ""
+	var next text = fingerprint
+	var result int = 0
+	var running bool = true
+	var polls int = 0
+	var interval int = 200
+	let testMode bool = raw.Getenv("AXIOM_WATCH_TEST_MODE") == "1"
+	if testMode { interval = 10; cli.Err("watch: controlled test session\n")}
+	for running {
+		if next != attempted {
+			if ! raw.WatchWait(0) {
+				result = 130
+				break
+			}
+			if raw.PathKind(candidate) != "missing" { raw.Remove(candidate)}
+			cli.Err("watch: building " + root + "\n")
+			let options frontend.BuildOptions = frontend.BuildOptions{ Managed: false, Hints: hints}
+			let buildStatus int = watchCandidate(root, candidate, cache, mandatory, scopePolicy, options, compileSource)
+			if ! raw.WatchWait(0) {
+				result = 130
+				break
+			}
+			var after text = ""
+			after, observed, observation = watchFingerprint(root)
+			if ! observed {
+				if observation != "" {
+					result = common.Operational("watch", observation)
+					running = false
+				} else {
+					if raw.PathKind(candidate) != "missing" { raw.Remove(candidate)}
+					cli.Err("watch: discarded a superseded build\n")
+					next = attempted
+				}
+			} else if after != next {
+				if raw.PathKind(candidate) != "missing" { raw.Remove(candidate)}
+				cli.Err("watch: discarded a superseded build\n")
+				next = after
+			} else {
+				attempted = next
+				if buildStatus == 0 {
+					var candidateDigest text = ""
+					var candidateRead bool = false
+					candidateDigest, candidateRead = watchFileDigest(candidate)
+					let eligible bool = expected == "" && raw.PathKind(output) == "missing" ||
+					expected != "" && watchOwnsOutput(output, expected)
+					if ! raw.WatchWait(0) {
+						result = 130
+						break
+					}
+					var published bool = false
+					if ! candidateRead {
+						result = common.Operational("watch", "could not verify the completed candidate")
+						running = false
+					} else if expected != "" && raw.Getenv("AXIOM_WATCH_FAIL_PUBLISH") == "1" {
+						cli.Err("watch: injected publication failure; preserving the last artifact\n")
+					} else if expected == "" {
+						if eligible { published = raw.RenameExclusive(candidate, output)}
+						if ! published {
+							result = common.Operational("watch", "could not publish the initial owned output")
+							running = false
+						}
+					} else if eligible {
+						published = raw.RenameReplace(candidate, output)
+						if ! published {
+							result = common.Operational("watch", "atomic owned-output publication failed")
+							running = false
+						}
+					} else {
+						result = common.Operational("watch", "output ownership was lost: " + output)
+						running = false
+					}
+					if published {
+						expected = candidateDigest
+						cli.Err("watch: published " + output + "\n")
+						emitBuildAdvice(options)
+					}
+				} else if buildStatus == 1 {
+					cli.Err("watch: source rejected; preserving the last artifact\n")
+				} else {
+					result = buildStatus
+					running = false
+				}
+			}
+		}
+		if running && expected != "" && ! watchOwnsOutput(output, expected) {
+			result = common.Operational("watch", "output ownership was lost: " + output)
+			running = false
+		}
+		if running {
+			polls ++
+			if testMode && polls >= 300 {
+				running = false
+			} else if ! raw.WatchWait(interval) {
+				result = 130
+				running = false
+			} else {
+				var changed text = ""
+				changed, observed, observation = watchFingerprint(root)
+				if ! observed {
+					if observation != "" {
+						result = common.Operational("watch", observation)
+						running = false
+					}
+				} else if changed != next {
+					if ! raw.WatchWait(interval) {
+						result = 130
+						running = false
+					} else {
+						var stable text = ""
+						stable, observed, observation = watchFingerprint(root)
+						if ! observed {
+							if observation != "" {
+								result = common.Operational("watch", observation)
+								running = false
+							}
+						} else { next = stable}
+					}
+				}
+			}
+		}
+	}
+	if result == 130 { cli.Err("watch: interrupted; keeping " + output + "\n")}
+	raw.WatchEnd()
+	if ! cleanupWatch(lock, marker, candidate, token) {
+		cli.Err("watch: ownership residue was not removed from " + lock + "\n")
+		if result == 0 { result = 2}
+	}
+	return result
+}
+
+fn ResolveCommand(args[] text) -> int {
+	if len(args) < 2 || args[0] != "resolve" { return resolveUsage()}
+	var repository text = ""
+	var cache text = ""
+	var root text = ""
+	var index int = 1
+	for index < len(args) {
+		if args[index] == "--repo" && index + 1 < len(args) && repository == "" {
+			repository = args[index + 1]
+			index += 2
+		} else if args[index] == "--cache" && index + 1 < len(args) && cache == "" {
+			cache = args[index + 1]
+			index += 2
+		} else if root == "" && args[index] != "" && args[index][0] != '-' {
+			root = args[index]
+			index ++
+		} else {
+			return resolveUsage()
+		}
+	}
+	if root == "" { return resolveUsage()}
+	return resolve(root, repository, cache)
+}
+
+fn resolve(root text, repository text, requestedCache text) -> int {
+	var cache text = requestedCache
+	var rootPackage PackageData = PackageData{}
+	var ok bool = false
+	var message text = ""
+	rootPackage, ok, message = readPackage(root)
+	if ! ok { return reject(message)}
+	var snapshot[] SnapshotRecord = [] SnapshotRecord{}
+	var snapshotSource text = "{\"schema\":1,\"packages\":[]}"
+	if repository != "" {
+		if ! traceRepository("snapshot\n") { return reject("repository trace unavailable")}
+		snapshotSource, ok = raw.ReadText(raw.PathJoin(repository, "snapshot.json"), 1048576)
+		if ! ok { return reject(raw.PathJoin(repository, "snapshot.json") + ": unavailable")}
+		snapshot, ok = parseSnapshot(snapshotSource)
+		if ! ok { return reject("invalid repository snapshot")}
+	}
+	var packages[] PackageData = [] PackageData{ rootPackage}
+	var records[] LockedRecord = [] LockedRecord{}
+	var pending[] Pending = [] Pending{}
+	for dependencyIndex := 0; dependencyIndex < len(rootPackage.Manifest.Dependencies); dependencyIndex ++ {
+		let dependency Dependency = rootPackage.Manifest.Dependencies[dependencyIndex]
+		pending = append(pending, Pending{ Dependency: dependency, Via: rootPackage.Manifest.Package + " -> " + dependency.Alias})
+	}
+	for pendingIndex := 0; pendingIndex < len(pending); pendingIndex ++ {
+		let item Pending = pending[pendingIndex]
+		let dependency Dependency = item.Dependency
+		if dependency.Package == rootPackage.Manifest.Package{
+			return reject(dependencyLabel(dependency, item.Via) + ": dependency refers to root package")
+		}
+		let existing int = lockedRecordIndex(records, dependency.Package, dependency.Release)
+		if existing >= 0 {
+			if records[existing].API != dependency.API{
+				return reject("conflicting dependency: " + dependencyLabel(dependency, item.Via))
+			}
+			continue
+		}
+		let snapshotIndex int = snapshotRecordIndex(snapshot, dependency.Package, dependency.Release)
+		if snapshotIndex < 0 {
+			return reject(dependencyLabel(dependency, item.Via) + ": release absent from snapshot")
+		}
+		let snapshotRecord SnapshotRecord = snapshot[snapshotIndex]
+		if ! traceRepository("payload " + snapshotRecord.Digest + "\n") { return reject("repository trace unavailable")}
+		let payload text = raw.PathJoin(raw.PathJoin(raw.PathJoin(repository, "payloads"), "sha256"), snapshotRecord.Digest)
+		var dependencyPackage PackageData = PackageData{}
+		dependencyPackage, ok, message = readPackage(payload)
+		if ! ok { return reject(dependencyLabel(dependency, item.Via) + ": " + message)}
+		if dependencyPackage.Digest != snapshotRecord.Digest{
+			return reject("corrupt payload at " + payload + ": expected " + snapshotRecord.Digest + ", observed " + dependencyPackage.Digest)
+		}
+		if dependencyPackage.Manifest.Package != dependency.Package || dependencyPackage.Manifest.Release != dependency.Release{
+			return reject("payload manifest does not match " + dependency.Package + "@" + dependency.Release)
+		}
+		if ! hasView(dependencyPackage.Manifest, dependency.API) {
+			return reject(dependencyLabel(dependency, item.Via) + ": unavailable API view " + dependency.API)
+		}
+		records = append(records, LockedRecord{ Package: dependency.Package, Release: dependency.Release, Digest: dependencyPackage.Digest, API: dependency.API})
+		packages = append(packages, dependencyPackage)
+		for childIndex := 0; childIndex < len(dependencyPackage.Manifest.Dependencies); childIndex ++ {
+			let child Dependency = dependencyPackage.Manifest.Dependencies[childIndex]
+			pending = append(pending, Pending{ Dependency: child, Via: item.Via + " -> " + child.Alias})
+		}
+	}
+	records = sortLockedRecords(records)
+	if cache == "" { cache = raw.PathJoin(raw.PathJoin(root, ".axiom"), "cache")}
+	for packageIndex := 1; packageIndex < len(packages); packageIndex ++ {
+		if ! seedPackage(cache, packages[packageIndex]) { return reject("could not seed package cache")}
+	}
+	var canonicalSnapshot text = ""
+	canonicalSnapshot, ok = json.Canonical(snapshotSource)
+	if ! ok { return reject("invalid repository snapshot")}
+	let lockSource text = renderLock(rootPackage.Manifest, records, packages, common.DigestText(canonicalSnapshot))
+	var canonicalLock text = ""
+	canonicalLock, ok = json.Canonical(lockSource)
+	if ! ok { return reject("could not render lockfile")}
+	if ! raw.AtomicWrite(raw.PathJoin(root, "axiom.lock"), [] byte(canonicalLock)) { return reject("could not publish lockfile")}
+	return 0
+}
+
+fn buildLockedPackageWithOptions(root text, output text, requestedCache text, mandatory bool, scopePolicy text, options frontend.BuildOptions, compileSource CompileSource) -> int {
+	var cache text = requestedCache
+	var rootPackage PackageData = PackageData{}
+	var ok bool = false
+	var message text = ""
+	rootPackage, ok, message = readPackage(root)
+	if ! ok { return reject(message)}
+	var records[] LockedRecord = [] LockedRecord{}
+	let lockPath text = raw.PathJoin(root, "axiom.lock")
+	if raw.IsRegular(lockPath) {
+		var lockSource text = ""
+		lockSource, ok = raw.ReadText(lockPath, 1048576)
+		if ! ok { return reject(lockPath + ": unavailable")}
+		var fingerprint text = ""
+		records, fingerprint, ok = parseLock(lockSource)
+		if ! ok || fingerprint != rootPackage.Manifest.Fingerprint{ return reject("stale or invalid lockfile")}
+	} else if mandatory || len(rootPackage.Manifest.Dependencies) > 0 {
+		return reject(lockPath + ": unavailable")
+	}
+	if cache == "" { cache = raw.PathJoin(raw.PathJoin(root, ".axiom"), "cache")}
+	var packages[] PackageData = [] PackageData{ rootPackage}
+	for recordIndex := 0; recordIndex < len(records); recordIndex ++ {
+		let record LockedRecord = records[recordIndex]
+		let payload text = raw.PathJoin(raw.PathJoin(cache, "sha256"), record.Digest)
+		var candidate PackageData = PackageData{}
+		candidate, ok, message = readPackage(payload)
+		if ! ok { return reject(record.Package + "@" + record.Release + ": payload " + record.Digest + " at " + payload + ": " + message)}
+		if candidate.Digest != record.Digest{
+			return reject(record.Package + "@" + record.Release + ": corrupt payload at " + payload + ": expected " + record.Digest + ", observed " + candidate.Digest)
+		}
+		if candidate.Manifest.Package != record.Package || candidate.Manifest.Release != record.Release{
+			return reject("payload manifest does not match " + record.Package + "@" + record.Release)
+		}
+		if ! hasView(candidate.Manifest, record.API) { return reject("unavailable API view " + record.API)}
+		packages = append(packages, candidate)
+	}
+	for dependencyIndex := 0; dependencyIndex < len(rootPackage.Manifest.Dependencies); dependencyIndex ++ {
+		let dependency Dependency = rootPackage.Manifest.Dependencies[dependencyIndex]
+		let recordIndex int = lockedRecordIndex(records, dependency.Package, dependency.Release)
+		if recordIndex < 0 || records[recordIndex].API != dependency.API{
+			return reject("stale or invalid lockfile")
+		}
+	}
+	var work text = ""
+	work, ok = raw.TempDir("axiom-package-")
+	if ! ok { return common.Operational("package", "could not create temporary source root")}
+	let sourceRoot text = raw.PathJoin(work, "src")
+	if ! raw.MkdirAll(sourceRoot, 448) {
+		raw.RemoveAll(work)
+		return common.Operational("package", "could not create temporary source root")
+	}
+	for packageIndex := 0; packageIndex < len(packages); packageIndex ++ {
+		let prefix text = stagedSourceRoot(sourceRoot, packageIndex)
+		if ! copySources(packages[packageIndex], prefix) {
+			raw.RemoveAll(work)
+			return reject("could not materialize package sources")
+		}
+	}
+	let policies[] frontend.PackagePolicy = packagePolicies(sourceRoot, packages, records)
+	let entry text = raw.PathJoin(sourceRoot, "main.ax")
+	if ! raw.IsRegular(entry) {
+		raw.RemoveAll(work)
+		cli.Err(root + ":1:1: AX104: expected src/main.ax with an executable main declaration\n")
+		return 1
+	}
+	options.StagedRoot = sourceRoot
+	options.SourceRoot = raw.PathJoin(root, rootPackage.Manifest.Source)
+	let status int = compileSource(entry, output, policies, scopePolicy, options)
+	raw.RemoveAll(work)
+	return status
+}
+
+fn stagedSourceRoot(sourceRoot text, index int) -> text {
+	if index == 0 { return sourceRoot}
+	return raw.PathJoin(raw.PathDir(sourceRoot), "package-" + text.FormatInt(index))
+}
+
+fn packagePolicies(sourceRoot text, packages[] PackageData, records[] LockedRecord) -> [] frontend.PackagePolicy{
+	var policies[] frontend.PackagePolicy = [] frontend.PackagePolicy{}
+	for packageIndex := 0; packageIndex < len(packages); packageIndex ++ {
+		let item PackageData = packages[packageIndex]
+		let root text = stagedSourceRoot(sourceRoot, packageIndex)
+		var api text = ""
+		var exports[] text = [] text {}
+		let recordIndex int = lockedRecordIndex(records, item.Manifest.Package, item.Manifest.Release)
+		if recordIndex >= 0 {
+			api = records[recordIndex].API
+			var found bool = false
+			exports, found = Exports(item.Manifest, api)
+			if ! found { exports = [] text {}}
+		}
+		var edges[] frontend.PackageEdge = [] frontend.PackageEdge{}
+		for dependencyIndex := 0; dependencyIndex < len(item.Manifest.Dependencies); dependencyIndex ++ {
+			let dependency Dependency = item.Manifest.Dependencies[dependencyIndex]
+			let target int = packageDataIndex(packages, dependency.Package, dependency.Release)
+			if target < 0 { continue}
+			let targetRoot text = stagedSourceRoot(sourceRoot, target)
+			edges = append(edges, frontend.PackageEdge{ Alias: dependency.Alias, TargetRoot: targetRoot, TargetPackage: dependency.Package})
+		}
+		policies = append(policies, frontend.PackagePolicy{ SourceRoot: root, Package: item.Manifest.Package,
+			Release: item.Manifest.Release, API: api, Exports: exports, Edges: edges, Files: item.Files})
+	}
+	return policies
+}
+
+fn packageDataIndex(packages[] PackageData, packageName text, release text) -> int {
+	for index := 0; index < len(packages); index ++ {
+		if packages[index].Manifest.Package == packageName && packages[index].Manifest.Release == release { return index}
+	}
+	return-1
+}
+
+fn readPackage(root text) -> (PackageData, bool, text) {
+	if ! raw.IsDir(root) { return PackageData{}, false, root + " is not a package directory"}
+	let manifestPath text = raw.PathJoin(root, "axiom.json")
+	var source text = ""
+	var ok bool = false
+	source, ok = raw.ReadText(manifestPath, 1048576)
+	if ! ok { return PackageData{}, false, manifestPath + ": unavailable"}
+	var manifest Manifest = Manifest{}
+	var message text = ""
+	manifest, ok, message = ParseManifest(source)
+	if ! ok { return PackageData{}, false, message}
+	let sourceRoot text = raw.PathJoin(root, manifest.Source)
+	var files[] text = [] text {}
+	files, ok = raw.ListTree(sourceRoot)
+	if ! ok { return PackageData{}, false, "symlink or unreadable source rejected: " + sourceRoot}
+	var digestInput text = "AXIOM-PACKAGE-1\n"
+	digestInput += "axiom.json\x00" + text.FormatInt(len(source)) + "\n" + source
+	for index := 0; index < len(files); index ++ {
+		let path text = manifest.Source + "/" + files[index]
+		var body text = ""
+		body, ok = raw.ReadText(raw.PathJoin(sourceRoot, files[index]), 1048576)
+		if ! ok { return PackageData{}, false, path + ": unavailable"}
+		if text.HasSuffix(files[index], ".ax") {
+			let expected, valid = packageModuleForFile(files[index])
+			if ! valid { return PackageData{}, false, path + ": invalid module directory segment"}
+			let declared text = frontend.PackageModuleHeader(body)
+			if declared != expected {
+				var shown text = declared
+				if shown == "" { shown = "<missing>"}
+				return PackageData{}, false, path + ": module layout mismatch: declared " + shown + "; expected " + expected +
+				"; expected directory " + packageDirectoryForModule(manifest.Source, declared)
+			}
+		}
+		digestInput += path + "\x00" + text.FormatInt(len(body)) + "\n" + body
+	}
+	return PackageData{ Root: root, Manifest: manifest, Digest: common.DigestText(digestInput), Files: files}, true, ""
+}
+
+fn packageModuleForFile(file text) -> (text, bool) {
+	let slash int = text.LastIndexByte(file, '/')
+	if slash < 0 { return "main", true}
+	let directory text = file[: slash]
+	var module text = ""
+	var start int = 0
+	for index := 0; index <= len(directory); index ++ {
+		if index == len(directory) || directory[index] == '/' {
+			let segment text = directory[start: index]
+			if ! common.Identifier(segment) { return "", false}
+			if module != "" { module += "."}
+			module += segment
+			start = index + 1
+		}
+	}
+	return module, true
+}
+
+fn packageDirectoryForModule(sourceRoot text, module text) -> text {
+	if module == "" || module == "main" { return sourceRoot + "/"}
+	var result text = sourceRoot + "/"
+	for index := 0; index < len(module); index ++ {
+		if module[index] == '.' { result += "/"} else { result += module[index: index + 1]}
+	}
+	return result + "/"
+}
+
+fn ParseManifest(source text) -> (Manifest, bool, text) {
+	var fields[] text = [] text {}
+	var ok bool = false
+	fields, ok = json.Object(source)
+	if ! ok { return Manifest{}, false, "duplicate JSON field or invalid manifest JSON"}
+	let known[] text = [] text { "schema", "package", "release", "source", "dependencies", "apiViews", "runtime"}
+	for index := 0; index + 1 < len(fields); index += 2 {
+		if ! collections.ContainsText(known, fields[index]) && ! text.HasPrefix(fields[index], "x-") { return Manifest{}, false, "unknown manifest field " + fields[index]}
+	}
+	var rawValue text = ""
+	var present bool = false
+	var schema int = 0
+	rawValue, present = json.Field(fields, "schema")
+	if present { schema, ok = json.Int(rawValue)}
+	if ! present || ! ok || schema != 1 || text.Trim(rawValue) != "1" { return Manifest{}, false, "manifest schema must be 1"}
+	var packageName text = ""
+	rawValue, present = json.Field(fields, "package")
+	if present { packageName, ok = json.String(rawValue)}
+	if ! present || ! ok || ! validPackageID(packageName) { return Manifest{}, false, "invalid manifest package identity"}
+	var release text = ""
+	rawValue, present = json.Field(fields, "release")
+	if present { release, ok = json.String(rawValue)}
+	if ! present || ! ok || ! validRelease(release) { return Manifest{}, false, "invalid manifest release"}
+	var sourceRoot text = ""
+	rawValue, present = json.Field(fields, "source")
+	if present { sourceRoot, ok = json.String(rawValue)}
+	if ! present || ! ok || sourceRoot != "src" { return Manifest{}, false, "manifest source must be src"}
+	var dependencies[] Dependency = [] Dependency{}
+	rawValue, present = json.Field(fields, "dependencies")
+	if ! present { return Manifest{}, false, "missing manifest dependencies object"}
+	var dependencyFields[] text = [] text {}
+	dependencyFields, ok = json.Object(rawValue)
+	if ! ok { return Manifest{}, false, "invalid manifest dependencies object"}
+	var aliases[] text = [] text {}
+	for index := 0; index + 1 < len(dependencyFields); index += 2 { aliases = append(aliases, dependencyFields[index])}
+	aliases = raw.SortText(aliases)
+	for aliasIndex := 0; aliasIndex < len(aliases); aliasIndex ++ {
+		let alias text = aliases[aliasIndex]
+		if ! common.Identifier(alias) { return Manifest{}, false, "invalid dependency " + alias}
+		var requestRaw text = ""
+		requestRaw, present = json.Field(dependencyFields, alias)
+		var requestFields[] text = [] text {}
+		requestFields, ok = json.Object(requestRaw)
+		if ! ok { return Manifest{}, false, "invalid dependency " + alias}
+		for fieldIndex := 0; fieldIndex + 1 < len(requestFields); fieldIndex += 2 {
+			if requestFields[fieldIndex] != "package" && requestFields[fieldIndex] != "release" && requestFields[fieldIndex] != "api" && ! text.HasPrefix(requestFields[fieldIndex], "x-") {
+				return Manifest{}, false, "unknown dependency field " + requestFields[fieldIndex] + " in " + alias
+			}
+		}
+		var dependencyPackage text = ""
+		var dependencyRelease text = ""
+		var dependencyAPI text = ""
+		requestRaw, present = json.Field(requestFields, "package")
+		if present { dependencyPackage, ok = json.String(requestRaw)}
+		if ! present || ! ok || ! validPackageID(dependencyPackage) { return Manifest{}, false, "invalid package identity for dependency " + alias}
+		requestRaw, present = json.Field(requestFields, "release")
+		if present { dependencyRelease, ok = json.String(requestRaw)}
+		if ! present || ! ok || ! validRelease(dependencyRelease) { return Manifest{}, false, "invalid release for dependency " + alias}
+		requestRaw, present = json.Field(requestFields, "api")
+		if present { dependencyAPI, ok = json.String(requestRaw)}
+		if ! present || ! ok || ! validView(dependencyAPI) { return Manifest{}, false, "invalid API view for dependency " + alias}
+		dependencies = append(dependencies, Dependency{ Alias: alias, Package: dependencyPackage, Release: dependencyRelease, API: dependencyAPI})
+	}
+	var views[] View = [] View{}
+	rawValue, present = json.Field(fields, "apiViews")
+	if ! present { return Manifest{}, false, "missing manifest apiViews object"}
+	var viewFields[] text = [] text {}
+	viewFields, ok = json.Object(rawValue)
+	if ! ok { return Manifest{}, false, "invalid manifest apiViews object"}
+	var viewNames[] text = [] text {}
+	for index := 0; index + 1 < len(viewFields); index += 2 { viewNames = append(viewNames, viewFields[index])}
+	viewNames = raw.SortText(viewNames)
+	for viewIndex := 0; viewIndex < len(viewNames); viewIndex ++ {
+		let viewName text = viewNames[viewIndex]
+		if ! validView(viewName) { return Manifest{}, false, "invalid API view " + viewName}
+		var exportsRaw text = ""
+		exportsRaw, present = json.Field(viewFields, viewName)
+		var exports[] text = [] text {}
+		exports, ok = json.StringArray(exportsRaw)
+		if ! ok { return Manifest{}, false, "invalid API view " + viewName}
+		let sorted[] text = raw.SortText(exports)
+		for exportIndex := 0; exportIndex < len(exports); exportIndex ++ {
+			if exports[exportIndex] != sorted[exportIndex] || exportIndex > 0 && exports[exportIndex] == exports[exportIndex - 1] || ! validExport(exports[exportIndex]) {
+				return Manifest{}, false, "invalid, duplicate, or unsorted export " + exports[exportIndex] + " in API view " + viewName
+			}
+		}
+		views = append(views, View{ Name: viewName, Exports: exports})
+	}
+	var runtimeCapabilities[] text = [] text {}
+	var runtimeFFIPolicy text = ""
+	rawValue, present = json.Field(fields, "runtime")
+	if present {
+		var runtimeFields[] text = [] text {}
+		runtimeFields, ok = json.Object(rawValue)
+		if ! ok { return Manifest{}, false, "runtime must be an object"}
+		for index := 0; index + 1 < len(runtimeFields); index += 2 {
+			let field text = runtimeFields[index]
+			if field != "capabilities" && field != "ffiPolicy" { return Manifest{}, false, "unknown manifest field runtime." + field}
+		}
+		var runtimeValue text = ""
+		var runtimePresent bool = false
+		runtimeValue, runtimePresent = json.Field(runtimeFields, "capabilities")
+		if runtimePresent {
+			runtimeCapabilities, ok = json.StringArray(runtimeValue)
+			if ! ok { return Manifest{}, false, "runtime.capabilities must be an array of strings"}
+			let seen map[text] bool = make(map[text] bool)
+			for index := 0; index < len(runtimeCapabilities); index ++ {
+				let scope text = runtimeCapabilities[index]
+				if scope == "" { return Manifest{}, false, "runtime.capabilities contains an empty scope"}
+				if seen[scope]{ return Manifest{}, false, "runtime.capabilities contains duplicate scope " + scope}
+				seen[scope] = true
+			}
+		}
+		runtimeValue, runtimePresent = json.Field(runtimeFields, "ffiPolicy")
+		if runtimePresent {
+			runtimeFFIPolicy, ok = json.String(runtimeValue)
+			if ! ok { return Manifest{}, false, "runtime.ffiPolicy must be a string"}
+			if runtimeFFIPolicy == "" || text.Contains(runtimeFFIPolicy, "\x00") { return Manifest{}, false, "runtime.ffiPolicy must be a nonempty path without NUL bytes"}
+		}
+	}
+	var canonical text = ""
+	canonical, ok = json.Canonical(source)
+	if ! ok { return Manifest{}, false, "invalid schema-1 package manifest"}
+	return Manifest{ Package: packageName, Release: release, Source: sourceRoot, Dependencies: dependencies, Views: views,
+		RuntimeCapabilities: runtimeCapabilities, RuntimeFFIPolicy: runtimeFFIPolicy, Fingerprint: common.DigestText(canonical)}, true, ""
+}
+
+fn parseSnapshot(source text) -> ([] SnapshotRecord, bool) {
+	var fields[] text = [] text {}
+	var ok bool = false
+	fields, ok = json.Object(source)
+	if ! ok { return[] SnapshotRecord{}, false}
+	var rawValue text = ""
+	var present bool = false
+	var schema int = 0
+	rawValue, present = json.Field(fields, "schema")
+	if present { schema, ok = json.Int(rawValue)}
+	if ! present || ! ok || schema != 1 { return[] SnapshotRecord{}, false}
+	rawValue, present = json.Field(fields, "packages")
+	if ! present { return[] SnapshotRecord{}, false}
+	var encoded[] text = [] text {}
+	encoded, ok = json.Array(rawValue)
+	if ! ok { return[] SnapshotRecord{}, false}
+	var records[] SnapshotRecord = [] SnapshotRecord{}
+	for index := 0; index < len(encoded); index ++ {
+		var recordFields[] text = [] text {}
+		recordFields, ok = json.Object(encoded[index])
+		if ! ok { return[] SnapshotRecord{}, false}
+		var packageName text = ""
+		var release text = ""
+		var digest text = ""
+		rawValue, present = json.Field(recordFields, "package")
+		if present { packageName, ok = json.String(rawValue)}
+		if ! present || ! ok { return[] SnapshotRecord{}, false}
+		rawValue, present = json.Field(recordFields, "release")
+		if present { release, ok = json.String(rawValue)}
+		if ! present || ! ok { return[] SnapshotRecord{}, false}
+		rawValue, present = json.Field(recordFields, "digest")
+		if present { digest, ok = json.String(rawValue)}
+		if ! present || ! ok || ! validPackageID(packageName) || ! validRelease(release) || ! validDigest(digest) || snapshotRecordIndex(records, packageName, release) >= 0 { return[] SnapshotRecord{}, false}
+		records = append(records, SnapshotRecord{ Package: packageName, Release: release, Digest: digest})
+	}
+	return records, true
+}
+
+fn parseLock(source text) -> ([] LockedRecord, text, bool) {
+	var fields[] text = [] text {}
+	var ok bool = false
+	fields, ok = json.Object(source)
+	if ! ok { return[] LockedRecord{}, "", false}
+	var rawValue text = ""
+	var present bool = false
+	var schema int = 0
+	rawValue, present = json.Field(fields, "schema")
+	if present { schema, ok = json.Int(rawValue)}
+	if ! present || ! ok || schema != 1 { return[] LockedRecord{}, "", false}
+	var target text = ""
+	rawValue, present = json.Field(fields, "target")
+	if present { target, ok = json.String(rawValue)}
+	if ! present || ! ok || target != "darwin/arm64" { return[] LockedRecord{}, "", false}
+	var fingerprint text = ""
+	rawValue, present = json.Field(fields, "rootManifestDigest")
+	if present { fingerprint, ok = json.String(rawValue)}
+	if ! present || ! ok || ! validDigest(fingerprint) { return[] LockedRecord{}, "", false}
+	rawValue, present = json.Field(fields, "packages")
+	if ! present { return[] LockedRecord{}, "", false}
+	var encoded[] text = [] text {}
+	encoded, ok = json.Array(rawValue)
+	if ! ok { return[] LockedRecord{}, "", false}
+	var records[] LockedRecord = [] LockedRecord{}
+	for index := 0; index < len(encoded); index ++ {
+		var recordFields[] text = [] text {}
+		recordFields, ok = json.Object(encoded[index])
+		if ! ok { return[] LockedRecord{}, "", false}
+		var packageName text = ""
+		var release text = ""
+		var digest text = ""
+		var api text = ""
+		rawValue, present = json.Field(recordFields, "package")
+		if present { packageName, ok = json.String(rawValue)}
+		if ! present || ! ok { return[] LockedRecord{}, "", false}
+		rawValue, present = json.Field(recordFields, "release")
+		if present { release, ok = json.String(rawValue)}
+		if ! present || ! ok { return[] LockedRecord{}, "", false}
+		rawValue, present = json.Field(recordFields, "digest")
+		if present { digest, ok = json.String(rawValue)}
+		if ! present || ! ok { return[] LockedRecord{}, "", false}
+		rawValue, present = json.Field(recordFields, "api")
+		if present { api, ok = json.String(rawValue)}
+		if ! present || ! ok || ! validPackageID(packageName) || ! validRelease(release) || ! validDigest(digest) || ! validView(api) || lockedRecordIndex(records, packageName, release) >= 0 { return[] LockedRecord{}, "", false}
+		records = append(records, LockedRecord{ Package: packageName, Release: release, Digest: digest, API: api})
+	}
+	return records, fingerprint, true
+}
+
+fn renderLock(root Manifest, records[] LockedRecord, packages[] PackageData, snapshotDigest text) -> text {
+	var packageJSON text = "["
+	for index := 0; index < len(records); index ++ {
+		if index > 0 { packageJSON += ","}
+		let record LockedRecord = records[index]
+		packageJSON += "{\"api\":" + json.Quote(record.API) + ",\"digest\":" + json.Quote(record.Digest) + ",\"package\":" + json.Quote(record.Package) + ",\"release\":" + json.Quote(record.Release) + "}"
+	}
+	packageJSON += "]"
+	var edges[] text = [] text {}
+	for packageIndex := 0; packageIndex < len(packages); packageIndex ++ {
+		let packageData PackageData = packages[packageIndex]
+		for dependencyIndex := 0; dependencyIndex < len(packageData.Manifest.Dependencies); dependencyIndex ++ {
+			let dependency Dependency = packageData.Manifest.Dependencies[dependencyIndex]
+			edges = append(edges, packageData.Manifest.Package + "\x00" + dependency.Alias + "\x00" + dependency.Package)
+		}
+	}
+	edges = raw.SortText(edges)
+	var edgeJSON text = "["
+	for index := 0; index < len(edges); index ++ {
+		if index > 0 { edgeJSON += ","}
+		let first int = text.Index(edges[index], "\x00")
+		let secondRelative int = text.Index(edges[index][first + 1:], "\x00")
+		let second int = first + 1 + secondRelative
+		edgeJSON += "{\"alias\":" + json.Quote(edges[index][first + 1: second]) + ",\"from\":" + json.Quote(edges[index][0: first]) + ",\"to\":" + json.Quote(edges[index][second + 1:]) + "}"
+	}
+	edgeJSON += "]"
+	return "{\"edges\":" + edgeJSON + ",\"packages\":" + packageJSON + ",\"rootManifestDigest\":" + json.Quote(root.Fingerprint) + ",\"schema\":1,\"snapshotDigest\":" + json.Quote(snapshotDigest) + ",\"target\":\"darwin/arm64\"}"
+}
+
+fn seedPackage(cache text, packageData PackageData) -> bool {
+	let destination text = raw.PathJoin(raw.PathJoin(cache, "sha256"), packageData.Digest)
+	if raw.IsDir(destination) {
+		var existing PackageData = PackageData{}
+		var ok bool = false
+		var message text = ""
+		existing, ok, message = readPackage(destination)
+		return ok && existing.Digest == packageData.Digest
+	}
+	if ! raw.MkdirAll(destination, 448) { return false}
+	var files[] text = [] text {}
+	var ok bool = false
+	files, ok = raw.ListTree(packageData.Root)
+	if ! ok { return false}
+	for index := 0; index < len(files); index ++ {
+		if files[index] != "axiom.json" && ! text.HasPrefix(files[index], "src/") { continue}
+		let sourcePath text = raw.PathJoin(packageData.Root, files[index])
+		let destinationPath text = raw.PathJoin(destination, files[index])
+		var value[] byte = [] byte {}
+		value, ok = raw.ReadBytes(sourcePath, 1048576)
+		if ! ok || ! raw.MkdirAll(raw.PathDir(destinationPath), 448) || ! raw.AtomicWrite(destinationPath, value) { return false}
+	}
+	var copied PackageData = PackageData{}
+	var message text = ""
+	copied, ok, message = readPackage(destination)
+	return ok && copied.Digest == packageData.Digest
+}
+
+fn copySources(packageData PackageData, destination text) -> bool {
+	let sourceRoot text = raw.PathJoin(packageData.Root, packageData.Manifest.Source)
+	let files[] text = packageData.Files
+	var ok bool = false
+	for index := 0; index < len(files); index ++ {
+		if ! text.HasSuffix(files[index], ".ax") { continue}
+		let destinationPath text = raw.PathJoin(destination, files[index])
+		var value[] byte = [] byte {}
+		value, ok = raw.ReadBytes(raw.PathJoin(sourceRoot, files[index]), 1048576)
+		if ! ok || ! raw.MkdirAll(raw.PathDir(destinationPath), 448) || ! raw.AtomicWrite(destinationPath, value) { return false}
+	}
+	return true
+}
+
+fn sortLockedRecords(records[] LockedRecord) -> [] LockedRecord{
+	var keys[] text = [] text {}
+	for index := 0; index < len(records); index ++ { keys = append(keys, records[index].Package + "\x00" + records[index].Release)}
+	keys = raw.SortText(keys)
+	var sorted[] LockedRecord = [] LockedRecord{}
+	for keyIndex := 0; keyIndex < len(keys); keyIndex ++ {
+		let separator int = text.Index(keys[keyIndex], "\x00")
+		let recordIndex int = lockedRecordIndex(records, keys[keyIndex][: separator], keys[keyIndex][separator + 1:])
+		sorted = append(sorted, records[recordIndex])
+	}
+	return sorted
+}
+
+fn snapshotRecordIndex(records[] SnapshotRecord, packageName text, release text) -> int {
+	for index := 0; index < len(records); index ++ {
+		if records[index].Package == packageName && records[index].Release == release { return index}
+	}
+	return-1
+}
+
+fn lockedRecordIndex(records[] LockedRecord, packageName text, release text) -> int {
+	for index := 0; index < len(records); index ++ {
+		if records[index].Package == packageName && records[index].Release == release { return index}
+	}
+	return-1
+}
+
+fn hasView(manifest Manifest, view text) -> bool {
+	for index := 0; index < len(manifest.Views); index ++ {
+		if manifest.Views[index].Name == view { return true}
+	}
+	return false
+}
+
+fn Read(root text) -> (PackageData, bool, text) {
+	return readPackage(root)
+}
+
+fn Exports(manifest Manifest, view text) -> ([] text, bool) {
+	for index := 0; index < len(manifest.Views); index ++ {
+		if manifest.Views[index].Name == view { return manifest.Views[index].Exports, true}
+	}
+	return[] text {}, false
+}
+
+fn ViewNames(manifest Manifest) -> [] text {
+	var names[] text = [] text {}
+	for index := 0; index < len(manifest.Views); index ++ { names = append(names, manifest.Views[index].Name)}
+	return names
+}
+
+fn dependencyLabel(dependency Dependency, via text) -> text {
+	return dependency.Package + "@" + dependency.Release + " view " + dependency.API + " via " + via
+}
+
+fn validPackageID(value text) -> bool {
+	if value == "" || text.Index(value, "/") <= 0 || value[0] == '.' || value[0] == '-' || value[len(value) - 1] == '.' || value[len(value) - 1] == '-' || value[len(value) - 1] == '/' { return false}
+	for index := 0; index < len(value); index ++ {
+		let current byte = value[index]
+		if ! text.IsASCIILower(current) && ! text.IsASCIIDigit(current) && current != '.' && current != '-' && current != '/' { return false}
+		if index > 0 && (current == '.' || current == '-' || current == '/') && (value[index - 1] == '.' || value[index - 1] == '-' || value[index - 1] == '/') { return false}
+	}
+	return true
+}
+
+fn validRelease(value text) -> bool {
+	var parts int = 0
+	var start int = 0
+	for index := 0; index <= len(value); index ++ {
+		if index == len(value) || value[index] == '.' {
+			if index == start || index - start > 1 && value[start] == '0' { return false}
+			for digitIndex := start; digitIndex < index; digitIndex ++ { if ! text.IsASCIIDigit(value[digitIndex]) { return false}}
+			parts ++
+			start = index + 1
+		}
+	}
+	return parts == 3
+}
+
+fn validView(value text) -> bool {
+	if value == "" || value[0] == '0' { return false}
+	for index := 0; index < len(value); index ++ { if ! text.IsASCIIDigit(value[index]) { return false}}
+	return true
+}
+
+fn validDigest(value text) -> bool {
+	if len(value) != 64 { return false}
+	for index := 0; index < len(value); index ++ {
+		if ! text.IsASCIIDigit(value[index]) && !(value[index] >= 'a' && value[index] <= 'f') { return false}
+	}
+	return true
+}
+
+fn validExport(value text) -> bool {
+	let dot int = text.LastIndexByte(value, '.')
+	if dot <= 0 || dot + 1 >= len(value) || ! text.IsASCIIUpper(value[dot + 1]) { return false}
+	var start int = 0
+	for index := 0; index <= len(value); index ++ {
+		if index == len(value) || value[index] == '.' {
+			if ! common.Identifier(value[start: index]) { return false}
+			start = index + 1
+		}
+	}
+	return true
+}
+
+fn traceRepository(value text) -> bool {
+	let path text = raw.Getenv("AXIOM_REPOSITORY_TRACE")
+	return path == "" || raw.AppendText(path, value)
+}
+
+fn reject(message text) -> int {
+	cli.Err(message + "\n")
+	return 1
+}
+
+fn BuildSynopsis() -> text {
+	return "axiom build [--watch] [--locked] [--offline] [--cache DIR] [--scope-policy FILE] [--hints on|off] [-o OUTPUT] [INPUT]"
+}
+
+fn buildUsage() -> int {
+	cli.Err("usage: " + BuildSynopsis() + "\nTry 'axiom build --help'.\n")
+	return 2
+}
+
+fn resolveUsage() -> int {
+	cli.Err("usage: axiom pkg resolve [--repo DIR] [--cache DIR] ROOT\nTry 'axiom pkg --help'.\n")
+	return 2
+}

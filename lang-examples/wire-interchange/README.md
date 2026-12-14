@@ -14,6 +14,6 @@ The native wrapper prints `0` when all three values round-trip.
 
 The format selectors are the public integer constants
 `wire.FormatProtobuf`, `wire.FormatMessagePack`, and `wire.FormatGob`. They are
-used by the [`std.wire` implementation](../../bootstrap/stdlib.wire.ax).
+used by the [`std.wire` implementation](../../bootstrap/stdlib/wire/module.ax).
 They predate Axiom's enum feature and remain integers for compatibility; a
 typed migration needs to preserve the existing wire values and package API.

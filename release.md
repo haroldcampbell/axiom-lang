@@ -4,6 +4,30 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M46 · Filesystem module enforcement follow-up · 2026-12-13
+
+- Bootstrap, standard-library, native, and tooling modules now live in their
+  directory-owned `module.ax` paths. Direct imports resolve only the exact
+  owning directory; flat siblings, dotted filenames, and recursive header
+  searches no longer participate in resolution.
+- Every compiler, toolchain, native-backend, and native-runner build receives a
+  nonempty source policy derived from `toolchain/active-sources.txt`.
+- `axiom verify modules --root ROOT` audits maintained Axiom sources. The M47
+  seed crosses the layout change through `scripts/bootstrap-m46-bridge.sh`,
+  which always publishes a canonical policy-aware compiler before rebuilding.
+
+## M43 · Concurrency conformance follow-up · 2026-12-13
+
+- Task scopes now expose `End` for scope-owned handle invalidation and
+  `FailureOrder` for spawn-ordered failure identities. `OutOfScope` makes an
+  escaped handle observable.
+- `StartResultI32` and `JoinResultI32` preserve `Result<i32,i32>.Err` as a
+  successful typed task value instead of converting it to task failure.
+- Cases 4311–4314 now directly exercise cleanup, sibling cancellation,
+  repeated joins, transfer and effect rejection, deadline cleanup, healthy
+  actor independence, job identity, explicit retry decisions, and process
+  terminal outcomes. The executor remains deterministic and cooperative.
+
 ## M47 · Incremental build orchestration · 2026-12-13
 
 Qualified as `m47-ea7e3a5` on Darwin arm64. The three fresh archive

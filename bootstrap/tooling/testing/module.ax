@@ -1,0 +1,347 @@
+module tooling.testing
+use stdlib.cli
+use stdlib.text
+use compiler.frontend
+use tooling.common
+use tooling.json
+
+type TestOptions struct {
+	Root text
+	Prefix text
+	Fixtures text
+	JSON bool
+	Repeat int
+	FailFast bool
+	List bool
+	Seed text
+	ShardIndex int
+	ShardCount int
+	ShardFiles bool
+	Cache text
+	WorkerReport text
+}
+
+fn positive(value text) -> (int, bool) {
+	if value == "" || len(value) > 9 { return 0, false}
+	var answer int = 0
+	for index := 0; index < len(value); index ++ {
+		if ! text.IsASCIIDigit(value[index]) { return 0, false}
+		answer = answer * 10 + int(value[index] - '0')
+	}
+	return answer, answer > 0
+}
+
+fn shard(value text) -> (int, int, bool) {
+	let separator int = text.Index(value, "/")
+	if separator <= 0 || separator + 1 >= len(value) { return 0, 0, false}
+	let index, indexOK = positive(value[: separator])
+	let count, countOK = positive(value[separator + 1:])
+	return index - 1, count, indexOK && countOK && index <= count && count <= 64
+}
+
+fn options(args[] text) -> (TestOptions, bool) {
+	let settings TestOptions = TestOptions{ Root: "", Prefix: "", Fixtures: "", JSON: false,
+		Repeat: 1, FailFast: false, List: false, Seed: "", ShardIndex: 0, ShardCount: 1, ShardFiles: false, Cache: "", WorkerReport: ""}
+	for index := 0; index < len(args); index ++ {
+		let argument text = args[index]
+		if argument == "--run" && settings.Prefix == "" && index + 1 < len(args) {
+			index ++
+			settings.Prefix = args[index]
+			if settings.Prefix == "" { return settings, false}
+		} else if argument == "--fixtures" && settings.Fixtures == "" && index + 1 < len(args) {
+			index ++
+			settings.Fixtures = args[index]
+			if settings.Fixtures == "" { return settings, false}
+		} else if argument == "--json" && ! settings.JSON{
+			settings.JSON = true
+		} else if argument == "--repeat" && settings.Repeat == 1 && index + 1 < len(args) {
+			index ++
+			var valid bool = false
+			settings.Repeat, valid = positive(args[index])
+			if ! valid || settings.Repeat > 100 { return settings, false}
+		} else if argument == "--fail-fast" && ! settings.FailFast{
+			settings.FailFast = true
+		} else if argument == "--list" && ! settings.List{
+			settings.List = true
+		} else if argument == "--seed" && settings.Seed == "" && index + 1 < len(args) {
+			index ++
+			settings.Seed = args[index]
+			if settings.Seed == "" || len(settings.Seed) > 128 { return settings, false}
+		} else if(argument == "--shard" || argument == "--file-shard") && settings.ShardCount == 1 && ! settings.ShardFiles && index + 1 < len(args) {
+			index ++
+			var valid bool = false
+			settings.ShardIndex, settings.ShardCount, valid = shard(args[index])
+			if ! valid { return settings, false}
+			settings.ShardFiles = argument == "--file-shard"
+		} else if argument == "--cache" && settings.Cache == "" && index + 1 < len(args) {
+			index ++
+			settings.Cache = raw.PathClean(args[index])
+			if settings.Cache == "" { return settings, false}
+		} else if argument == "--worker-experiment" && settings.WorkerReport == "" && index + 1 < len(args) {
+			index ++
+			settings.WorkerReport = raw.PathClean(args[index])
+			if settings.WorkerReport == "" { return settings, false}
+		} else if argument != "" && argument[0] != '-' && settings.Root == "" {
+			settings.Root = argument
+		} else {
+			return settings, false
+		}
+	}
+	if settings.Root == "" || settings.Root == "./..." { settings.Root = "."}
+	return settings, true
+}
+
+fn Command(args[] text, compileTest fn(text, text, map[text] frontend.LexedSource) -> int) -> int {
+	let settings, valid = options(args)
+	if ! valid { return common.Operational("usage", "axiom test [--fixtures ROOT] [--run PREFIX] [--repeat N] [--fail-fast] [--seed VALUE] [--list] [--shard INDEX/COUNT | --file-shard INDEX/COUNT] [--cache DIR] [--worker-experiment REPORT] [--json] [ROOT|FILE_test.ax]")}
+	if settings.WorkerReport != "" && (settings.Cache != "" || settings.List) {
+		return common.Operational("usage", "--worker-experiment cannot be combined with --cache or --list")
+	}
+	if settings.Fixtures != "" {
+		settings.Fixtures = raw.TestFixtureRoot(settings.Fixtures)
+		if settings.Fixtures == "" { return common.Operational("discovery", "expected a fixture root directory")}
+	}
+	var root text = settings.Root
+	if settings.Seed == "" {
+		settings.Seed = raw.Hex(raw.SHA256([] byte(raw.ArtifactFingerprint() + "\n" + root + "\n" + settings.Prefix)))
+	}
+	if settings.Cache != "" && ! raw.IsAbs(settings.Cache) { settings.Cache = raw.PathClean(raw.PathJoin(".", settings.Cache))}
+	var files[] text = [] text {}
+	if raw.IsDir(root) {
+		files = raw.ListFiles(root, "_test.ax")
+	} else if text.HasSuffix(root, "_test.ax") && raw.IsRegular(root) {
+		files = append(files, root)
+		root = raw.PathDir(root)
+		if root == "" { root = "."}
+	} else {
+		return common.Operational("discovery", "expected a test directory or an existing _test.ax file")
+	}
+	let work, ok = raw.TempDir("axiom-test-")
+	if ! ok { return common.Operational("runner", "cannot create temporary directory")}
+	let result int = runTests(settings, root, files, work, compileTest)
+	raw.RemoveAll(work)
+	return result
+}
+
+fn runTests(settings TestOptions, root text, files[] text, work text, compileTest fn(text, text, map[text] frontend.LexedSource) -> int) -> int {
+	var total int = 0
+	var failed int = 0
+	var ordinal int = 0
+	var coldMS int = 0
+	var warmMS int = 0
+	var workerArtifactsEqual bool = true
+	var workerFiles int = 0
+	let caseShards bool = !settings.ShardFiles && settings.ShardCount > 1
+	if settings.Repeat > 1 || settings.FailFast || caseShards || settings.List{
+		if settings.JSON{
+			cli.Out("{\"event\":\"schedule\",\"mode\":\"serial-source-order-v1\",\"seed\":" + json.Quote(settings.Seed) +
+			",\"repeat\":" + raw.Decimal(settings.Repeat) + ",\"shard\":" + json.Quote(raw.Decimal(settings.ShardIndex + 1) + "/" + raw.Decimal(settings.ShardCount)) + "}\n")
+		} else {
+			cli.Out("schedule serial-source-order-v1 seed " + settings.Seed + " repeat " + raw.Decimal(settings.Repeat) +
+			" shard " + raw.Decimal(settings.ShardIndex + 1) + "/" + raw.Decimal(settings.ShardCount) + "\n")
+		}
+	}
+	var firstFile int = 0
+	var endFile int = len(files)
+	if settings.ShardFiles{
+		firstFile = len(files) * settings.ShardIndex / settings.ShardCount
+		endFile = len(files) * (settings.ShardIndex + 1) / settings.ShardCount
+	}
+	for fileIndex := firstFile; fileIndex < endFile; fileIndex ++ {
+		let file text = files[fileIndex]
+		let source, read = raw.ReadText(file, 1048576)
+		if ! read { return common.Operational("discovery", "cannot read " + file)}
+		var discoveredTokens map[text] frontend.LexedSource = nil
+		if ! settings.List && settings.WorkerReport == "" {
+			discoveredTokens = make(map[text] frontend.LexedSource)
+		}
+		let unit, discovered = frontend.TestDeclarations(file, source, discoveredTokens)
+		if ! discovered { return common.Operational("discovery", "cannot load test file " + file)}
+		let matching[] frontend.FunctionInfo = selectCases(unit.Functions, settings.Prefix)
+		var cases[] frontend.FunctionInfo = [] frontend.FunctionInfo{}
+		for caseIndex := 0; caseIndex < len(matching); caseIndex ++ {
+			if settings.ShardFiles || ordinal % settings.ShardCount == settings.ShardIndex{ cases = append(cases, matching[caseIndex])}
+			ordinal ++
+		}
+		if len(cases) == 0 { continue}
+		if settings.List{
+			for caseIndex := 0; caseIndex < len(cases); caseIndex ++ {
+				let current frontend.FunctionInfo = cases[caseIndex]
+				var qualified text = unit.Module + "." + current.Name
+				if unit.Module == "main" { qualified = current.Name}
+				cli.Out(file + ":" + qualified + "\n")
+				total ++
+			}
+			continue
+		}
+		let artifact text = raw.PathJoin(work, "suite-" + raw.Decimal(fileIndex) + ".axb")
+		if settings.WorkerReport != "" {
+			let coldArtifact text = artifact + ".cold"
+			let tokens map[text] frontend.LexedSource = make(map[text] frontend.LexedSource)
+			let coldStart int = raw.MonotonicMillis()
+			if compileTest(file, coldArtifact, tokens) != 0 { return common.Operational("worker", "cold compile failed for " + file)}
+			coldMS += raw.MonotonicMillis() - coldStart
+			let warmStart int = raw.MonotonicMillis()
+			if compileTest(file, artifact, tokens) != 0 { return common.Operational("worker", "warm compile failed for " + file)}
+			warmMS += raw.MonotonicMillis() - warmStart
+			let coldBytes, coldRead = raw.ReadBytes(coldArtifact, 16777216)
+			let warmBytes, warmRead = raw.ReadBytes(artifact, 16777216)
+			if ! coldRead || ! warmRead || text(coldBytes) != text(warmBytes) { workerArtifactsEqual = false}
+			workerFiles ++
+		} else if ! cachedCompile(settings, root, file, artifact, discoveredTokens, compileTest) {
+			return common.Operational("discovery", "cannot compile " + file)
+		}
+		for caseIndex := 0; caseIndex < len(cases); caseIndex ++ {
+			let current frontend.FunctionInfo = cases[caseIndex]
+			var qualified text = unit.Module + "." + current.Name
+			if unit.Module == "main" { qualified = current.Name}
+			for iteration := 1; iteration <= settings.Repeat; iteration ++ {
+				let output, diagnostic, status = raw.ArtifactTestCall(artifact, qualified, current.Name, settings.Fixtures)
+				var relative text = raw.PathRelative(root, file)
+				if root == "." { relative = raw.PathClean(file)}
+				let identity text = unit.Module + "/" + relative + ":" + current.Name
+				total ++
+				if status != 0 { failed ++}
+				if settings.JSON{
+					var outcome text = "pass"
+					if status != 0 { outcome = "fail"}
+					var schedule text = ""
+					if settings.Repeat > 1 || caseShards {
+						schedule = ",\"iteration\":" + raw.Decimal(iteration) + ",\"seed\":" + json.Quote(settings.Seed)
+					}
+					cli.Out("{\"event\":\"result\",\"test\":" + json.Quote(identity) + ",\"outcome\":" + json.Quote(outcome) +
+					",\"output\":" + json.Quote(output) + ",\"diagnostic\":" + json.Quote(diagnostic) + schedule + "}\n")
+				} else if status == 0 {
+					cli.Out("PASS " + identity + repeatLabel(settings, iteration) + "\n")
+				} else {
+					cli.Out("FAIL " + identity + repeatLabel(settings, iteration) + "\n")
+					cli.Err(relative + ":" + raw.Decimal(failureLine(source, current, diagnostic)) + ": " + diagnostic)
+					if ! text.HasSuffix(diagnostic, "\n") { cli.Err("\n")}
+				}
+				if status != 0 && settings.FailFast{ return testSummary(settings, total, failed)}
+			}
+		}
+	}
+	if settings.WorkerReport != "" {
+		let report text = "{\"schema\":1,\"prototype\":\"same-process-repeated-compilation\"," +
+		"\"coldMS\":" + raw.Decimal(coldMS) + ",\"warmMS\":" + raw.Decimal(warmMS) +
+		",\"files\":" + raw.Decimal(workerFiles) + ",\"artifactsEqual\":" + boolJSON(workerArtifactsEqual) +
+		",\"reuse\":\"immutable exact-source lexical tokens within each file pair\"" +
+		",\"workspaceIsolation\":\"fresh ArtifactTestCall workspace per result\"," +
+		"\"processMetrics\":" + json.Quote(raw.ProcessMetricsJSON()) +
+		",\"decision\":\"defer\",\"reason\":\"full-suite speed and memory evidence required before adoption\"}\n"
+		if ! raw.AtomicWrite(settings.WorkerReport, [] byte(report)) { return common.Operational("worker", "cannot publish experiment report")}
+	}
+	return testSummary(settings, total, failed)
+}
+
+fn boolJSON(value bool) -> text {
+	if value { return "true"}
+	return "false"
+}
+
+fn repeatLabel(settings TestOptions, iteration int) -> text {
+	if settings.Repeat == 1 && (settings.ShardCount == 1 || settings.ShardFiles) { return ""}
+	return " [repeat " + raw.Decimal(iteration) + "/" + raw.Decimal(settings.Repeat) + " seed " + settings.Seed + "]"
+}
+
+fn testSummary(settings TestOptions, total int, failed int) -> int {
+	if settings.JSON{
+		cli.Out("{\"event\":\"summary\",\"tests\":" + raw.Decimal(total) + ",\"failures\":" + raw.Decimal(failed) + "}\n")
+	} else {
+		if settings.List{ cli.Out(raw.Decimal(total) + " selected tests\n")
+		} else { cli.Out(raw.Decimal(total) + " tests, " + raw.Decimal(failed) + " failures\n")}
+	}
+	if failed != 0 { return 1}
+	return 0
+}
+
+fn fixtureDigest(root text) -> (text, bool) {
+	if root == "" { return digest("no-fixtures"), true}
+	let paths, listed = raw.ListTree(root)
+	if ! listed { return "", false}
+	var material text = ""
+	for index := 0; index < len(paths); index ++ {
+		let path text = paths[index]
+		if raw.IsRegular(raw.PathJoin(root, path)) {
+			let data, read = raw.ReadBytes(raw.PathJoin(root, path), 1048576)
+			if ! read { return "", false}
+			material += path + "=" + raw.Hex(raw.SHA256(data)) + "\n"
+		}
+	}
+	return digest(material), true
+}
+
+fn digest(value text) -> text { return raw.Hex(raw.SHA256([] byte(value)))}
+
+fn artifactCacheKey(settings TestOptions, root text, file text) -> (text, bool) {
+	let sources[] text = raw.ListFiles(root, ".ax")
+	var material text = "m47-test-artifact-v1\n" + raw.ArtifactFingerprint() + "\n" +
+	"LC_ALL=" + raw.Getenv("LC_ALL") + "\nLANG=" + raw.Getenv("LANG") +
+	"\nAXIOM_CAPABILITIES=" + raw.Getenv("AXIOM_CAPABILITIES") + "\nfile=" + file + "\n"
+	for index := 0; index < len(sources); index ++ {
+		let value, read = raw.ReadBytes(sources[index], 1048576)
+		if ! read { return "", false}
+		material += sources[index] + "=" + raw.Hex(raw.SHA256(value)) + "\n"
+	}
+	let fixtures, fixturesOK = fixtureDigest(settings.Fixtures)
+	if ! fixturesOK { return "", false}
+	return digest(material + "fixtures=" + fixtures + "\n"), true
+}
+
+fn cachedCompile(settings TestOptions, root text, file text, artifact text, tokens map[text] frontend.LexedSource,
+compileTest fn(text, text, map[text] frontend.LexedSource) -> int) -> bool {
+	if settings.Cache == "" { return compileTest(file, artifact, tokens) == 0}
+	if ! raw.MkdirAll(settings.Cache) { return false}
+	let key, keyed = artifactCacheKey(settings, root, file)
+	if ! keyed { return false}
+	let cached text = raw.PathJoin(settings.Cache, key + ".axb")
+	let manifest text = raw.PathJoin(settings.Cache, key + ".sha256")
+	let bytes, hasBytes = raw.ReadBytes(cached, 16777216)
+	let expected, hasManifest = raw.ReadText(manifest, 256)
+	if hasBytes && hasManifest && expected == raw.Hex(raw.SHA256(bytes)) + "\n" {
+		if ! raw.AtomicWrite(artifact, bytes) { return false}
+		raw.AppendText(raw.PathJoin(settings.Cache, "events.log"), "hit " + key + "\n")
+		return true
+	}
+	if compileTest(file, artifact, tokens) != 0 { return false}
+	let built, read = raw.ReadBytes(artifact, 16777216)
+	if ! read { return false}
+	let checksum text = raw.Hex(raw.SHA256(built)) + "\n"
+	if raw.Exists(cached) || raw.Exists(manifest) { return false}
+	let published bool = raw.AtomicWrite(cached, built) && raw.AtomicWrite(manifest, [] byte(checksum))
+	if published { raw.AppendText(raw.PathJoin(settings.Cache, "events.log"), "miss " + key + "\n")}
+	return published
+}
+
+fn selectCases(functions[] frontend.FunctionInfo, prefix text) -> [] frontend.FunctionInfo{
+	var values[] frontend.FunctionInfo = [] frontend.FunctionInfo{}
+	for index := 0; index < len(functions); index ++ {
+		let function frontend.FunctionInfo = functions[index]
+		if text.HasPrefix(function.Name, prefix) { values = append(values, function)}
+	}
+	for index := 1; index < len(values); index ++ {
+		var at int = index
+		for at > 0 && values[at].Name < values[at - 1].Name{
+			let saved frontend.FunctionInfo = values[at - 1]
+			values[at - 1] = values[at]
+			values[at] = saved
+			at --
+		}
+	}
+	return values
+}
+
+fn failureLine(source text, current frontend.FunctionInfo, diagnostic text) -> int {
+	var line int = 1
+	for at := 0; at < current.Start; at ++ {
+		if source[at] == '\n' { line ++}
+	}
+	let startLine int = line
+	for at := current.Start; at < current.BodyEnd; at ++ {
+		if source[at] == '\n' { line ++}
+		if text.HasPrefix(source[at:], "test.EqualI32(") && text.Index(diagnostic, "expected") >= 0 { return line}
+		if text.HasPrefix(source[at:], "test.Assert(") && text.Index(diagnostic, "expected true") >= 0 { return line}
+	}
+	return startLine
+}

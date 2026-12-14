@@ -22,5 +22,5 @@ address is invalid or the listener cannot start. Pass both a host and port;
 `localhost` alone is not a valid service address for this adapter.
 
 `http.MetricsJSON()` is part of `std.http`. Its Axiom wrapper is defined in
-[`bootstrap/stdlib.http.ax`](../../bootstrap/stdlib.http.ax); the native runner
+[`bootstrap/stdlib/http/module.ax`](../../bootstrap/stdlib/http/module.ax); the native runner
 provides the process-metrics primitive.

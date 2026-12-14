@@ -61,6 +61,22 @@ trace=${AXIOM_REBUILD_TRACE:-/dev/null}
 printf 'runner darwin/arm64 %s\n' "$observed_runner" >> "$trace"
 printf 'builder %s\n' "$(shasum -a 256 "$builder" | cut -d' ' -f1)" >> "$trace"
 
+bridge_scratch=
+cleanup() {
+  if [ -n "$bridge_scratch" ]; then
+    chmod -R u+w "$bridge_scratch" 2>/dev/null || true
+    rm -rf "$bridge_scratch"
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+if [ "$mode" != assemble ]; then
+  scratch_parent=${TMPDIR:-/tmp}
+  bridge_scratch=$(mktemp -d "$scratch_parent/axiom-m61-bridge.XXXXXX")
+  "$root/scripts/bootstrap-m46-bridge.sh" "$runner" "$builder" "$root" "$bridge_scratch/compiler.axb"
+  builder=$bridge_scratch/compiler.axb
+  printf 'canonical-builder %s\n' "$(shasum -a 256 "$builder" | cut -d' ' -f1)" >> "$trace"
+fi
+
 if [ "$mode" = compiler ] || [ "$mode" = toolchain ]; then
   printf 'invoke runner compiler build %s.axb\n' "$mode" >> "$trace"
   "$runner" run "$builder" -- build -o "$output/$mode.axb" "$root/bootstrap/$mode.ax"
@@ -106,9 +122,11 @@ else
 fi
 
 mkdir -p "$output/src/stdlib"
-sed -n 's/^\(bootstrap\/stdlib\.[^ ]*\.ax\) ->.*/\1/p' "$manifest" | while IFS= read -r source; do
-  name=${source#bootstrap/stdlib.}
-  cp "$root/$source" "$output/src/stdlib/$name"
+sed -n 's#^\(bootstrap/stdlib/[^/]*/module\.ax\) ->.*#\1#p' "$manifest" | while IFS= read -r source; do
+  name=${source#bootstrap/stdlib/}
+  name=${name%/module.ax}
+  mkdir -p "$output/src/stdlib/$name"
+  cp "$root/$source" "$output/src/stdlib/$name/module.ax"
 done
 cp "$manifest" "$output/ACTIVE-SOURCES.txt"
 cp "$root/toolchain/host-abi.json" "$output/HOST-ABI.json"

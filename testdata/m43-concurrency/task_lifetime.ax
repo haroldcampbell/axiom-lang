@@ -1,0 +1,99 @@
+module main
+use std.actor
+use std.task
+
+type ParentFailure struct { Code i32}
+
+fn mark(cell actor.Cell) { let value, updated = actor.Increment(cell, 1)}
+fn fail() -> i32 { throw ParentFailure{ Code: 1}}
+fn valueError() -> Result<i32, i32> { return Err(42)}
+
+fn unwind(scope task.Scope, cleaned actor.Cell) {
+	task.Cancel(scope)
+	let status task.Status = task.End(scope)
+	mark(cleaned)
+}
+
+fn parentUnwind(cleaned actor.Cell) {
+	let scope, created = task.NewScope(1)
+	if created != task.Status.Ok{ throw ParentFailure{ Code: 8}}
+	let pending, started = task.StartI32(scope, fn() -> i32 { return 1})
+	if started != task.Status.Ok{ throw ParentFailure{ Code: 8}}
+	defer unwind(scope, cleaned)
+	throw ParentFailure{ Code: 9}
+}
+
+fn main() -> i32 {
+	// A scope consumes its children at End; a retained handle cannot escape.
+	let escapedScope, escapedCreated = task.NewScope(1)
+	let escaped, escapedStarted = task.StartI32(escapedScope, fn() -> i32 { return 7})
+	if escapedCreated != task.Status.Ok || escapedStarted != task.Status.Ok ||
+	task.End(escapedScope) != task.Status.Ok{ return 1}
+	let escapedValue, escapedJoin = task.JoinI32(escaped)
+	if escapedValue != 0 || escapedJoin != task.Status.OutOfScope{ return 2}
+
+	// Failure cleanup runs once and the pending sibling is cancelled.
+	let cleanup actor.Cell = actor.NewCell(0)
+	let failedScope, failedCreated = task.NewScope(2)
+	let failed, failedStarted = task.StartI32(failedScope, fn() -> i32 {
+		defer mark(cleanup)
+		return fail()
+	})
+	let sibling, siblingStarted = task.StartI32(failedScope, fn() -> i32 { return 9})
+	if failedCreated != task.Status.Ok || failedStarted != task.Status.Ok || siblingStarted != task.Status.Ok ||
+	task.Run(failedScope) != task.Status.Failed || actor.Read(cleanup) != 1 { return 3}
+	let failedValue, failedJoin = task.JoinI32(failed)
+	let siblingValue, siblingJoin = task.JoinI32(sibling)
+	if failedValue != 0 || failedJoin != task.Status.Failed || siblingValue != 0 ||
+	siblingJoin != task.Status.Cancelled{ return 4}
+
+	// Failures discovered in reverse order are reported in spawn order.
+	let orderScope, orderCreated = task.NewScope(2)
+	let phase actor.Cell = actor.NewCell(0)
+	let first, firstStarted = task.StartSteppedI32(orderScope, fn() -> task.I32Step{
+		let count, ok = actor.Increment(phase, 1)
+		if ! ok { return task.I32Step{ Next: task.Step.Failed}}
+		if count == 1 { return task.I32Step{ Next: task.Step.Waiting}}
+		return task.I32Step{ Next: task.Step.Failed}
+	})
+	let second, secondStarted = task.StartSteppedI32(orderScope, fn() -> task.I32Step{
+		return task.I32Step{ Next: task.Step.Failed}
+	})
+	if orderCreated != task.Status.Ok || firstStarted != task.Status.Ok || secondStarted != task.Status.Ok ||
+	task.DriveOne(orderScope) != task.Status.Waiting || task.DriveOne(orderScope) != task.Status.Failed ||
+	task.DriveOne(orderScope) != task.Status.Failed{ return 5}
+	let order[] int = task.FailureOrder(orderScope)
+	if len(order) != 2 || order[0] != 0 || order[1] != 1 { return 6}
+	let firstValue, firstJoin = task.JoinI32(first)
+	let secondValue, secondJoin = task.JoinI32(second)
+	if firstJoin != task.Status.Failed || secondJoin != task.Status.Failed{ return 7}
+
+	// Err is a successful typed task value until application code interprets it.
+	let resultScope, resultCreated = task.NewScope(1)
+	let resultTask, resultStarted = task.StartResultI32(resultScope, valueError)
+	if resultCreated != task.Status.Ok || resultStarted != task.Status.Ok ||
+	task.Run(resultScope) != task.Status.Ok{ return 8}
+	let result, resultJoin = task.JoinResultI32(resultTask)
+	if resultJoin != task.Status.Ok{ return 9}
+	match result {
+		Ok(_) { return 10}
+		Err(issue) { if issue != 42 { return 11}}
+	}
+	let repeated, repeatedJoin = task.JoinResultI32(resultTask)
+	if repeatedJoin != task.Status.AlreadyJoined{ return 12}
+
+	// Cancellation reaches a task that has not run yet.
+	let cancelledScope, cancelledCreated = task.NewScope(1)
+	let pending, pendingStarted = task.StartI32(cancelledScope, fn() -> i32 { return 3})
+	task.Cancel(cancelledScope)
+	let pendingValue, pendingJoin = task.JoinI32(pending)
+	if cancelledCreated != task.Status.Ok || pendingStarted != task.Status.Ok || pendingValue != 0 ||
+	pendingJoin != task.Status.Cancelled{ return 13}
+
+	// An exception already unwinding the parent remains primary while scope cleanup runs.
+	let parentCleanup actor.Cell = actor.NewCell(0)
+	try { parentUnwind(parentCleanup)} catch failure ParentFailure{
+		if failure.Code != 9 || actor.Read(parentCleanup) != 1 { return 14}
+	}
+	return 0
+}
