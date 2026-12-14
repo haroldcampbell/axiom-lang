@@ -6,6 +6,8 @@ See [Install and use](README.md#install-and-use) for the current setup.
 
 ## M46 · Filesystem module enforcement follow-up · 2026-12-13
 
+Qualified with M43 S07 as `m43-m46-cb423a8` on Darwin arm64.
+
 - Bootstrap, standard-library, native, and tooling modules now live in their
   directory-owned `module.ax` paths. Direct imports resolve only the exact
   owning directory; flat siblings, dotted filenames, and recursive header
@@ -17,6 +19,8 @@ See [Install and use](README.md#install-and-use) for the current setup.
   which always publishes a canonical policy-aware compiler before rebuilding.
 
 ## M43 · Concurrency conformance follow-up · 2026-12-13
+
+Qualified with M46 S04 as `m43-m46-cb423a8` on Darwin arm64.
 
 - Task scopes now expose `End` for scope-owned handle invalidation and
   `FailureOrder` for spawn-ordered failure identities. `OutOfScope` makes an
