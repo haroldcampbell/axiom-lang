@@ -522,7 +522,7 @@ fn PreparePackageSnapshot(path text, source text, policies[] PackagePolicy) -> (
 	if program.Failed{ return program, 1}
 	let declarationStatus int = checkDeclarationsWith(program, false, false, true)
 	if declarationStatus != 0 { return program, declarationStatus}
-	return program, CheckSemanticsQuiet(program, [] bool {}, true)
+	return program, CheckSemanticsQuiet(program, [] bool {}, true, false)
 }
 
 fn Summary(path text, source text) -> (text, int) {
@@ -1313,6 +1313,19 @@ fn HasExecutionContracts(program FrontProgram) -> bool {
 		let functions[] FunctionInfo = program.Units[unitIndex].Functions
 		for index := 0; index < len(functions); index ++ {
 			if len(functions[index].CostClass) > 0 || functions[index].DeadlineMillis > 0 { return true}
+		}
+	}
+	return false
+}
+
+fn HasMacroInvocations(program FrontProgram) -> bool {
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let source text = program.Units[unitIndex].Source
+		for index := 1; index + 1 < len(source); index ++ {
+			let previous byte = source[index - 1]
+			let identifier bool = previous >= 'a' && previous <= 'z' || previous >= 'A' && previous <= 'Z' ||
+			previous >= '0' && previous <= '9' || previous == '_'
+			if identifier && source[index] == '!' && source[index + 1] == '(' { return true}
 		}
 	}
 	return false
@@ -3230,12 +3243,12 @@ fn compatibilityTokenEnd(source text, start int) -> int {
 	return end
 }
 
-fn CheckSemantics(program FrontProgram, reuse[] bool, retainBodies bool) -> int {
-	return checkSemanticsWith(program, reuse, retainBodies, false)
+fn CheckSemantics(program FrontProgram, reuse[] bool, retainBodies bool, recheckReuse bool) -> int {
+	return checkSemanticsWith(program, reuse, retainBodies, recheckReuse, false)
 }
 
-fn CheckSemanticsQuiet(program FrontProgram, reuse[] bool, retainBodies bool) -> int {
-	return checkSemanticsWith(program, reuse, retainBodies, true)
+fn CheckSemanticsQuiet(program FrontProgram, reuse[] bool, retainBodies bool, recheckReuse bool) -> int {
+	return checkSemanticsWith(program, reuse, retainBodies, recheckReuse, true)
 }
 
 fn semanticFailure(program FrontProgram, quiet bool) -> int {
@@ -3243,7 +3256,7 @@ fn semanticFailure(program FrontProgram, quiet bool) -> int {
 	return report(program)
 }
 
-fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, quiet bool) -> int {
+fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, recheckReuse bool, quiet bool) -> int {
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit UnitInfo = program.Units[unitIndex]
 		let reused bool = unitIndex < len(reuse) && reuse[unitIndex]
@@ -3255,6 +3268,7 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, qui
 				if program.Failed{ return semanticFailure(program, quiet)}
 				continue
 			}
+			if reused && ! recheckReuse { function.CompatibilityMessage = ""; continue}
 			let cursor Cursor = newCursor(unit.Tokens, function.BodyToken, 0, 0)
 			let parser BodyParser = BodyParser{ Cursor: cursor, Program: program, Unit: unit, CompatibilityAt: 0, CompatibilityMessage: ""}
 			var started int = 0
@@ -3263,7 +3277,7 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, qui
 			if program.Profile{ program.BodyParseMillis += raw.MonotonicMillis() - started}
 			// A reuse marker attests the analysis result. Emission and scope
 			// checking still need the annotations on this invocation's body.
-			if ! reused || retainBodies {
+			if ! reused || recheckReuse {
 				var syntaxLimit int = len(function.Source) + 1
 				if cursor.Failed{ syntaxLimit = cursor.Failure}
 				let integerTypes map[text] bool = make(map[text] bool)
@@ -3304,7 +3318,7 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, qui
 				}
 			}
 			if program.Failed{ return semanticFailure(program, quiet)}
-			if retainBodies { function.Body = body}
+			if retainBodies || recheckReuse { function.Body = body}
 			function.CompatibilityAt = parser.CompatibilityAt
 			function.CompatibilityMessage = parser.CompatibilityMessage
 		}

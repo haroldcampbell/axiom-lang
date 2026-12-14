@@ -38,19 +38,19 @@ fn bootstrapPair(args[] text) -> int {
 }
 
 fn buildTest(path text, output text, tokens map[text] frontend.LexedSource) -> int {
-	return compileWithInputs(path, output, false, true, false, [] frontend.PackagePolicy{}, tokens, raw.Getenv("AXIOM_COMPILER_TRACE"))
+	return compileWithInputs(path, output, false, true, true, [] frontend.PackagePolicy{}, tokens, raw.Getenv("AXIOM_COMPILER_TRACE"))
 }
 
 fn buildPackage(path text, output text) -> int {
-	return compile(path, output, true, false, false)
+	return compile(path, output, true, false, true)
 }
 
 fn buildPackageWithPolicy(path text, output text, policies[] frontend.PackagePolicy) -> int {
-	return compileWithPolicy(path, output, true, false, false, policies)
+	return compileWithPolicy(path, output, true, false, true, policies)
 }
 
 fn buildPackageWithPoliciesAndScope(path text, output text, policies[] frontend.PackagePolicy, policyPath text) -> int {
-	return compileWithScopePolicy(path, output, true, false, false, policies, policyPath)
+	return compileWithScopePolicy(path, output, true, false, true, policies, policyPath)
 }
 
 fn buildWithOptions(path text, output text, policies[] frontend.PackagePolicy, policy text, options frontend.BuildOptions) -> int {
@@ -62,7 +62,7 @@ fn buildWithOptions(path text, output text, policies[] frontend.PackagePolicy, p
 	}
 	var effective[] frontend.PackagePolicy = policies
 	if len(effective) == 0 { effective = bootstrapPolicies(path)}
-	return compileConfigured(path, output, true, false, len(effective) == 0, effective, nil,
+	return compileConfigured(path, output, true, false, true, effective, nil,
 	raw.Getenv("AXIOM_COMPILER_TRACE"), allowed, policy != "", policy, options)
 }
 
@@ -170,7 +170,7 @@ fn checkScopeReport(args[] text) -> int {
 	if ! ok { return 2}
 	let program, prepared = frontend.Prepare(raw.PathClean(input), source, false, false, false)
 	if prepared != 0 { return prepared}
-	let checked int = frontend.CheckSemantics(program, [] bool {}, true)
+	let checked int = frontend.CheckSemantics(program, [] bool {}, true, false)
 	if checked != 0 { return checked}
 	let contracted int = contracts.Verify(program)
 	if contracted != 0 { return contracted}
@@ -251,35 +251,42 @@ fn compileConfigured(path text, output text, requireEntry bool, testing bool, al
 	}
 	profile.Elapsed(times)
 	if status != 0 {
-		if trace != "" { profile.Write(times, program, [] bool {}, status)}
+		if trace != "" { profile.Write(times, program, cache.Plan{}, status)}
 		return status
 	}
 	var reuse[] bool = [] bool {}
 	var cachePlan cache.Plan
-	// Enum lowering consumes annotations on the checked bodies. A cached
-	// success marker does not contain those annotations.
-	if allowReuse && program.MacroCount == 0 && (!requireEntry || program.EnumCount == 0) {
+	let macroGraph bool = program.MacroCount != 0 || len(program.Expansions) != 0 || frontend.HasMacroInvocations(program)
+	if allowReuse && ! macroGraph {
 		let directory text = raw.Getenv("AXIOM_COMPILER_CACHE")
 		if directory != "" {
-			cachePlan = cache.Prepare(directory, program, requireEntry)
+			var route text = "check"
+			if testing { route = "test"} else if requireEntry { route = "build"}
+			if len(policies) != 0 { route = "package"}
+			cachePlan = cache.Prepare(directory, program, cache.Context{ Route: route, RequireEntry: requireEntry,
+				Testing: testing, Managed: options.Managed, Hints: options.Hints, ScopeGate: scopeGate,
+				ScopeInputs: append(allowed, policy)})
 			reuse = cachePlan.Reuse
 		}
 	}
 	let retainScopeBodies bool = scopeGate || frontend.HasScopeGroups(program)
+	let exceptionGraph bool = contracts.MayUseExceptions(program)
+	let retainWholeProgramBodies bool = retainScopeBodies || frontend.HasExecutionContracts(program) || exceptionGraph
 	if options.Hints && raw.Getenv("AXIOM_DIAGNOSTIC_FORMAT") != "json" {
 		program.BuildHints = true
 		program.Advice = [] diagnostics.Advisory{}
 		program.SeenAdvice = make(map[text] bool)
 	}
-	status = frontend.CheckSemantics(program, reuse, requireEntry || testing || retainScopeBodies ||
-	frontend.HasExecutionContracts(program) || contracts.MayUseExceptions(program))
+	status = frontend.CheckSemantics(program, reuse, requireEntry || testing || retainWholeProgramBodies, retainWholeProgramBodies)
 	times.Check = profile.Elapsed(times) - program.BodyParseMillis
+	if status == 0 && program.BuildHints{ orderAdvice(program, cachePlan)}
 	if status == 0 { status = contracts.Verify(program)}
 	if status == 0 { status = frontend.CheckScopes(program, allowed, scopeGate, policy)}
-	if status == 0 { status = compileChecked(program, times, output, requireEntry, testing, options.Managed)}
+	if status == 0 { status = compileChecked(program, times, output, requireEntry, testing, options.Managed, cachePlan)}
+	if status == 0 && ! requireEntry && ! testing { cache.RecordChecked(cachePlan)}
 	if status == 0 && program.BuildHints{ options.Advice = program.Advice}
 	if status == 0 && len(reuse) > 0 { cache.Save(cachePlan)}
-	if trace != "" { profile.Write(times, program, reuse, status)}
+	if trace != "" { profile.Write(times, program, cachePlan, status)}
 	return status
 }
 
@@ -307,7 +314,7 @@ fn readScopePolicy(path text) -> ([] text, bool, text) {
 	return scopes, true, ""
 }
 
-fn compileChecked(program frontend.FrontProgram, times profile.Times, output text, requireEntry bool, testing bool, managed bool) -> int {
+fn compileChecked(program frontend.FrontProgram, times profile.Times, output text, requireEntry bool, testing bool, managed bool, plan cache.Plan) -> int {
 	let root frontend.UnitInfo = program.Units[0]
 	let emit bool = requireEntry || testing
 	if ! emit { return 0}
@@ -316,8 +323,16 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
 		Driver: raw.TextContains(root.Source, "// axiom:driver"),
 	}
 	for index := 0; index < len(program.EmitOrder); index ++ {
-		lowerUnit(state, program.Units[program.EmitOrder[index]], requireEntry)
-		if program.Profile{ times.Lowered ++}
+		let unitIndex int = program.EmitOrder[index]
+		var fragment cache.Fragment
+		if plan.Supported && unitIndex < len(plan.Reuse) && plan.Reuse[unitIndex]{
+			fragment = plan.Fragments[unitIndex]
+		} else {
+			fragment = lowerFragment(program.Units[unitIndex], requireEntry, program.Advice)
+			cache.Record(plan, unitIndex, fragment)
+			if program.Profile{ times.Lowered ++}
+		}
+		appendFragment(state, fragment)
 	}
 	for index := 0; index < len(program.Expansions); index ++ {
 		let expansion frontend.MacroExpansion = program.Expansions[index]
@@ -387,11 +402,59 @@ fn compileChecked(program frontend.FrontProgram, times profile.Times, output tex
 		hostABI = "10"
 	}
 	let payload text = "{\"schema\":" + schema + ",\"hostABI\":" + hostABI + ",\"driver\":" + boolJSON(state.Driver) + contents
+	let payloadTrace text = raw.Getenv("AXIOM_COMPILER_PAYLOAD_TRACE")
+	if payloadTrace != "" { raw.WriteExclusive(payloadTrace, payload, 384)}
 	times.Encode = profile.Elapsed(times)
 	var status int = 0
 	if managed { status = backend.PublishManaged(payload, output)} else { status = backend.Publish(payload, output)}
 	times.Publish = profile.Elapsed(times)
 	return status
+}
+
+fn lowerFragment(unit frontend.UnitInfo, requireEntry bool, advice[] diagnostics.Advisory) -> cache.Fragment{
+	let state BuildState = BuildState{ Functions: [] text {}, Types: [] text {}, Entry: "", Driver: false}
+	lowerUnit(state, unit, requireEntry)
+	var hasMain bool = false
+	var adviceStarts[] int = [] int {}
+	var adviceEnds[] int = [] int {}
+	for index := 0; index < len(unit.Functions); index ++ {
+		if ! unit.Functions[index].Macro && unit.Functions[index].Name == "main" { hasMain = true}
+	}
+	for index := 0; index < len(advice); index ++ {
+		if advice[index].Path == unit.Path{
+			adviceStarts = append(adviceStarts, advice[index].Start)
+			adviceEnds = append(adviceEnds, advice[index].End)
+		}
+	}
+	return cache.Fragment{ Functions: state.Functions, Types: state.Types, Entry: state.Entry, HasMain: hasMain,
+		Driver: false, AdviceStarts: adviceStarts, AdviceEnds: adviceEnds, Valid: true}
+}
+
+fn appendFragment(state BuildState, fragment cache.Fragment) {
+	for index := 0; index < len(fragment.Functions); index ++ { state.Functions = append(state.Functions, fragment.Functions[index])}
+	for index := 0; index < len(fragment.Types); index ++ { state.Types = append(state.Types, fragment.Types[index])}
+	if fragment.HasMain || state.Entry == "" { state.Entry = fragment.Entry}
+	if fragment.Driver{ state.Driver = true}
+}
+
+fn orderAdvice(program frontend.FrontProgram, plan cache.Plan) {
+	let observed[] diagnostics.Advisory = program.Advice
+	var ordered[] diagnostics.Advisory = [] diagnostics.Advisory{}
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let unit frontend.UnitInfo = program.Units[unitIndex]
+		if plan.Supported && unitIndex < len(plan.Reuse) && plan.Reuse[unitIndex]{
+			let fragment cache.Fragment = plan.Fragments[unitIndex]
+			for index := 0; index < len(fragment.AdviceStarts); index ++ {
+				ordered = append(ordered, diagnostics.Advisory{ Path: unit.Path, Source: unit.Source,
+					Start: fragment.AdviceStarts[index], End: fragment.AdviceEnds[index]})
+			}
+		} else {
+			for index := 0; index < len(observed); index ++ {
+				if observed[index].Path == unit.Path{ ordered = append(ordered, observed[index])}
+			}
+		}
+	}
+	program.Advice = ordered
 }
 
 fn lowerUnit(state BuildState, unit frontend.UnitInfo, requireEntry bool) {

@@ -4,6 +4,20 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M50 · Incremental compiler artifacts
+
+- Opt-in `AXIOM_COMPILER_CACHE` reuse stores integrity-checked checked
+  summaries and deterministic lowered fragments for direct, package, test,
+  compiler, and toolchain compilation routes.
+- Interface and context keys cover transitive visible declarations, package
+  views, scope and build options, standard-library sources, target and
+  compiler identity. Unsupported graphs take an explicit full-work fallback.
+- `AXIOM_COMPILER_TRACE` reports unit dispositions and avoided work. Unsetting
+  `AXIOM_COMPILER_CACHE` and `AXIOM_COMPILER_BUNDLE` is the complete compiler
+  reuse bypass used by forced-clean qualification.
+- The precomputed standard-library bundle and all M51 throughput experiments
+  were measured and deferred; neither changes the shipped distribution.
+
 ## M52 · Local YAML build runner
 
 - Use `axiom pipeline plan` and `axiom pipeline run` to validate and run

@@ -1,0 +1,41 @@
+module m51Throughput
+use std.test
+use std.text
+use fixture_support
+
+fn TestM51Cases5101Through5103WorkerDecision() {
+	fixture_support.Stage("m51/nested_test.ax", "nested_test.ax")
+	let oneShot test.CommandResult = fixture_support.Run([] text { "test", "--json", "nested_test.ax"}, 0)
+	let worker test.CommandResult = fixture_support.Run([] text { "test", "--json", "--worker-experiment", "worker.json", "nested_test.ax"}, 0)
+	fixture_support.Require(oneShot.Stdout == worker.Stdout && oneShot.Stderr == worker.Stderr,
+	"worker prototype changed nested generic results or diagnostics")
+	let report text = fixture_support.ReadFixtureText("worker.json")
+	fixture_support.Require(text.Contains(report, "\"artifactsEqual\":true") &&
+	text.Contains(report, "\"prototype\":\"same-process-repeated-compilation\"") &&
+	text.Contains(report, "\"workspaceIsolation\"") && text.Contains(report, "\"decision\":\"defer\""),
+	"worker report omitted exactness, isolation, measurement, or decision")
+}
+
+fn TestM51Cases5104Through5106ConcurrencyDecisions() {
+	let help test.CommandResult = fixture_support.Run([] text { "pipeline", "plan", "--help"}, 0)
+	fixture_support.Require(text.Contains(help.Stdout, "Maximum active jobs, either 1 or 2"),
+	"installed scheduler did not retain its accepted two-slot bound")
+	let rejected test.CommandResult = fixture_support.Run([] text { "pipeline", "plan", "--recipe", "/tmp/missing-m51.yml",
+		"--root", "/tmp", "--jobs", "3"}, 2)
+	fixture_support.Require(text.Contains(rejected.Stderr, "invalid option --jobs"),
+	"wider unapproved scheduler cap was not rejected")
+	fixture_support.Stage("m51/decisions.json", "decisions.json")
+	let decisions text = fixture_support.ReadFixtureText("decisions.json")
+	fixture_support.Require(text.Contains(decisions, "\"compilerUnitProcesses\":\"defer\"") &&
+	text.Contains(decisions, "\"qualificationJobLimit\":\"defer\""),
+	"concurrency experiments lack separate decisions")
+}
+
+fn TestM51Cases5107Through5110RecordedDecisions() {
+	fixture_support.Stage("m51/decisions.json", "decisions.json")
+	let decisions text = fixture_support.ReadFixtureText("decisions.json")
+	fixture_support.Require(text.Contains(decisions, "\"runnerLexicalSlots\":\"defer\"") &&
+	text.Contains(decisions, "\"combined\":\"not-applicable\"") &&
+	text.Contains(decisions, "\"worker\":\"defer\""),
+	"M51 did not retain all experiment and combined-configuration decisions")
+}

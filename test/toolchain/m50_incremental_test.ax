@@ -1,0 +1,195 @@
+module m50incremental
+use std.test
+
+fn require(condition bool, message text) {
+	if ! condition { raw.TestFail(message)}
+}
+
+fn read(path text) -> text {
+	let value, ok = raw.ReadText(path, 1048576)
+	require(ok, "could not read " + path)
+	return value
+}
+
+fn digest(path text) -> text {
+	let value, ok = raw.ReadBytes(path, 1048576)
+	require(ok, "could not read " + path)
+	return raw.Hex(raw.SHA256(value))
+}
+
+fn overwrite(path text, fixture text) {
+	require(raw.AtomicWrite(path, [] byte(read(fixture))), "could not replace " + path)
+}
+
+fn command(args[] text, environment[] text, expected i32) -> test.CommandResult{
+	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: args, Environment: environment})
+	require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+	args[0] + ": expected exit " + raw.Decimal(expected) + ", observed " + raw.Decimal(result.ExitStatus) + "\n" + result.Stderr)
+	return result
+}
+
+fn cacheEnvironment(trace text) -> [] text {
+	return[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_CACHE=cache", "AXIOM_COMPILER_TRACE=" + trace}
+}
+
+fn cleanEnvironment(trace text) -> [] text {
+	return[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE=" + trace}
+}
+
+fn installedCacheEnvironment(trace text) -> [] text {
+	var environment[] text = [] text { "AXIOM_COMPILER_CACHE=cache", "AXIOM_COMPILER_TRACE=" + trace}
+	let stdlib text = raw.Getenv("AXIOM_STDLIB")
+	if stdlib != "" { environment = append(environment, "AXIOM_STDLIB=" + stdlib)}
+	return environment
+}
+
+fn installedCleanEnvironment(trace text) -> [] text {
+	var environment[] text = [] text { "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE=" + trace}
+	let stdlib text = raw.Getenv("AXIOM_STDLIB")
+	if stdlib != "" { environment = append(environment, "AXIOM_STDLIB=" + stdlib)}
+	return environment
+}
+
+fn buildPair(label text, expectedOutput text) {
+	command([] text { "build", "-o", label + "-cached.axb", "source/main.ax"}, cacheEnvironment(label + "-cached.jsonl"), 0)
+	command([] text { "build", "-o", label + "-clean.axb", "source/main.ax"}, cleanEnvironment(label + "-clean.jsonl"), 0)
+	require(digest(label + "-cached.axb") == digest(label + "-clean.axb"), label + ": artifact bytes differ")
+	let cached test.CommandResult = command([] text { "run", label + "-cached.axb"}, [] text {}, 0)
+	let clean test.CommandResult = command([] text { "run", label + "-clean.axb"}, [] text {}, 0)
+	require(cached.Stdout == expectedOutput && cached.Stdout == clean.Stdout, label + ": execution output differs")
+}
+
+fn rejectPair(label text, output text) -> text {
+	let before text = digest(output)
+	let cached test.CommandResult = command([] text { "build", "-o", output, "source/main.ax"},
+	append(cacheEnvironment(label + "-cached.jsonl"), "AXIOM_DIAGNOSTIC_FORMAT=json"), 1)
+	require(digest(output) == before, label + ": failed cached build replaced last-good output")
+	let clean test.CommandResult = command([] text { "build", "-o", label + "-clean.axb", "source/main.ax"},
+	[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE=" + label + "-clean.jsonl", "AXIOM_DIAGNOSTIC_FORMAT=json"}, 1)
+	require(cached.Stderr == clean.Stderr, label + ": diagnostic bytes differ\n" + cached.Stderr + clean.Stderr)
+	require(!test.WorkspaceExists(label + "-clean.axb"), label + ": clean failure published output")
+	return cached.Stderr
+}
+
+fn modeledUnsafeKey() -> text {
+	// Deliberately omit leaf/module.ax. This is the S01 negative control,
+	// not a key accepted by the compiler.
+	return digest("source/main.ax") + digest("source/left/module.ax") +
+	digest("source/right/module.ax") + digest("source/sibling/module.ax")
+}
+
+fn count(source text, needle text) -> int {
+	var result int = 0
+	for index := 0; index + len(needle) <= len(source); index ++ {
+		if source[index: index + len(needle)] == needle { result ++}
+	}
+	return result
+}
+
+fn TestM50EquivalenceOracle() {
+	test.Assert(test.StageFixture("m50/incremental/base", "source"))
+	test.Assert(test.StageFixture("m50/incremental", "variants"))
+	buildPair("base", "42\n")
+	buildPair("noop", "42\n")
+	overwrite("source/leaf/module.ax", "variants/private-body.ax")
+	buildPair("private", "44\n")
+	let privateTrace text = read("private-cached.jsonl")
+	require(count(privateTrace, "\"cache\":\"hit\"") == 4 && count(privateTrace, "\"cache\":\"miss\"") == 1,
+	"private edit did not retain four verified unit hits\n" + privateTrace)
+	require(raw.TextContains(privateTrace, "\"body_parses\":2") && raw.TextContains(privateTrace, "\"lowered\":1"),
+	"private edit did not avoid cached body parsing and lowering")
+	overwrite("source/leaf/module.ax", "variants/exported-signature.ax")
+	let first text = rejectPair("signature-left", "private-cached.axb")
+	require(raw.TextContains(first, "source/left/module.ax"), "first affected consumer changed")
+	overwrite("source/left/module.ax", "variants/left-with-arg.ax")
+	let second text = rejectPair("signature-right", "private-cached.axb")
+	require(raw.TextContains(second, "source/right/module.ax"), "second affected consumer was not invalidated")
+	overwrite("source/leaf/module.ax", "variants/base/leaf/module.ax")
+	overwrite("source/left/module.ax", "variants/import-edge.ax")
+	buildPair("import-edge", "54\n")
+}
+
+fn TestM50DependencyReadNegativeControl() {
+	test.Assert(test.StageFixture("m50/incremental/base", "source"))
+	test.Assert(test.StageFixture("m50/incremental", "variants"))
+	command([] text { "check", "source/main.ax"}, cacheEnvironment("audit-warm.jsonl"), 0)
+	let trace text = read("audit-warm.jsonl")
+	require(raw.TextContains(trace, "/left/module.ax\",\"to\":\"") && raw.TextContains(trace, "/leaf/module.ax\"}"),
+	"dependency audit did not observe the left-to-leaf read")
+	let unsafeBefore text = modeledUnsafeKey()
+	overwrite("source/leaf/module.ax", "variants/exported-signature.ax")
+	let unsafeAfter text = modeledUnsafeKey()
+	require(unsafeBefore == unsafeAfter, "negative-control key unexpectedly covered the leaf interface")
+	let clean test.CommandResult = command([] text { "check", "source/main.ax"},
+	[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_CACHE", "AXIOM_DIAGNOSTIC_FORMAT=json"}, 1)
+	require(raw.TextContains(clean.Stderr, "source/left/module.ax"), "negative-control edit did not change the clean result")
+	// The cached modeled result was success while the clean result is failure.
+	require(clean.ExitStatus != 0, "omitted read did not make the equivalence comparison fail")
+}
+
+fn TestM50CacheIntegrityAndOptions() {
+	test.Assert(test.StageFixture("m50/incremental/base", "source"))
+	command([] text { "build", "-o", "prime.axb", "source/main.ax"}, cacheEnvironment("prime.jsonl"), 0)
+	let entries, listed = raw.ListTree("cache")
+	require(listed && len(entries) == 5, "expected one immutable entry per unit")
+	require(raw.AtomicWrite("cache/" + entries[0], [] byte("truncated\n")), "could not corrupt cache entry")
+	command([] text { "build", "-o", "recovered.axb", "source/main.ax"}, cacheEnvironment("recovered.jsonl"), 0)
+	command([] text { "build", "-o", "recovered-clean.axb", "source/main.ax"}, cleanEnvironment("recovered-clean.jsonl"), 0)
+	require(digest("recovered.axb") == digest("recovered-clean.axb"), "corrupt-entry fallback changed output")
+	require(raw.TextContains(read("recovered.jsonl"), "\"reason\":\"corrupt-quarantined\""),
+	"corrupt entry was not reported and quarantined")
+	command([] text { "build", "--hints", "off", "-o", "option.axb", "source/main.ax"},
+	[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_CACHE=cache", "AXIOM_COMPILER_TRACE=option.jsonl"}, 0)
+	require(count(read("option.jsonl"), "\"cache\":\"miss\"") == 5, "build option did not invalidate checked results")
+	for index := 0; index < 260; index ++ {
+		require(raw.AtomicWrite("cache/junk-" + raw.Decimal(index), [] byte("not an entry\n")), "could not stage eviction fixture")
+	}
+	command([] text { "build", "-o", "evicted.axb", "source/main.ax"}, cacheEnvironment("evicted.jsonl"), 0)
+	let bounded, boundedOK = raw.ListTree("cache")
+	require(boundedOK && len(bounded) <= 256, "compiler cache exceeded its entry bound")
+}
+
+fn TestM50FeatureFallbackAndDriverLinking() {
+	test.Assert(test.StageFixture("m8/expansion", "macro"))
+	command([] text { "build", "-o", "macro.axb", "macro/main.ax"}, installedCacheEnvironment("macro.jsonl"), 0)
+	require(raw.TextContains(read("macro.jsonl"), "\"reason\":\"macro-graph-unsupported\""),
+	"macro graph did not report its full-analysis fallback")
+
+	test.Assert(test.StageFixture("m34/3410-cleanup-primary.ax", "cleanup.ax"))
+	command([] text { "build", "-o", "cleanup-cached.axb", "cleanup.ax"}, installedCacheEnvironment("cleanup.jsonl"), 0)
+	command([] text { "build", "-o", "cleanup-hit.axb", "cleanup.ax"}, installedCacheEnvironment("cleanup-hit.jsonl"), 0)
+	command([] text { "build", "-o", "cleanup-clean.axb", "cleanup.ax"}, installedCleanEnvironment("cleanup-clean.jsonl"), 0)
+	require(digest("cleanup-cached.axb") == digest("cleanup-clean.axb") && digest("cleanup-hit.axb") == digest("cleanup-clean.axb"),
+	"whole-program recheck changed artifact bytes")
+	let cleanupTrace text = read("cleanup-hit.jsonl")
+	require(raw.TextContains(cleanupTrace, "\"cache\":\"hit\"") && raw.TextContains(cleanupTrace, "\"lowered\":0,"),
+	"exception graph did not recheck bodies while reusing its verified lowered fragment")
+
+	test.Assert(test.StageFixture("m18/bootstrap-pair-driver.ax", "driver.ax"))
+	command([] text { "build", "-o", "driver-first.axb", "driver.ax"}, cacheEnvironment("driver-first.jsonl"), 0)
+	command([] text { "build", "-o", "driver-hit.axb", "driver.ax"}, cacheEnvironment("driver-hit.jsonl"), 0)
+	command([] text { "build", "-o", "driver-clean.axb", "driver.ax"}, cleanEnvironment("driver-clean.jsonl"), 0)
+	require(digest("driver-hit.axb") == digest("driver-clean.axb") && digest("driver-first.axb") == digest("driver-clean.axb"),
+	"driver fragment linking changed artifact bytes")
+	require(raw.TextContains(read("driver-hit.jsonl"), "\"cache\":\"hit\""), "driver root did not reuse its fragment")
+}
+
+fn TestM50PackageRouteReuse() {
+	test.Assert(test.StageFixture("m46-modules/accepted", "package"))
+	command([] text { "build", "-o", "package-first.axb", "package"}, installedCacheEnvironment("package-first.jsonl"), 0)
+	command([] text { "build", "-o", "package-hit.axb", "package"}, installedCacheEnvironment("package-hit.jsonl"), 0)
+	command([] text { "build", "-o", "package-clean.axb", "package"}, installedCleanEnvironment("package-clean.jsonl"), 0)
+	require(digest("package-hit.axb") == digest("package-clean.axb") && digest("package-first.axb") == digest("package-clean.axb"),
+	"policy-aware package reuse changed artifact bytes")
+	require(raw.TextContains(read("package-hit.jsonl"), "\"cache\":\"hit\""), "package route did not reuse checked fragments")
+	let ran test.CommandResult = command([] text { "run", "package-hit.axb"}, [] text {}, 0)
+	require(ran.Stdout == "42\n", "package route changed runtime output")
+}
+
+fn TestM50DriverMarkerBelongsToRoot() {
+	test.Assert(test.StageFixture("m50/driver-marker", "driver-marker"))
+	command([] text { "build", "-o", "marker.axb", "driver-marker/main.ax"}, installedCacheEnvironment("marker.jsonl"), 0)
+	let ran test.CommandResult = command([] text { "run", "marker.axb"}, [] text {}, 0)
+	require(ran.Stdout == "// axiom:driver is data in an imported unit\n0\n",
+	"an imported source literal incorrectly changed root driver metadata")
+}

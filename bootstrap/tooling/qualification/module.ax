@@ -651,6 +651,23 @@ fn buildJob(run BuildRun, node Stage) -> BuildJob{
 	return BuildJob{ Executable: buildReference(run, definition.Executable), Arguments: arguments, Expected: definition.AcceptedExit}
 }
 
+fn compilerReuseEnvironment(run BuildRun, node Stage, logs text) -> [] text {
+	var environment[] text = [] text {}
+	for index := 0; index < len(node.Environment); index ++ {
+		environment = append(environment, node.Environment[index])
+	}
+	if ! run.NoCache{
+		let cache text = raw.Getenv("AXIOM_COMPILER_CACHE")
+		let bundle text = raw.Getenv("AXIOM_COMPILER_BUNDLE")
+		if cache != "" {
+			environment = append(environment, "AXIOM_COMPILER_CACHE=" + cache)
+			environment = append(environment, "AXIOM_COMPILER_TRACE=" + raw.PathJoin(logs, "compiler-trace.jsonl"))
+		}
+		if bundle != "" { environment = append(environment, "AXIOM_COMPILER_BUNDLE=" + bundle)}
+	}
+	return environment
+}
+
 fn buildReference(run BuildRun, value text) -> text {
 	if len(value) >= 9 && value[: 9] == "artifact:" {
 		let relative text = value[9:]
@@ -700,7 +717,7 @@ fn assembleBuild(run BuildRun, node Stage, logs text) -> process.AsyncPrimitive{
 	if ! hashed { return process.AsyncPrimitive{ State: 1, Outcome: 0, Status: 0, Stdout: [] byte {}, Stderr: [] byte {}, PeakRSSBytes: 0}}
 	let job BuildJob = buildJob(run, node)
 	let request process.Request = qualificationRequest(job.Executable, run.Source, job.Arguments, node.TimeoutMS)
-	request.Environment = node.Environment
+	request.Environment = compilerReuseEnvironment(run, node, logs)
 	request.Environment = append(request.Environment, "AXIOM_RUNNER=" + runner)
 	request.Environment = append(request.Environment, "AXIOM_BUILDER=" + compiler)
 	request.Environment = append(request.Environment, "AXIOM_EXPECTED_RUNNER_SHA256=" + hash)
@@ -1051,7 +1068,7 @@ fn startBuildStage(run BuildRun, node Stage) -> BuildWork{
 	}
 	let job BuildJob = buildJob(run, node)
 	let request process.Request = qualificationRequest(job.Executable, run.Source, job.Arguments, node.TimeoutMS)
-	request.Environment = node.Environment
+	request.Environment = compilerReuseEnvironment(run, node, logs)
 	work.Handle = process.Start(run.Token, request)
 	work.Active = work.Handle.State == 0
 	return work
