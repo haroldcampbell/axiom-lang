@@ -48,9 +48,6 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 printf 'input-runner %s\ninput-compiler %s\n' "$(file_hash "$runner")" "$(file_hash "$compiler")" >> "$trace"
-"$root/scripts/bootstrap-m46-bridge.sh" "$runner" "$compiler" "$root" "$scratch/layout-compiler.axb"
-compiler=$scratch/layout-compiler.axb
-printf 'canonical-compiler %s\n' "$(file_hash "$compiler")" >> "$trace"
 "$runner" run "$compiler" -- build -o "$scratch/backend-r0.axb" "$root/bootstrap/native.backend.ax"
 "$runner" run "$compiler" -- build -o "$scratch/runner-r0.axb" "$root/bootstrap/native.runner.ax"
 "$runner" run "$scratch/backend-r0.axb" -- build -o "$scratch/r1" "$scratch/runner-r0.axb"
