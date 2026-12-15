@@ -4,6 +4,23 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M53 · Self-hosting seed and release paths
+
+- `release/darwin-arm64` is refreshed and builds the current source; a
+  forced-clean `axiom qualify release --seed release/darwin-arm64` passes.
+  `sh scripts/local-release.sh seed DIST` refreshes it from a qualified
+  distribution after checksum, runner-digest and smoke checks.
+- `local-release.sh retain` also activates the release, so `release/current`
+  always names the newest retained release.
+- `axiom qualify` grants itself `process.exec` from the checkout's
+  `axiom.json` (`{"qualify": {"capabilities": ["process.exec"]}}`) when
+  `AXIOM_CAPABILITIES` is unset.
+- `axiom build PACKAGE_DIR` compiles packages in place from a canonical
+  absolute root. Diagnostics name the package's own files.
+- Upgrade note: package diagnostics print absolute paths, and
+  `AXIOM_CAPABILITIES=process.exec` is no longer needed for `qualify` in this
+  checkout.
+
 ## M50 · Incremental compiler artifacts
 
 - Opt-in `AXIOM_COMPILER_CACHE` reuse stores integrity-checked checked
