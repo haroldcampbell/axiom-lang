@@ -1190,12 +1190,24 @@ fn releaseJobPassed(evidence Evidence, work ReleaseWork, terminal process.AsyncP
 
 // reuseReleaseJob copies the evidence of a job that passed in the resumed
 // verification. It returns false when the job must run again.
-fn reuseReleaseJob(evidence Evidence, name text) -> bool {
+fn reuseReleaseJob(evidence Evidence, job ReleaseJob) -> bool {
+	let name text = job.Name
 	if evidence.Resume == "" || ! raw.Exists(evidence.Resume + "/" + name + ".passed") { return false}
 	let parts[] text = [] text { ".stdout", ".stderr", ".status", ".process", ".passed"}
 	for index := 0; index < len(parts); index ++ {
 		let from text = evidence.Resume + "/" + name + parts[index]
 		if raw.Exists(from) && ! copyFile(from, evidence.Root + "/" + name + parts[index]) { return false}
+	}
+	// A job may also write a report that its environment points into the
+	// evidence directory, such as AXIOM_M17_EQUIVALENCE_REPORT.
+	let inside text = "=" + evidence.Root + "/"
+	for index := 0; index < len(job.Environment); index ++ {
+		let setting text = job.Environment[index]
+		let at int = text.Index(setting, inside)
+		if at < 0 { continue}
+		let file text = setting[at + len(inside):]
+		let from text = evidence.Resume + "/" + file
+		if raw.Exists(from) && ! raw.Exists(evidence.Root + "/" + file) && ! copyFile(from, evidence.Root + "/" + file) { return false}
 	}
 	cli.Out("REUSED " + name + "\n")
 	return record(evidence, "resume-" + name + ".reused", "")
@@ -1250,7 +1262,7 @@ fn startRecipeRelease(run RecipeRelease, job localrunner.Job) -> localrunner.Lau
 		}
 		return localrunner.Launch{ Reused: true, Reason: ""}
 	}
-	if reuseReleaseJob(run.Evidence, job.ID) { return localrunner.Launch{ Reused: true, Reason: ""}}
+	if reuseReleaseJob(run.Evidence, run.Jobs[job.ID]) { return localrunner.Launch{ Reused: true, Reason: ""}}
 	let work ReleaseWork = startReleaseWork(run.Token, run.Root, run.Jobs[job.ID])
 	run.Work[job.ID] = work
 	return localrunner.Launch{ Process: work.Handle, Active: work.Handle.State == 0, Reason: ""}
