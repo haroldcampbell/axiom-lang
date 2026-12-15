@@ -1,0 +1,388 @@
+module compiler.cache
+use compiler.frontend
+
+type Context struct {
+	Route text
+	RequireEntry bool
+	Testing bool
+	Managed bool
+	Hints bool
+	ScopeGate bool
+	ScopeInputs[] text
+}
+
+type Fragment struct {
+	Functions[] text
+	Types[] text
+	Entry text
+	HasMain bool
+	Driver bool
+	AdviceStarts[] int
+	AdviceEnds[] int
+	Valid bool
+}
+
+type Plan struct {
+	Keys[] text
+	Reuse[] bool
+	Reasons[] text
+	Interfaces[] text
+	Units[] text
+	Fragments[] Fragment
+	Directory text
+	Supported bool
+	Fallback text
+}
+
+fn Prepare(directory text, program frontend.FrontProgram, context Context) -> Plan{
+	let plan Plan = Plan{ Keys: [] text {}, Reuse: [] bool {}, Reasons: [] text {}, Interfaces: [] text {}, Units: [] text {}, Fragments: [] Fragment{}}
+	if directory == "" { plan.Fallback = "cache-disabled"; return plan}
+	if ! raw.MkdirAll(directory, 448) { plan.Fallback = "cache-unavailable"; return plan}
+	let compiler text = raw.ArtifactFingerprint()
+	if compiler == "" { plan.Fallback = "compiler-identity-unavailable"; return plan}
+	plan.Directory = directory
+	plan.Supported = true
+	var baseInterfaces[] text = [] text {}
+	for index := 0; index < len(program.Units); index ++ {
+		baseInterfaces = append(baseInterfaces, interfaceHash(program, index))
+		plan.Units = append(plan.Units, logicalPath(program, program.Units[index].Path))
+	}
+	plan.Interfaces = resolvedInterfaces(program, baseInterfaces)
+	let configuration text = contextEncoding(program, context, compiler)
+	for index := 0; index < len(program.Units); index ++ {
+		let unit frontend.UnitInfo = program.Units[index]
+		var keyInput text = configuration + frame(logicalPath(program, unit.Path)) + frame(unit.Module) +
+		frame(digest(unit.Source)) + frame(plan.Interfaces[index])
+		for edge := 0; edge < len(unit.Imports); edge ++ {
+			let imported frontend.ImportInfo = unit.Imports[edge]
+			let child int = program.UnitByPath[imported.Path] - 1
+			keyInput += frame(imported.Name) + frame(imported.Alias) + frame(logicalPath(program, imported.Path)) +
+			frame(imported.PackageModule)
+			if child >= 0 { keyInput += frame(plan.Interfaces[child])}
+		}
+		let key text = digest(keyInput)
+		let path text = raw.PathJoin(directory, key)
+		var cached text = ""
+		var read bool = false
+		cached, read = raw.ReadText(path, 16777216)
+		var fragment Fragment
+		var valid bool = false
+		if read { fragment, valid = decodeEntry(cached, key, plan.Interfaces[index], plan.Units[index])}
+		var reason text = "absent"
+		if valid { reason = "verified"
+		} else if read || raw.Exists(path) {
+			let quarantined bool = quarantine(path, key, cached)
+			if quarantined { reason = "corrupt-quarantined"} else { reason = "corrupt-unavailable"}
+		}
+		let bundle text = raw.Getenv("AXIOM_COMPILER_BUNDLE")
+		if ! valid && bundle != "" {
+			let bundled, bundleRead = raw.ReadText(raw.PathJoin(bundle, key), 16777216)
+			if bundleRead {
+				fragment, valid = decodeEntry(bundled, key, plan.Interfaces[index], plan.Units[index])
+				if valid { reason = "precomputed-stdlib"} else { reason = "bundle-invalid"}
+			} else { reason = "bundle-absent"}
+		}
+		plan.Keys = append(plan.Keys, key)
+		plan.Reuse = append(plan.Reuse, valid)
+		plan.Fragments = append(plan.Fragments, fragment)
+		plan.Reasons = append(plan.Reasons, reason)
+	}
+	return plan
+}
+
+fn Record(plan Plan, index int, fragment Fragment) {
+	if plan.Supported && index >= 0 && index < len(plan.Fragments) && ! plan.Reuse[index]{
+		fragment.Valid = true
+		plan.Fragments[index] = fragment
+	}
+}
+
+fn RecordChecked(plan Plan) {
+	if plan.Supported{
+		for index := 0; index < len(plan.Fragments); index ++ {
+			if ! plan.Reuse[index]{
+				plan.Fragments[index] = Fragment{ Functions: [] text {}, Types: [] text {}, Entry: "",
+					HasMain: false, Driver: false, AdviceStarts: [] int {}, AdviceEnds: [] int {}, Valid: true}
+			}
+		}
+	}
+}
+
+fn Save(plan Plan) {
+	if plan.Supported{
+		for index := 0; index < len(plan.Keys); index ++ {
+			if ! plan.Reuse[index] && plan.Fragments[index].Valid{
+				let entry text = encodeEntry(plan.Keys[index], plan.Interfaces[index], plan.Units[index], plan.Fragments[index])
+				if len(entry) <= 16777216 {
+					raw.AtomicWrite(raw.PathJoin(plan.Directory, plan.Keys[index]), [] byte(entry))
+				}
+			}
+		}
+		evict(plan.Directory)
+	}
+}
+
+fn contextEncoding(program frontend.FrontProgram, context Context, compiler text) -> text {
+	var encoded text = "AXIOM-ANALYSIS-2\n" + frame(compiler) + frame("darwin/arm64") +
+	frame("verified-runner-host-abi") + frame(context.Route) + frame(boolText(context.RequireEntry)) +
+	frame(boolText(context.Testing)) + frame(boolText(context.Managed)) + frame(boolText(context.Hints)) +
+	frame(boolText(context.ScopeGate)) + frame(stdlibIdentity(program)) +
+	frame("diagnostics-rendered-after-analysis")
+	for index := 0; index < len(context.ScopeInputs); index ++ { encoded += frame(context.ScopeInputs[index])}
+	for index := 0; index < len(program.PackagePolicies); index ++ {
+		let policy frontend.PackagePolicy = program.PackagePolicies[index]
+		encoded += frame("package") + frame(logicalRoot(program, policy.SourceRoot)) + frame(policy.Package) +
+		frame(policy.Release) + frame(policy.API)
+		for fileIndex := 0; fileIndex < len(policy.Files); fileIndex ++ { encoded += frame(policy.Files[fileIndex])}
+		for exportIndex := 0; exportIndex < len(policy.Exports); exportIndex ++ { encoded += frame(policy.Exports[exportIndex])}
+		for edgeIndex := 0; edgeIndex < len(policy.Edges); edgeIndex ++ {
+			let edge frontend.PackageEdge = policy.Edges[edgeIndex]
+			encoded += frame(edge.Alias) + frame(logicalRoot(program, edge.TargetRoot)) + frame(edge.TargetPackage)
+		}
+	}
+	return encoded
+}
+
+fn logicalRoot(program frontend.FrontProgram, path text) -> text {
+	let configured text = raw.Getenv("AXIOM_STDLIB")
+	if configured != "" && raw.PathClean(path) == raw.PathClean(configured) { return "stdlib"}
+	for index := 0; index < len(program.PackagePolicies); index ++ {
+		let policy frontend.PackagePolicy = program.PackagePolicies[index]
+		if raw.PathClean(policy.SourceRoot) == raw.PathClean(path) { return policy.Package + "@" + policy.Release}
+	}
+	if raw.PathClean(path) == raw.PathClean(program.DirectRoot) { return "direct-root"}
+	return raw.PathClean(path)
+}
+
+fn logicalPath(program frontend.FrontProgram, path text) -> text {
+	if len(path) > 4 && path[: 4] == "std." { return "stdlib/" + path[4:] + "/module.ax"}
+	let configured text = raw.Getenv("AXIOM_STDLIB")
+	if configured != "" {
+		let standardRelative, standardRelated = raw.PathRelative(configured, path)
+		if standardRelated && standardRelative != ".." && ! raw.TextContains(standardRelative, "../") {
+			return "stdlib/" + standardRelative
+		}
+	}
+	for index := 0; index < len(program.PackagePolicies); index ++ {
+		let policy frontend.PackagePolicy = program.PackagePolicies[index]
+		let relative, related = raw.PathRelative(policy.SourceRoot, path)
+		if related { return policy.Package + "@" + policy.Release + "/" + relative}
+	}
+	let relative, related = raw.PathRelative(program.DirectRoot, path)
+	if related { return "direct/" + relative}
+	return raw.PathClean(path)
+}
+
+fn stdlibIdentity(program frontend.FrontProgram) -> text {
+	var material text = "AXIOM-STDLIB-CLOSURE-1"
+	for index := 0; index < len(program.Units); index ++ {
+		let unit frontend.UnitInfo = program.Units[index]
+		let logical text = logicalPath(program, unit.Path)
+		if len(logical) >= 7 && logical[: 7] == "stdlib/" {
+			material += frame(logical) + frame(digest(unit.Source))
+		}
+	}
+	return digest(material)
+}
+
+fn sameNamespace(program frontend.FrontProgram, left frontend.UnitInfo, right frontend.UnitInfo) -> bool {
+	if left.Module != right.Module{ return false}
+	if raw.PathDir(left.Path) != raw.PathDir(right.Path) { return false}
+	return logicalPath(program, left.Path) != "" && logicalPath(program, right.Path) != ""
+}
+
+fn interfaceHash(program frontend.FrontProgram, unitIndex int) -> text {
+	let unit frontend.UnitInfo = program.Units[unitIndex]
+	var declarations text = frame("AXIOM-INTERFACE-2") + frame(unit.Module)
+	for index := 0; index < len(program.Units); index ++ {
+		let contributor frontend.UnitInfo = program.Units[index]
+		if ! sameNamespace(program, unit, contributor) { continue}
+		declarations += frame(logicalPath(program, contributor.Path))
+		for functionIndex := 0; functionIndex < len(contributor.Functions); functionIndex ++ {
+			declarations += functionInterface(contributor.Functions[functionIndex])
+		}
+		for recordIndex := 0; recordIndex < len(contributor.Records); recordIndex ++ {
+			let record frontend.RecordInfo = contributor.Records[recordIndex]
+			declarations += frame("record") + frame(record.Name) + frame(boolText(record.Public))
+			for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex ++ {
+				let field frontend.FieldInfo = record.Fields[fieldIndex]
+				declarations += frame(field.Name) + frame(field.Type)
+			}
+		}
+		for enumIndex := 0; enumIndex < len(contributor.Enums); enumIndex ++ {
+			let declared frontend.EnumInfo = contributor.Enums[enumIndex]
+			declarations += frame("enum") + frame(declared.Name) + frame(declared.Backing) + frame(boolText(declared.Public))
+			for variantIndex := 0; variantIndex < len(declared.Variants); variantIndex ++ {
+				let variant frontend.VariantInfo = declared.Variants[variantIndex]
+				declarations += frame(variant.Name) + frame(variant.Value)
+			}
+		}
+		for aliasIndex := 0; aliasIndex < len(contributor.Aliases); aliasIndex ++ {
+			let alias frontend.AliasInfo = contributor.Aliases[aliasIndex]
+			declarations += frame("alias") + frame(alias.Name) + frame(alias.Target) + frame(boolText(alias.Public))
+			for parameterIndex := 0; parameterIndex < len(alias.Parameters); parameterIndex ++ {
+				let parameter frontend.TypeParameterInfo = alias.Parameters[parameterIndex]
+				declarations += frame(parameter.Name) + frame(parameter.Constraint)
+			}
+		}
+		for constraintIndex := 0; constraintIndex < len(contributor.Constraints); constraintIndex ++ {
+			let constraint frontend.ConstraintInfo = contributor.Constraints[constraintIndex]
+			declarations += frame("constraint") + frame(constraint.Name) + frame(boolText(constraint.Public))
+			for armIndex := 0; armIndex < len(constraint.Arms); armIndex ++ { declarations += frame(constraint.Arms[armIndex])}
+			for memberIndex := 0; memberIndex < len(constraint.Members); memberIndex ++ { declarations += frame(constraint.Members[memberIndex])}
+		}
+	}
+	return digest(declarations)
+}
+
+fn resolvedInterfaces(program frontend.FrontProgram, base[] text) -> [] text {
+	var resolved[] text = [] text {}
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		resolved = append(resolved, resolvedInterface(program, base, unitIndex, len(program.Units)))
+	}
+	return resolved
+}
+
+fn resolvedInterface(program frontend.FrontProgram, base[] text, unitIndex int, depth int) -> text {
+	let unit frontend.UnitInfo = program.Units[unitIndex]
+	var material text = frame(base[unitIndex])
+	var transitive bool = false
+	if depth > 0 {
+		for edge := 0; edge < len(unit.Imports); edge ++ {
+			let imported frontend.ImportInfo = unit.Imports[edge]
+			let child int = program.UnitByPath[imported.Path] - 1
+			if child >= 0 {
+				material += frame(resolvedInterface(program, base, child, depth - 1))
+				transitive = true
+			}
+		}
+	}
+	if transitive { return digest(material)}
+	return base[unitIndex]
+}
+
+fn functionInterface(function frontend.FunctionInfo) -> text {
+	var result text = frame("function") + frame(function.Name) + frame(function.Signature) +
+	frame(boolText(function.Public)) + frame(boolText(function.Macro)) + frame(boolText(function.Protected)) +
+	frame(function.Complexity) + frame(function.CostClass) + frame(function.CostSize) +
+	frame(raw.Decimal(function.CostDepth)) + frame(raw.Decimal(function.DeadlineMillis)) + frame(function.DeadlineHandler)
+	for index := 0; index < len(function.TypeParameters); index ++ {
+		let parameter frontend.TypeParameterInfo = function.TypeParameters[index]
+		result += frame(parameter.Name) + frame(parameter.Constraint)
+	}
+	for index := 0; index < len(function.RequiredScopes); index ++ {
+		result += frame("requires") + frame(function.RequiredScopes[index]) + frame(function.RequiredParameters[index])
+	}
+	for index := 0; index < len(function.PermittedScopes); index ++ { result += frame("allows") + frame(function.PermittedScopes[index])}
+	for index := 0; index < len(function.RejectedScopes); index ++ { result += frame("rejects") + frame(function.RejectedScopes[index])}
+	if function.Macro || len(function.TypeParameters) != 0 {
+		result += frame(function.Source[function.BodyStart: function.BodyEnd])
+	}
+	return result
+}
+
+fn encodeEntry(key text, interfaceDigest text, unit text, fragment Fragment) -> text {
+	let payload text = "{\"functions\":" + textArray(fragment.Functions) + ",\"types\":" + textArray(fragment.Types) +
+	",\"entry\":" + raw.JSONQuote(fragment.Entry) + ",\"hasMain\":" + boolText(fragment.HasMain) +
+	",\"driver\":" + boolText(fragment.Driver) + ",\"adviceStarts\":" + intArray(fragment.AdviceStarts) +
+	",\"adviceEnds\":" + intArray(fragment.AdviceEnds) + "}"
+	return "{\"schema\":2,\"key\":" + raw.JSONQuote(key) + ",\"interface\":" + raw.JSONQuote(interfaceDigest) +
+	",\"unit\":" + raw.JSONQuote(unit) + ",\"payloadSHA256\":" + raw.JSONQuote(digest(payload)) +
+	",\"payload\":" + raw.JSONQuote(payload) + "}\n"
+}
+
+fn decodeEntry(source text, key text, interfaceDigest text, unit text) -> (Fragment, bool) {
+	let fields, parsed = raw.JSONObject(source)
+	if ! parsed || len(fields) != 12 { return Fragment{}, false}
+	let schema, schemaOK = raw.JSONInt(jsonField(fields, "schema"))
+	let storedKey, keyOK = raw.JSONString(jsonField(fields, "key"))
+	let storedInterface, interfaceOK = raw.JSONString(jsonField(fields, "interface"))
+	let storedDigest, digestOK = raw.JSONString(jsonField(fields, "payloadSHA256"))
+	let payload, payloadOK = raw.JSONString(jsonField(fields, "payload"))
+	let storedUnit, unitOK = raw.JSONString(jsonField(fields, "unit"))
+	if ! schemaOK || schema != 2 || ! keyOK || storedKey != key || ! interfaceOK || storedInterface != interfaceDigest ||
+	! unitOK || storedUnit != unit || ! digestOK || ! payloadOK || storedDigest != digest(payload) { return Fragment{}, false}
+	let body, bodyOK = raw.JSONObject(payload)
+	if ! bodyOK || len(body) != 14 { return Fragment{}, false}
+	let functions, functionsOK = textValues(jsonField(body, "functions"))
+	let types, typesOK = textValues(jsonField(body, "types"))
+	let entry, entryOK = raw.JSONString(jsonField(body, "entry"))
+	let hasMain, mainOK = raw.JSONBool(jsonField(body, "hasMain"))
+	let driver, driverOK = raw.JSONBool(jsonField(body, "driver"))
+	let adviceStarts, startsOK = intValues(jsonField(body, "adviceStarts"))
+	let adviceEnds, endsOK = intValues(jsonField(body, "adviceEnds"))
+	if ! functionsOK || ! typesOK || ! entryOK || ! mainOK || ! driverOK || ! startsOK || ! endsOK ||
+	len(adviceStarts) != len(adviceEnds) { return Fragment{}, false}
+	return Fragment{ Functions: functions, Types: types, Entry: entry, HasMain: hasMain, Driver: driver,
+		AdviceStarts: adviceStarts, AdviceEnds: adviceEnds, Valid: true}, true
+}
+
+fn jsonField(fields[] text, name text) -> text {
+	for index := 0; index + 1 < len(fields); index += 2 {
+		if fields[index] == name { return fields[index + 1]}
+	}
+	return ""
+}
+
+fn textValues(source text) -> ([] text, bool) {
+	let encoded, parsed = raw.JSONArray(source)
+	if ! parsed { return[] text {}, false}
+	var values[] text = [] text {}
+	for index := 0; index < len(encoded); index ++ {
+		let value, valid = raw.JSONString(encoded[index])
+		if ! valid { return[] text {}, false}
+		values = append(values, value)
+	}
+	return values, true
+}
+
+fn textArray(values[] text) -> text {
+	var result text = "["
+	for index := 0; index < len(values); index ++ {
+		if index != 0 { result += ","}
+		result += raw.JSONQuote(values[index])
+	}
+	return result + "]"
+}
+
+fn intValues(source text) -> ([] int, bool) {
+	let encoded, parsed = raw.JSONArray(source)
+	if ! parsed { return[] int {}, false}
+	var values[] int = [] int {}
+	for index := 0; index < len(encoded); index ++ {
+		let value, valid = raw.JSONInt(encoded[index])
+		if ! valid { return[] int {}, false}
+		values = append(values, value)
+	}
+	return values, true
+}
+
+fn intArray(values[] int) -> text {
+	var result text = "["
+	for index := 0; index < len(values); index ++ {
+		if index != 0 { result += ","}
+		result += raw.Decimal(values[index])
+	}
+	return result + "]"
+}
+
+fn quarantine(path text, key text, source text) -> bool {
+	var identity text = key
+	if source != "" { identity = digest(source)}
+	let destination text = raw.PathJoin(raw.PathDir(path), ".corrupt-" + key[: 16] + "-" + identity[: 16])
+	return raw.RenameExclusive(path, destination)
+}
+
+fn evict(directory text) {
+	let files, listed = raw.ListTree(directory)
+	if listed && len(files) > 256 {
+		let remove int = len(files) - 256
+		for index := 0; index < remove; index ++ { raw.Remove(raw.PathJoin(directory, files[index]))}
+	}
+}
+
+fn frame(value text) -> text { return raw.Decimal(len(value)) + ":" + value}
+
+fn digest(value text) -> text { return raw.Hex(raw.SHA256([] byte(value)))}
+
+fn boolText(value bool) -> text { if value { return "true"}; return "false"}

@@ -1,0 +1,87 @@
+module compiler.profile
+use compiler.cache
+use compiler.frontend
+
+type Times struct {
+	Path text
+	Last int
+	Load int
+	Check int
+	Lower int
+	Lowered int
+	Encode int
+	Publish int
+}
+
+fn Start(path text) -> Times{
+	let times Times = Times{ Path: path, Last: 0, Load: 0, Check: 0, Lower: 0, Lowered: 0, Encode: 0, Publish: 0}
+	if path != "" { times.Last = raw.MonotonicMillis()}
+	return times
+}
+
+fn Elapsed(times Times) -> int {
+	if times.Path == "" { return 0}
+	let now int = raw.MonotonicMillis()
+	let elapsed int = now - times.Last
+	times.Last = now
+	return elapsed
+}
+
+fn Write(times Times, program frontend.FrontProgram, plan cache.Plan, status int) {
+	var result text = ""
+	var checked int = 0
+	var reused int = 0
+	var reverseEdges int = 0
+	let macroGraph bool = program.MacroCount != 0 || len(program.Expansions) != 0 || frontend.HasMacroInvocations(program)
+	for index := 0; index < len(program.Units); index ++ {
+		let unit frontend.UnitInfo = program.Units[index]
+		reverseEdges += len(program.Parents[unit.Path])
+		var action text = "unvisited"
+		if unit.Checked{ action = "checked"; checked ++}
+		if index < len(plan.Reuse) && plan.Reuse[index]{ action = "reused"; reused ++}
+		var disposition text = "bypass"
+		var reason text = plan.Fallback
+		var key text = ""
+		var interfaceDigest text = ""
+		if plan.Supported && index < len(plan.Keys) {
+			key = plan.Keys[index]
+			interfaceDigest = plan.Interfaces[index]
+			reason = plan.Reasons[index]
+			disposition = "miss"
+			if plan.Reuse[index]{ disposition = "hit"}
+		}
+		if len(reason) == 0 && macroGraph && raw.Getenv("AXIOM_COMPILER_CACHE") != "" {
+			reason = "macro-graph-unsupported"
+		}
+		if len(reason) == 0 { reason = "cache-disabled"}
+		result += "{\"unit\":" + raw.JSONQuote(unit.Path) + ",\"analysis\":" + raw.JSONQuote(action) +
+		",\"cache\":" + raw.JSONQuote(disposition) + ",\"reason\":" + raw.JSONQuote(reason) +
+		",\"key\":" + raw.JSONQuote(key) + ",\"interface\":" + raw.JSONQuote(interfaceDigest) + "}\n"
+		result += "{\"readKind\":\"local-source\",\"consumer\":" + raw.JSONQuote(unit.Path) +
+		",\"provider\":" + raw.JSONQuote(unit.Path) + ",\"keyCovered\":" + boolJSON(plan.Supported) +
+		",\"fallback\":" + boolJSON(!plan.Supported) + "}\n"
+		for edge := 0; edge < len(unit.Imports); edge ++ {
+			let imported frontend.ImportInfo = unit.Imports[edge]
+			if imported.Path != "" {
+				result += "{\"from\":" + raw.JSONQuote(unit.Path) + ",\"to\":" + raw.JSONQuote(imported.Path) + "}\n"
+				result += "{\"readKind\":\"resolved-interface\",\"consumer\":" + raw.JSONQuote(unit.Path) +
+				",\"provider\":" + raw.JSONQuote(imported.Path) + ",\"name\":" + raw.JSONQuote(imported.Name) +
+				",\"keyCovered\":" + boolJSON(plan.Supported) + ",\"fallback\":" + boolJSON(!plan.Supported) + "}\n"
+			}
+		}
+	}
+	let units text = raw.Decimal(len(program.Units))
+	result += "{\"status\":" + raw.Decimal(status) + ",\"loaded\":" + units + ",\"parsed\":" + units +
+	",\"checked\":" + raw.Decimal(checked) + ",\"reused\":" + raw.Decimal(reused) + ",\"lowered\":" + raw.Decimal(times.Lowered) +
+	",\"body_parses\":" + raw.Decimal(program.BodyParses) +
+	",\"body_parse_ms\":" + raw.Decimal(program.BodyParseMillis) +
+	",\"load_ms\":" + raw.Decimal(times.Load) + ",\"lex_ms\":" + raw.Decimal(program.LexMillis) + ",\"lex_hits\":" + raw.Decimal(program.LexHits) +
+	",\"parse_ms\":" + raw.Decimal(program.ParseMillis) + ",\"resolve_ms\":" + raw.Decimal(program.ResolveMillis) +
+	",\"import_source_reads\":" + raw.Decimal(program.SourceReads) + ",\"import_source_hits\":" + raw.Decimal(program.SourceHits) +
+	",\"reverse_edges\":" + raw.Decimal(reverseEdges) +
+	",\"check_ms\":" + raw.Decimal(times.Check) + ",\"lower_ms\":" + raw.Decimal(times.Lower) +
+	",\"encode_ms\":" + raw.Decimal(times.Encode) + ",\"publish_ms\":" + raw.Decimal(times.Publish) + "}\n"
+	raw.WriteExclusive(times.Path, result, 384)
+}
+
+fn boolJSON(value bool) -> text { if value { return "true"}; return "false"}

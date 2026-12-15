@@ -1,0 +1,184 @@
+module stdlib.fs
+
+type ReadStatus enum {
+	Ok
+	InvalidLimit
+	Missing
+	NotRegular
+	Denied
+	IOFailure
+	InvalidUTF8
+	SizeLimit
+}
+
+fn ReadBytes(path text, limit int) -> ([] byte, ReadStatus) {
+	let data, outcome = raw.ReadBoundedFile(path, limit)
+	if outcome == 0 { return data, ReadStatus.Ok}
+	if outcome == 1 { return[] byte {}, ReadStatus.InvalidLimit}
+	if outcome == 2 { return[] byte {}, ReadStatus.Missing}
+	if outcome == 3 { return[] byte {}, ReadStatus.NotRegular}
+	if outcome == 4 { return[] byte {}, ReadStatus.Denied}
+	if outcome == 7 { return[] byte {}, ReadStatus.SizeLimit}
+	return[] byte {}, ReadStatus.IOFailure
+}
+
+fn ReadText(path text, limit int) -> (text, ReadStatus) {
+	let data, status = ReadBytes(path, limit)
+	if status != ReadStatus.Ok{ return "", status}
+	let value text = text(data)
+	if ! raw.TextValidUTF8(value) { return "", ReadStatus.InvalidUTF8}
+	return value, ReadStatus.Ok
+}
+
+fn Open(path text, write bool) -> (int, bool) {
+	if path == "" {
+		return 0, false
+	}
+	return raw.FSOpen(path, write)
+}
+
+fn Close(handle int) -> bool {
+	if handle <= 0 {
+		return false
+	}
+	return raw.FSClose(handle)
+}
+
+type Status enum {
+	Ok
+	Invalid
+	Missing
+	WrongKind
+	Denied
+	IOFailure
+	LimitExceeded
+	Occupied
+	CallbackFailed
+	CleanupFailed
+}
+
+type Kind enum {
+	Regular
+	Directory
+	Symlink
+	Other
+}
+
+type FileInfo struct {
+	Kind Kind
+	Size int
+	Mode int
+	Executable bool
+}
+
+fn filesystemStatus(code int) -> Status{
+	if code == 0 { return Status.Ok}
+	if code == 1 { return Status.Invalid}
+	if code == 2 { return Status.Missing}
+	if code == 3 { return Status.WrongKind}
+	if code == 4 { return Status.Denied}
+	if code == 7 { return Status.LimitExceeded}
+	if code == 8 { return Status.Occupied}
+	return Status.IOFailure
+}
+
+fn validPath(value text) -> bool {
+	return value != "" && len(value) <= 4096 && ! raw.TextContains(value, "\x00")
+}
+
+fn Metadata(path text) -> (FileInfo, Status) {
+	if ! validPath(path) { return FileInfo{}, Status.Invalid}
+	let mode, size, executable, failure = raw.FileMetadata(path)
+	if failure != 0 { return FileInfo{}, filesystemStatus(failure)}
+	let fileType int = mode & 61440
+	var kind Kind = Kind.Other
+	if fileType == 32768 { kind = Kind.Regular
+	} else if fileType == 16384 { kind = Kind.Directory
+	} else if fileType == 40960 { kind = Kind.Symlink}
+	return FileInfo{ Kind: kind, Size: size, Mode: mode & 511, Executable: executable}, Status.Ok
+}
+
+fn ResolvePath(path text) -> (text, Status) {
+	if ! validPath(path) { return "", Status.Invalid}
+	var resolved text = ""
+	var outcome int = 0
+	resolved, outcome = raw.PhysicalPath(path)
+	return resolved, filesystemStatus(outcome)
+}
+
+fn SetMode(path text, mode int) -> Status{
+	if ! validPath(path) || mode < 0 || mode > 511 { return Status.Invalid}
+	return filesystemStatus(raw.FileModeSet(path, mode))
+}
+
+fn ListTree(root text, maxEntries int) -> ([] text, Status) {
+	if ! validPath(root) { return[] text {}, Status.Invalid}
+	var files[] text = [] text {}
+	var outcome int = 0
+	files, outcome = raw.ListTreeBounded(root, maxEntries)
+	return files, filesystemStatus(outcome)
+}
+
+fn MakeDirectories(path text) -> Status{
+	let info, status = Metadata(path)
+	if status == Status.Ok{
+		if info.Kind == Kind.Directory{ return Status.Ok}
+		return Status.WrongKind
+	}
+	if status != Status.Missing{ return status}
+	let created bool = raw.MkdirAll(path)
+	if ! created { return Status.IOFailure}
+	return Status.Ok
+}
+
+fn WithTempDir(callback fn(text) -> bool) -> Status{
+	var directory text = ""
+	var created bool = false
+	directory, created = raw.TempDir("axiom-fs-")
+	if ! created { return Status.IOFailure}
+	let accepted bool = callback(directory)
+	let removed bool = raw.RemoveAll(directory)
+	if ! removed { return Status.CleanupFailed}
+	if ! accepted { return Status.CallbackFailed}
+	return Status.Ok
+}
+
+fn Remove(path text) -> Status{
+	if ! validPath(path) { return Status.Invalid}
+	return filesystemStatus(raw.RemoveEntry(path))
+}
+
+fn Rename(source text, destination text) -> Status{
+	if ! validPath(source) || ! validPath(destination) { return Status.Invalid}
+	let original, status = Metadata(source)
+	if status != Status.Ok{ return status}
+	if raw.RenameExclusive(source, destination) { return Status.Ok}
+	let target, occupied = Metadata(destination)
+	if occupied == Status.Ok{ return Status.Occupied}
+	return Status.IOFailure
+}
+
+fn Publish(path text, value[] byte, replaceOwned bool) -> Status{
+	if ! validPath(path) { return Status.Invalid}
+	return filesystemStatus(raw.PublishFile(path, value, replaceOwned))
+}
+
+fn Append(path text, value[] byte) -> (int, Status) {
+	if ! validPath(path) { return 0, Status.Invalid}
+	var written int = 0
+	var outcome int = 0
+	written, outcome = raw.AppendBytes(path, value)
+	return written, filesystemStatus(outcome)
+}
+
+fn Copy(source text, destination text, limit int) -> Status{
+	if ! validPath(source) || ! validPath(destination) { return Status.Invalid}
+	let value, status = ReadBytes(source, limit)
+	if status == ReadStatus.Missing{ return Status.Missing}
+	if status == ReadStatus.NotRegular{ return Status.WrongKind}
+	if status == ReadStatus.Denied{ return Status.Denied}
+	if status == ReadStatus.SizeLimit{ return Status.LimitExceeded}
+	if status == ReadStatus.InvalidLimit{ return Status.Invalid}
+	if status != ReadStatus.Ok{ return Status.IOFailure}
+	return Publish(destination, value, false)
+}

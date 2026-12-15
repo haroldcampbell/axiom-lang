@@ -1,0 +1,156 @@
+module stdlib.process
+use std.authority
+
+type StreamMode enum {
+	Discard
+	Inherit
+	Capture
+}
+
+type Outcome enum {
+	Invalid
+	Denied
+	LaunchFailed
+	Exited
+	Signaled
+	TimedOut
+	OutputLimit
+	CleanupFailed
+	Cancelled
+}
+
+type Request struct {
+	Executable text
+	Directory text
+	Args[] text
+	Environment[] text
+	TimeoutMS int
+	Stdout StreamMode
+	Stderr StreamMode
+	StdoutBytes int
+	StderrBytes int
+}
+
+type Result struct {
+	Outcome Outcome
+	HasExitCode bool
+	ExitCode i32
+	Signal int
+	Stdout[] byte
+	Stderr[] byte
+}
+
+type AsyncState enum {
+	Invalid
+	Pending
+	Terminal
+}
+
+type Handle struct {
+	ID int
+	Owner text
+}
+
+type AsyncPrimitive struct {
+	Handle int
+	Owner text
+	State int
+	Outcome int
+	Status int
+	Stdout[] byte
+	Stderr[] byte
+	ElapsedMS int
+	PeakRSSBytes int
+}
+
+type Observation struct {
+	State AsyncState
+	Result Result
+	ElapsedMS int
+	PeakRSSBytes int
+}
+
+fn Start(capability authority.Capability, request Request) -> (Handle, Observation) {
+	if ! authority.Check(capability, "process.exec") {
+		return Handle{}, observation(AsyncPrimitive{ State: 2, Outcome: 1})
+	}
+	let value AsyncPrimitive = startPrimitive(request, capability.Token)
+	return Handle{ ID: value.Handle, Owner: value.Owner}, observation(value)
+}
+
+fn Poll(handle Handle) -> Observation{
+	return observation(pollPrimitive(handle.ID, handle.Owner))
+}
+
+fn Wait(handle Handle) -> Observation{
+	return observation(waitPrimitive(handle.ID, handle.Owner))
+}
+
+fn Cancel(handle Handle) -> Observation{
+	return observation(cancelPrimitive(handle.ID, handle.Owner))
+}
+
+fn startPrimitive(request Request, owner text) -> AsyncPrimitive{
+	let handle, token, state, outcome, status, stdout, stderr, metrics = raw.ProcessStart(request, owner)
+	return AsyncPrimitive{ Handle: handle, Owner: token, State: state, Outcome: outcome, Status: status,
+		Stdout: stdout, Stderr: stderr, ElapsedMS: metrics[0], PeakRSSBytes: metrics[1]}
+}
+
+fn pollPrimitive(handle int, owner text) -> AsyncPrimitive{
+	let nextHandle, token, state, outcome, status, stdout, stderr, metrics = raw.ProcessPoll(handle, owner)
+	return AsyncPrimitive{ Handle: nextHandle, Owner: token, State: state, Outcome: outcome, Status: status,
+		Stdout: stdout, Stderr: stderr, ElapsedMS: metrics[0], PeakRSSBytes: metrics[1]}
+}
+
+fn waitPrimitive(handle int, owner text) -> AsyncPrimitive{
+	let nextHandle, token, state, outcome, status, stdout, stderr, metrics = raw.ProcessWait(handle, owner)
+	return AsyncPrimitive{ Handle: nextHandle, Owner: token, State: state, Outcome: outcome, Status: status,
+		Stdout: stdout, Stderr: stderr, ElapsedMS: metrics[0], PeakRSSBytes: metrics[1]}
+}
+
+fn cancelPrimitive(handle int, owner text) -> AsyncPrimitive{
+	let nextHandle, token, state, outcome, status, stdout, stderr, metrics = raw.ProcessCancel(handle, owner)
+	return AsyncPrimitive{ Handle: nextHandle, Owner: token, State: state, Outcome: outcome, Status: status,
+		Stdout: stdout, Stderr: stderr, ElapsedMS: metrics[0], PeakRSSBytes: metrics[1]}
+}
+
+fn observation(value AsyncPrimitive) -> Observation{
+	var state AsyncState = AsyncState.Invalid
+	if value.State == 0 { state = AsyncState.Pending}
+	if value.State == 1 { state = AsyncState.Terminal}
+	return Observation{ State: state, Result: processResult(value.Stdout, value.Stderr, value.Status, value.Outcome),
+		ElapsedMS: value.ElapsedMS, PeakRSSBytes: value.PeakRSSBytes}
+}
+
+fn Run(capability authority.Capability, request Request) -> Result{
+	if ! authority.Check(capability, "process.exec") {
+		return processResult([] byte {}, [] byte {}, 0, 1)
+	}
+	let stdout, stderr, status, outcome = raw.ProcessExec(request, capability.Token)
+	return processResult(stdout, stderr, status, outcome)
+}
+
+fn RunControlled(capability authority.Capability, request Request, stdin[] byte, cancel fn() -> bool) -> Result{
+	if ! authority.Check(capability, "process.exec") {
+		return processResult([] byte {}, [] byte {}, 0, 1)
+	}
+	if len(stdin) > 1048576 { return processResult([] byte {}, [] byte {}, 0, 0)}
+	var input[] byte = stdin
+	if len(input) == 0 { input = [] byte {}}
+	let stdout, stderr, status, outcome = raw.ProcessExecControlled(request, capability.Token, input, cancel)
+	return processResult(stdout, stderr, status, outcome)
+}
+
+fn processResult(stdout[] byte, stderr[] byte, status int, outcome int) -> Result{
+	let answer Result = Result{ Outcome: Outcome.Invalid, HasExitCode: false, ExitCode: 0, Signal: 0,
+		Stdout: stdout, Stderr: stderr}
+	if outcome == 1 { answer.Outcome = Outcome.Denied}
+	if outcome == 2 { answer.Outcome = Outcome.LaunchFailed}
+	if outcome == 3 { answer.Outcome = Outcome.Exited; answer.HasExitCode = true; answer.ExitCode = i32(status)}
+	if outcome == 4 { answer.Outcome = Outcome.Signaled; answer.Signal = status}
+	if outcome == 5 { answer.Outcome = Outcome.TimedOut}
+	if outcome == 6 { answer.Outcome = Outcome.OutputLimit}
+	if outcome == 7 { answer.Outcome = Outcome.CleanupFailed}
+	if outcome == 8 { answer.Outcome = Outcome.Cancelled}
+	return answer
+}

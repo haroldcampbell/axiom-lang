@@ -1,0 +1,239 @@
+module stdlib.text
+
+fn ByteLen(value text) -> int {
+	return raw.TextByteLen(value)
+}
+
+fn ValidUTF8(value text) -> bool {
+	return raw.TextValidUTF8(value)
+}
+
+fn Contains(value text, fragment text) -> bool {
+	return raw.TextContains(value, fragment)
+}
+
+type IndexStatus enum {
+	Invalid
+	NotFound
+	Found
+}
+
+fn IndexFrom(value text, fragment text, start int) -> (int, IndexStatus) {
+	if fragment == "" || start < 0 || start > len(value) {
+		return-1, IndexStatus.Invalid
+	}
+	if len(fragment) > len(value) - start { return-1, IndexStatus.NotFound}
+	let index int = nextMatch(value, fragment, matchTable(fragment), start)
+	if index < 0 { return-1, IndexStatus.NotFound}
+	return index, IndexStatus.Found
+}
+
+fn matchTable(fragment text) -> [] int {
+	let table[] int = make([] int, len(fragment))
+	var matched int = 0
+	for i := 1; i < len(fragment); i ++ {
+		for matched > 0 && fragment[matched] != fragment[i]{ matched = table[matched - 1]}
+		if fragment[matched] == fragment[i]{ matched ++}
+		table[i] = matched
+	}
+	return table
+}
+
+fn nextMatch(value text, fragment text, table[] int, start int) -> int {
+	var matched int = 0
+	for i := start; i < len(value); i ++ {
+		for matched > 0 && fragment[matched] != value[i]{ matched = table[matched - 1]}
+		if fragment[matched] == value[i]{ matched ++}
+		if matched == len(fragment) { return i + 1 - matched}
+	}
+	return-1
+}
+
+type JoinStatus enum {
+	Ok
+	InvalidLimit
+	LimitExceeded
+}
+
+fn JoinBounded(values[] text, limit int) -> (text, JoinStatus) {
+	return Join(values, "", limit)
+}
+
+type ParseI32Status enum {
+	InvalidSyntax
+	OutOfRange
+	Ok
+}
+
+fn ParseI32(value text) -> (i32, ParseI32Status) {
+	if len(value) == 0 { return 0, ParseI32Status.InvalidSyntax}
+	var start int = 0
+	let negative bool = value[0] == '-'
+	if negative || value[0] == '+' { start = 1}
+	if start == len(value) { return 0, ParseI32Status.InvalidSyntax}
+	var limit int = 2147483647
+	if negative { limit = 2147483648}
+	var accumulator int = 0
+	var overflow bool = false
+	for index := start; index < len(value); index ++ {
+		let current byte = value[index]
+		if current < '0' || current > '9' { return 0, ParseI32Status.InvalidSyntax}
+		let digit int = int(current - '0')
+		if ! overflow {
+			if accumulator >(limit - digit) / 10 {
+				overflow = true
+			} else {
+				accumulator = accumulator * 10 + digit
+			}
+		}
+	}
+	if overflow { return 0, ParseI32Status.OutOfRange}
+	if negative { accumulator =-accumulator}
+	return i32(accumulator), ParseI32Status.Ok
+}
+
+type ParseI64Status enum {
+	InvalidSyntax
+	OutOfRange
+	Ok
+}
+
+fn ParseI64(value text) -> (i64, ParseI64Status) {
+	if len(value) == 0 { return 0, ParseI64Status.InvalidSyntax}
+	var start int = 0
+	if value[0] == '-' || value[0] == '+' { start = 1}
+	if start == len(value) { return 0, ParseI64Status.InvalidSyntax}
+	for index := start; index < len(value); index ++ {
+		if value[index] < '0' || value[index] > '9' { return 0, ParseI64Status.InvalidSyntax}
+	}
+	let parsed, ok = raw.TextParseI64(value)
+	if ! ok { return 0, ParseI64Status.OutOfRange}
+	return parsed, ParseI64Status.Ok
+}
+
+fn FormatI64(value i64) -> text { return "" + value}
+
+fn HasPrefix(value text, prefix text) -> bool {
+	return len(prefix) <= len(value) && value[: len(prefix)] == prefix
+}
+
+fn HasSuffix(value text, suffix text) -> bool {
+	return len(suffix) <= len(value) && value[len(value) - len(suffix):] == suffix
+}
+
+fn Index(value text, fragment text) -> int {
+	if fragment == "" { return 0}
+	let offset, status = IndexFrom(value, fragment, 0)
+	return offset
+}
+
+fn IsASCIISpace(value byte) -> bool {
+	return value == ' ' || value == '\t' || value == '\n' || value == '\r'
+}
+
+fn firstNonSpace(value text) -> int {
+	var first int = 0
+	for first < len(value) && IsASCIISpace(value[first]) { first ++}
+	return first
+}
+
+fn endNonSpace(value text, first int) -> int {
+	var end int = len(value)
+	for end > first && IsASCIISpace(value[end - 1]) { end --}
+	return end
+}
+
+fn TrimLeft(value text) -> text { return value[firstNonSpace(value):]}
+fn TrimRight(value text) -> text { return value[: endNonSpace(value, 0)]}
+
+fn Trim(value text) -> text {
+	let start int = firstNonSpace(value)
+	return value[start: endNonSpace(value, start)]
+}
+
+type EditStatus enum {
+	Ok
+	Invalid
+	LimitExceeded
+}
+
+fn Split(value text, delimiter text, maxParts int) -> ([] text, EditStatus) {
+	if delimiter == "" || maxParts < 0 || maxParts > 65536 { return[] text {}, EditStatus.Invalid}
+	if maxParts == 0 || len(value) > 1048576 || len(delimiter) > 1048576 {
+		return[] text {}, EditStatus.LimitExceeded
+	}
+	if len(delimiter) > len(value) { return[] text { value}, EditStatus.Ok}
+	let table[] int = matchTable(delimiter)
+	var parts[] text = [] text {}
+	var start int = 0
+	for start <= len(value) {
+		let next int = nextMatch(value, delimiter, table, start)
+		if next == - 1 { return append(parts, value[start:]), EditStatus.Ok}
+		if len(parts) + 1 == maxParts { return[] text {}, EditStatus.LimitExceeded}
+		parts = append(parts, value[start: next])
+		start = next + len(delimiter)
+	}
+	return[] text {}, EditStatus.Invalid
+}
+
+fn Join(parts[] text, separator text, limit int) -> (text, JoinStatus) {
+	if limit < 0 || limit > 1048576 { return "", JoinStatus.InvalidLimit}
+	var total int = 0
+	for i := 0; i < len(parts); i ++ {
+		if i > 0 {
+			if len(separator) > limit - total { return "", JoinStatus.LimitExceeded}
+			total += len(separator)
+		}
+		if len(parts[i]) > limit - total { return "", JoinStatus.LimitExceeded}
+		total += len(parts[i])
+	}
+	let output[] byte = make([] byte, total)
+	var offset int = 0
+	for i := 0; i < len(parts); i ++ {
+		if i > 0 { offset = writeText(output, offset, separator)}
+		offset = writeText(output, offset, parts[i])
+	}
+	return text(output), JoinStatus.Ok
+}
+
+fn writeText(output[] byte, start int, value text) -> int {
+	for i := 0; i < len(value); i ++ { output[start + i] = value[i]}
+	return start + len(value)
+}
+
+fn Replace(value text, old text, replacement text, limit int) -> (text, EditStatus) {
+	if limit < 0 || limit > 1048576 { return "", EditStatus.Invalid}
+	let parts, split = Split(value, old, 65536)
+	if split != EditStatus.Ok{ return "", split}
+	let result, status = Join(parts, replacement, limit)
+	if status != JoinStatus.Ok{ return "", EditStatus.LimitExceeded}
+	return result, EditStatus.Ok
+}
+
+fn asciiCase(value text, first byte, last byte, toLower bool) -> (text, bool) {
+	if len(value) > 1048576 { return "", false}
+	let data[] byte = [] byte(value)
+	for i := 0; i < len(data); i ++ {
+		if data[i] >= first && data[i] <= last {
+			if toLower { data[i] += 32} else { data[i] -= 32}
+		}
+	}
+	return text(data), true
+}
+
+fn LowerASCII(value text) -> (text, bool) { return asciiCase(value, 'A', 'Z', true)}
+fn UpperASCII(value text) -> (text, bool) { return asciiCase(value, 'a', 'z', false)}
+
+fn FormatInt(value int) -> text { return raw.Decimal(value)}
+fn FormatI32(value i32) -> text { return raw.Decimal(value)}
+
+fn IsASCIIDigit(value byte) -> bool { return value >= '0' && value <= '9'}
+fn IsASCIILower(value byte) -> bool { return value >= 'a' && value <= 'z'}
+fn IsASCIIUpper(value byte) -> bool { return value >= 'A' && value <= 'Z'}
+
+fn LastIndexByte(value text, needle byte) -> int {
+	for i := len(value) - 1; i >= 0; i -- {
+		if value[i] == needle { return i}
+	}
+	return-1
+}

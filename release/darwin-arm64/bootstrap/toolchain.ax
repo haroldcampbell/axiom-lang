@@ -1,6 +1,8 @@
 module main
+use stdlib.collections
 // axiom:driver
 use compiler
+use compiler.contracts
 use stdlib.cli
 use tooling.init
 use tooling.format
@@ -10,41 +12,146 @@ use tooling.manifest
 use tooling.api
 use tooling.semantic
 use tooling.verify
+use tooling.qualification
+use tooling.syntaxcoverage
+use tooling.milestoneaudit
+use tooling.pipeline
+use tooling.common
+use tooling.help
+
+// Driver artifacts require a module-main build entry even when command is the
+// interactive route. Keep compilation delegated to the reusable compiler API.
+fn build(path text, output text) -> int { return compiler.Build(path, output)}
 
 fn command(args[] text) -> int {
 	if len(args) == 0 {
-		cli.Err("usage: axiom COMMAND [ARGS...]\n")
+		topHelp(false)
 		return 2
 	}
-	if args[0] == "init" { return init.Command(args[1 :])}
-	if args[0] == "fmt" { return format.Command(args[1 :])}
-	if args[0] == "test" { return testing.Command(args[1 :])}
-	if args[0] == "verify" { return verify.Command(args[1 :])}
-	if args[0] == "pkg" {
-		if len(args) > 1 && args[1] == "manifest" { return manifest.Command(args[2 :])}
-		return package.ResolveCommand(args[1 :])
+	if len(args) == 1 && args[0] == "--help" { topHelp(true); return 0}
+	if helpRequest(args) {
+		let route[] text = args[: len(args) - 1]
+		if ! validHelpRoute(route) {
+			cli.Err("axiom: unknown help route " + common.Join(route, " ") +
+			"\nTry 'axiom " + route[0] + " --help'.\n")
+			return 2
+		}
+		commandHelp(route)
+		return 0
 	}
-	if args[0] == "api" { return api.Command(args[1 :])}
-	if args[0] == "inspect" { return semantic.InspectCommand(args[1 :])}
-	if args[0] == "semantic" { return semantic.Command(args[1 :])}
-	if args[0] == "run" { return runCommand(args[1 :])}
-	if args[0] == "build" { return package.BuildCommand(args[1 :])}
-	cli.Err("usage: axiom COMMAND [ARGS...]\n")
+	if args[0] == "init" { return init.Command(args[1:])}
+	if args[0] == "fmt" { return format.Command(args[1:], compiler.Check)}
+	if args[0] == "test" { return testing.Command(args[1:], compiler.BuildTest)}
+	if args[0] == "verify" {
+		if len(args) > 1 && args[1] == "syntax" { return syntaxcoverage.Command(args[2:])}
+		if len(args) > 1 && args[1] == "milestones" { return milestoneaudit.Command(args[2:])}
+		return verify.Command(args[1:])
+	}
+	if args[0] == "qualify" { return qualification.Command(args[1:])}
+	if args[0] == "pipeline" { return pipeline.Command(args[1:])}
+	if args[0] == "pkg" {
+		if len(args) > 1 && args[1] == "manifest" { return manifest.Command(args[2:])}
+		return package.ResolveCommand(args[1:])
+	}
+	if args[0] == "api" { return api.Command(args[1:])}
+	if args[0] == "inspect" { return semantic.InspectCommand(args[1:])}
+	if args[0] == "semantic" { return semantic.Command(args[1:])}
+	if args[0] == "cost" { return contracts.CostCommand(args[1:])}
+	if args[0] == "run" { return runCommand(args[1:])}
+	if args[0] == "build" { return package.BuildCommand(args[1:], compiler.BuildWithOptions)}
+	cli.Err("axiom: unknown command " + args[0] + "\nTry 'axiom --help'.\n")
 	return 2
+}
+
+fn topHelp(output bool) {
+	let value text = "Usage: axiom COMMAND [ARGS...]\n\nCommands:\n" +
+	"  init       create a package\n" +
+	"  build      check and build a source file or package\n" +
+	"  check      check a source file without publishing\n" +
+	"  run        run a portable artifact\n" +
+	"  test       discover and run tests\n" +
+	"  fmt        format Axiom source\n" +
+	"  inspect    inspect source or a package workspace\n" +
+	"  semantic   compare semantic snapshots\n" +
+	"  cost       inspect checked work bounds\n" +
+	"  api        check a package API view\n" +
+	"  pkg        resolve packages or inspect manifests\n" +
+	"  verify     verify an installed release\n" +
+	"  qualify    plan and run incremental release qualification\n" +
+	"  pipeline   plan and run a local YAML recipe\n\nRun 'axiom COMMAND --help' for command usage or 'axiom --version' for build identity.\n"
+	if output { cli.Out(value)} else { cli.Err(value)}
+}
+
+fn helpRequest(args[] text) -> bool {
+	if len(args) < 2 || args[len(args) - 1] != "--help" { return false}
+	let known[] text = [] text { "init", "build", "check", "run", "test", "fmt", "inspect", "semantic", "cost", "api", "pkg", "verify", "qualify", "pipeline"}
+	if ! collections.ContainsText(known, args[0]) { return false}
+	if args[0] == "run" { return len(args) == 2}
+	for index := 1; index < len(args) - 1; index ++ { if args[index] == "--" { return false}}
+	return true
+}
+
+fn validHelpRoute(route[] text) -> bool {
+	if len(route) == 1 { return true}
+	let child text = route[1]
+	if route[0] == "pkg" {
+		if child == "resolve" { return len(route) == 2}
+		return child == "manifest" && manifest.HelpRoute(route[2:])
+	}
+	if route[0] == "semantic" {
+		if child == "diff" || child == "identity" { return len(route) == 2}
+		return child == "freeze" && (len(route) == 2 ||
+		len(route) == 3 && (route[2] == "emit" || route[2] == "check"))
+	}
+	if route[0] == "api" { return len(route) == 2 && (child == "emit" || child == "check")}
+	if route[0] == "verify" { return len(route) == 2 && (child == "release" || child == "syntax" || child == "modules" || child == "milestones")}
+	if route[0] == "pipeline" { return len(route) == 2 && (child == "plan" || child == "run")}
+	if route[0] == "qualify" {
+		return len(route) == 2 && (child == "plan" || child == "preflight" || child == "build" || child == "release" || child == "compare-build" || child == "cache" || child == "conformance")
+	}
+	return false
+}
+
+fn commandHelp(args[] text) {
+	cli.Out(help.Command(args))
 }
 
 fn runCommand(args[] text) -> int {
 	if len(args) == 0 || args[0] == "" {
-		cli.Err("usage: axiom run ARTIFACT [-- ARGS...]\n")
+		cli.Err("usage: axiom run [--manifest FILE] ARTIFACT [-- ARGS...]\nTry 'axiom run --help'.\n")
 		return 2
 	}
-	var start int = 1
-	if len(args) > 1 && args[1] == "--" { start = 2}
+	var artifact int = 0
+	var manifest text = ""
+	if args[0] == "--manifest" {
+		if len(args) < 3 || args[1] == "" || args[2] == "" {
+			cli.Err("usage: axiom run [--manifest FILE] ARTIFACT [-- ARGS...]\nTry 'axiom run --help'.\n")
+			return 2
+		}
+		manifest = raw.PathClean(args[1])
+		artifact = 2
+	} else if args[0][0] == '-' {
+		cli.Err("usage: axiom run [--manifest FILE] ARTIFACT [-- ARGS...]\nTry 'axiom run --help'.\n")
+		return 2
+	}
+	var start int = artifact + 1
+	if len(args) > start && args[start] == "--" { start ++}
+	if manifest != "" {
+		var source text = ""
+		var read bool = false
+		source, read = raw.ReadText(manifest, 1048576)
+		if ! read { cli.Err("axiom run: selected manifest is unavailable: " + manifest + "\n"); return 2}
+		let selected, valid, message = package.ParseManifest(source)
+		if ! valid { cli.Err("axiom run: invalid selected manifest " + manifest + ": " + message + "\n"); return 2}
+		var policy text = selected.RuntimeFFIPolicy
+		if policy != "" && ! raw.IsAbs(policy) { policy = raw.PathClean(raw.PathJoin(raw.PathDir(manifest), policy))}
+		return raw.ArtifactRunConfigured(args[artifact], args[start:], common.Join(selected.RuntimeCapabilities, ","), policy)
+	}
 	if len(args) - start == 4 && args[start] == "build" && args[start + 1] == "-o" && args[start + 2] != "" && args[start + 3] != "" {
-		return raw.ArtifactInvoke(args[0], "build", [] text { args[start + 3], args[start + 2]})
+		return raw.ArtifactInvoke(args[artifact], "build", [] text { args[start + 3], args[start + 2]})
 	}
 	if len(args) - start == 2 && (args[start] == "check" || args[start] == "inspect") && args[start + 1] != "" {
-		return raw.ArtifactInvoke(args[0], args[start], [] text { args[start + 1]})
+		return raw.ArtifactInvoke(args[artifact], args[start], [] text { args[start + 1]})
 	}
-	return raw.ArtifactRun(args[0], args[start :])
+	return raw.ArtifactRun(args[artifact], args[start:])
 }

@@ -48,6 +48,9 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 printf 'input-runner %s\ninput-compiler %s\n' "$(file_hash "$runner")" "$(file_hash "$compiler")" >> "$trace"
+"$root/scripts/bootstrap-m46-bridge.sh" "$runner" "$compiler" "$root" "$scratch/layout-compiler.axb"
+compiler=$scratch/layout-compiler.axb
+printf 'canonical-compiler %s\n' "$(file_hash "$compiler")" >> "$trace"
 "$runner" run "$compiler" -- build -o "$scratch/backend-r0.axb" "$root/bootstrap/native.backend.ax"
 "$runner" run "$compiler" -- build -o "$scratch/runner-r0.axb" "$root/bootstrap/native.runner.ax"
 "$runner" run "$scratch/backend-r0.axb" -- build -o "$scratch/r1" "$scratch/runner-r0.axb"
@@ -77,7 +80,9 @@ if [ "$mode" = native ]; then
   echo 'verified native self-rebuild (R1 and R2)'
   exit 0
 fi
-AXIOM_RUNNER="$scratch/r1" AXIOM_BUILDER="$compiler" AXIOM_EXPECTED_RUNNER_SHA256="$r1_hash" \
+"$scratch/r1" run "$compiler" -- build -o "$scratch/c1.axb" "$root/bootstrap/compiler.ax"
+printf 'portable-builder %s\n' "$(file_hash "$scratch/c1.axb")" >> "$trace"
+AXIOM_RUNNER="$scratch/r1" AXIOM_BUILDER="$scratch/c1.axb" AXIOM_EXPECTED_RUNNER_SHA256="$r1_hash" \
   "$root/scripts/rebuild-m61.sh" "$scratch/portable"
 cp -R "$scratch/portable/." "$output/"
 cp "$scratch/r1" "$output/axiom"
