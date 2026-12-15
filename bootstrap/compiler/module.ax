@@ -70,7 +70,6 @@ fn bootstrapPolicies(path text) -> [] frontend.PackagePolicy{
 	let input text = raw.PathClean(path)
 	let root text = raw.PathDir(input)
 	let project text = raw.PathDir(root)
-	let manifestPath text = raw.PathJoin(project, "toolchain/active-sources.txt")
 	var target text = ""
 	let relative, related = raw.PathRelative(project, input)
 	if ! related { return[] frontend.PackagePolicy{}}
@@ -79,6 +78,36 @@ fn bootstrapPolicies(path text) -> [] frontend.PackagePolicy{
 	} else if relative == "bootstrap/native.backend.ax" { target = "native-backend"
 	} else if relative == "bootstrap/native.runner.ax" { target = "native-runner"
 	} else { return[] frontend.PackagePolicy{}}
+	return manifestPolicies(project, root, target, "")
+}
+
+// checkPolicies gives a checked file the policy its build would use. Any
+// module of the toolchain tree is checked as part of toolchain.axb, so
+// std.* imports resolve to bootstrap/stdlib like stdlib.* imports do,
+// instead of loading a second, installed copy of the same module.
+fn checkPolicies(path text) -> [] frontend.PackagePolicy{
+	let entry[] frontend.PackagePolicy = bootstrapPolicies(path)
+	if len(entry) > 0 { return entry}
+	let input text = raw.PathClean(path)
+	var project text = raw.PathDir(input)
+	for depth := 0; depth < 16; depth ++ {
+		let relative, related = raw.PathRelative(project, input)
+		if related && len(relative) > 10 && relative[: 10] == "bootstrap/" &&
+		raw.IsRegular(raw.PathJoin(project, "toolchain/active-sources.txt")) {
+			return manifestPolicies(project, raw.PathJoin(project, "bootstrap"), "toolchain.axb", relative)
+		}
+		let parent text = raw.PathDir(project)
+		if parent == project { break}
+		project = parent
+	}
+	return[] frontend.PackagePolicy{}
+}
+
+// manifestPolicies reads toolchain/active-sources.txt for target. A
+// non-empty required source must be listed for target.
+fn manifestPolicies(project text, root text, target text, required text) -> [] frontend.PackagePolicy{
+	let manifestPath text = raw.PathJoin(project, "toolchain/active-sources.txt")
+	var listed bool = required == ""
 	var manifest text = ""
 	var read bool = false
 	manifest, read = raw.ReadText(manifestPath, 1048576)
@@ -99,8 +128,9 @@ fn bootstrapPolicies(path text) -> [] frontend.PackagePolicy{
 		if ! hasOwner(owners, target) || len(source) < 10 || source[: 10] != "bootstrap/" ||
 		! raw.IsRegular(raw.PathJoin(project, source)) { continue}
 		files = append(files, source[10:])
+		if source == required { listed = true}
 	}
-	if len(files) == 0 { return[] frontend.PackagePolicy{}}
+	if len(files) == 0 || ! listed { return[] frontend.PackagePolicy{}}
 	return[] frontend.PackagePolicy{ frontend.PackagePolicy{ SourceRoot: root,
 			Package: "axiom/bootstrap-" + target, Release: "current", Files: files,
 			Exports: [] text {}, Edges: [] frontend.PackageEdge{}, LocalStandard: target == "toolchain.axb"}}
@@ -134,7 +164,7 @@ fn check(path text) -> int {
 		raw.CLIOut(help.CheckPage())
 		return 0
 	}
-	return compile(path, "", false, false, true)
+	return compileWithPolicy(path, "", false, false, true, checkPolicies(path))
 }
 
 fn checkWithScopePolicy(path text, policyPath text) -> int {
