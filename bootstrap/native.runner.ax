@@ -2131,7 +2131,37 @@ fn testArgv(executable int, items int) -> int {
 
 fn closeTestFD(descriptor int) -> int { return call1(symbol("close"), native.Untag(descriptor))}
 
+// configureOwnedChild gives an owned child its own process group and the
+// parent's signal mask. SIGINT and SIGQUIT start at their default
+// dispositions even when the parent inherited them ignored (M54-HYG-02).
+// The child inherits only the descriptors that its file actions set up, so
+// concurrent children never hold each other's pipes (M54 S03).
+// inheritStandardStreams keeps descriptors 0 to 2 open under
+// POSIX_SPAWN_CLOEXEC_DEFAULT. Later dup2 actions still replace them.
+fn inheritStandardStreams(actions int) -> bool {
+	for descriptor := 0; descriptor < 3; descriptor ++ {
+		if native.Tag(call2(symbol("posix_spawn_file_actions_addinherit_np"), actions, native.Untag(descriptor))) != 0 { return false}
+	}
+	return true
+}
+
+fn configureOwnedChild(attributes int, mask int) -> bool {
+	if native.Tag(call2(symbol("posix_spawnattr_setpgroup"), attributes, native.Null())) != 0 { return false}
+	if native.Tag(call2(symbol("posix_spawnattr_setsigmask"), attributes, mask)) != 0 { return false}
+	let defaults int = call2(symbol("calloc"), native.Untag(1), native.Untag(128))
+	if defaults == native.Null() { return false}
+	var status int = native.Tag(call1(symbol("sigemptyset"), defaults))
+	if status == 0 { status = native.Tag(call2(symbol("sigaddset"), defaults, native.Untag(2)))}
+	if status == 0 { status = native.Tag(call2(symbol("sigaddset"), defaults, native.Untag(3)))}
+	if status == 0 { status = native.Tag(call2(symbol("posix_spawnattr_setsigdefault"), attributes, defaults))}
+	call1(symbol("free"), defaults)
+	if status != 0 { return false}
+	// POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP
+	return native.Tag(call2(symbol("posix_spawnattr_setflags"), attributes, native.Untag(16398))) == 0
+}
+
 fn configureTestSpawn(actions int, attributes int, pipes int, mask int, input int) -> bool {
+	if ! inheritStandardStreams(actions) { return false}
 	if input < 0 {
 		if native.Tag(call5(symbol("posix_spawn_file_actions_addopen"), actions, native.Null(), "/dev/null", native.Null(), native.Null())) != 0 { return false}
 	} else {
@@ -2143,10 +2173,7 @@ fn configureTestSpawn(actions int, attributes int, pipes int, mask int, input in
 	for offset := 0; offset < 16; offset += 4 {
 		if native.Tag(call2(symbol("posix_spawn_file_actions_addclose"), actions, native.Untag(readTestWord(native.PointerAdd(pipes, offset))))) != 0 { return false}
 	}
-	if native.Tag(call2(symbol("posix_spawnattr_setpgroup"), attributes, native.Null())) != 0 { return false}
-	if native.Tag(call2(symbol("posix_spawnattr_setsigmask"), attributes, mask)) != 0 { return false}
-	// POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK
-	return native.Tag(call2(symbol("posix_spawnattr_setflags"), attributes, native.Untag(10))) == 0
+	return configureOwnedChild(attributes, mask)
 }
 
 fn spawnTestChild(argv int, pipes int, mask int, input int, environment int) -> int {
@@ -2364,6 +2391,7 @@ fn processStreamAction(actions int, mode int, channel int, pipe int) -> bool {
 }
 
 fn configureProcessSpawn(actions int, attributes int, request int, pipes int, mask int, input int) -> bool {
+	if ! inheritStandardStreams(actions) { return false}
 	let changeDirectory int = symbol("posix_spawn_file_actions_addchdir_np")
 	if changeDirectory == native.Null() { return false}
 	let directory int = testCString(recordGet(request, "Directory"))
@@ -2379,9 +2407,7 @@ fn configureProcessSpawn(actions int, attributes int, request int, pipes int, ma
 	}
 	if ! processStreamAction(actions, valueInteger(recordGet(request, "Stdout")), 1, pipes) { return false}
 	if ! processStreamAction(actions, valueInteger(recordGet(request, "Stderr")), 2, native.PointerAdd(pipes, 8)) { return false}
-	if native.Tag(call2(symbol("posix_spawnattr_setpgroup"), attributes, native.Null())) != 0 { return false}
-	if native.Tag(call2(symbol("posix_spawnattr_setsigmask"), attributes, mask)) != 0 { return false}
-	return native.Tag(call2(symbol("posix_spawnattr_setflags"), attributes, native.Untag(10))) == 0
+	return configureOwnedChild(attributes, mask)
 }
 
 fn spawnProcess(request int, argv int, envp int, pipes int, mask int, input int) -> int {

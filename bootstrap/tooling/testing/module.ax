@@ -19,6 +19,8 @@ type TestOptions struct {
 	ShardFiles bool
 	Cache text
 	WorkerReport text
+	Files map[text] bool
+	FileNames[] text
 }
 
 fn positive(value text) -> (int, bool) {
@@ -41,7 +43,8 @@ fn shard(value text) -> (int, int, bool) {
 
 fn options(args[] text) -> (TestOptions, bool) {
 	let settings TestOptions = TestOptions{ Root: "", Prefix: "", Fixtures: "", JSON: false,
-		Repeat: 1, FailFast: false, List: false, Seed: "", ShardIndex: 0, ShardCount: 1, ShardFiles: false, Cache: "", WorkerReport: ""}
+		Repeat: 1, FailFast: false, List: false, Seed: "", ShardIndex: 0, ShardCount: 1, ShardFiles: false, Cache: "", WorkerReport: "",
+		Files: make(map[text] bool), FileNames: [] text {}}
 	for index := 0; index < len(args); index ++ {
 		let argument text = args[index]
 		if argument == "--run" && settings.Prefix == "" && index + 1 < len(args) {
@@ -73,6 +76,12 @@ fn options(args[] text) -> (TestOptions, bool) {
 			settings.ShardIndex, settings.ShardCount, valid = shard(args[index])
 			if ! valid { return settings, false}
 			settings.ShardFiles = argument == "--file-shard"
+		} else if argument == "--file" && index + 1 < len(args) && len(settings.FileNames) < 256 {
+			index ++
+			let selected text = raw.PathClean(args[index])
+			if selected == "" || raw.IsAbs(selected) || ! text.HasSuffix(selected, "_test.ax") || settings.Files[selected]{ return settings, false}
+			settings.Files[selected] = true
+			settings.FileNames = append(settings.FileNames, selected)
 		} else if argument == "--cache" && settings.Cache == "" && index + 1 < len(args) {
 			index ++
 			settings.Cache = raw.PathClean(args[index])
@@ -88,12 +97,13 @@ fn options(args[] text) -> (TestOptions, bool) {
 		}
 	}
 	if settings.Root == "" || settings.Root == "./..." { settings.Root = "."}
+	if len(settings.FileNames) > 0 && settings.ShardCount > 1 { return settings, false}
 	return settings, true
 }
 
 fn Command(args[] text, compileTest fn(text, text, map[text] frontend.LexedSource) -> int) -> int {
 	let settings, valid = options(args)
-	if ! valid { return common.Operational("usage", "axiom test [--fixtures ROOT] [--run PREFIX] [--repeat N] [--fail-fast] [--seed VALUE] [--list] [--shard INDEX/COUNT | --file-shard INDEX/COUNT] [--cache DIR] [--worker-experiment REPORT] [--json] [ROOT|FILE_test.ax]")}
+	if ! valid { return common.Operational("usage", "axiom test [--fixtures ROOT] [--run PREFIX] [--repeat N] [--fail-fast] [--seed VALUE] [--list] [--shard INDEX/COUNT | --file-shard INDEX/COUNT] [--file PATH] [--cache DIR] [--worker-experiment REPORT] [--json] [ROOT|FILE_test.ax]")}
 	if settings.WorkerReport != "" && (settings.Cache != "" || settings.List) {
 		return common.Operational("usage", "--worker-experiment cannot be combined with --cache or --list")
 	}
@@ -115,6 +125,11 @@ fn Command(args[] text, compileTest fn(text, text, map[text] frontend.LexedSourc
 		if root == "" { root = "."}
 	} else {
 		return common.Operational("discovery", "expected a test directory or an existing _test.ax file")
+	}
+	if len(settings.FileNames) > 0 {
+		let selected, problem = selectFiles(files, root, settings.Files, settings.FileNames)
+		if problem != "" { return common.Operational("discovery", problem)}
+		files = selected
 	}
 	let work, ok = raw.TempDir("axiom-test-")
 	if ! ok { return common.Operational("runner", "cannot create temporary directory")}
@@ -312,6 +327,26 @@ compileTest fn(text, text, map[text] frontend.LexedSource) -> int) -> bool {
 	let published bool = raw.AtomicWrite(cached, built) && raw.AtomicWrite(manifest, [] byte(checksum))
 	if published { raw.AppendText(raw.PathJoin(settings.Cache, "events.log"), "miss " + key + "\n")}
 	return published
+}
+
+// selectFiles keeps the discovered files named by --file, relative to the
+// test root, in discovery order. Test names stay suite-relative, so a run of
+// selected files reports the same identities as the whole suite.
+fn selectFiles(files[] text, root text, wanted map[text] bool, names[] text) -> ([] text, text) {
+	var selected[] text = [] text {}
+	let found map[text] bool = make(map[text] bool)
+	for index := 0; index < len(files); index ++ {
+		var relative text = raw.PathRelative(root, files[index])
+		if root == "." { relative = raw.PathClean(files[index])}
+		if wanted[relative]{
+			selected = append(selected, files[index])
+			found[relative] = true
+		}
+	}
+	for index := 0; index < len(names); index ++ {
+		if ! found[names[index]]{ return selected, "--file " + names[index] + " is not a test file under " + root}
+	}
+	return selected, ""
 }
 
 fn selectCases(functions[] frontend.FunctionInfo, prefix text) -> [] frontend.FunctionInfo{

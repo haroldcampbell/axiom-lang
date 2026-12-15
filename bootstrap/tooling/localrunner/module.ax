@@ -53,6 +53,10 @@ fn RelativeFile(value text) -> bool {
 
 fn MaximumTimeoutMS() -> int { return 1800000}
 
+// MaximumSlots bounds any caller's active-job cap. Callers choose their own
+// cap: graph stages keep 2 (M51), installed test lanes use the host size.
+fn MaximumSlots() -> int { return 64}
+
 fn FreeMemoryPercent(token text, directory text) -> int {
 	let started process.AsyncPrimitive = process.Start(token, process.Request{
 		Executable: "/usr/bin/memory_pressure", Directory: directory, Args: [] text { "-Q"},
@@ -74,6 +78,59 @@ fn FreeMemoryPercent(token text, directory text) -> int {
 		if value > 100 { return 0}
 	}
 	return 0
+}
+
+// AutoLanes is the test lane count for a host with the given cores:
+// min(cores - 2, 8), and at least 1. Two cores stay free for the scheduler,
+// the build graph and the rest of the machine.
+fn AutoLanes(cores int) -> int {
+	var lanes int = cores - 2
+	if lanes > 8 { lanes = 8}
+	if lanes < 1 { lanes = 1}
+	return lanes
+}
+
+// HostCores reports the logical CPU count, or 0 when it cannot be read.
+fn HostCores(token text, directory text) -> int {
+	let started process.AsyncPrimitive = process.Start(token, process.Request{
+		Executable: "/usr/sbin/sysctl", Directory: directory, Args: [] text { "-n", "hw.ncpu"},
+		Environment: [] text { "LC_ALL=C", "LANG=C"}, TimeoutMS: 4000,
+		Stdout: process.StreamMode.Capture, Stderr: process.StreamMode.Capture, StdoutBytes: 4096, StderrBytes: 4096})
+	if started.State != 0 { return 0}
+	let sampled process.AsyncPrimitive = process.Wait(started)
+	if sampled.Outcome != 3 || sampled.Status != 0 { return 0}
+	let report text = text.Trim(text(sampled.Stdout))
+	var value int = 0
+	if report == "" || len(report) > 4 { return 0}
+	for index := 0; index < len(report); index ++ {
+		let digit byte = report[index]
+		if digit < '0' || digit > '9' { return 0}
+		value = value * 10 + int(digit - '0')
+	}
+	return value
+}
+
+// OrderByDuration orders paths by their last recorded duration, longest
+// first. A path without a record sorts before every recorded path, so new
+// files start early. Ties and unrecorded paths keep path order.
+fn OrderByDuration(paths[] text, durations map[text] int, recorded map[text] bool) -> [] text {
+	var ordered[] text = raw.SortText(paths)
+	for index := 1; index < len(ordered); index ++ {
+		let current text = ordered[index]
+		var position int = index
+		for position > 0 && longerFirst(current, ordered[position - 1], durations, recorded) {
+			ordered[position] = ordered[position - 1]
+			position --
+		}
+		ordered[position] = current
+	}
+	return ordered
+}
+
+fn longerFirst(left text, right text, durations map[text] int, recorded map[text] bool) -> bool {
+	if ! recorded[left]{ return recorded[right]}
+	if ! recorded[right]{ return false}
+	return durations[left] > durations[right]
 }
 
 fn problem(job Job, message text) -> text { return "job " + job.ID + ": " + message}
@@ -104,7 +161,7 @@ fn validPaths(paths[] text) -> text {
 
 fn PlanJobs(jobs[] Job, slots int) -> (Plan, text) {
 	let plan Plan = Plan{ Jobs: [] Job{}, Slots: slots}
-	if slots < 1 || slots > 2 { return plan, "job slots must be 1 or 2"}
+	if slots < 1 || slots > MaximumSlots() { return plan, "job slots must be between 1 and " + raw.Decimal(MaximumSlots())}
 	if len(jobs) == 0 || len(jobs) > 256 { return plan, "plan must contain between 1 and 256 jobs"}
 	let known map[text] bool = make(map[text] bool)
 	let owners map[text] text = make(map[text] text)

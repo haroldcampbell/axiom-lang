@@ -1,0 +1,91 @@
+module main
+use stdlib.cli
+use tooling.localrunner
+use tooling.verify
+
+// M54 S03 driver. Build it against the toolchain sources and run it with
+// process.exec granted:
+//   plan
+//   lanes ROOT PREFIX EVIDENCE SUITE LANES ISOLATED_CSV|-
+
+fn check(name text, passed bool) -> bool {
+	if passed { cli.Out("PASS " + name + "\n")
+	} else { cli.Out("FAIL " + name + "\n")}
+	return passed
+}
+
+fn job(id text) -> localrunner.Job{
+	return localrunner.Job{ ID: id, Needs: [] text {}, Inputs: [] text {}, Outputs: [] text {},
+		Action: localrunner.Action{ Kind: localrunner.ActionKind.InstalledAdapter, Binding: "fixture", Arguments: [] text {}},
+		AcceptedExit: [] int {}, TimeoutMS: 1000, MemoryFloorPercent: 0}
+}
+
+fn accepts(slots int) -> bool {
+	let plan, problem = localrunner.PlanJobs([] localrunner.Job{ job("only")}, slots)
+	return problem == "" && plan.Slots == slots
+}
+
+fn planChecks() -> bool {
+	var passed bool = check("plan-caps-1-8-64", accepts(1) && accepts(2) && accepts(8) && accepts(64))
+	passed = check("plan-caps-reject-0-65", !accepts(0) && ! accepts(65)) && passed
+	passed = check("auto-lanes", localrunner.AutoLanes(12) == 8 && localrunner.AutoLanes(4) == 2 &&
+	localrunner.AutoLanes(2) == 1 && localrunner.AutoLanes(1) == 1 && localrunner.AutoLanes(64) == 8) && passed
+	let durations map[text] int = make(map[text] int)
+	let recorded map[text] bool = make(map[text] bool)
+	let none[] text = localrunner.OrderByDuration([] text { "c_test.ax", "a_test.ax", "b_test.ax"}, durations, recorded)
+	passed = check("order-without-record-is-path", none[0] == "a_test.ax" && none[1] == "b_test.ax" && none[2] == "c_test.ax") && passed
+	durations["a_test.ax"] = 10
+	recorded["a_test.ax"] = true
+	durations["b_test.ax"] = 900
+	recorded["b_test.ax"] = true
+	let some[] text = localrunner.OrderByDuration([] text { "c_test.ax", "a_test.ax", "b_test.ax"}, durations, recorded)
+	passed = check("order-longest-first-new-first", some[0] == "c_test.ax" && some[1] == "b_test.ax" && some[2] == "a_test.ax") && passed
+	return passed
+}
+
+fn count(value text) -> int {
+	if value == "" || len(value) > 2 { return 0}
+	var parsed int = 0
+	for index := 0; index < len(value); index ++ {
+		if value[index] < '0' || value[index] > '9' { return 0}
+		parsed = parsed * 10 + int(value[index] - '0')
+	}
+	return parsed
+}
+
+fn main() -> i32 {
+	let args[] text = cli.Args()
+	if len(args) == 1 && args[0] == "plan" {
+		if planChecks() { return 0}
+		cli.Exit(1)
+		return 1
+	}
+	if len(args) != 7 || args[0] != "lanes" { return 2}
+	let root text = args[1]
+	let prefix text = args[2]
+	let lanes int = count(args[5])
+	if lanes < 1 { return 2}
+	let evidence verify.Evidence = verify.Evidence{ Root: args[3], MemoryFloor: 1, Lanes: lanes, Durations: args[3] + "/durations.tsv"}
+	var isolated[] text = [] text {}
+	if args[6] != "-" {
+		var current text = ""
+		for index := 0; index < len(args[6]); index ++ {
+			if args[6][index] == ',' {
+				isolated = append(isolated, current)
+				current = ""
+			} else { current = current + args[6][index: index + 1]}
+		}
+		isolated = append(isolated, current)
+	}
+	let suite verify.ReleaseJob = verify.ReleaseJob{ Name: "regression-suite", Executable: prefix + "/bin/axiom", TimeoutMS: 60000,
+		Environment: [] text { "LC_ALL=C", "LANG=C", "HOME=/nonexistent", "TMPDIR=/nonexistent"},
+		Arguments: [] text { "test", "--fixtures", root + "/testdata", args[4]}}
+	let files, prepared = verify.RegressionFileJobs(suite, args[3] + "/scratch", isolated, evidence.Durations)
+	if ! prepared { return 1}
+	if ! verify.RunReleaseJobs(root, evidence, files.Schedule, true) ||
+	! verify.MergeRegressionEvidence(evidence, suite, files.ByPath) || ! verify.RecordDurations(evidence, files) {
+		cli.Exit(1)
+		return 1
+	}
+	return 0
+}

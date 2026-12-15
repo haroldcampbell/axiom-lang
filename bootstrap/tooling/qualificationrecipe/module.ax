@@ -27,18 +27,270 @@ fn Read(root text) -> (Loaded, text) {
 	let document, diagnostic = yaml.Parse(source, limits)
 	if diagnostic.Status != yaml.Status.Ok{ return Loaded{}, "invalid qualification YAML at byte " + raw.Decimal(diagnostic.Offset)}
 	let version, versionStatus = json.Field(document, "version")
-	if versionStatus != json.Status.Ok || version.Kind != json.Kind.Number || version.Scalar != "2" {
-		return Loaded{}, "qualification recipe version must be 2; use the retained toolchain for older recipes"
+	if versionStatus != json.Status.Ok || version.Kind != json.Kind.Number || version.Scalar != "3" {
+		return Loaded{}, "qualification recipe version must be 3: declare bootstrap.products and bootstrap.fixedPoint instead of build.stages"
 	}
-	for index := 0; index < len(document.Names); index ++ {
-		let field text = document.Names[index]
-		if field != "version" && field != "build" && field != "preflight" && field != "verification" && field != "conformance" && field != "targets" {
-			return Loaded{}, "unknown qualification recipe section " + field
-		}
-	}
-	let rendered, emitted = json.Emit(document, json.DefaultLimits())
+	let expanded, expansionProblem = Expand(document)
+	if expansionProblem != "" { return Loaded{}, expansionProblem}
+	let plan, planStatus = json.Parse(expanded, json.DefaultLimits())
+	if planStatus != json.Status.Ok{ return Loaded{}, "could not expand the qualification recipe"}
+	let rendered, emitted = json.Emit(plan, json.DefaultLimits())
 	if emitted != json.Status.Ok{ return Loaded{}, "qualification recipe exceeds the resolved document budget"}
+	return Loaded{ Document: rendered, SHA256: raw.Hex(raw.SHA256([] byte(source))), Value: plan}, ""
+}
+
+// ReadCases loads the M47 orchestration conformance fixtures. They live
+// beside their other fixtures, not in the recipe (M54-REC-05).
+fn ReadCases(root text) -> (Loaded, text) {
+	let canonical, canonicalStatus = fs.ResolvePath(root)
+	if canonicalStatus != fs.Status.Ok{ return Loaded{}, "could not resolve the conformance checkout"}
+	let resolved, physical = fs.ResolvePath(raw.PathJoin(canonical, "testdata/m47/qualification-cases.yml"))
+	if physical != fs.Status.Ok || ! text.HasPrefix(resolved, canonical + "/") || ! raw.IsRegular(resolved) {
+		return Loaded{}, "conformance cases must be a regular file at testdata/m47/qualification-cases.yml"
+	}
+	let limits yaml.Limits = yaml.DefaultLimits()
+	let source, read = fs.ReadText(resolved, limits.InputBytes)
+	if read != fs.ReadStatus.Ok{ return Loaded{}, "could not read the conformance cases within their byte budget"}
+	let document, diagnostic = yaml.Parse(source, limits)
+	if diagnostic.Status != yaml.Status.Ok{ return Loaded{}, "invalid conformance cases YAML at byte " + raw.Decimal(diagnostic.Offset)}
+	let rendered, emitted = json.Emit(document, json.DefaultLimits())
+	if emitted != json.Status.Ok{ return Loaded{}, "conformance cases exceed the resolved document budget"}
 	return Loaded{ Document: rendered, SHA256: raw.Hex(raw.SHA256([] byte(source))), Value: document}, ""
+}
+
+// Recipe version 3 declares what a release builds and tests. Expand derives
+// the stage graph, the preflight settings and the verifier settings from it,
+// so a maintainer never writes a stage edge by hand (M54 S01).
+
+fn q(value text) -> text { return raw.JSONQuote(value)}
+
+fn list(values[] text) -> text {
+	var quoted[] text = [] text {}
+	for index := 0; index < len(values); index ++ { quoted = append(quoted, q(values[index]))}
+	return "[" + join(quoted, ",") + "]"
+}
+
+fn join(values[] text, separator text) -> text {
+	var result text = ""
+	for index := 0; index < len(values); index ++ {
+		if index > 0 { result += separator}
+		result += values[index]
+	}
+	return result
+}
+
+fn processStage(id text, kind text, needs[] text, inputs[] text, outputs[] text, builder text,
+executable text, arguments[] text, exit int, timeout int, floor int, extra text) -> text {
+	return "{\"id\":" + q(id) + ",\"kind\":" + q(kind) + ",\"needs\":" + list(needs) + ",\"inputs\":" + list(inputs) +
+	",\"outputs\":" + list(outputs) + ",\"builder\":" + q(builder) + ",\"timeoutMs\":" + raw.Decimal(timeout) +
+	",\"memoryFloorPercent\":" + raw.Decimal(floor) + ",\"action\":{\"type\":\"process\",\"executable\":" + q(executable) +
+	",\"args\":" + list(arguments) + ",\"acceptedExit\":" + raw.Decimal(exit) + "}" + extra + "}"
+}
+
+fn knownKeys(value json.Value, permitted[] text, path text) -> text {
+	for index := 0; index < len(value.Names); index ++ {
+		var known bool = false
+		for allowed := 0; allowed < len(permitted); allowed ++ {
+			if value.Names[index] == permitted[allowed]{ known = true}
+		}
+		if ! known { return "unknown qualification recipe key " + path + value.Names[index]}
+	}
+	return ""
+}
+
+fn relative(value text) -> bool { return localrunner.RelativeFile(value)}
+
+// generation returns the stages that build generation g of every product
+// with generation g-1: its runner runs its compiler. The seed is
+// generation 0.
+fn generation(g int, runner json.Value, compilerSource text, toolchainSource text, timeout int) -> [] text {
+	let suffix text = "-g" + raw.Decimal(g)
+	var hostRunner text = "seed-runner"
+	var hostCompiler text = "seed-compiler"
+	var after[] text = [] text { "preflight"}
+	if g > 1 {
+		let previous text = "-g" + raw.Decimal(g - 1)
+		hostRunner = "axiom" + previous
+		hostCompiler = "compiler" + previous + ".axb"
+		after = [] text { "runner" + previous + "-self-test", "compiler" + previous}
+	}
+	let runnerArtifact text = "artifact:" + hostRunner
+	let compilerArtifact text = "artifact:" + hostCompiler
+	let selfTest json.Value = field(runner, "selfTest")
+	let selfArgs, selfArgsOK = strings(selfTest, "args")
+	var stages[] text = [] text {}
+	stages = append(stages, processStage("linker" + suffix, "native", after, [] text { hostRunner, hostCompiler, "native-active-sources"},
+	[] text { "linker" + suffix + ".axb"}, hostCompiler, runnerArtifact,
+	[] text { "run", compilerArtifact, "--", "build", "-o", "artifact:linker" + suffix + ".axb", "source:" + name(runner, "linker")}, 0, timeout, 25, ""))
+	stages = append(stages, processStage("runner-payload" + suffix, "native", after, [] text { hostRunner, hostCompiler, "native-active-sources"},
+	[] text { "runner" + suffix + ".axb"}, hostCompiler, runnerArtifact,
+	[] text { "run", compilerArtifact, "--", "build", "-o", "artifact:runner" + suffix + ".axb", "source:" + name(runner, "source")}, 0, timeout, 25, ""))
+	stages = append(stages, processStage("runner" + suffix, "native", [] text { "linker" + suffix, "runner-payload" + suffix},
+	[] text { hostRunner, "linker" + suffix + ".axb", "runner" + suffix + ".axb"}, [] text { "axiom" + suffix}, "linker" + suffix + ".axb", runnerArtifact,
+	[] text { "run", "artifact:linker" + suffix + ".axb", "--", "build", "-o", "artifact:axiom" + suffix, "artifact:runner" + suffix + ".axb"}, 0, timeout, 25,
+	",\"executableOutputs\":[" + q("axiom" + suffix) + "]"))
+	stages = append(stages, processStage("runner" + suffix + "-self-test", "native", [] text { "runner" + suffix}, [] text { "axiom" + suffix},
+	[] text { "runner" + suffix + "-self-test.status"}, "axiom" + suffix, "artifact:axiom" + suffix, selfArgs, number(selfTest, "exit"), 30000, 10,
+	",\"receipt\":{\"file\":" + q("runner" + suffix + "-self-test.status") + ",\"contents\":" + q("exit=" + raw.Decimal(number(selfTest, "exit")) + "\n") + "}"))
+	stages = append(stages, processStage("compiler" + suffix, "compiler", after, [] text { hostRunner, hostCompiler, "compiler-active-sources"},
+	[] text { "compiler" + suffix + ".axb"}, hostCompiler, runnerArtifact,
+	[] text { "run", compilerArtifact, "--", "build", "-o", "artifact:compiler" + suffix + ".axb", "source:" + compilerSource}, 0, timeout, 25, ""))
+	stages = append(stages, processStage("toolchain" + suffix, "toolchain", after, [] text { hostRunner, hostCompiler, "toolchain-active-sources"},
+	[] text { "toolchain" + suffix + ".axb"}, hostCompiler, runnerArtifact,
+	[] text { "run", compilerArtifact, "--", "build", "-o", "artifact:toolchain" + suffix + ".axb", "source:" + toolchainSource}, 0, timeout, 25, ""))
+	if ! selfArgsOK { return[] text {}}
+	return stages
+}
+
+fn installedJob(id text, suite json.Value, legacy bool, isolated[] text, repeats text) -> text {
+	var timeout int = number(suite, "timeoutMs")
+	if timeout < 1 { timeout = 1800000}
+	var legacyText text = "false"
+	if legacy { legacyText = "true"}
+	return "{\"id\":" + q(id) + ",\"fixtures\":" + q(name(suite, "fixtures")) + ",\"target\":" + q(name(suite, "target")) +
+	",\"timeoutMs\":" + raw.Decimal(timeout) + ",\"legacyCompiler\":" + legacyText + ",\"isolated\":" + list(isolated) + ",\"isolatedRepeat\":[" + repeats + "]}"
+}
+
+fn graphTest(id text, suite json.Value) -> (text, text) {
+	let inputs, inputsOK = strings(suite, "inputs")
+	let expected int = number(suite, "tests")
+	let target text = name(suite, "target")
+	if ! inputsOK || len(inputs) == 0 || ! relative(target) || expected < 1 {
+		return "", "invalid graph test suite tests.suites." + id
+	}
+	let receipt text = id + ".status"
+	return "{\"id\":" + q(id) + ",\"kind\":\"test\",\"needs\":[\"package\"],\"inputs\":[\"distribution\"],\"fixtureInputs\":{" +
+	q(id) + ":" + list(inputs) + "},\"outputs\":[" + q(receipt) + "],\"builder\":\"qualified-distribution\",\"timeoutMs\":600000," +
+	"\"memoryFloorPercent\":20,\"action\":{\"type\":\"test\",\"executable\":\"artifact:distribution/axiom\",\"args\":" +
+	list([] text { "test", "--json", "--fixtures", "fixture:" + id, "fixture:" + id + "/" + target}) + ",\"acceptedExit\":0}," +
+	"\"receipt\":{\"file\":" + q(receipt) + ",\"contents\":" + q("tests=" + raw.Decimal(expected) + "\n") + "}}", ""
+}
+
+fn Expand(recipe json.Value) -> (text, text) {
+	let topProblem text = knownKeys(recipe, [] text { "version", "target", "environment", "sources", "seed", "bootstrap", "distribution", "tests"}, "")
+	if topProblem != "" { return "", topProblem}
+	let target text = name(recipe, "target")
+	let environment, environmentOK = strings(recipe, "environment")
+	let sources text = name(recipe, "sources")
+	let seed text = name(recipe, "seed")
+	if target != "darwin/arm64" || ! environmentOK || ! relative(sources) || ! relative(seed) {
+		return "", "qualification recipe target, environment, sources or seed is invalid"
+	}
+	let bootstrap json.Value = field(recipe, "bootstrap")
+	let fixedPoint int = number(bootstrap, "fixedPoint")
+	let products json.Value = field(bootstrap, "products")
+	let runner json.Value = field(products, "runner")
+	let compilerSource text = name(field(products, "compiler"), "source")
+	let toolchainSource text = name(field(products, "toolchain"), "source")
+	if fixedPoint < 1 || fixedPoint > 3 || ! relative(name(runner, "source")) || ! relative(name(runner, "linker")) ||
+	! relative(compilerSource) || ! relative(toolchainSource) || knownKeys(products, [] text { "runner", "compiler", "toolchain"}, "bootstrap.products.") != "" {
+		return "", "bootstrap.products must declare runner (source, linker, selfTest), compiler and toolchain sources, and bootstrap.fixedPoint from 1 to 3"
+	}
+	let distribution json.Value = field(recipe, "distribution")
+	let assemble text = name(distribution, "assemble")
+	let archive text = name(distribution, "archive")
+	let install text = name(distribution, "install")
+	let stageMetadata text = name(distribution, "stageMetadata")
+	let sourceExclusions, sourceExclusionsOK = strings(distribution, "sourceExclusions")
+	let verifierExclusions, verifierExclusionsOK = strings(distribution, "verifierExclusions")
+	if ! relative(assemble) || ! relative(archive) || ! relative(install) || ! relative(stageMetadata) || ! sourceExclusionsOK || ! verifierExclusionsOK {
+		return "", "distribution must declare assemble, archive, install, stageMetadata and exclusions"
+	}
+	let tests json.Value = field(recipe, "tests")
+	let suites json.Value = field(tests, "suites")
+	let isolatedValue json.Value = field(tests, "isolated")
+	var isolated[] text = [] text {}
+	var repeats[] text = [] text {}
+	for index := 0; index < len(isolatedValue.Names); index ++ {
+		if ! relative(isolatedValue.Names[index]) || number(isolatedValue, isolatedValue.Names[index]) < 1 { return "", "invalid tests.isolated entry " + isolatedValue.Names[index]}
+		isolated = append(isolated, isolatedValue.Names[index])
+		repeats = append(repeats, raw.Decimal(number(isolatedValue, isolatedValue.Names[index])))
+	}
+	let timeout int = 300000
+	var stages[] text = [] text { "{\"id\":\"preflight\",\"kind\":\"preflight\",\"needs\":[],\"inputs\":[\"working-source\",\"changed-inputs\"]," +
+		"\"outputs\":[\"source-inventory\",\"focused-test-plan\"],\"builder\":\"qualified-toolchain\",\"timeoutMs\":900000,\"memoryFloorPercent\":25}"}
+	for g := 1; g <= fixedPoint + 1; g ++ {
+		let built[] text = generation(g, runner, compilerSource, toolchainSource, timeout)
+		if len(built) == 0 { return "", "bootstrap.products.runner.selfTest must declare args and exit"}
+		for index := 0; index < len(built); index ++ { stages = append(stages, built[index])}
+	}
+	// The release passes only when generation fixedPoint equals generation
+	// fixedPoint + 1 byte for byte, compared in process.
+	let a text = "-g" + raw.Decimal(fixedPoint)
+	let b text = "-g" + raw.Decimal(fixedPoint + 1)
+	let compared[] text = [] text { "linker", "runner", "compiler", "toolchain"}
+	var pairs[] text = [] text { list([] text { "axiom" + a, "axiom" + b})}
+	var needs[] text = [] text { "runner" + a + "-self-test", "runner" + b + "-self-test"}
+	var inputs[] text = [] text { "axiom" + a, "axiom" + b}
+	for index := 0; index < len(compared); index ++ {
+		let product text = compared[index]
+		pairs = append(pairs, list([] text { product + a + ".axb", product + b + ".axb"}))
+		inputs = append(inputs, product + a + ".axb", product + b + ".axb")
+	}
+	needs = append(needs, "linker" + a, "linker" + b, "runner-payload" + a, "runner-payload" + b, "compiler" + a, "compiler" + b, "toolchain" + a, "toolchain" + b)
+	let selfTest json.Value = field(runner, "selfTest")
+	let selfArgs, selfArgsOK = strings(selfTest, "args")
+	stages = append(stages, processStage("fixed-point", "native", needs, inputs, [] text { "fixed-point"}, "axiom" + b, "artifact:axiom" + b,
+	selfArgs, number(selfTest, "exit"), 30000, 10, ",\"equalArtifacts\":[" + join(pairs, ",") + "],\"receipt\":{\"file\":\"fixed-point\",\"contents\":" +
+	q("generation " + raw.Decimal(fixedPoint) + " equals generation " + raw.Decimal(fixedPoint + 1) + " for runner, linker, compiler and toolchain\n") + "}"))
+	stages = append(stages, "{\"id\":\"package\",\"kind\":\"package\",\"needs\":[\"fixed-point\"],\"inputs\":" +
+	list([] text { "source-inventory", "axiom" + a, "compiler" + a + ".axb", "toolchain" + a + ".axb"}) +
+	",\"outputs\":[\"distribution\",\"SHA256SUMS\",\"PROVENANCE.json\"],\"builder\":\"qualification-orchestrator\",\"timeoutMs\":120000," +
+	"\"memoryFloorPercent\":10,\"action\":{\"type\":\"assemble\",\"executable\":\"/bin/sh\",\"args\":" +
+	list([] text { "source:" + assemble, "--assemble", "artifact:compiler" + a + ".axb", "artifact:toolchain" + a + ".axb", "artifact:distribution"}) +
+	",\"acceptedExit\":0,\"runner\":" + q("artifact:axiom" + a) + ",\"compiler\":" + q("artifact:compiler" + a + ".axb") + "}}")
+	var targets text = "\"build\":[\"package\"],\"preflight\":[\"preflight\"],\"release\":[\"release-verification\"]"
+	var installed[] text = [] text {}
+	let required[] text = [] text { "regressions", "runner", "native-abi", "examples"}
+	let ids[] text = [] text { "regression-suite", "runner-regressions", "native-abi-source", "maintained-examples"}
+	for index := 0; index < len(required); index ++ {
+		let suite json.Value = field(suites, required[index])
+		if suite.Kind != json.Kind.Object || ! relative(name(suite, "target")) || name(suite, "fixtures") == "" {
+			return "", "tests.suites must declare " + required[index]
+		}
+		var isolatedHere[] text = [] text {}
+		var repeatsHere text = ""
+		if index == 0 {
+			isolatedHere = isolated
+			repeatsHere = join(repeats, ",")
+		}
+		installed = append(installed, installedJob(ids[index], suite, field(suite, "legacyCompiler").Truth, isolatedHere, repeatsHere))
+	}
+	let graphSuites[] text = [] text { "products", "reference"}
+	for index := 0; index < len(graphSuites); index ++ {
+		let suite json.Value = field(suites, graphSuites[index])
+		if suite.Kind == json.Kind.Invalid{ continue}
+		let stage, problem = graphTest(graphSuites[index], suite)
+		if problem != "" { return "", problem}
+		stages = append(stages, stage)
+		targets += "," + q(graphSuites[index]) + ":[" + q(graphSuites[index]) + "]"
+	}
+	stages = append(stages, "{\"id\":\"release-verification\",\"kind\":\"release\",\"needs\":[\"package\"],\"inputs\":[\"distribution\",\"source-inventory\"]," +
+	"\"outputs\":[\"release-evidence\",\"equivalence-report\"],\"builder\":\"installed-verifier\",\"timeoutMs\":1800000,\"memoryFloorPercent\":25}")
+	var stockDirectory text = seed
+	for index := 0; index < len(seed); index ++ {
+		if seed[index] == '/' { stockDirectory = seed[index + 1:]}
+	}
+	let build text = "\"build\":{\"target\":" + q(target) + ",\"slots\":4,\"environment\":" + list(environment) +
+	",\"sourceManifest\":" + q(sources) + ",\"seedDirectory\":" + q(seed) + ",\"seedPolicy\":\"installed\"," +
+	"\"seedFiles\":{\"distribution\":[\"axiom\",\"compiler.axb\"],\"installed\":[\"bin/axiom\",\"lib/axiom/compiler.axb\"]," +
+	"\"distributionProvenance\":\"PROVENANCE.json\",\"installedProvenance\":\"share/axiom/PROVENANCE.json\"}," +
+	"\"sourceGroups\":{\"native-active-sources\":\"axiom\",\"compiler-active-sources\":\"compiler.axb\",\"toolchain-active-sources\":\"toolchain.axb\"}," +
+	"\"stages\":[" + join(stages, ",") + "]}"
+	let preflight text = "\"preflight\":{\"mandatory\":[\"source-hygiene\",\"active-source-closure\",\"one-post-freeze-full-replay\"]," +
+	"\"omitted\":[\"products\",\"examples\",\"reference-syntax\"],\"schedule\":\"serial-source-order-v1\",\"seed\":\"sha256:changed-inputs\"," +
+	"\"defaultSuite\":\"full-regressions\",\"defaultReason\":\"recipe version 3 has no ownership map\",\"emptyReason\":\"no changed inputs declared\"," +
+	"\"checkOrder\":[\"source-hygiene\",\"active-source-closure\",\"selected-suites\",\"verify-stable-inputs\"],\"sourceManifest\":" + q(sources) + "," +
+	"\"inputGroups\":[\"bootstrap\",\"scripts\",\"toolchain\",\"test\",\"testdata\",\"lang-examples\",\"products\"]," +
+	"\"testArguments\":[\"test\",\"--run\",\"suite:filter\",\"--repeat\",\"suite:repeat\",\"--seed\",\"preflight:seed\",\"--fail-fast\",\"--json\",\"--fixtures\",\"suite:fixtures\",\"suite:target\"]," +
+	"\"fixtures\":\"testdata\",\"fallbackTarget\":\"test/toolchain\",\"testTimeoutMs\":300000,\"evidencePattern\":\"focused-\"," +
+	"\"suites\":{\"TestBootstrapPairDispatch\":{\"repeat\":1,\"targets\":[\"test/toolchain/m18/bootstrap_test.ax\"]},\"full-regressions\":{\"use\":\"TestBootstrapPairDispatch\"}}," +
+	"\"ownership\":[]}"
+	let verification text = "\"verification\":{\"archiveScript\":" + q(archive) + ",\"installScript\":" + q(install) +
+	",\"distribution\":" + q(seed) + ",\"stockDirectory\":" + q(stockDirectory) + ",\"stageMetadata\":" + q(stageMetadata) +
+	",\"sourceExclusions\":" + list(sourceExclusions) + ",\"verifierExclusions\":" + list(verifierExclusions) +
+	",\"candidateArchive\":\"candidate.tar.gz\",\"installedJobs\":[" + join(installed, ",") + "]}"
+	return "{\"version\":3,\"targets\":{" + targets + "}," + build + "," + preflight + "," + verification + "}", ""
 }
 
 type Stage struct {
@@ -312,6 +564,12 @@ type InstalledJob struct {
 	Target text
 	TimeoutMS int
 	LegacyCompiler bool
+	// Isolated names test files, relative to Target, that never run at
+	// the same time as each other.
+	Isolated[] text
+	// IsolatedRepeat gives the change tier's repeat count for each
+	// isolated file, in the same order.
+	IsolatedRepeat[] int
 }
 
 type Verification struct {
@@ -324,55 +582,35 @@ type Verification struct {
 	SourceExclusions[] text
 	VerifierExclusions[] text
 	InstalledJobs[] InstalledJob
-	Reproduction ReproductionPaths
-	ReproductionJobs[] ReproductionJob
-	ReproductionIDs map[text] text
 	ProbeInputs map[text] text
 }
 
-type ReproductionPaths struct {
-	NativeBackend text
-	NativeRunner text
-	Compiler text
-	Toolchain text
-	AssemblyScript text
-}
-
-type ReproductionJob struct {
-	Job localrunner.Job
-	Role text
-}
-
-fn reproductionJobs(definition json.Value) -> ([] ReproductionJob, map[text] text, text) {
-	let authored json.Value = field(definition, "jobs")
-	let roles[] text = [] text { "native-r0-backend", "native-r0-runner", "native-r1", "native-r1-self-test",
-		"native-r1-backend", "native-r1-runner", "native-r2", "portable-c1", "portable-t1-toolchain",
-		"portable-t1-compiler", "portable-t1", "portable-t2-toolchain", "portable-t2-compiler", "portable-self-rebuild"}
-	var result[] ReproductionJob = [] ReproductionJob{}
-	var jobs[] localrunner.Job = [] localrunner.Job{}
-	let ids map[text] text = make(map[text] text)
-	let known map[text] bool = make(map[text] bool)
-	for index := 0; index < len(roles); index ++ { known[roles[index]] = true}
-	if authored.Kind != json.Kind.Array || len(authored.Values) != len(roles) {
-		return result, ids, "qualification requires every independent reproduction proof role"
-	}
-	for index := 0; index < len(authored.Values); index ++ {
-		let entry json.Value = authored.Values[index]
-		let id text = name(entry, "id")
-		let role text = name(entry, "role")
-		let needs, valid = strings(entry, "needs")
-		if ! valid || ! known[role] || ids[role] != "" || field(entry, "action").Kind != json.Kind.Invalid{
-			return result, ids, "invalid or duplicate reproduction proof role " + role
-		}
-		let job localrunner.Job = localrunner.Job{ ID: id, Needs: needs, Inputs: [] text {}, Outputs: [] text {},
-			Action: localrunner.Action{ Kind: localrunner.ActionKind.InstalledAdapter, Binding: role, Arguments: [] text {}},
-			AcceptedExit: [] int {}, TimeoutMS: number(entry, "timeoutMs")}
-		result = append(result, ReproductionJob{ Job: job, Role: role})
-		jobs = append(jobs, job)
-		ids[role] = id
-	}
-	let plan, invalid = localrunner.PlanJobs(jobs, 2)
-	return result, ids, invalid
+// ProbeInputs names the checkout files that the release verifier's native
+// and distribution probes read. They belong to the probes, not to the
+// recipe (M54-REC-05).
+fn ProbeInputs() -> map[text] text {
+	let inputs map[text] text = make(map[text] text)
+	inputs["distributionTests"] = "test/release"
+	inputs["equivalenceReference"] = "testdata/m61/622-equivalence/reference.txt"
+	inputs["equivalenceExpected"] = "testdata/m61/622-equivalence/accepted-positive.tsv"
+	inputs["equivalenceCorpus"] = "testdata/m61/622-equivalence/corpus.txt"
+	inputs["forbiddenTool"] = "test/release/native-forbidden-tool.ax"
+	inputs["loopbackClient"] = "test/release/native-loopback-probe.ax"
+	inputs["loopbackService"] = "lang-examples/http-json-service"
+	inputs["encoder"] = "testdata/m64/638-aarch64/encoder.ax"
+	inputs["arm64"] = "bootstrap/native/arm64/module.ax"
+	inputs["tag"] = "testdata/m64/638-aarch64/tag.ax"
+	inputs["arithmetic"] = "testdata/m62/627-aarch64/arithmetic.ax"
+	inputs["calls"] = "testdata/m62/627-aarch64/calls.ax"
+	inputs["control"] = "testdata/m62/627-aarch64/control.ax"
+	inputs["memory"] = "testdata/m62/627-aarch64/memory.ax"
+	inputs["nativeBackend"] = "testdata/m62/627-native-backend/main.ax"
+	inputs["unsupported"] = "testdata/m62/627-aarch64/unsupported.ax"
+	inputs["unresolved"] = "testdata/m64/639-fixups/unresolved.ax"
+	inputs["invalidRegister"] = "testdata/m64/638-aarch64/invalid-register.ax"
+	inputs["compilerProbe"] = "testdata/m6/602-language/main.ax"
+	inputs["legacyExampleVerifier"] = "lang-examples/verify.sh"
+	return inputs
 }
 
 fn VerificationSettings(loaded Loaded) -> (Verification, text) {
@@ -385,47 +623,12 @@ fn VerificationSettings(loaded Loaded) -> (Verification, text) {
 	let candidateArchive text = name(definition, "candidateArchive")
 	let exclusions, excluded = strings(definition, "sourceExclusions")
 	let verifierExclusions, verifierExcluded = strings(definition, "verifierExclusions")
-	let proofs, validProofs = strings(definition, "proofs")
 	if ! localrunner.RelativeFile(archiveScript) || ! localrunner.RelativeFile(installScript) || ! localrunner.RelativeFile(distribution) ||
 	! localrunner.RelativeFile(stockDirectory) || ! localrunner.RelativeFile(stageMetadata) || ! localrunner.RelativeFile(candidateArchive) ||
-	! excluded || ! verifierExcluded || ! validProofs {
+	! excluded || ! verifierExcluded {
 		return Verification{}, "invalid recipe archive or verification bindings"
 	}
-	let reproduction json.Value = field(definition, "reproduction")
-	let paths ReproductionPaths = ReproductionPaths{ NativeBackend: name(reproduction, "nativeBackend"), NativeRunner: name(reproduction, "nativeRunner"),
-		Compiler: name(reproduction, "compiler"), Toolchain: name(reproduction, "toolchain"), AssemblyScript: name(reproduction, "assemblyScript")}
-	if ! localrunner.RelativeFile(paths.NativeBackend) || ! localrunner.RelativeFile(paths.NativeRunner) ||
-	! localrunner.RelativeFile(paths.Compiler) || ! localrunner.RelativeFile(paths.Toolchain) || ! localrunner.RelativeFile(paths.AssemblyScript) {
-		return Verification{}, "invalid native or portable reproduction source path"
-	}
-	let reproductionPlan, reproductionIDs, planProblem = reproductionJobs(reproduction)
-	if planProblem != "" { return Verification{}, planProblem}
-	let probes json.Value = field(definition, "probeInputs")
-	let requiredProbes[] text = [] text { "distributionTests", "equivalenceReference", "equivalenceExpected", "equivalenceCorpus",
-		"forbiddenTool", "loopbackClient", "loopbackService", "encoder", "arm64", "tag", "arithmetic", "calls", "control", "memory",
-		"nativeBackend", "unsupported", "unresolved", "invalidRegister", "compilerProbe", "legacyExampleVerifier"}
-	if probes.Kind != json.Kind.Object || len(probes.Names) != len(requiredProbes) {
-		return Verification{}, "invalid qualification probe input bindings"
-	}
-	let probeInputs map[text] text = make(map[text] text)
-	for index := 0; index < len(requiredProbes); index ++ {
-		let role text = requiredProbes[index]
-		let value text = name(probes, role)
-		if ! localrunner.RelativeFile(value) { return Verification{}, "invalid qualification probe input " + role}
-		probeInputs[role] = value
-	}
-	let declared map[text] bool = make(map[text] bool)
-	for index := 0; index < len(proofs); index ++ {
-		let proof text = proofs[index]
-		if declared[proof]{ return Verification{}, "duplicate required proof " + proof}
-		declared[proof] = true
-	}
-	let required[] text = [] text { "installed-preflight", "bootstrap-bridge", "archive-handoff", "native-reproduction",
-		"portable-reproduction", "M18-release", "regressions"}
-	if len(proofs) != len(required) { return Verification{}, "qualification requires the complete release proof contract"}
-	for index := 0; index < len(required); index ++ {
-		if ! declared[required[index]]{ return Verification{}, "qualification recipe omits required proof " + required[index]}
-	}
+	let probeInputs map[text] text = ProbeInputs()
 	let configured json.Value = field(definition, "installedJobs")
 	if configured.Kind != json.Kind.Array{ return Verification{}, "invalid installed regression jobs"}
 	let jobs map[text] InstalledJob = make(map[text] InstalledJob)
@@ -441,7 +644,27 @@ fn VerificationSettings(loaded Loaded) -> (Verification, text) {
 		! localrunner.RelativeFile(target) || timeout < 1 || timeout > localrunner.MaximumTimeoutMS() || legacy.Kind != json.Kind.Boolean{
 			return Verification{}, "invalid installed regression job " + id
 		}
-		jobs[id] = InstalledJob{ ID: id, Fixtures: fixtures, Target: target, TimeoutMS: timeout, LegacyCompiler: legacy.Truth}
+		var isolated[] text = [] text {}
+		if field(job, "isolated").Kind != json.Kind.Invalid{
+			let listed, listedValid = strings(job, "isolated")
+			if ! listedValid { return Verification{}, "invalid isolated test files for installed job " + id}
+			for entry := 0; entry < len(listed); entry ++ {
+				if ! localrunner.RelativeFile(listed[entry]) { return Verification{}, "invalid isolated test file " + listed[entry]}
+			}
+			isolated = listed
+		}
+		var repeats[] int = [] int {}
+		let counts json.Value = field(job, "isolatedRepeat")
+		for entry := 0; entry < len(isolated); entry ++ {
+			var repeat int = 1
+			if entry < len(counts.Values) {
+				let parsed, parsedOK = raw.JSONInt(counts.Values[entry].Scalar)
+				if parsedOK && parsed > 0 { repeat = parsed}
+			}
+			repeats = append(repeats, repeat)
+		}
+		jobs[id] = InstalledJob{ ID: id, Fixtures: fixtures, Target: target, TimeoutMS: timeout, LegacyCompiler: legacy.Truth,
+			Isolated: isolated, IsolatedRepeat: repeats}
 		seen[id] = true
 	}
 	var ordered[] InstalledJob = [] InstalledJob{}
@@ -453,7 +676,7 @@ fn VerificationSettings(loaded Loaded) -> (Verification, text) {
 	}
 	return Verification{ ArchiveScript: archiveScript, InstallScript: installScript, Distribution: distribution, StockDirectory: stockDirectory,
 		StageMetadata: stageMetadata, CandidateArchive: candidateArchive, SourceExclusions: exclusions, VerifierExclusions: verifierExclusions,
-		InstalledJobs: ordered, Reproduction: paths, ReproductionJobs: reproductionPlan, ReproductionIDs: reproductionIDs, ProbeInputs: probeInputs}, ""
+		InstalledJobs: ordered, ProbeInputs: probeInputs}, ""
 }
 
 fn focusSuite(definition json.Value, suites json.Value, label text) -> (Suite, text) {

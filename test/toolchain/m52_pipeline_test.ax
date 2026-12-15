@@ -65,14 +65,18 @@ fn TestM52PipelineReportsSkippedJobsAsValidJSON() {
 }
 
 fn TestM52QualificationResolvesNamedTargetInDependencyOrder() {
-	fixture_support.Stage("m52/qualification-targets", "checkout")
+	// Recipe version 3 derives the stages (M54); the target rules are unchanged.
+	fixture_support.Stage("m54/recipe-v3", "checkout")
 	let plan test.CommandResult = fixture_support.Run([] text { "qualify", "plan", "--target", "build", "--root", "checkout"}, 0)
 	fixture_support.RequireText(plan.Stdout, "\"target\":\"build\"")
-	fixture_support.RequireText(plan.Stdout, "\"fixtureInputs\":{\"sample\":[\"payload.txt\"]}")
-	let freeze int = text.Index(plan.Stdout, "\"name\":\"freeze\"")
-	let work int = text.Index(plan.Stdout, "\"name\":\"renamed-job\"")
-	fixture_support.Require(freeze >= 0 && work > freeze &&
-	! text.Contains(plan.Stdout, "\"name\":\"manual-retention\""), "plan did not select only the build dependency closure")
+	let preflight int = text.Index(plan.Stdout, "\"name\":\"preflight\"")
+	let first int = text.Index(plan.Stdout, "\"name\":\"runner-g1\"")
+	let package int = text.Index(plan.Stdout, "\"name\":\"package\"")
+	fixture_support.Require(preflight >= 0 && first > preflight && package > first &&
+	! text.Contains(plan.Stdout, "\"name\":\"products\"") && ! text.Contains(plan.Stdout, "\"name\":\"release-verification\""),
+	"plan did not select only the build dependency closure")
+	let products test.CommandResult = fixture_support.Run([] text { "qualify", "plan", "--target", "products", "--root", "checkout"}, 0)
+	fixture_support.RequireText(products.Stdout, "\"fixtureInputs\":{\"products\":[\"products\",\"test/products\"]}")
 	let invalid test.CommandResult = fixture_support.Run([] text { "qualify", "plan", "--root", "checkout", "--target", "missing"}, 2)
 	fixture_support.RequireText(invalid.Stderr, "unknown qualification target missing")
 	let workspace text = raw.TestFixtureRoot(".")
@@ -82,5 +86,12 @@ fn TestM52QualificationResolvesNamedTargetInDependencyOrder() {
 		Environment: [] text { "AXIOM_CAPABILITIES=process.exec"}})
 	fixture_support.Require(unbound.Outcome == test.CommandOutcome.Exited && unbound.ExitStatus == 2,
 	"unbound fixture target ran: " + unbound.Stdout + unbound.Stderr)
-	fixture_support.RequireText(unbound.Stderr, "target requires --fixture-root sample=/absolute/path")
+	fixture_support.RequireText(unbound.Stderr, "target requires --fixture-root products=/absolute/path")
+}
+
+fn TestM54RecipeVersionTwoIsRejected() {
+	fixture_support.Stage("m52/qualification-targets", "legacy")
+	let legacy test.CommandResult = fixture_support.Run([] text { "qualify", "plan", "--root", "legacy"}, 2)
+	fixture_support.RequireText(legacy.Stderr, "qualification recipe version must be 3")
+	fixture_support.RequireText(legacy.Stderr, "bootstrap.products")
 }

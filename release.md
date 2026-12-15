@@ -4,6 +4,28 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M54 · Fast release qualification
+
+- `toolchain/qualification.yml` is recipe version 3 (70 lines, was 749). It
+  declares the bootstrap products and a fixed-point depth; `axiom qualify`
+  derives the stages. Version 2 recipes are rejected.
+- A release proves the fixed point once: the seed builds generation 1, which
+  builds generation 2, and the two must be byte-identical. The verifier no
+  longer rebuilds runner, compiler or toolchain generations. The receipt
+  records `fixedPoint` digests and stage keys and a cached `seedCheck`.
+- The verifier runs the regression suite one test file per lane, in
+  `min(cores - 2, 8)` lanes, with timing-sensitive files in one chain.
+  `axiom test --file PATH` selects test files.
+- `axiom qualify change` runs the change tier, and `qualify release --resume`
+  reuses the passing work of an earlier release with the same inputs.
+  `qualify release` refuses a git root with untracked or ignored files.
+- Owned child processes start with SIGINT and SIGQUIT at their defaults and
+  inherit only standard input, output and error.
+- M47 conformance fixtures moved to `testdata/m47/qualification-cases.yml`;
+  cases 4703 and 4704 and `scripts/bootstrap-m46-bridge.sh` were removed.
+- Upgrade note: release from a `git archive` export, and convert a private
+  version 2 recipe by declaring `bootstrap.products` and `bootstrap.fixedPoint`.
+
 ## M53 · Self-hosting seed and release paths
 
 - `release/darwin-arm64` is refreshed and builds the current source; a
