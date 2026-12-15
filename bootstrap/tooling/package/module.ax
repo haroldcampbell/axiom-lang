@@ -121,10 +121,10 @@ fn BuildCommand(args[] text, compileSource CompileSource) -> int {
 fn emitBuildAdvice(options frontend.BuildOptions) {
 	for index := 0; index < len(options.Advice); index ++ {
 		let advice diagnostics.Advisory = options.Advice[index]
-		if len(options.StagedRoot) > 0 {
-			let relative, related = raw.PathRelative(options.StagedRoot, advice.Path)
+		// Package builds report advice only for the root package's own sources.
+		if len(options.SourceRoot) > 0 {
+			let relative, related = raw.PathRelative(options.SourceRoot, advice.Path)
 			if ! related || relative == ".." || text.HasPrefix(relative, "../") || raw.IsAbs(relative) { continue}
-			advice.Path = raw.PathJoin(options.SourceRoot, relative)
 		}
 		diagnostics.InterpolationPrefix(advice)
 	}
@@ -548,45 +548,30 @@ fn buildLockedPackageWithOptions(root text, output text, requestedCache text, ma
 			return reject("stale or invalid lockfile")
 		}
 	}
-	var work text = ""
-	work, ok = raw.TempDir("axiom-package-")
-	if ! ok { return common.Operational("package", "could not create temporary source root")}
-	let sourceRoot text = raw.PathJoin(work, "src")
-	if ! raw.MkdirAll(sourceRoot, 448) {
-		raw.RemoveAll(work)
-		return common.Operational("package", "could not create temporary source root")
-	}
-	for packageIndex := 0; packageIndex < len(packages); packageIndex ++ {
-		let prefix text = stagedSourceRoot(sourceRoot, packageIndex)
-		if ! copySources(packages[packageIndex], prefix) {
-			raw.RemoveAll(work)
-			return reject("could not materialize package sources")
-		}
-	}
-	let policies[] frontend.PackagePolicy = packagePolicies(sourceRoot, packages, records)
+	// Compile every package where it already lives. The root package and each
+	// locked payload were listed and validated by readPackage, so diagnostics
+	// name the files the user can open rather than a temporary copy.
+	let policies[] frontend.PackagePolicy = packagePolicies(packages, records)
+	let sourceRoot text = packageSourceRoot(rootPackage)
 	let entry text = raw.PathJoin(sourceRoot, "main.ax")
 	if ! raw.IsRegular(entry) {
-		raw.RemoveAll(work)
 		cli.Err(root + ":1:1: AX104: expected src/main.ax with an executable main declaration\n")
 		return 1
 	}
-	options.StagedRoot = sourceRoot
-	options.SourceRoot = raw.PathJoin(root, rootPackage.Manifest.Source)
+	options.SourceRoot = sourceRoot
 	let status int = compileSource(entry, output, policies, scopePolicy, options)
-	raw.RemoveAll(work)
 	return status
 }
 
-fn stagedSourceRoot(sourceRoot text, index int) -> text {
-	if index == 0 { return sourceRoot}
-	return raw.PathJoin(raw.PathDir(sourceRoot), "package-" + text.FormatInt(index))
+fn packageSourceRoot(packageData PackageData) -> text {
+	return raw.PathJoin(packageData.Root, packageData.Manifest.Source)
 }
 
-fn packagePolicies(sourceRoot text, packages[] PackageData, records[] LockedRecord) -> [] frontend.PackagePolicy{
+fn packagePolicies(packages[] PackageData, records[] LockedRecord) -> [] frontend.PackagePolicy{
 	var policies[] frontend.PackagePolicy = [] frontend.PackagePolicy{}
 	for packageIndex := 0; packageIndex < len(packages); packageIndex ++ {
 		let item PackageData = packages[packageIndex]
-		let root text = stagedSourceRoot(sourceRoot, packageIndex)
+		let root text = packageSourceRoot(item)
 		var api text = ""
 		var exports[] text = [] text {}
 		let recordIndex int = lockedRecordIndex(records, item.Manifest.Package, item.Manifest.Release)
@@ -601,7 +586,7 @@ fn packagePolicies(sourceRoot text, packages[] PackageData, records[] LockedReco
 			let dependency Dependency = item.Manifest.Dependencies[dependencyIndex]
 			let target int = packageDataIndex(packages, dependency.Package, dependency.Release)
 			if target < 0 { continue}
-			let targetRoot text = stagedSourceRoot(sourceRoot, target)
+			let targetRoot text = packageSourceRoot(packages[target])
 			edges = append(edges, frontend.PackageEdge{ Alias: dependency.Alias, TargetRoot: targetRoot, TargetPackage: dependency.Package})
 		}
 		policies = append(policies, frontend.PackagePolicy{ SourceRoot: root, Package: item.Manifest.Package,
@@ -952,20 +937,6 @@ fn seedPackage(cache text, packageData PackageData) -> bool {
 	var message text = ""
 	copied, ok, message = readPackage(destination)
 	return ok && copied.Digest == packageData.Digest
-}
-
-fn copySources(packageData PackageData, destination text) -> bool {
-	let sourceRoot text = raw.PathJoin(packageData.Root, packageData.Manifest.Source)
-	let files[] text = packageData.Files
-	var ok bool = false
-	for index := 0; index < len(files); index ++ {
-		if ! text.HasSuffix(files[index], ".ax") { continue}
-		let destinationPath text = raw.PathJoin(destination, files[index])
-		var value[] byte = [] byte {}
-		value, ok = raw.ReadBytes(raw.PathJoin(sourceRoot, files[index]), 1048576)
-		if ! ok || ! raw.MkdirAll(raw.PathDir(destinationPath), 448) || ! raw.AtomicWrite(destinationPath, value) { return false}
-	}
-	return true
 }
 
 fn sortLockedRecords(records[] LockedRecord) -> [] LockedRecord{

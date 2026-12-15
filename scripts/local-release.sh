@@ -1,9 +1,15 @@
 #!/bin/sh
 set -eu
 
+# release/current    the active local release; a stable path for AXIOM_PATH
+#                    and PATH. retain switches it to the new release.
+# release/versions/  retained local releases (ignored by git)
+# release/darwin-arm64  the tracked bootstrap seed that builds the next
+#                    toolchain. seed replaces it from a qualified distribution.
 usage() {
   echo 'usage: sh scripts/local-release.sh retain ID QUALIFIED_DISTRIBUTION [PRIVATE_VSIX]' >&2
   echo '       sh scripts/local-release.sh activate ID' >&2
+  echo '       sh scripts/local-release.sh seed QUALIFIED_DISTRIBUTION' >&2
   exit 2
 }
 
@@ -12,14 +18,17 @@ fail() { printf 'local-release: %s\n' "$*" >&2; exit 1; }
 case "${1:-}" in
   retain) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage ;;
   activate) [ "$#" -eq 2 ] || usage ;;
+  seed) [ "$#" -eq 2 ] || usage ;;
   *) usage ;;
 esac
 action=$1
 id=$2
-case "$id" in
-  ''|[!a-z0-9]*|*[!a-z0-9._-]*) usage ;;
-esac
-[ "${#id}" -le 128 ] || usage
+if [ "$action" != seed ]; then
+  case "$id" in
+    ''|[!a-z0-9]*|*[!a-z0-9._-]*) usage ;;
+  esac
+  [ "${#id}" -le 128 ] || usage
+fi
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
 release=$root/release
@@ -53,6 +62,18 @@ smoke() {
   [ "$result" = 42 ] || fail "build/run smoke check returned: $result"
 }
 
+activate() {
+  [ -d "$version" ] && [ ! -L "$version" ] || fail "release $id is missing"
+  [ ! -e "$current" ] || [ -L "$current" ] || fail 'release/current is occupied by a file or directory'
+  (cd "$version" && shasum -a 256 -c SHA256SUMS >/dev/null)
+  rm -f "$work/probe" "$work/current"
+  ln -s "$version" "$work/probe"
+  smoke "$work/probe/bin/axiom"
+  ln -s "versions/$id" "$work/current"
+  mv -fh "$work/current" "$current"
+  printf '%s -> versions/%s\n' "$current" "$id"
+}
+
 if [ "$action" = retain ]; then
   [ ! -e "$version" ] && [ ! -L "$version" ] || fail "release $id already exists"
   dist=$(CDPATH= cd -- "$3" && pwd -P) || fail "distribution not found: $3"
@@ -80,13 +101,28 @@ if [ "$action" = retain ]; then
   )
   mv -h "$work/install" "$version"
   printf 'Retained %s\n' "$version"
+  # The newest retained release is the active one.
+  activate
+elif [ "$action" = activate ]; then
+  activate
 else
-  [ -d "$version" ] && [ ! -L "$version" ] || fail "release $id is missing"
-  [ ! -e "$current" ] || [ -L "$current" ] || fail 'release/current is occupied by a file or directory'
-  (cd "$version" && shasum -a 256 -c SHA256SUMS >/dev/null)
-  ln -s "$version" "$work/probe"
-  smoke "$work/probe/bin/axiom"
-  ln -s "versions/$id" "$work/current"
-  mv -fh "$work/current" "$current"
-  printf '%s -> versions/%s\n' "$current" "$id"
+  # Replace the tracked seed with a qualified distribution, normally
+  # EVIDENCE/checkout/release/darwin-arm64 from axiom qualify release.
+  dist=$(CDPATH= cd -- "$2" && pwd -P) || fail "distribution not found: $2"
+  seed=$release/darwin-arm64
+  [ "$dist" != "$(CDPATH= cd -- "$seed" 2>/dev/null && pwd -P)" ] || fail 'distribution is already the seed'
+  for required in axiom compiler.axb toolchain.axb PROVENANCE.json SHA256SUMS toolchain/stage0.json; do
+    [ -f "$dist/$required" ] || fail "distribution is missing $required"
+  done
+  (cd "$dist" && shasum -a 256 -c SHA256SUMS >/dev/null) || fail 'distribution checksums do not match'
+  expected=$(sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p' "$dist/toolchain/stage0.json")
+  observed=$(shasum -a 256 "$dist/axiom" | cut -d' ' -f1)
+  [ "$expected" = "$observed" ] || fail 'distribution runner does not match its stage0.json'
+  smoke "$dist/axiom"
+  cp -R "$dist" "$work/seed"
+  rm -rf "$work/previous"
+  [ ! -e "$seed" ] || mv "$seed" "$work/previous"
+  mv "$work/seed" "$seed"
+  cp "$seed/toolchain/stage0.json" "$root/toolchain/stage0.json"
+  printf 'Seeded %s from %s\n' "$seed" "$dist"
 fi

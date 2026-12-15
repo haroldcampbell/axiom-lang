@@ -140,16 +140,25 @@ Each rebuilt tree contains the compiler and toolchain payloads, all declared
 Axiom/data sources, standard-library sources, provenance and checksums.
 `toolchain/active-sources.txt` is the complete input closure.
 
+## Release folders
+
+| Path | Tracked | Role |
+|---|---|---|
+| `release/darwin-arm64` | yes | The bootstrap seed. A fresh clone builds the toolchain from it. |
+| `release/versions/<id>` | no | Retained local releases. |
+| `release/current` | no | Link to the active local release. Point `AXIOM_PATH` or `PATH` here. |
+
 ## Retain and switch local releases
 
 After a major milestone or batch passes qualification, save its staged
-distribution under a new ID and activate it. Run from the source checkout:
+distribution under a new ID. `retain` also activates it, so
+`release/current` always names the newest release. Run from the source
+checkout:
 
 ```sh
 id=batch-5-d4650ca
 sh scripts/local-release.sh retain "$id" "$work/release/darwin-arm64"
-sh scripts/local-release.sh activate "$id"
-./release/current/bin/axiom --help
+./release/current/bin/axiom --version
 ```
 
 Use the ID and staging directory of the batch you qualified. Pass an
@@ -162,6 +171,22 @@ files and smoke-tests the runner before switching `current`.
 List installed versions with `ls release/versions`. To run an earlier
 release directly, use `release/versions/<id>/bin/axiom`. To switch the
 default back, run `sh scripts/local-release.sh activate <id>`.
+
+### Refresh the bootstrap seed
+
+Refresh the tracked seed when it can no longer build the current sources,
+or to adopt a new qualified baseline. Use the distribution that
+`axiom qualify release` staged in its evidence:
+
+```sh
+sh scripts/local-release.sh seed "$release_evidence/checkout/release/darwin-arm64"
+```
+
+The helper checks the distribution's checksums and its runner against
+`toolchain/stage0.json`, then runs a native self-test and a build/run
+smoke check. It then replaces `release/darwin-arm64` and copies the matching
+`toolchain/stage0.json`. Commit both, then prove that a forced-clean
+`axiom qualify release --seed release/darwin-arm64 --no-cache` passes.
 Run `./release/current/bin/axiom --version` for the active release ID and
 build fingerprint. The fingerprint identifies the exact runner, compiler
 and toolchain bytes. Standalone runners report their own digest.
@@ -190,7 +215,15 @@ The stock archive uses its matching source revision for reproducibility
 checks. [Stock verification replay](release.md#replay-the-m18-stock-verification).
 
 The qualification graph can build from a bootstrap seed before running the M18
-release gate. Use a new evidence directory for each invocation and share the
+release gate. `qualify` starts processes; the checked-in `axiom.json`
+grants it `process.exec`:
+
+```json
+{"qualify": {"capabilities": ["process.exec"]}}
+```
+
+`axiom qualify` reads this from `--root` (or the current directory) only
+when `AXIOM_CAPABILITIES` is unset, and honors only `process.exec`. Use a new evidence directory for each invocation and share the
 cache between a baseline and its repairs.
 
 ```sh
@@ -200,12 +233,12 @@ baseline=$(mktemp -d)
 repair=$(mktemp -d)
 release_evidence=$(mktemp -d)
 axiom qualify plan
-AXIOM_CAPABILITIES=process.exec axiom qualify build \
+axiom qualify build \
   --root "$PWD" --seed "$seed" --evidence "$baseline" --cache "$cache"
 # After a toolchain-only change, read build-report.json for native and compiler hits.
-AXIOM_CAPABILITIES=process.exec axiom qualify build \
+axiom qualify build \
   --root "$PWD" --seed "$seed" --evidence "$repair" --cache "$cache"
-AXIOM_CAPABILITIES=process.exec axiom qualify release \
+axiom qualify release \
   --root "$PWD" --seed "$seed" --evidence "$release_evidence" --cache "$cache" --no-cache
 ```
 
