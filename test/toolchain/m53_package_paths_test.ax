@@ -1,0 +1,48 @@
+module m53packagepaths
+use std.test
+
+// M53 compiles packages in place. Every spelling of the package root must
+// build the same program, and a rejected build must name the user's file.
+
+fn require(condition bool, message text) {
+	if ! condition { raw.TestFail(message)}
+}
+
+fn build(label text, root text, expected i32) -> test.CommandResult{
+	let result test.CommandResult = test.RunAxiom([] text { "build", "-o", label + ".axb", root})
+	require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+	label + ": expected exit " + raw.Decimal(expected) + ", observed " + raw.Decimal(result.ExitStatus) + "\n" + result.Stderr)
+	return result
+}
+
+fn spellings() -> [] text {
+	return[] text { "package", "./package", "package/", raw.TestFixtureRoot(".") + "/package"}
+}
+
+// Case 5305: valid builds of every root spelling run the same program.
+fn TestM53PackageRootSpellingsBuild() {
+	test.Assert(test.StageFixture("m46-modules/accepted", "package"))
+	let roots[] text = spellings()
+	for index := 0; index < len(roots); index ++ {
+		let label text = "valid-" + raw.Decimal(index)
+		build(label, roots[index], 0)
+		let run test.CommandResult = test.RunAxiom([] text { "run", label + ".axb"})
+		require(run.Stdout == "42\n", label + " (" + roots[index] + ") printed " + run.Stdout + run.Stderr)
+	}
+}
+
+// Case 5305: a rejected build names src/main.ax under the package root,
+// never a temporary staging copy, for every root spelling.
+fn TestM53PackageDiagnosticsNameSourceFiles() {
+	test.Assert(test.StageFixture("m46-modules/accepted", "package"))
+	test.Assert(test.StageFixture("m53/invalid-main.ax", "invalid-main.ax"))
+	let invalid, read = raw.ReadBytes("invalid-main.ax", 1048576)
+	require(read && raw.AtomicWrite("package/src/main.ax", invalid), "could not replace package/src/main.ax")
+	let roots[] text = spellings()
+	for index := 0; index < len(roots); index ++ {
+		let result test.CommandResult = build("invalid-" + raw.Decimal(index), roots[index], 1)
+		require(raw.TextContains(result.Stderr, "package/src/main.ax:4:"), roots[index] + ": diagnostic does not name the source file\n" + result.Stderr)
+		require(!raw.TextContains(result.Stderr, "axiom-package-"), roots[index] + ": diagnostic names a staging copy\n" + result.Stderr)
+		require(!raw.TextContains(result.Stderr, "runtime:"), roots[index] + ": compiler failed at runtime\n" + result.Stderr)
+	}
+}
