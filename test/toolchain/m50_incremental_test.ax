@@ -186,6 +186,230 @@ fn TestM50PackageRouteReuse() {
 	require(ran.Stdout == "42\n", "package route changed runtime output")
 }
 
+fn withCache(directory text, trace text) -> [] text {
+	return[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_BUNDLE", "AXIOM_COMPILER_CACHE=" + directory, "AXIOM_COMPILER_TRACE=" + trace}
+}
+
+fn withoutCache(trace text) -> [] text {
+	return[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_BUNDLE", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE=" + trace}
+}
+
+// Build target once with the cache environment and once without reuse.
+// Require identical artifact bytes and runtime output; return the output.
+fn buildAt(label text, target text, cached[] text, clean[] text) -> text {
+	command([] text { "build", "-o", label + "-cached.axb", target}, cached, 0)
+	command([] text { "build", "-o", label + "-clean.axb", target}, clean, 0)
+	require(digest(label + "-cached.axb") == digest(label + "-clean.axb"), label + ": artifact bytes differ")
+	let cachedRun test.CommandResult = command([] text { "run", label + "-cached.axb"}, [] text {}, 0)
+	let cleanRun test.CommandResult = command([] text { "run", label + "-clean.axb"}, [] text {}, 0)
+	require(cachedRun.Stdout == cleanRun.Stdout, label + ": execution output differs")
+	return cachedRun.Stdout
+}
+
+// Require a cached and a reuse-disabled build of target to fail with
+// identical structured diagnostics; return them.
+fn rejectAt(label text, target text, cached[] text, clean[] text) -> text {
+	let warm test.CommandResult = command([] text { "build", "-o", label + "-cached.axb", target},
+	append(cached, "AXIOM_DIAGNOSTIC_FORMAT=json"), 1)
+	let cold test.CommandResult = command([] text { "build", "-o", label + "-clean.axb", target},
+	append(clean, "AXIOM_DIAGNOSTIC_FORMAT=json"), 1)
+	require(stablePaths(warm.Stderr) == stablePaths(cold.Stderr), label + ": diagnostic bytes differ\n" + warm.Stderr + cold.Stderr)
+	return warm.Stderr
+}
+
+// Package builds currently report paths inside a per-invocation staging
+// directory named axiom-package-XXXXXX. Mask only that random suffix.
+fn stablePaths(source text) -> text {
+	let marker text = "axiom-package-"
+	var result text = ""
+	var index int = 0
+	for index < len(source) {
+		if index + len(marker) + 6 <= len(source) && source[index: index + len(marker)] == marker {
+			result += marker + "XXXXXX"
+			index += len(marker) + 6
+		} else {
+			result += source[index: index + 1]
+			index ++
+		}
+	}
+	return result
+}
+
+fn indexOf(source text, needle text) -> int {
+	for index := 0; index + len(needle) <= len(source); index ++ {
+		if source[index: index + len(needle)] == needle { return index}
+	}
+	return-1
+}
+
+fn disposition(trace text, unit text) -> text {
+	let marker text = "{\"unit\":\"" + unit + "\",\"analysis\":\""
+	let start int = indexOf(trace, marker)
+	if start < 0 { raw.TestFail("trace has no unit " + unit + "\n" + trace); return ""}
+	let rest text = trace[start + len(marker):]
+	let cacheAt int = indexOf(rest, "\"cache\":\"")
+	require(cacheAt >= 0, "trace line for " + unit + " has no cache disposition")
+	let tail text = rest[cacheAt + 9:]
+	return tail[: indexOf(tail, "\"")]
+}
+
+// 5002: a renamed checkout root reuses entries keyed by logical paths and
+// still produces the bytes of a clean build at the new location.
+fn TestM50RenamedRootReuse() {
+	test.Assert(test.StageFixture("m50/incremental/base", "source"))
+	test.Assert(test.StageFixture("m50/incremental/base", "renamed"))
+	buildAt("original", "source/main.ax", withCache("cache", "original.jsonl"), withoutCache("original-clean.jsonl"))
+	require(buildAt("renamed", "renamed/main.ax", withCache("cache", "renamed.jsonl"), withoutCache("renamed-clean.jsonl")) == "42\n",
+	"renamed root changed runtime output")
+	let trace text = read("renamed.jsonl")
+	require(count(trace, "\"cache\":\"hit\"") == 5, "renamed root did not reuse logical-path entries\n" + trace)
+}
+
+// 5004: record layout and enum backing values reached through an
+// intermediate import invalidate the unchanged importer.
+fn TestM50RecordAndEnumThroughIntermediate() {
+	test.Assert(test.StageFixture("m50/types/base", "types"))
+	test.Assert(test.StageFixture("m50/types", "variants"))
+	require(buildAt("types", "types/main.ax", withCache("cache", "types.jsonl"), withoutCache("types-clean.jsonl")) == "42\n",
+	"record fixture changed runtime output")
+	overwrite("types/shape/module.ax", "variants/shape-reordered.ax")
+	require(buildAt("reordered", "types/main.ax", withCache("cache", "reordered.jsonl"), withoutCache("reordered-clean.jsonl")) == "42\n",
+	"record field reorder changed runtime output")
+	let reordered text = read("reordered.jsonl")
+	require(disposition(reordered, "types/mid/module.ax") == "miss" && disposition(reordered, "types/main.ax") == "miss",
+	"record layout change did not invalidate the intermediate and root\n" + reordered)
+	overwrite("types/shape/module.ax", "variants/shape-renumbered.ax")
+	let diagnostic text = rejectAt("renumbered", "types/main.ax", withCache("cache", "renumbered.jsonl"), withoutCache("renumbered-clean.jsonl"))
+	require(raw.TextContains(diagnostic, "types/mid/module.ax"), "enum backing change did not reject the unchanged importer\n" + diagnostic)
+}
+
+// 5004: adding a file to a package namespace changes its interface, a
+// conflicting contributor is rejected identically, and removing both
+// returns to the original verified entries.
+fn TestM50NamespaceContribution() {
+	test.Assert(test.StageFixture("m46-modules/accepted", "package"))
+	test.Assert(test.StageFixture("m50/namespace", "variants"))
+	require(buildAt("package", "package", withCache("cache", "package.jsonl"), withoutCache("package-clean.jsonl")) == "42\n",
+	"package fixture changed runtime output")
+	overwrite("package/src/views/extra.ax", "variants/extra.ax")
+	require(buildAt("extra", "package", withCache("cache", "extra.jsonl"), withoutCache("extra-clean.jsonl")) == "42\n",
+	"namespace contribution changed runtime output")
+	require(count(read("extra.jsonl"), "\"cache\":\"hit\"") == 0, "namespace contribution left a stale interface hit\n" + read("extra.jsonl"))
+	overwrite("package/src/views/dup.ax", "variants/duplicate.ax")
+	let diagnostic text = rejectAt("duplicate", "package", withCache("cache", "duplicate.jsonl"), withoutCache("duplicate-clean.jsonl"))
+	require(raw.TextContains(diagnostic, "AX102"), "conflicting contributor was not rejected\n" + diagnostic)
+	require(raw.Remove("package/src/views/dup.ax") && raw.Remove("package/src/views/extra.ax"), "could not remove contributors")
+	require(buildAt("restored", "package", withCache("cache", "restored.jsonl"), withoutCache("restored-clean.jsonl")) == "42\n",
+	"restored namespace changed runtime output")
+	require(digest("restored-cached.axb") == digest("package-clean.axb"), "restored namespace did not reproduce the original bytes")
+	let restored text = read("restored.jsonl")
+	require(count(restored, "\"cache\":\"hit\"") == 3 && count(restored, "\"cache\":\"miss\"") == 0,
+	"restored namespace did not reuse the original entries\n" + restored)
+}
+
+// 5005: the stdlib closure is part of every key, and tracing does not
+// change the artifact.
+fn TestM50StdlibClosureAndTraceIndependence() {
+	test.Assert(test.StageFixture("m50/stdlib/root", "stdroot"))
+	test.Assert(test.StageFixture("m50/stdlib/main.ax", "app/main.ax"))
+	test.Assert(test.StageFixture("m50/stdlib/text-private-body.ax", "text-private-body.ax"))
+	let cached[] text = [] text { "AXIOM_STDLIB=stdroot", "AXIOM_COMPILER_BUNDLE", "AXIOM_COMPILER_CACHE=cache", "AXIOM_COMPILER_TRACE=prime.jsonl"}
+	let clean[] text = [] text { "AXIOM_STDLIB=stdroot", "AXIOM_COMPILER_BUNDLE", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE"}
+	require(buildAt("prime", "app/main.ax", cached, clean) == "42\n", "stdlib fixture changed runtime output")
+	command([] text { "build", "-o", "untraced.axb", "app/main.ax"},
+	[] text { "AXIOM_STDLIB=stdroot", "AXIOM_COMPILER_BUNDLE", "AXIOM_COMPILER_CACHE=cache", "AXIOM_COMPILER_TRACE"}, 0)
+	require(digest("untraced.axb") == digest("prime-cached.axb"), "tracing changed the cached artifact")
+	overwrite("stdroot/text/module.ax", "text-private-body.ax")
+	let edited[] text = [] text { "AXIOM_STDLIB=stdroot", "AXIOM_COMPILER_BUNDLE", "AXIOM_COMPILER_CACHE=cache", "AXIOM_COMPILER_TRACE=edited.jsonl"}
+	require(buildAt("edited", "app/main.ax", edited, clean) == "43\n", "stdlib body change was not observed")
+	let trace text = read("edited.jsonl")
+	require(disposition(trace, "app/main.ax") == "miss", "stdlib closure change left the root key unchanged\n" + trace)
+}
+
+// 5006: concurrent writers on one key, a superseded entry format, and a
+// read-only cache all leave output identical to a clean build.
+fn TestM50ConcurrentReadOnlyAndFormat() {
+	test.Assert(test.StageFixture("m50/incremental/base", "source"))
+	command([] text { "build", "-o", "clean.axb", "source/main.ax"}, withoutCache("clean.jsonl"), 0)
+	let first, second = test.RunAxiomPair(
+	test.Command{ Args: [] text { "build", "-o", "first.axb", "source/main.ax"}, Environment: withCache("cache", "first.jsonl")},
+	test.Command{ Args: [] text { "build", "-o", "second.axb", "source/main.ax"}, Environment: withCache("cache", "second.jsonl")})
+	require(first.Outcome == test.CommandOutcome.Exited && first.ExitStatus == 0 &&
+	second.Outcome == test.CommandOutcome.Exited && second.ExitStatus == 0, "concurrent writers failed\n" + first.Stderr + second.Stderr)
+	require(digest("first.axb") == digest("clean.axb") && digest("second.axb") == digest("clean.axb"), "concurrent writers changed bytes")
+	command([] text { "build", "-o", "after-race.axb", "source/main.ax"}, withCache("cache", "after-race.jsonl"), 0)
+	require(count(read("after-race.jsonl"), "\"cache\":\"hit\"") == 5, "concurrent publication left an unusable entry")
+	let entries, listed = raw.ListTree("cache")
+	require(listed && len(entries) == 5, "expected five published entries after the race")
+	require(raw.AtomicWrite("cache/" + entries[0], [] byte("{\"schema\":1}\n")), "could not stage a superseded entry")
+	command([] text { "build", "-o", "format.axb", "source/main.ax"}, withCache("cache", "format.jsonl"), 0)
+	require(digest("format.axb") == digest("clean.axb"), "superseded entry changed output")
+	require(raw.TextContains(read("format.jsonl"), "\"reason\":\"corrupt-quarantined\""), "superseded entry was accepted")
+	let current, currentOK = raw.ListTree("cache")
+	require(currentOK, "could not list cache")
+	for index := 0; index < len(current); index ++ {
+		if current[index][: 1] != "." {
+			require(raw.AtomicWrite("cache/" + current[index], [] byte("truncated")), "could not corrupt entry")
+			break
+		}
+	}
+	require(test.SetWorkspaceMode("cache", 365), "could not make cache read-only")
+	command([] text { "build", "-o", "readonly.axb", "source/main.ax"}, withCache("cache", "readonly.jsonl"), 0)
+	require(test.SetWorkspaceMode("cache", 493), "could not restore cache mode")
+	require(digest("readonly.axb") == digest("clean.axb"), "read-only cache changed output")
+	require(raw.TextContains(read("readonly.jsonl"), "\"reason\":\"corrupt-unavailable\""),
+	"read-only cache did not report the unquarantinable entry\n" + read("readonly.jsonl"))
+	require(raw.Mkdir("empty"), "could not create empty cache")
+	require(test.SetWorkspaceMode("empty", 365), "could not make empty cache read-only")
+	command([] text { "build", "-o", "empty.axb", "source/main.ax"}, withCache("empty", "empty.jsonl"), 0)
+	require(test.SetWorkspaceMode("empty", 493), "could not restore empty cache mode")
+	require(digest("empty.axb") == digest("clean.axb"), "unwritable cache changed output")
+}
+
+// 5008: a callee body edit that breaks its own complexity contract is
+// rejected identically while its unchanged caller is reused.
+fn TestM50BodyChangeRechecksContract() {
+	test.Assert(test.StageFixture("m50/contracts/base", "contracts"))
+	test.Assert(test.StageFixture("m50/contracts/work-loop.ax", "work-loop.ax"))
+	test.Assert(test.StageFixture("m50/contracts/base/work/module.ax", "work-base.ax"))
+	require(buildAt("base", "contracts/main.ax", withCache("cache", "base.jsonl"), withoutCache("base-clean.jsonl")) == "42\n",
+	"contract fixture changed runtime output")
+	overwrite("contracts/work/module.ax", "work-loop.ax")
+	let diagnostic text = rejectAt("loop", "contracts/main.ax", withCache("cache", "loop.jsonl"), withoutCache("loop-clean.jsonl"))
+	require(raw.TextContains(diagnostic, "contracts/work/module.ax") && raw.TextContains(diagnostic, "AX107"),
+	"body contract violation was not reported at the callee\n" + diagnostic)
+	require(test.WorkspaceExists("base-cached.axb") && ! test.WorkspaceExists("loop-cached.axb"), "rejected build published output")
+	overwrite("contracts/work/module.ax", "work-base.ax")
+	require(buildAt("repaired", "contracts/main.ax", withCache("cache", "repaired.jsonl"), withoutCache("repaired-clean.jsonl")) == "42\n",
+	"repaired contract changed runtime output")
+	require(count(read("repaired.jsonl"), "\"cache\":\"hit\"") == 2, "repair did not return to verified entries\n" + read("repaired.jsonl"))
+}
+
+// 5011: an explicit bundle that is absent, invalid or valid is reported
+// per unit and never changes output.
+fn TestM50BundleFallbackReasons() {
+	test.Assert(test.StageFixture("m50/incremental/base", "source"))
+	command([] text { "build", "-o", "clean.axb", "source/main.ax"}, withoutCache("clean.jsonl"), 0)
+	command([] text { "build", "-o", "prime.axb", "source/main.ax"}, withCache("seed", "prime.jsonl"), 0)
+	let entries, listed = raw.ListTree("seed")
+	require(listed && len(entries) == 5, "expected five seed entries")
+	require(raw.Mkdir("absent") && raw.Mkdir("invalid") && raw.Mkdir("valid"), "could not create bundle directories")
+	for index := 0; index < len(entries); index ++ {
+		require(raw.AtomicWrite("invalid/" + entries[index], [] byte("not an entry\n")), "could not stage invalid bundle")
+		require(raw.AtomicWrite("valid/" + entries[index], [] byte(read("seed/" + entries[index]))), "could not stage valid bundle")
+	}
+	let names[] text = [] text { "absent", "invalid", "valid"}
+	let reasons[] text = [] text { "bundle-absent", "bundle-invalid", "precomputed-stdlib"}
+	for index := 0; index < len(names); index ++ {
+		let name text = names[index]
+		command([] text { "build", "-o", name + ".axb", "source/main.ax"},
+		[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_BUNDLE=" + name, "AXIOM_COMPILER_CACHE=" + name + "-cache", "AXIOM_COMPILER_TRACE=" + name + ".jsonl"}, 0)
+		require(digest(name + ".axb") == digest("clean.axb"), name + " bundle changed output")
+		require(count(read(name + ".jsonl"), "\"reason\":\"" + reasons[index] + "\"") == 5,
+		name + " bundle did not report " + reasons[index] + "\n" + read(name + ".jsonl"))
+	}
+}
+
 fn TestM50DriverMarkerBelongsToRoot() {
 	test.Assert(test.StageFixture("m50/driver-marker", "driver-marker"))
 	command([] text { "build", "-o", "marker.axb", "driver-marker/main.ax"}, installedCacheEnvironment("marker.jsonl"), 0)
