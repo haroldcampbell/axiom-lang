@@ -57,6 +57,7 @@ smoke() {
   status=0
   "$runner" --native-self-test || status=$?
   [ "$status" -eq 42 ] || fail "native self-test returned $status"
+  rm -f "$work/smoke.axb"
   "$runner" build -o "$work/smoke.axb" "$root/testdata/m33/direct.ax"
   result=$("$runner" run "$work/smoke.axb")
   [ "$result" = 42 ] || fail "build/run smoke check returned: $result"
