@@ -1,0 +1,468 @@
+module main
+use std.cli
+use std.fs
+
+type FrontToken struct {
+	BodyClose int
+	BodyDepth int
+	Kind text
+	Class text
+	Value text
+	Start int
+	End int
+	Precedence int
+}
+
+fn mix(sum int, value int) -> int {
+	return (sum * 31 + value + 7) % 1000000007
+}
+
+fn classCode(class text) -> int {
+	if class == "identifier" { return 1}
+	if class == "number" { return 2}
+	if class == "interpolated" { return 3}
+	if class == "string" { return 4}
+	if class == "char" { return 5}
+	if class == "symbol" { return 6}
+	return 7
+}
+
+fn realChecksum(source text, sum int) -> (int, int) {
+	let tokens, ok, failureStart, failureEnd, message = lex(source)
+	if ! ok { cli.Out("lex failed: " + message + "\n"); return sum,-1}
+	var result int = sum
+	for index := 0; index < len(tokens); index ++ {
+		let token FrontToken = tokens[index]
+		result = mix(result, classCode(token.Class))
+		result = mix(result, token.Start)
+		result = mix(result, token.End)
+		result = mix(result, token.Precedence)
+		result = mix(result, token.BodyDepth)
+		result = mix(result, token.BodyClose)
+	}
+	return result, len(tokens)
+}
+
+// Integer-only lexer core. The same steps as lex; six ints per token:
+// class, start, end, precedence, body depth, body close.
+fn symbolPrecedence(first int, second int) -> int {
+	if second == 0 {
+		if first == '<' || first == '>' { return 3}
+		if first == '+' || first == '-' || first == '|' || first == '^' { return 4}
+		if first == '*' || first == '/' || first == '%' || first == '&' { return 5}
+		return 0
+	}
+	if first == '|' && second == '|' { return 1}
+	if first == '&' && second == '&' { return 2}
+	if second == '=' && (first == '=' || first == '!' || first == '<' || first == '>') { return 3}
+	if first == '<' && second == '<' { return 5}
+	if first == '>' && second == '>' { return 5}
+	if first == '&' && second == '^' { return 5}
+	return 0
+}
+
+fn joins(first int, next int) -> bool {
+	if next == '=' { return first == ':' || first == '=' || first == '!' || first == '<' || first == '>' || first == '+' || first == '-' || first == '*' || first == '/' || first == '%'}
+	if next == first { return first == '&' || first == '|' || first == '+' || first == '-' || first == '<' || first == '>'}
+	if next == '>' { return first == '-' || first == '|'}
+	return first == '&' && next == '^'
+}
+
+fn coreLex(source text, classes[] byte, tok[] int, openings[] int) -> int {
+	var count int = 0
+	var pos int = 0
+	let length int = len(source)
+	var nextLimitProbe int = 0
+	var depth int = 0
+	var opened int = 0
+	for pos < length {
+		let current int = int(source[pos])
+		let byteClass int = int(classes[current])
+		if byteClass == 1 {
+			pos ++
+		} else if current == '/' && pos + 1 < length && source[pos + 1] == '/' {
+			pos += 2
+			for pos < length && source[pos] != '\n' { pos ++}
+		} else if current == '/' && pos + 1 < length && source[pos + 1] == '*' {
+			let start int = pos
+			pos += 2
+			for pos + 1 < length && !(source[pos] == '*' && source[pos + 1] == '/') { pos ++}
+			if pos + 1 >= length { return-1}
+			pos += 2
+		} else if byteClass == 2 {
+			let start int = pos
+			pos ++
+			for pos < length && classes[source[pos]] >= 2 { pos ++}
+			if pos - start == 3 && source[start] == 'e' && source[start + 1] == 'o' && source[start + 2] == 'f' && depth > 0 {
+				var nearest int = depth - 1
+				if nearest > 255 { nearest = 255}
+				tok[openings[nearest] * 6 + 4] = 257
+			}
+			let at int = count * 6
+			tok[at] = 1; tok[at + 1] = start; tok[at + 2] = pos; tok[at + 3] = 0; tok[at + 4] = 0; tok[at + 5] = 0
+			count ++
+		} else if byteClass == 3 {
+			let start int = pos
+			pos ++
+			for pos < length && classes[source[pos]] >= 2 { pos ++}
+			let at int = count * 6
+			tok[at] = 2; tok[at + 1] = start; tok[at + 2] = pos; tok[at + 3] = 0; tok[at + 4] = 0; tok[at + 5] = 0
+			count ++
+		} else if current == '$' && pos + 1 < length && source[pos + 1] == '"' {
+			return-2
+		} else if current == '"' || current == '\'' || current == '`' {
+			let start int = pos
+			pos ++
+			var closed bool = false
+			for pos < length && ! closed {
+				let value int = int(source[pos])
+				pos ++
+				if value == current { closed = true
+				} else if current != '`' && value == '\\' && pos < length { pos ++}
+			}
+			if ! closed { return-1}
+			var kind int = 4
+			if current == '\'' { kind = 5}
+			let at int = count * 6
+			tok[at] = kind; tok[at + 1] = start; tok[at + 2] = pos; tok[at + 3] = 0; tok[at + 4] = 0; tok[at + 5] = 0
+			count ++
+		} else {
+			if pos >= nextLimitProbe && length > 262144 { nextLimitProbe = pos + 4096}
+			let start int = pos
+			pos ++
+			var second int = 0
+			if pos < length && joins(current, int(source[pos])) {
+				second = int(source[pos])
+				pos ++
+			}
+			let at int = count * 6
+			tok[at] = 6; tok[at + 1] = start; tok[at + 2] = pos; tok[at + 3] = symbolPrecedence(current, second); tok[at + 4] = 0; tok[at + 5] = 0
+			if current == '{' {
+				if depth < 256 {
+					if depth == opened { opened ++}
+					openings[depth] = count
+					tok[at + 4] = 1
+				} else if depth == 256 { tok[openings[255] * 6 + 4] = 257}
+				depth ++
+			} else if current == '}' && depth > 0 {
+				depth --
+				if depth < 256 {
+					let opening int = openings[depth]
+					tok[opening * 6 + 5] = count
+					if depth > 0 {
+						let outer int = openings[depth - 1]
+						if tok[opening * 6 + 4] + 1 > tok[outer * 6 + 4] { tok[outer * 6 + 4] = tok[opening * 6 + 4] + 1}
+					}
+				}
+			}
+			count ++
+		}
+		if count > 262144 { return-1}
+	}
+	let at int = count * 6
+	tok[at] = 7; tok[at + 1] = length; tok[at + 2] = length; tok[at + 3] = 0; tok[at + 4] = 0; tok[at + 5] = 0
+	return count + 1
+}
+
+fn coreChecksum(source text, sum int, classes[] byte, tok[] int, openings[] int) -> (int, int) {
+	let count int = coreLex(source, classes, tok, openings)
+	if count < 0 { cli.Out("core lex failed\n"); return sum,-1}
+	var result int = sum
+	for index := 0; index < count * 6; index ++ { result = mix(result, tok[index])}
+	return result, count
+}
+
+fn main() -> i32 {
+	let args[] text = cli.Args()
+	if len(args) < 3 { cli.Out("usage: baseline real|core REPS LIST\n"); return 2}
+	let mode text = args[0]
+	var reps int = 0
+	for index := 0; index < len(args[1]); index ++ { reps = reps * 10 + int(args[1][index] - '0')}
+	var sources[] text = [] text {}
+	let list, listed = fs.ReadText(args[2], 1048576)
+	if listed != fs.ReadStatus.Ok { cli.Out("cannot read " + args[2] + "\n"); return 2}
+	var begin int = 0
+	for index := 0; index < len(list); index ++ {
+		if list[index] != '\n' { continue}
+		let path text = list[begin: index]
+		begin = index + 1
+		let source, status = fs.ReadText(path, 1048576)
+		if status != fs.ReadStatus.Ok { cli.Out("cannot read " + path + "\n"); return 2}
+		sources = append(sources, source)
+	}
+	let classes[] byte = lexByteClasses()
+	let tok[] int = make([] int, 6 * 262146)
+	let openings[] int = make([] int, 256)
+	var sum int = 0
+	var tokens int = 0
+	for rep := 0; rep < reps; rep ++ {
+		sum = 0
+		tokens = 0
+		for index := 0; index < len(sources); index ++ {
+			var count int = 0
+			if mode == "real" { sum, count = realChecksum(sources[index], sum)
+			} else if mode == "core" { sum, count = coreChecksum(sources[index], sum, classes, tok, openings)
+			} else if mode == "corelex" { count = coreLex(sources[index], classes, tok, openings)
+			} else if mode == "reallex" {
+				let lexed, ok, failureStart, failureEnd, message = lex(sources[index])
+				if ok { count = len(lexed)} else { count =-1}
+			}
+			if count < 0 { return 1}
+			tokens += count
+		}
+	}
+	cli.Out(mode + " files=" + text(len(sources)) + " tokens=" + text(tokens) + " checksum=" + text(sum) + "\n")
+	return 0
+}
+fn lexByteClasses() -> [] byte {
+	let classes[] byte = make([] byte, 256)
+	classes[' '] = 1
+	classes['\t'] = 1
+	classes['\n'] = 1
+	classes['\r'] = 1
+	classes['_'] = 2
+	for value := int('A'); value <= int('Z'); value ++ { classes[value] = 2}
+	for value := int('a'); value <= int('z'); value ++ { classes[value] = 2}
+	for value := int('0'); value <= int('9'); value ++ { classes[value] = 3}
+	return classes
+}
+
+fn hexValue(value byte) -> int {
+	if value >= '0' && value <= '9' { return int(value - '0')}
+	if value >= 'a' && value <= 'f' { return int(value - 'a') + 10}
+	if value >= 'A' && value <= 'F' { return int(value - 'A') + 10}
+	return-1
+}
+
+fn interpolationEscape(source text, at int, end int) -> (int, bool) {
+	if at + 1 >= end { return at + 1, false}
+	let escaped byte = source[at + 1]
+	if escaped == 'n' || escaped == 'r' || escaped == 't' || escaped == '\\' || escaped == '"' || escaped == '\'' {
+		return at + 2, true
+	}
+	if escaped == '$' && at + 2 < end && source[at + 2] == '{' { return at + 3, true}
+	if escaped == 'x' && at + 3 < end && hexValue(source[at + 2]) >= 0 && hexValue(source[at + 3]) >= 0 {
+		return at + 4, true
+	}
+	return at + 2, false
+}
+
+fn scanInterpolationQuoted(source text, start int) -> (int, bool) {
+	let quote byte = source[start]
+	var at int = start + 1
+	for at < len(source) {
+		if source[at] == '\n' || source[at] == '\r' { return at, false}
+		if source[at] == quote { return at + 1, true}
+		if quote != '`' && source[at] == '\\' {
+			if at + 1 >= len(source) { return at, false}
+			at += 2
+		} else { at ++}
+	}
+	return at, false
+}
+
+fn scanInterpolationPlaceholder(source text, start int, nesting int) -> (int, bool, int, int, text) {
+	var at int = start
+	var depth int = 1
+	for at < len(source) {
+		if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+		if source[at] == '$' && at + 1 < len(source) && source[at + 1] == '"' {
+			let end, ok, failureStart, failureEnd, message = scanInterpolation(source, at, nesting + 1)
+			if ! ok { return end, false, failureStart, failureEnd, message}
+			at = end
+			continue
+		}
+		if source[at] == '"' || source[at] == '\'' || source[at] == '`' {
+			let end, ok = scanInterpolationQuoted(source, at)
+			if ! ok { return end, false, at, end, "unterminated literal in interpolation placeholder"}
+			at = end
+			continue
+		}
+		if source[at] == '/' && at + 1 < len(source) && source[at + 1] == '/' {
+			at += 2
+			for at < len(source) && source[at] != '\n' && source[at] != '\r' { at ++}
+			continue
+		}
+		if source[at] == '/' && at + 1 < len(source) && source[at + 1] == '*' {
+			let commentStart int = at
+			at += 2
+			for at + 1 < len(source) && !(source[at] == '*' && source[at + 1] == '/') {
+				if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+				at ++
+			}
+			if at + 1 >= len(source) { return at, false, commentStart, len(source), "unterminated block comment in interpolation placeholder"}
+			at += 2
+			continue
+		}
+		if source[at] == '{' {
+			depth ++
+			if depth + nesting > 256 { return at, false, at, at + 1, "nesting limit exceeds 256"}
+		}
+		if source[at] == '}' {
+			depth --
+			if depth == 0 { return at + 1, true, 0, 0, ""}
+		}
+		at ++
+	}
+	return at, false, start - 2, start, "unterminated interpolation placeholder"
+}
+
+fn scanInterpolation(source text, start int, nesting int) -> (int, bool, int, int, text) {
+	if nesting > 256 { return start, false, start, start + 2, "nesting limit exceeds 256"}
+	var at int = start + 2
+	for at < len(source) {
+		if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+		if source[at] == '"' { return at + 1, true, 0, 0, ""}
+		if source[at] == '\\' {
+			let next, ok = interpolationEscape(source, at, len(source))
+			if ! ok { return next, false, at, next, "invalid escape in interpolated literal"}
+			at = next
+			continue
+		}
+		if source[at] == '$' && at + 1 < len(source) && source[at + 1] == '{' {
+			let end, ok, failureStart, failureEnd, message = scanInterpolationPlaceholder(source, at + 2, nesting)
+			if ! ok { return end, false, failureStart, failureEnd, message}
+			at = end
+			continue
+		}
+		at ++
+	}
+	return at, false, start, start + 2, "unterminated interpolated literal"
+}
+
+fn symbolRunOverTokenLimit(source text, start int, length int, required int, symbol byte) -> int {
+	if required < 1024 || length - start < required || joinsSymbol(symbol, symbol) { return 0}
+	let end int = start + required
+	let unit text = source[start: start + 1]
+	let sample text = unit + unit + unit + unit
+	if source[start: start + 4] != sample || source[end - 4: end] != sample { return 0}
+	var repeated text = sample
+	for len(repeated) < required { repeated += repeated}
+	if source[start: end] != repeated[: required]{ return 0}
+	if end < length && joinsSymbol(symbol, source[end]) { return end + 1}
+	return end
+}
+
+fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
+	var tokens[] FrontToken = [] FrontToken{}
+	var pos int = 0
+	let length int = len(source)
+	let classes[] byte = lexByteClasses()
+	var nextLimitProbe int = 0
+	var openings[] int = [] int {}
+	var depth int = 0
+	for pos < length {
+		let currentByte byte = source[pos]
+		let byteClass byte = classes[currentByte]
+		if byteClass == 1 {
+			pos ++
+		} else if currentByte == '/' && pos + 1 < length && source[pos + 1] == '/' {
+			pos += 2
+			for pos < length && source[pos] != '\n' { pos ++}
+		} else if currentByte == '/' && pos + 1 < length && source[pos + 1] == '*' {
+			let start int = pos
+			pos += 2
+			for pos + 1 < length && !(source[pos] == '*' && source[pos + 1] == '/') { pos ++}
+			if pos + 1 >= length { return tokens, false, start, length, "unterminated block comment"}
+			pos += 2
+		} else if byteClass == 2 {
+			let start int = pos
+			pos ++
+			for pos < length && classes[source[pos]] >= 2 { pos ++}
+			let word text = source[start: pos]
+			if word == "eof" && depth > 0 {
+				var nearest int = depth - 1
+				if nearest > 255 { nearest = 255}
+				tokens[openings[nearest]].BodyDepth = 257
+			}
+			tokens = append(tokens, FrontToken{ Kind: word, Class: "identifier", Value: word, Start: start, End: pos})
+		} else if byteClass == 3 {
+			let start int = pos
+			pos ++
+			for pos < length && classes[source[pos]] >= 2 { pos ++}
+			tokens = append(tokens, FrontToken{ Kind: "number", Class: "number", Value: source[start: pos], Start: start, End: pos})
+		} else if currentByte == '$' && pos + 1 < length && source[pos + 1] == '"' {
+			let start int = pos
+			var ok bool = false
+			var failureStart int = 0
+			var failureEnd int = 0
+			var message text = ""
+			pos, ok, failureStart, failureEnd, message = scanInterpolation(source, start, 1)
+			if ! ok { return tokens, false, failureStart, failureEnd, message}
+			tokens = append(tokens, FrontToken{ Kind: "interpolated", Class: "interpolated", Value: source[start: pos], Start: start, End: pos})
+		} else if currentByte == '"' || currentByte == '\'' || currentByte == '`' {
+			let start int = pos
+			let quoteByte byte = currentByte
+			pos ++
+			var closed bool = false
+			for pos < length {
+				let valueByte byte = source[pos]
+				pos ++
+				if valueByte == quoteByte { closed = true; break}
+				if quoteByte != '`' && valueByte == '\\' && pos < length { pos ++}
+			}
+			if ! closed { return tokens, false, start, length, "unterminated literal"}
+			var kind text = "string"
+			if quoteByte == '\'' { kind = "char"}
+			tokens = append(tokens, FrontToken{ Kind: kind, Class: kind, Value: source[start: pos], Start: start, End: pos})
+		} else {
+			if pos >= nextLimitProbe && length > 262144 {
+				nextLimitProbe = pos + 4096
+				let over int = symbolRunOverTokenLimit(source, pos, length, 262145 - len(tokens), currentByte)
+				if over > 0 { return tokens, false,-1, over, "token limit exceeds 262144"}
+			}
+			let start int = pos
+			pos ++
+			if pos < length && joinsSymbol(currentByte, source[pos]) {
+				pos ++
+			}
+			let symbol text = source[start: pos]
+			let token FrontToken = FrontToken{ Kind: symbol, Class: "symbol", Value: symbol, Start: start, End: pos, Precedence: lexPrecedence(currentByte, symbol)}
+			if currentByte == '{' {
+				if depth < 256 {
+					if depth == len(openings) { openings = append(openings, len(tokens))
+					} else { openings[depth] = len(tokens)}
+					token.BodyDepth = 1
+				} else if depth == 256 { tokens[openings[255]].BodyDepth = 257}
+				depth ++
+			} else if currentByte == '}' && depth > 0 {
+				depth --
+				if depth < 256 {
+					let opening FrontToken = tokens[openings[depth]]
+					opening.BodyClose = len(tokens)
+					if depth > 0 {
+						let outer FrontToken = tokens[openings[depth - 1]]
+						if opening.BodyDepth + 1 > outer.BodyDepth{ outer.BodyDepth = opening.BodyDepth + 1}
+					}
+				}
+			}
+			tokens = append(tokens, token)
+		}
+		if len(tokens) > 262144 { return tokens, false,-1, pos, "token limit exceeds 262144"}
+	}
+	tokens = append(tokens, FrontToken{ Kind: "eof", Value: "eof", Start: length, End: length})
+	return tokens, true, 0, 0, ""
+}
+
+fn joinsSymbol(first byte, next byte) -> bool {
+	if next == '=' { return first == ':' || first == '=' || first == '!' || first == '<' || first == '>' || first == '+' || first == '-' || first == '*' || first == '/' || first == '%'}
+	if next == first { return first == '&' || first == '|' || first == '+' || first == '-' || first == '<' || first == '>'}
+	if next == '>' { return first == '-' || first == '|'}
+	return first == '&' && next == '^'
+}
+
+fn lexPrecedence(first byte, symbol text) -> int {
+	if first == '|' || first == '&' || first == '=' || first == '!' || first == '<' || first == '>' || first == '+' || first == '-' || first == '^' || first == '*' || first == '/' || first == '%' {
+		return semanticPrecedence(symbol)
+	}
+	return 0
+}
+
+fn semanticPrecedence(operator text) -> int {
+	if operator == "||" { return 1}
+	if operator == "&&" { return 2}
+	if operator == "==" || operator == "!=" || operator == "<" || operator == "<=" || operator == ">" || operator == ">=" { return 3}
+	if operator == "+" || operator == "-" || operator == "|" || operator == "^" { return 4}
+	if operator == "*" || operator == "/" || operator == "%" || operator == "<<" || operator == ">>" || operator == "&" || operator == "&^" { return 5}
+	return 0
+}
