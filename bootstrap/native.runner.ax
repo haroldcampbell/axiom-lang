@@ -302,8 +302,10 @@ fn readArtifactProgram(path int, memo int) -> int {
 	let version int = native.LoadU16(native.PointerAdd(bytes, 8))
 	if version != 1 {
 		if version != 2 {
-			native.GlobalStore(10, appendString(stringObject("unsupported Axiom binary version "), valueDescription(boxedInteger(version))))
-			return native.Null()
+			if version != 3 {
+				native.GlobalStore(10, appendString(stringObject("unsupported Axiom binary version "), valueDescription(boxedInteger(version))))
+				return native.Null()
+			}
 		}
 	}
 	let hostABI int = native.LoadU16(native.PointerAdd(bytes, 10))
@@ -318,7 +320,7 @@ fn readArtifactProgram(path int, memo int) -> int {
 		if hostABI == 9 { supported = true}
 		if hostABI == 10 { supported = true}
 		if hostABI == 11 { supported = true}
-		if supported { supported = version == 2}
+		if supported { supported = version >= 2}
 		if ! supported {
 			native.GlobalStore(10, appendString(stringObject("unsupported Axiom host ABI "), valueDescription(boxedInteger(hostABI))))
 			return native.Null()
@@ -335,6 +337,12 @@ fn readArtifactProgram(path int, memo int) -> int {
 	if checksum != native.Null() { return rejectArtifact("invalid Axiom binary checksum")}
 	let payload int = message2(classNamed("NSData"), "dataWithBytes:length:", payloadBytes, native.Untag(payloadLength))
 	if payload == native.Null() { return native.Null()}
+	if version == 3 {
+		let bytecode int = newDictionary()
+		dictionarySet(bytecode, stringObject("abf3"), payload)
+		dictionarySet(bytecode, stringObject("driver"), boolean(false))
+		return bytecode
+	}
 	let program int = message3(classNamed("NSJSONSerialization"), "JSONObjectWithData:options:error:", payload, native.Untag(1), native.Null())
 	if program == native.Null() { return rejectArtifact("decode Axiom binary: invalid JSON")}
 	if integerValue(stringField(program, "schema")) != version { return rejectArtifact("Axiom binary metadata does not match header")}
@@ -1808,6 +1816,12 @@ fn artifactData(payload int) -> int {
 	var version int = 1
 	if call3(symbol("memcmp"), message0(payloadData, "bytes"), "{\"schema\":2,", native.Untag(12)) == native.Null() { version = 2}
 	var hostABI int = 1
+	if length >= 4 {
+		if call3(symbol("memcmp"), message0(payloadData, "bytes"), "ABF3", native.Untag(4)) == native.Null() {
+			version = 3
+			hostABI = 11
+		}
+	}
 	if version == 2 {
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":2,", native.Untag(12)) == native.Null() { hostABI = 2}
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":3,", native.Untag(12)) == native.Null() { hostABI = 3}
@@ -6603,6 +6617,366 @@ fn writeRuntimeFailure() -> int {
 	return writeCString(2, "\n")
 }
 
+// ABF v3 register VM (M55 S02). The payload layout and instruction set are
+// documented in bootstrap/compiler/bytecode/module.ax. Registers are 64-bit
+// frame slots: integers hold their value and objects hold their address.
+// Objects are allocated with calloc and not reclaimed until the M55 S03
+// collector exists. A text is [u64 length][bytes]. An array is
+// [u64 length][u64 capacity][u64 element size][u64 data address].
+//
+// VM state slots: 0 code, 1 functions, 2 texts, 3 ints, 4 function count,
+// 5 stack, 6 stack end, 7 calls, 8 call capacity, 9 entry, 10 failure,
+// 11 result count, 12 result.
+
+fn vmGeneration() -> int { return 1}
+fn vmAllocate(bytes int) -> int { return call2(symbol("calloc"), native.Untag(bytes + 8), native.Untag(1))}
+fn vmGet(base int, index int) -> int { return native.LoadU64(native.PointerAdd(base, index * 8))}
+fn vmSet(base int, index int, value int) { native.StoreU64(native.PointerAdd(base, index * 8), value)}
+fn vmPointer(base int, index int) -> int { return native.Untag(native.LoadU64(native.PointerAdd(base, index * 8)))}
+fn vmSetPointer(base int, index int, pointer int) { native.StoreU64(native.PointerAdd(base, index * 8), native.Tag(pointer))}
+fn vmU32(at int) -> int { return native.LoadU16(at) + native.LoadU16(native.PointerAdd(at, 2)) * 65536}
+fn vmFail(vm int, message text) -> int {
+	vmSetPointer(vm, 10, stringObject(message))
+	return 0
+}
+
+fn vmNewText(length int) -> int {
+	let object int = vmAllocate(length + 8)
+	vmSet(object, 0, length)
+	return object
+}
+
+// vmLoad validates a payload and returns the VM state, or Null with the
+// reason in native global 10.
+fn vmLoad(payload int, length int) -> int {
+	if length < 40 { return rejectArtifact("truncated ABF v3 payload")}
+	if call3(symbol("memcmp"), payload, "ABF3", native.Untag(4)) != native.Null() { return rejectArtifact("invalid ABF v3 payload")}
+	let generation int = vmU32(native.PointerAdd(payload, 4))
+	if generation != vmGeneration() {
+		native.GlobalStore(10, appendString(appendString(stringObject("artifact from compiler generation "), valueDescription(boxedInteger(generation))),
+		stringObject(" cannot run on this runner; rebuild it with this axiom")))
+		return native.Null()
+	}
+	let entry int = vmU32(native.PointerAdd(payload, 12))
+	let functions int = vmU32(native.PointerAdd(payload, 16))
+	let texts int = vmU32(native.PointerAdd(payload, 20))
+	let ints int = vmU32(native.PointerAdd(payload, 24))
+	let instructions int = vmU32(native.PointerAdd(payload, 28))
+	let files int = vmU32(native.PointerAdd(payload, 36))
+	let vm int = vmAllocate(16 * 8)
+	let textTable int = vmAllocate(texts * 8)
+	var at int = 40
+	for index := 0; index < texts; index ++ {
+		if at + 4 > length { return rejectArtifact("truncated ABF v3 text table")}
+		let size int = vmU32(native.PointerAdd(payload, at))
+		if at + 4 + size > length { return rejectArtifact("truncated ABF v3 text table")}
+		let object int = vmNewText(size)
+		call3(symbol("memcpy"), native.PointerAdd(object, 8), native.PointerAdd(payload, at + 4), native.Untag(size))
+		vmSetPointer(textTable, index, object)
+		at = at + 4 + (size + 3) / 4 * 4
+	}
+	if at + ints * 8 > length { return rejectArtifact("truncated ABF v3 int table")}
+	let intTable int = native.PointerAdd(payload, at)
+	at = at + ints * 8
+	for index := 0; index < files; index ++ {
+		if at + 4 > length { return rejectArtifact("truncated ABF v3 file table")}
+		let size int = vmU32(native.PointerAdd(payload, at))
+		at = at + 4 + (size + 3) / 4 * 4
+	}
+	let functionTable int = native.PointerAdd(payload, at)
+	at = at + functions * 16
+	let code int = native.PointerAdd(payload, at)
+	at = at + instructions * 8
+	if at > length { return rejectArtifact("truncated ABF v3 code")}
+	if entry >= functions { return rejectArtifact("invalid ABF v3 entry")}
+	for index := 0; index < functions; index ++ {
+		let record int = native.PointerAdd(functionTable, index * 16)
+		if vmU32(native.PointerAdd(record, 4)) >= instructions { return rejectArtifact("invalid ABF v3 function")}
+	}
+	let stackSlots int = 2097152
+	let stack int = vmAllocate(stackSlots * 8)
+	let callCapacity int = 262144
+	vmSetPointer(vm, 0, code)
+	vmSetPointer(vm, 1, functionTable)
+	vmSetPointer(vm, 2, textTable)
+	vmSetPointer(vm, 3, intTable)
+	vmSet(vm, 4, functions)
+	vmSetPointer(vm, 5, stack)
+	vmSetPointer(vm, 6, native.PointerAdd(stack, (stackSlots - 65536) * 8))
+	vmSetPointer(vm, 7, vmAllocate(callCapacity * 16))
+	vmSet(vm, 8, callCapacity)
+	vmSet(vm, 9, entry)
+	return vm
+}
+
+fn vmIndexFailure(vm int) -> int { return vmFail(vm, "index out of range")}
+
+fn vmDecimal(value int) -> int {
+	let buffer int = vmAllocate(32)
+	var at int = 31
+	var rest int = value
+	var negative bool = false
+	if rest < 0 { negative = true}
+	if rest == 0 {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48)
+	}
+	for rest != 0 {
+		var digit int = rest - rest / 10 * 10
+		if digit < 0 { digit = 0 - digit}
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48 + digit)
+		rest = rest / 10
+	}
+	if negative {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 45)
+	}
+	let object int = vmNewText(31 - at)
+	call3(symbol("memcpy"), native.PointerAdd(object, 8), native.PointerAdd(buffer, at), native.Untag(31 - at))
+	call1(symbol("free"), buffer)
+	return object
+}
+
+fn vmFits32(value int) -> bool {
+	var limit int = 65536
+	limit = limit * 32768
+	if value < 0 - limit { return false}
+	return value < limit
+}
+
+fn vmHost(vm int, host int, frame int) -> bool {
+	if host == 1 {
+		let value int = vmPointer(frame, 0)
+		call3(symbol("write"), native.Untag(1), native.PointerAdd(value, 8), native.Untag(vmGet(value, 0)))
+		return true
+	}
+	if host == 2 {
+		let value int = vmPointer(frame, 0)
+		call3(symbol("write"), native.Untag(2), native.PointerAdd(value, 8), native.Untag(vmGet(value, 0)))
+		return true
+	}
+	vmFail(vm, "unsupported host function")
+	return false
+}
+
+// vmExecute runs the entry function. It returns 0 on success and 2 on a
+// runtime failure, whose message is in VM slot 10.
+fn vmExecute(vm int) -> int {
+	let code int = vmPointer(vm, 0)
+	let functions int = vmPointer(vm, 1)
+	let texts int = vmPointer(vm, 2)
+	let ints int = vmPointer(vm, 3)
+	let stackEnd int = vmPointer(vm, 6)
+	let calls int = vmPointer(vm, 7)
+	let callCapacity int = vmGet(vm, 8)
+	var base int = vmPointer(vm, 5)
+	var pc int = vmU32(native.PointerAdd(native.PointerAdd(functions, vmGet(vm, 9) * 16), 4))
+	var depth int = 0
+	var running bool = true
+	var status int = 0
+	for running {
+		let at int = native.PointerAdd(code, pc * 8)
+		let op int = native.LoadU16(at)
+		let a int = native.LoadU16(native.PointerAdd(at, 2))
+		let b int = native.LoadU16(native.PointerAdd(at, 4))
+		let c int = native.LoadU16(native.PointerAdd(at, 6))
+		pc = pc + 1
+		if op < 16 {
+			if op < 8 {
+				if op == 3 { vmSet(base, a, vmGet(base, b))
+				} else if op == 4 { vmSet(base, a, vmGet(base, b) + vmGet(base, c))
+				} else if op == 1 {
+					var value int = b + c * 65536
+					if c >= 32768 {
+						var wrap int = 65536
+						wrap = wrap * 65536
+						value = value - wrap
+					}
+					vmSet(base, a, value)
+				} else if op == 5 { vmSet(base, a, vmGet(base, b) - vmGet(base, c))
+				} else if op == 6 { vmSet(base, a, vmGet(base, b) * vmGet(base, c))
+				} else if op == 7 {
+					let divisor int = vmGet(base, c)
+					if divisor == 0 { vmFail(vm, "division by zero"); status = 2; running = false
+					} else { vmSet(base, a, vmGet(base, b) / divisor)}
+				} else if op == 2 { vmSet(base, a, native.LoadU64(native.PointerAdd(ints, (b + c * 65536) * 8)))
+				} else { running = false}
+			} else {
+				if op == 15 { pc = b + c * 65536
+				} else if op == 12 {
+					if vmGet(base, b) < vmGet(base, c) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+				} else if op == 10 {
+					if vmGet(base, b) == vmGet(base, c) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+				} else if op == 13 {
+					if vmGet(base, b) <= vmGet(base, c) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+				} else if op == 11 {
+					if vmGet(base, b) != vmGet(base, c) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+				} else if op == 14 {
+					if vmGet(base, b) == 0 { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+				} else if op == 8 {
+					let divisor int = vmGet(base, c)
+					if divisor == 0 { vmFail(vm, "division by zero"); status = 2; running = false
+					} else {
+						let dividend int = vmGet(base, b)
+						vmSet(base, a, dividend - dividend / divisor * divisor)
+					}
+				} else { vmSet(base, a, 0 - vmGet(base, b))}
+			}
+		} else if op < 24 {
+			if op == 17 {
+				if vmGet(base, a) == 0 { pc = b + c * 65536}
+			} else if op == 16 {
+				if vmGet(base, a) != 0 { pc = b + c * 65536}
+			} else if op == 18 {
+				let record int = native.PointerAdd(functions, a * 16)
+				let callee int = native.PointerAdd(base, b * 8)
+				let frame int = native.LoadU16(native.PointerAdd(record, 12))
+				if depth >= callCapacity { vmFail(vm, "call depth exceeded"); status = 2; running = false
+				} else if native.RawLess(stackEnd, native.PointerAdd(callee, frame * 8)) { vmFail(vm, "stack overflow"); status = 2; running = false
+				} else {
+					let saved int = native.PointerAdd(calls, depth * 16)
+					vmSet(saved, 0, pc)
+					vmSetPointer(saved, 1, base)
+					depth = depth + 1
+					base = callee
+					pc = vmU32(native.PointerAdd(record, 4))
+				}
+			} else if op == 19 {
+				for index := 0; index < b; index ++ { vmSet(base, index, vmGet(base, a + index))}
+				if depth == 0 {
+					vmSet(vm, 11, b)
+					if b > 0 { vmSet(vm, 12, vmGet(base, 0))}
+					running = false
+				} else {
+					depth = depth - 1
+					let saved int = native.PointerAdd(calls, depth * 16)
+					pc = vmGet(saved, 0)
+					base = vmPointer(saved, 1)
+				}
+			} else if op == 20 { vmSet(base, a, native.LoadU64(native.PointerAdd(texts, (b + c * 65536) * 8)))
+			} else if op == 21 { vmSet(base, a, vmGet(vmPointer(base, b), 0))
+			} else if op == 22 {
+				let value int = vmPointer(base, b)
+				let position int = vmGet(base, c)
+				if position < 0 { vmIndexFailure(vm); status = 2; running = false
+				} else if position >= vmGet(value, 0) { vmIndexFailure(vm); status = 2; running = false
+				} else { vmSet(base, a, native.LoadU8(native.PointerAdd(value, 8 + position)))}
+			} else {
+				let left int = vmPointer(base, b)
+				let right int = vmPointer(base, c)
+				let leftLength int = vmGet(left, 0)
+				let rightLength int = vmGet(right, 0)
+				let object int = vmNewText(leftLength + rightLength)
+				call3(symbol("memcpy"), native.PointerAdd(object, 8), native.PointerAdd(left, 8), native.Untag(leftLength))
+				call3(symbol("memcpy"), native.PointerAdd(object, 8 + leftLength), native.PointerAdd(right, 8), native.Untag(rightLength))
+				vmSetPointer(base, a, object)
+			}
+		} else if op < 32 {
+			if op == 28 {
+				let array int = vmPointer(base, b)
+				let position int = vmGet(base, c)
+				if position < 0 { vmIndexFailure(vm); status = 2; running = false
+				} else if position >= vmGet(array, 0) { vmIndexFailure(vm); status = 2; running = false
+				} else if vmGet(array, 2) == 1 { vmSet(base, a, native.LoadU8(native.PointerAdd(vmPointer(array, 3), position)))
+				} else { vmSet(base, a, vmGet(vmPointer(array, 3), position))}
+			} else if op == 29 {
+				let array int = vmPointer(base, a)
+				let position int = vmGet(base, b)
+				if position < 0 { vmIndexFailure(vm); status = 2; running = false
+				} else if position >= vmGet(array, 0) { vmIndexFailure(vm); status = 2; running = false
+				} else if vmGet(array, 2) == 1 { native.StoreU8(native.PointerAdd(vmPointer(array, 3), position), vmGet(base, c) & 255)
+				} else { vmSet(vmPointer(array, 3), position, vmGet(base, c))}
+			} else if op == 27 { vmSet(base, a, vmGet(vmPointer(base, b), 0))
+			} else if op == 24 { vmSetPointer(base, a, vmDecimal(vmGet(base, b)))
+			} else if op == 25 {
+				let left int = vmPointer(base, b)
+				let right int = vmPointer(base, c)
+				vmSet(base, a, 0)
+				if vmGet(left, 0) == vmGet(right, 0) {
+					if call3(symbol("memcmp"), native.PointerAdd(left, 8), native.PointerAdd(right, 8), native.Untag(vmGet(left, 0))) == native.Null() { vmSet(base, a, 1)}
+				}
+			} else if op == 26 {
+				let length int = vmGet(base, b)
+				if length < 0 { vmFail(vm, "make: negative length"); status = 2; running = false
+				} else {
+					let array int = vmAllocate(32)
+					vmSet(array, 0, length)
+					vmSet(array, 1, length)
+					vmSet(array, 2, c)
+					vmSetPointer(array, 3, vmAllocate(length * c))
+					vmSetPointer(base, a, array)
+				}
+			} else if op == 30 {
+				if ! vmHost(vm, a, native.PointerAdd(base, b * 8)) { status = 2; running = false}
+			} else { vmSet(base, a, vmGet(base, b) & 255)}
+		} else {
+			if op == 32 {
+				var step int = c
+				if c >= 32768 { step = c - 65536}
+				vmSet(base, a, vmGet(base, b) + step)
+			} else if op == 43 {
+				var step int = c
+				if c >= 32768 { step = c - 65536}
+				let value int = vmGet(base, b) + step
+				if vmFits32(value) { vmSet(base, a, value)} else { vmFail(vm, "i32 overflow"); status = 2; running = false}
+			} else if op >= 38 {
+				let left int = vmGet(base, b)
+				var value int = 0
+				var failed bool = false
+				if op == 44 { value = 0 - left
+				} else {
+					let right int = vmGet(base, c)
+					if op == 38 { value = left + right
+					} else if op == 39 { value = left - right
+					} else if op == 40 { value = left * right
+					} else if right == 0 { vmFail(vm, "division by zero"); failed = true
+					} else if op == 41 { value = left / right
+					} else { value = left - left / right * right}
+				}
+				if failed { status = 2; running = false
+				} else if vmFits32(value) { vmSet(base, a, value)
+				} else { vmFail(vm, "i32 overflow"); status = 2; running = false}
+			} else {
+				let left int = native.Untag(vmGet(base, b))
+				let right int = native.Untag(vmGet(base, c))
+				var value int = 0
+				if op == 33 { value = native.RawAnd(left, right)
+				} else if op == 34 { value = native.RawOr(left, right)
+				} else if op == 35 { value = native.RawXor(left, right)
+				} else if op == 36 { value = native.RawShiftLeft(left, right)
+				} else { value = native.RawShiftRight(left, right)}
+				vmSet(base, a, native.Tag(value))
+			}
+		}
+	}
+	return status
+}
+
+// vmRun executes an ABF v3 artifact the way runArtifact runs an ABF v2 one:
+// the entry's result is printed on success and a runtime failure exits 2.
+fn vmRun(payloadData int) -> int {
+	let vm int = vmLoad(message0(payloadData, "bytes"), native.Tag(message0(payloadData, "length")))
+	if vm == native.Null() {
+		writeCString(2, "artifact: ")
+		writeDescriptor(2, native.GlobalLoad(10))
+		writeCString(2, "\n")
+		return 2
+	}
+	if vmExecute(vm) != 0 {
+		writeCString(2, "runtime: ")
+		writeDescriptor(2, vmPointer(vm, 10))
+		writeCString(2, "\n")
+		return 2
+	}
+	if vmGet(vm, 11) > 0 {
+		let result int = vmDecimal(vmGet(vm, 12))
+		call3(symbol("write"), native.Untag(1), native.PointerAdd(result, 8), native.Untag(vmGet(result, 0)))
+		writeCString(1, "\n")
+	}
+	return 0
+}
+
 fn runArtifact(path int, start int, commandOnly bool) -> int {
 	let program int = artifactProgram(path)
 	if program == native.Null() {
@@ -6611,6 +6985,8 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 		writeCString(2, "\n")
 		return 2
 	}
+	let bytecode int = stringField(program, "abf3")
+	if bytecode != native.Null() { return vmRun(bytecode)}
 	let cliArguments int = commandArguments(start)
 	var result int = native.Null()
 	if boolValue(stringField(program, "driver")) {

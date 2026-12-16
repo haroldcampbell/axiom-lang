@@ -1,0 +1,64 @@
+module m55VM
+use std.test
+use fixture_support
+
+// M55 builds the bytecode emitter and the register VM one instruction group
+// at a time. Each group fixture in testdata/m55/vm runs on the tree walker
+// and, built with AXIOM_ABF3=1, on the VM: stdout, stderr and the exit
+// status must match.
+fn sameOnVM(name text, expected i32) {
+	fixture_support.Stage("m55/vm", "vm")
+	fixture_support.Run([] text { "build", "-o", name + ".walk.axb", "vm/" + name + ".ax"}, 0)
+	let built test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "build", "-o", name + ".abf3.axb", "vm/" + name + ".ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
+	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + name + " failed: " + built.Stderr)
+	let walker test.CommandResult = test.RunAxiom([] text { "run", name + ".walk.axb"})
+	let machine test.CommandResult = test.RunAxiom([] text { "run", name + ".abf3.axb"})
+	fixture_support.Require(walker.ExitStatus == expected, name + ": walker exit " + raw.Decimal(walker.ExitStatus) + ": " + walker.Stderr)
+	fixture_support.Require(machine.ExitStatus == walker.ExitStatus, name + ": VM exit " + raw.Decimal(machine.ExitStatus) +
+	", walker exit " + raw.Decimal(walker.ExitStatus) + "\nVM stderr: " + machine.Stderr)
+	fixture_support.Require(machine.Stdout == walker.Stdout, name + ": stdout differs\nwalker: " + walker.Stdout + "\nVM: " + machine.Stdout)
+	fixture_support.Require(machine.Stderr == walker.Stderr, name + ": stderr differs\nwalker: " + walker.Stderr + "\nVM: " + machine.Stderr)
+}
+
+fn TestM55Group1Lexer() { sameOnVM("g1_lexer", 0)}
+fn TestM55Group1Basics() { sameOnVM("g1_basics", 0)}
+fn TestM55Group1IndexError() { sameOnVM("g1_index_error", 2)}
+fn TestM55Group1DivideError() { sameOnVM("g1_divide_error", 2)}
+
+fn buildV3(name text, output text) {
+	let built test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "build", "-o", output, "vm/" + name + ".ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
+	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + name + " failed: " + built.Stderr)
+}
+
+// Case 5501: the same source gives byte-identical ABF v3, and a flipped
+// payload byte is refused.
+fn TestM55ByteIdenticalAndChecked() {
+	fixture_support.Stage("m55/vm", "vm")
+	buildV3("g1_basics", "first.axb")
+	buildV3("g1_basics", "second.axb")
+	fixture_support.EqualFiles("first.axb", "second.axb")
+	let bytes[] byte = fixture_support.ReadBytes("first.axb")
+	fixture_support.Require(len(bytes) > 100 && text(bytes[: 8]) == "AXIOMABF" && bytes[8] == 3 && text(bytes[52: 56]) == "ABF3",
+	"expected an AXIOMABF version 3 header and an ABF3 payload")
+	var flipped[] byte = fixture_support.ReadBytes("first.axb")
+	flipped[90] = flipped[90] ^ 1
+	fixture_support.WriteText("flipped.axb", text(flipped))
+	let refused test.CommandResult = fixture_support.Run([] text { "run", "flipped.axb"}, 2)
+	fixture_support.RequireText(refused.Stderr, "invalid Axiom binary checksum")
+}
+
+// Case 5502: an artifact from another compiler generation is refused with a
+// rebuild hint, even when its checksum is valid.
+fn TestM55OtherGenerationRefused() {
+	fixture_support.Stage("m55/vm", "vm")
+	buildV3("g1_divide_error", "current.axb")
+	var bytes[] byte = fixture_support.ReadBytes("current.axb")
+	bytes[56] = 2
+	let digest[] byte = raw.SHA256(bytes[52:])
+	for index := 0; index < 32; index ++ { bytes[20 + index] = digest[index]}
+	fixture_support.WriteText("other.axb", text(bytes))
+	let refused test.CommandResult = fixture_support.Run([] text { "run", "other.axb"}, 2)
+	fixture_support.RequireText(refused.Stderr, "artifact from compiler generation 2 cannot run on this runner; rebuild it with this axiom")
+}

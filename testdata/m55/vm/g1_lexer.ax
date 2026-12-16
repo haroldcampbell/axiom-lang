@@ -1,0 +1,161 @@
+module main
+use std.cli
+
+// M55 group 1 fixture: the integer lexer core from testdata/m55/go-no-go,
+// lexing an embedded sample. Its output must match on the tree walker and
+// on the register VM.
+
+fn mix(sum int, value int) -> int {
+	return(sum * 31 + value + 7) % 1000000007
+}
+
+fn symbolPrecedence(first int, second int) -> int {
+	if second == 0 {
+		if first == '<' || first == '>' { return 3}
+		if first == '+' || first == '-' || first == '|' || first == '^' { return 4}
+		if first == '*' || first == '/' || first == '%' || first == '&' { return 5}
+		return 0
+	}
+	if first == '|' && second == '|' { return 1}
+	if first == '&' && second == '&' { return 2}
+	if second == '=' && (first == '=' || first == '!' || first == '<' || first == '>') { return 3}
+	if first == '<' && second == '<' { return 5}
+	if first == '>' && second == '>' { return 5}
+	if first == '&' && second == '^' { return 5}
+	return 0
+}
+
+fn joins(first int, next int) -> bool {
+	if next == '=' { return first == ':' || first == '=' || first == '!' || first == '<' || first == '>' || first == '+' || first == '-' || first == '*' || first == '/' || first == '%'}
+	if next == first { return first == '&' || first == '|' || first == '+' || first == '-' || first == '<' || first == '>'}
+	if next == '>' { return first == '-' || first == '|'}
+	return first == '&' && next == '^'
+}
+
+fn coreLex(source text, classes[] byte, tok[] int, openings[] int) -> int {
+	var count int = 0
+	var pos int = 0
+	let length int = len(source)
+	var nextLimitProbe int = 0
+	var depth int = 0
+	var opened int = 0
+	for pos < length {
+		let current int = int(source[pos])
+		let byteClass int = int(classes[current])
+		if byteClass == 1 {
+			pos ++
+		} else if current == '/' && pos + 1 < length && source[pos + 1] == '/' {
+			pos += 2
+			for pos < length && source[pos] != '\n' { pos ++}
+		} else if current == '/' && pos + 1 < length && source[pos + 1] == '*' {
+			let start int = pos
+			pos += 2
+			for pos + 1 < length && !(source[pos] == '*' && source[pos + 1] == '/') { pos ++}
+			if pos + 1 >= length { return-1}
+			pos += 2
+		} else if byteClass == 2 {
+			let start int = pos
+			pos ++
+			for pos < length && classes[source[pos]] >= 2 { pos ++}
+			if pos - start == 3 && source[start] == 'e' && source[start + 1] == 'o' && source[start + 2] == 'f' && depth > 0 {
+				var nearest int = depth - 1
+				if nearest > 255 { nearest = 255}
+				tok[openings[nearest] * 6 + 4] = 257
+			}
+			let at int = count * 6
+			tok[at] = 1; tok[at + 1] = start; tok[at + 2] = pos; tok[at + 3] = 0; tok[at + 4] = 0; tok[at + 5] = 0
+			count ++
+		} else if byteClass == 3 {
+			let start int = pos
+			pos ++
+			for pos < length && classes[source[pos]] >= 2 { pos ++}
+			let at int = count * 6
+			tok[at] = 2; tok[at + 1] = start; tok[at + 2] = pos; tok[at + 3] = 0; tok[at + 4] = 0; tok[at + 5] = 0
+			count ++
+		} else if current == '$' && pos + 1 < length && source[pos + 1] == '"' {
+			return-2
+		} else if current == '"' || current == '\'' || current == '`' {
+			let start int = pos
+			pos ++
+			var closed bool = false
+			for pos < length && ! closed {
+				let value int = int(source[pos])
+				pos ++
+				if value == current { closed = true
+				} else if current != '`' && value == '\\' && pos < length { pos ++}
+			}
+			if ! closed { return-1}
+			var kind int = 4
+			if current == '\'' { kind = 5}
+			let at int = count * 6
+			tok[at] = kind; tok[at + 1] = start; tok[at + 2] = pos; tok[at + 3] = 0; tok[at + 4] = 0; tok[at + 5] = 0
+			count ++
+		} else {
+			if pos >= nextLimitProbe && length > 262144 { nextLimitProbe = pos + 4096}
+			let start int = pos
+			pos ++
+			var second int = 0
+			if pos < length && joins(current, int(source[pos])) {
+				second = int(source[pos])
+				pos ++
+			}
+			let at int = count * 6
+			tok[at] = 6; tok[at + 1] = start; tok[at + 2] = pos; tok[at + 3] = symbolPrecedence(current, second); tok[at + 4] = 0; tok[at + 5] = 0
+			if current == '{' {
+				if depth < 256 {
+					if depth == opened { opened ++}
+					openings[depth] = count
+					tok[at + 4] = 1
+				} else if depth == 256 { tok[openings[255] * 6 + 4] = 257}
+				depth ++
+			} else if current == '}' && depth > 0 {
+				depth --
+				if depth < 256 {
+					let opening int = openings[depth]
+					tok[opening * 6 + 5] = count
+					if depth > 0 {
+						let outer int = openings[depth - 1]
+						if tok[opening * 6 + 4] + 1 > tok[outer * 6 + 4]{ tok[outer * 6 + 4] = tok[opening * 6 + 4] + 1}
+					}
+				}
+			}
+			count ++
+		}
+		if count > 262144 { return-1}
+	}
+	let at int = count * 6
+	tok[at] = 7; tok[at + 1] = length; tok[at + 2] = length; tok[at + 3] = 0; tok[at + 4] = 0; tok[at + 5] = 0
+	return count + 1
+}
+
+fn lexByteClasses() -> [] byte {
+	let classes[] byte = make([] byte, 256)
+	classes[' '] = 1
+	classes['\t'] = 1
+	classes['\n'] = 1
+	classes['\r'] = 1
+	classes['_'] = 2
+	for value := int('A'); value <= int('Z'); value ++ { classes[value] = 2}
+	for value := int('a'); value <= int('z'); value ++ { classes[value] = 2}
+	for value := int('0'); value <= int('9'); value ++ { classes[value] = 3}
+	return classes
+}
+
+fn checksum(source text, classes[] byte, tok[] int, openings[] int) -> (int, int) {
+	let count int = coreLex(source, classes, tok, openings)
+	if count < 0 { return 0, count}
+	var result int = 0
+	for index := 0; index < count * 6; index ++ { result = mix(result, tok[index])}
+	return result, count
+}
+
+fn main() -> i32 {
+	let classes[] byte = lexByteClasses()
+	let tok[] int = make([] int, 6 * 4096)
+	let openings[] int = make([] int, 256)
+	var source text = ""
+	for copy := 0; copy < 20; copy ++ { source = source + "module demo\nuse std.cli\n\n/* block comment */\nfn main() -> i32 {\n\tvar total int = 0\n\tfor index := 0; index < 10; index ++ { total += index * 2 }\n\tif total >= 90 && total != 3 { cli.Out(\"big\\n\") }\n\tlet c byte = 'x'\n\treturn 0 // done\n}\n"}
+	let sum, count = checksum(source, classes, tok, openings)
+	cli.Out("bytes=" + text(len(source)) + " tokens=" + text(count) + " checksum=" + text(sum) + "\n")
+	return 0
+}
