@@ -7,13 +7,23 @@ use fixture_support
 // and, built with AXIOM_ABF3=1, on the VM: stdout, stderr and the exit
 // status must match.
 fn sameOnVM(name text, expected i32) {
+	sameOnVMWith(name, [] text {}, expected)
+}
+
+fn sameOnVMWith(name text, arguments[] text, expected i32) {
 	fixture_support.Stage("m55/vm", "vm")
 	fixture_support.Run([] text { "build", "-o", name + ".walk.axb", "vm/" + name + ".ax"}, 0)
 	let built test.CommandResult = test.RunAxiomWith(test.Command{
 		Args: [] text { "build", "-o", name + ".abf3.axb", "vm/" + name + ".ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
 	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + name + " failed: " + built.Stderr)
-	let walker test.CommandResult = test.RunAxiom([] text { "run", name + ".walk.axb"})
-	let machine test.CommandResult = test.RunAxiom([] text { "run", name + ".abf3.axb"})
+	var walkerArguments[] text = [] text { "run", name + ".walk.axb", "--"}
+	var machineArguments[] text = [] text { "run", name + ".abf3.axb", "--"}
+	for index := 0; index < len(arguments); index ++ {
+		walkerArguments = append(walkerArguments, arguments[index])
+		machineArguments = append(machineArguments, arguments[index])
+	}
+	let walker test.CommandResult = test.RunAxiom(walkerArguments)
+	let machine test.CommandResult = test.RunAxiom(machineArguments)
 	fixture_support.Require(walker.ExitStatus == expected, name + ": walker exit " + raw.Decimal(walker.ExitStatus) + ": " + walker.Stderr)
 	fixture_support.Require(machine.ExitStatus == walker.ExitStatus, name + ": VM exit " + raw.Decimal(machine.ExitStatus) +
 	", walker exit " + raw.Decimal(walker.ExitStatus) + "\nVM stderr: " + machine.Stderr)
@@ -25,6 +35,18 @@ fn TestM55Group1Lexer() { sameOnVM("g1_lexer", 0)}
 fn TestM55Group1Basics() { sameOnVM("g1_basics", 0)}
 fn TestM55Group1IndexError() { sameOnVM("g1_index_error", 2)}
 fn TestM55Group1DivideError() { sameOnVM("g1_divide_error", 2)}
+
+fn TestM55Group2Files() {
+	fixture_support.WriteText("list.txt", "vm/g1_lexer.ax\nvm/g1_basics.ax\nvm/g2_records.ax\n")
+	sameOnVMWith("g2_files", [] text { "core", "2", "list.txt"}, 0)
+}
+
+fn TestM55Group2MissingFile() {
+	fixture_support.WriteText("list.txt", "vm/g1_lexer.ax\nvm/missing.ax\n")
+	sameOnVMWith("g2_files", [] text { "core", "1", "list.txt"}, 0)
+}
+
+fn TestM55Group2Records() { sameOnVM("g2_records", 0)}
 
 fn buildV3(name text, output text) {
 	let built test.CommandResult = test.RunAxiomWith(test.Command{

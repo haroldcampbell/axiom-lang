@@ -6640,6 +6640,72 @@ fn vmFail(vm int, message text) -> int {
 	return 0
 }
 
+// vmLength is the length of a text or array; a zero address is empty.
+fn vmLength(object int) -> int {
+	if object == native.Null() { return 0}
+	return vmGet(object, 0)
+}
+
+fn vmNewArray(length int, size int) -> int {
+	let array int = vmAllocate(32)
+	vmSet(array, 0, length)
+	vmSet(array, 1, length)
+	vmSet(array, 2, size)
+	vmSetPointer(array, 3, vmAllocate(length * size))
+	return array
+}
+
+fn vmTextFrom(bytes int, length int) -> int {
+	let object int = vmNewText(length)
+	call3(symbol("memcpy"), native.PointerAdd(object, 8), bytes, native.Untag(length))
+	return object
+}
+
+fn vmWalkerText(object int) -> int {
+	return textFromData(message2(classNamed("NSData"), "dataWithBytes:length:", native.PointerAdd(object, 8), native.Untag(vmLength(object))))
+}
+
+fn vmAppend(array int, value int) {
+	let length int = vmGet(array, 0)
+	let size int = vmGet(array, 2)
+	if length == vmGet(array, 1) {
+		var capacity int = length * 2
+		if capacity < 4 { capacity = 4}
+		let data int = vmAllocate(capacity * size)
+		call3(symbol("memcpy"), data, vmPointer(array, 3), native.Untag(length * size))
+		vmSetPointer(array, 3, data)
+		vmSet(array, 1, capacity)
+	}
+	if size == 1 { native.StoreU8(native.PointerAdd(vmPointer(array, 3), length), value & 255)
+	} else { vmSet(vmPointer(array, 3), length, value)}
+	vmSet(array, 0, length + 1)
+}
+
+// vmSlice copies [low, high) of a text or array, or returns Null after
+// recording the failure. high -1 means the length.
+fn vmSlice(vm int, value int, low int, high int, text bool) -> int {
+	let length int = vmLength(value)
+	var end int = high
+	if end < 0 { end = length}
+	var valid bool = true
+	if low < 0 { valid = false}
+	if end < low { valid = false}
+	if end > length { valid = false}
+	if ! valid {
+		vmFail(vm, "slice bounds out of range")
+		return native.Null()
+	}
+	if text { return vmTextFrom(native.PointerAdd(value, 8 + low), end - low)}
+	if value == native.Null() {
+		vmFail(vm, "value is not sliceable")
+		return native.Null()
+	}
+	let size int = vmGet(value, 2)
+	let copy int = vmNewArray(end - low, size)
+	call3(symbol("memcpy"), vmPointer(copy, 3), native.PointerAdd(vmPointer(value, 3), low * size), native.Untag((end - low) * size))
+	return copy
+}
+
 fn vmNewText(length int) -> int {
 	let object int = vmAllocate(length + 8)
 	vmSet(object, 0, length)
@@ -6748,12 +6814,35 @@ fn vmFits32(value int) -> bool {
 fn vmHost(vm int, host int, frame int) -> bool {
 	if host == 1 {
 		let value int = vmPointer(frame, 0)
-		call3(symbol("write"), native.Untag(1), native.PointerAdd(value, 8), native.Untag(vmGet(value, 0)))
+		if vmLength(value) > 0 { call3(symbol("write"), native.Untag(1), native.PointerAdd(value, 8), native.Untag(vmLength(value)))}
 		return true
 	}
 	if host == 2 {
 		let value int = vmPointer(frame, 0)
-		call3(symbol("write"), native.Untag(2), native.PointerAdd(value, 8), native.Untag(vmGet(value, 0)))
+		if vmLength(value) > 0 { call3(symbol("write"), native.Untag(2), native.PointerAdd(value, 8), native.Untag(vmLength(value)))}
+		return true
+	}
+	if host == 3 {
+		let arguments int = vmNewArray(0, 8)
+		for index := vmGet(vm, 13); index < native.ArgCount(); index ++ {
+			let argument int = native.Arg(index)
+			vmAppend(arguments, native.Tag(vmTextFrom(argument, native.Tag(call1(symbol("strlen"), argument)))))
+		}
+		vmSetPointer(frame, 0, arguments)
+		return true
+	}
+	if host == 4 {
+		let result int = fsReadOrHash(vmWalkerText(vmPointer(frame, 0)), vmGet(frame, 1), false)
+		let data int = byteData(arrayAt(result, 0))
+		let length int = native.Tag(message0(data, "length"))
+		let bytes int = vmNewArray(length, 1)
+		call3(symbol("memcpy"), vmPointer(bytes, 3), message0(data, "bytes"), native.Untag(length))
+		vmSetPointer(frame, 0, bytes)
+		vmSet(frame, 1, integerValue(arrayAt(result, 1)))
+		return true
+	}
+	if host == 5 {
+		if textToString(vmWalkerText(vmPointer(frame, 0))) == native.Null() { vmSet(frame, 0, 0)} else { vmSet(frame, 0, 1)}
 		return true
 	}
 	vmFail(vm, "unsupported host function")
@@ -6855,18 +6944,18 @@ fn vmExecute(vm int) -> int {
 					base = vmPointer(saved, 1)
 				}
 			} else if op == 20 { vmSet(base, a, native.LoadU64(native.PointerAdd(texts, (b + c * 65536) * 8)))
-			} else if op == 21 { vmSet(base, a, vmGet(vmPointer(base, b), 0))
+			} else if op == 21 { vmSet(base, a, vmLength(vmPointer(base, b)))
 			} else if op == 22 {
 				let value int = vmPointer(base, b)
 				let position int = vmGet(base, c)
 				if position < 0 { vmIndexFailure(vm); status = 2; running = false
-				} else if position >= vmGet(value, 0) { vmIndexFailure(vm); status = 2; running = false
+				} else if position >= vmLength(value) { vmIndexFailure(vm); status = 2; running = false
 				} else { vmSet(base, a, native.LoadU8(native.PointerAdd(value, 8 + position)))}
 			} else {
 				let left int = vmPointer(base, b)
 				let right int = vmPointer(base, c)
-				let leftLength int = vmGet(left, 0)
-				let rightLength int = vmGet(right, 0)
+				let leftLength int = vmLength(left)
+				let rightLength int = vmLength(right)
 				let object int = vmNewText(leftLength + rightLength)
 				call3(symbol("memcpy"), native.PointerAdd(object, 8), native.PointerAdd(left, 8), native.Untag(leftLength))
 				call3(symbol("memcpy"), native.PointerAdd(object, 8 + leftLength), native.PointerAdd(right, 8), native.Untag(rightLength))
@@ -6876,41 +6965,37 @@ fn vmExecute(vm int) -> int {
 			if op == 28 {
 				let array int = vmPointer(base, b)
 				let position int = vmGet(base, c)
-				if position < 0 { vmIndexFailure(vm); status = 2; running = false
+				if array == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
+				} else if position < 0 { vmIndexFailure(vm); status = 2; running = false
 				} else if position >= vmGet(array, 0) { vmIndexFailure(vm); status = 2; running = false
 				} else if vmGet(array, 2) == 1 { vmSet(base, a, native.LoadU8(native.PointerAdd(vmPointer(array, 3), position)))
 				} else { vmSet(base, a, vmGet(vmPointer(array, 3), position))}
 			} else if op == 29 {
 				let array int = vmPointer(base, a)
 				let position int = vmGet(base, b)
-				if position < 0 { vmIndexFailure(vm); status = 2; running = false
+				if array == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
+				} else if position < 0 { vmIndexFailure(vm); status = 2; running = false
 				} else if position >= vmGet(array, 0) { vmIndexFailure(vm); status = 2; running = false
 				} else if vmGet(array, 2) == 1 { native.StoreU8(native.PointerAdd(vmPointer(array, 3), position), vmGet(base, c) & 255)
 				} else { vmSet(vmPointer(array, 3), position, vmGet(base, c))}
-			} else if op == 27 { vmSet(base, a, vmGet(vmPointer(base, b), 0))
+			} else if op == 27 { vmSet(base, a, vmLength(vmPointer(base, b)))
 			} else if op == 24 { vmSetPointer(base, a, vmDecimal(vmGet(base, b)))
 			} else if op == 25 {
 				let left int = vmPointer(base, b)
 				let right int = vmPointer(base, c)
 				vmSet(base, a, 0)
-				if vmGet(left, 0) == vmGet(right, 0) {
-					if call3(symbol("memcmp"), native.PointerAdd(left, 8), native.PointerAdd(right, 8), native.Untag(vmGet(left, 0))) == native.Null() { vmSet(base, a, 1)}
+				if vmLength(left) == vmLength(right) {
+					if vmLength(left) == 0 { vmSet(base, a, 1)
+					} else if call3(symbol("memcmp"), native.PointerAdd(left, 8), native.PointerAdd(right, 8), native.Untag(vmLength(left))) == native.Null() { vmSet(base, a, 1)}
 				}
 			} else if op == 26 {
 				let length int = vmGet(base, b)
 				if length < 0 { vmFail(vm, "make: negative length"); status = 2; running = false
-				} else {
-					let array int = vmAllocate(32)
-					vmSet(array, 0, length)
-					vmSet(array, 1, length)
-					vmSet(array, 2, c)
-					vmSetPointer(array, 3, vmAllocate(length * c))
-					vmSetPointer(base, a, array)
-				}
+				} else { vmSetPointer(base, a, vmNewArray(length, c))}
 			} else if op == 30 {
 				if ! vmHost(vm, a, native.PointerAdd(base, b * 8)) { status = 2; running = false}
 			} else { vmSet(base, a, vmGet(base, b) & 255)}
-		} else {
+		} else if op < 45 {
 			if op == 32 {
 				var step int = c
 				if c >= 32768 { step = c - 65536}
@@ -6948,6 +7033,38 @@ fn vmExecute(vm int) -> int {
 				} else { value = native.RawShiftRight(left, right)}
 				vmSet(base, a, native.Tag(value))
 			}
+		} else {
+			if op == 47 {
+				let array int = vmPointer(base, a)
+				if array == native.Null() { vmFail(vm, "append expects a slice"); status = 2; running = false
+				} else { vmAppend(array, vmGet(base, b))}
+			} else if op == 45 {
+				let result int = vmSlice(vm, vmPointer(base, b), vmGet(base, c), vmGet(base, c + 1), true)
+				if result == native.Null() { status = 2; running = false} else { vmSetPointer(base, a, result)}
+			} else if op == 46 {
+				let result int = vmSlice(vm, vmPointer(base, b), vmGet(base, c), vmGet(base, c + 1), false)
+				if result == native.Null() { status = 2; running = false} else { vmSetPointer(base, a, result)}
+			} else if op == 48 {
+				let bytes int = vmPointer(base, b)
+				vmSetPointer(base, a, vmTextFrom(vmPointer(bytes, 3), vmLength(bytes)))
+			} else if op == 49 {
+				let value int = vmPointer(base, b)
+				let bytes int = vmNewArray(vmLength(value), 1)
+				call3(symbol("memcpy"), vmPointer(bytes, 3), native.PointerAdd(value, 8), native.Untag(vmLength(value)))
+				vmSetPointer(base, a, bytes)
+			} else if op == 51 {
+				let record int = vmPointer(base, b)
+				if record == native.Null() { vmFail(vm, "unknown field"); status = 2; running = false
+				} else { vmSet(base, a, vmGet(record, c + 1))}
+			} else if op == 52 {
+				let record int = vmPointer(base, a)
+				if record == native.Null() { vmFail(vm, "unknown field"); status = 2; running = false
+				} else { vmSet(record, b + 1, vmGet(base, c))}
+			} else if op == 50 {
+				let record int = vmAllocate(b * 8 + 8)
+				vmSet(record, 0, c)
+				vmSetPointer(base, a, record)
+			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
 		}
 	}
 	return status
@@ -6955,7 +7072,7 @@ fn vmExecute(vm int) -> int {
 
 // vmRun executes an ABF v3 artifact the way runArtifact runs an ABF v2 one:
 // the entry's result is printed on success and a runtime failure exits 2.
-fn vmRun(payloadData int) -> int {
+fn vmRun(payloadData int, start int) -> int {
 	let vm int = vmLoad(message0(payloadData, "bytes"), native.Tag(message0(payloadData, "length")))
 	if vm == native.Null() {
 		writeCString(2, "artifact: ")
@@ -6963,6 +7080,7 @@ fn vmRun(payloadData int) -> int {
 		writeCString(2, "\n")
 		return 2
 	}
+	vmSet(vm, 13, start)
 	if vmExecute(vm) != 0 {
 		writeCString(2, "runtime: ")
 		writeDescriptor(2, vmPointer(vm, 10))
@@ -6986,7 +7104,7 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 		return 2
 	}
 	let bytecode int = stringField(program, "abf3")
-	if bytecode != native.Null() { return vmRun(bytecode)}
+	if bytecode != native.Null() { return vmRun(bytecode, start)}
 	let cliArguments int = commandArguments(start)
 	var result int = native.Null()
 	if boolValue(stringField(program, "driver")) {
