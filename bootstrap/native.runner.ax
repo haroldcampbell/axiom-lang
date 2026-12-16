@@ -6900,7 +6900,7 @@ fn vmLoad(payload int, length int) -> int {
 	let ints int = vmU32(native.PointerAdd(payload, 24))
 	let instructions int = vmU32(native.PointerAdd(payload, 28))
 	let files int = vmU32(native.PointerAdd(payload, 36))
-	let vm int = vmAllocate(16 * 8)
+	let vm int = vmAllocate(24 * 8)
 	let textTable int = vmAllocate(texts * 8)
 	var at int = 40
 	for index := 0; index < texts; index ++ {
@@ -6925,7 +6925,9 @@ fn vmLoad(payload int, length int) -> int {
 	let code int = native.PointerAdd(payload, at)
 	at = at + instructions * 8
 	if at > length { return rejectArtifact("truncated ABF v3 code")}
-	if entry >= functions { return rejectArtifact("invalid ABF v3 entry")}
+	if entry >= functions {
+		if entry != vmDriverEntry() { return rejectArtifact("invalid ABF v3 entry")}
+	}
 	for index := 0; index < functions; index ++ {
 		let record int = native.PointerAdd(functionTable, index * 16)
 		if vmU32(native.PointerAdd(record, 4)) >= instructions { return rejectArtifact("invalid ABF v3 function")}
@@ -6944,6 +6946,15 @@ fn vmLoad(payload int, length int) -> int {
 	vmSet(vm, 8, callCapacity)
 	vmSet(vm, 9, entry)
 	return vm
+}
+
+fn vmTrace(pc int, op int) {
+	let position int = vmDecimal(pc)
+	call3(symbol("write"), native.Untag(2), native.PointerAdd(position, 8), native.Untag(vmGet(position, 0)))
+	writeCString(2, " ")
+	let code int = vmDecimal(op)
+	call3(symbol("write"), native.Untag(2), native.PointerAdd(code, 8), native.Untag(vmGet(code, 0)))
+	writeCString(2, "\n")
 }
 
 fn vmIndexFailure(vm int) -> int { return vmFail(vm, "index out of range")}
@@ -7035,12 +7046,14 @@ fn vmExecute(vm int) -> int {
 	var depth int = 0
 	var running bool = true
 	var status int = 0
+	let tracing bool = call1(symbol("getenv"), "AXIOM_VM_TRACE") != native.Null()
 	for running {
 		let at int = native.PointerAdd(code, pc * 8)
 		let op int = native.LoadU16(at)
 		let a int = native.LoadU16(native.PointerAdd(at, 2))
 		let b int = native.LoadU16(native.PointerAdd(at, 4))
 		let c int = native.LoadU16(native.PointerAdd(at, 6))
+		if tracing { vmTrace(pc, op)}
 		pc = pc + 1
 		if op < 16 {
 			if op < 8 {
@@ -7204,7 +7217,7 @@ fn vmExecute(vm int) -> int {
 				} else { value = native.RawShiftRight(left, right)}
 				vmSet(base, a, native.Tag(value))
 			}
-		} else {
+		} else if op < 54 {
 			if op == 47 {
 				let array int = vmPointer(base, a)
 				if array == native.Null() { vmFail(vm, "append expects a slice"); status = 2; running = false
@@ -7225,7 +7238,7 @@ fn vmExecute(vm int) -> int {
 				vmSetPointer(base, a, bytes)
 			} else if op == 51 {
 				let record int = vmPointer(base, b)
-				if record == native.Null() { vmFail(vm, "unknown field"); status = 2; running = false
+				if record == native.Null() { vmSet(base, a, 0)
 				} else { vmSet(base, a, vmGet(record, c + 1))}
 			} else if op == 52 {
 				let record int = vmPointer(base, a)
@@ -7254,7 +7267,9 @@ fn vmExecute(vm int) -> int {
 					for index := 0; index < arrayCount(result); index ++ { vmSet(base, b + index, vmFromWalker(vm, arrayAt(result, index)))}
 					if vmGet(vm, 15) != 0 { vmFail(vm, "unsupported host result"); status = 2; running = false}
 				}
-			} else if op == 56 {
+			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
+		} else {
+			if op == 56 {
 				let table int = vmPointer(base, b)
 				if table == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
 				} else {
@@ -7285,6 +7300,29 @@ fn vmExecute(vm int) -> int {
 			} else if op == 60 { vmSet(base, a, vmLength(vmPointer(base, b)))
 			} else if op == 61 {
 				if vmGet(base, b) == 0 { vmSetPointer(base, a, vmTextFrom("false", 5))} else { vmSetPointer(base, a, vmTextFrom("true", 4))}
+			} else if op == 62 {
+				let left int = vmPointer(base, b)
+				let right int = vmPointer(base, c)
+				var length int = vmLength(left)
+				if vmLength(right) < length { length = vmLength(right)}
+				var compared int = 0
+				if length > 0 { compared = native.Tag(call3(symbol("memcmp"), native.PointerAdd(left, 8), native.PointerAdd(right, 8), native.Untag(length)))}
+				var less int = 0
+				if compared < 0 { less = 1
+				} else if compared == 0 {
+					if vmLength(left) < vmLength(right) { less = 1}
+				}
+				vmSet(base, a, less)
+			} else if op == 63 {
+				let destination int = vmPointer(base, b)
+				let source int = vmPointer(base, c)
+				var count int = vmLength(destination)
+				if vmLength(source) < count { count = vmLength(source)}
+				if count > 0 {
+					let size int = vmGet(destination, 2)
+					call3(symbol("memmove"), vmPointer(destination, 3), vmPointer(source, 3), native.Untag(count * size))
+				}
+				vmSet(base, a, count)
 			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
 		}
 	}
@@ -7293,7 +7331,128 @@ fn vmExecute(vm int) -> int {
 
 // vmRun executes an ABF v3 artifact the way runArtifact runs an ABF v2 one:
 // the entry's result is printed on success and a runtime failure exits 2.
-fn vmRun(payloadData int, start int) -> int {
+fn vmDriverEntry() -> int {
+	var value int = 65536
+	value = value * 65536
+	return value - 1
+}
+
+// vmFunctionNamed returns the index of main.<name>, or -1.
+fn vmFunctionNamed(vm int, name any) -> int {
+	let functions int = vmPointer(vm, 1)
+	let texts int = vmPointer(vm, 2)
+	let length int = native.Tag(call1(symbol("strlen"), name))
+	for index := 0; index < vmGet(vm, 4); index ++ {
+		let label int = vmPointer(texts, vmU32(native.PointerAdd(functions, index * 16)))
+		if vmLength(label) == length + 5 {
+			if call3(symbol("memcmp"), native.PointerAdd(label, 8), "main.", native.Untag(5)) == native.Null() {
+				if call3(symbol("memcmp"), native.PointerAdd(label, 13), name, native.Untag(length)) == native.Null() { return index}
+			}
+		}
+	}
+	return 0 - 1
+}
+
+fn vmTextIs(object int, value any) -> bool {
+	let length int = native.Tag(call1(symbol("strlen"), value))
+	if vmLength(object) != length { return false}
+	if length == 0 { return true}
+	return call3(symbol("memcmp"), native.PointerAdd(object, 8), value, native.Untag(length)) == native.Null()
+}
+
+fn vmItem(array int, index int) -> int { return vmPointer(vmPointer(array, 3), index)}
+
+// vmDriver enters a driver artifact the way runArtifact enters a walker
+// driver: the command line's shape picks the function and its arguments.
+fn vmDriver(vm int, commandOnly bool) -> int {
+	let arguments int = vmNewArray(0, 8)
+	for index := vmGet(vm, 13); index < native.ArgCount(); index ++ {
+		let argument int = native.Arg(index)
+		vmAppend(arguments, native.Tag(vmTextFrom(argument, native.Tag(call1(symbol("strlen"), argument)))))
+	}
+	var count int = vmLength(arguments)
+	var function int = 0 - 1
+	var shape int = 0
+	var first int = 0
+	var second int = 0
+	var verb int = 0
+	if count > 0 { verb = vmItem(arguments, 0)}
+	if commandOnly { count = 0}
+	if count == 1 {
+		if vmTextIs(verb, "supports-build-pair") {
+			if vmFunctionNamed(vm, "bootstrapPair") < 0 { return 2}
+			return 0
+		}
+	}
+	if count == 5 {
+		if vmTextIs(verb, "build-pair") {
+			function = vmFunctionNamed(vm, "bootstrapPair")
+			if function < 0 { return 2}
+		}
+	}
+	if count == 4 {
+		if vmTextIs(verb, "build") {
+			if vmTextIs(vmItem(arguments, 1), "-o") {
+				function = vmFunctionNamed(vm, "build")
+				shape = 2
+				first = vmItem(arguments, 3)
+				second = vmItem(arguments, 2)
+			}
+		}
+	}
+	if function < 0 {
+		if count > 2 {
+			if vmTextIs(verb, "check") {
+				for index := 1; index < count; index ++ {
+					if vmTextIs(vmItem(arguments, index), "--scope-report") {
+						function = vmFunctionNamed(vm, "checkScopeReport")
+						shape = 0
+					}
+				}
+			}
+		}
+	}
+	if function < 0 {
+		if count == 4 {
+			if vmTextIs(verb, "check") {
+				if vmTextIs(vmItem(arguments, 1), "--scope-policy") {
+					function = vmFunctionNamed(vm, "checkWithScopePolicy")
+					shape = 2
+					first = vmItem(arguments, 3)
+					second = vmItem(arguments, 2)
+				}
+			}
+		}
+	}
+	if function < 0 {
+		if count == 2 {
+			shape = 1
+			first = vmItem(arguments, 1)
+			if vmTextIs(verb, "check") { function = vmFunctionNamed(vm, "check")}
+			if vmTextIs(verb, "inspect") { function = vmFunctionNamed(vm, "inspect")}
+		}
+	}
+	if function < 0 {
+		function = vmFunctionNamed(vm, "command")
+		shape = 0
+	}
+	if function < 0 {
+		writeCString(2, "runtime: driver has no entry for this command\n")
+		return 2
+	}
+	let stack int = vmPointer(vm, 5)
+	if shape == 0 { vmSetPointer(stack, 0, arguments)
+	} else { vmSetPointer(stack, 0, first)}
+	if shape == 2 { vmSetPointer(stack, 1, second)}
+	vmSet(vm, 9, function)
+	if vmExecute(vm) != 0 {
+		writeFailureDetail(vmPointer(vm, 10))
+		return 2
+	}
+	return vmGet(vm, 12)
+}
+
+fn vmRun(payloadData int, start int, commandOnly bool) -> int {
 	let vm int = vmLoad(message0(payloadData, "bytes"), native.Tag(message0(payloadData, "length")))
 	if vm == native.Null() {
 		writeCString(2, "artifact: ")
@@ -7302,6 +7461,7 @@ fn vmRun(payloadData int, start int) -> int {
 		return 2
 	}
 	vmSet(vm, 13, start)
+	if vmGet(vm, 9) == vmDriverEntry() { return vmDriver(vm, commandOnly)}
 	if vmExecute(vm) != 0 {
 		writeFailureDetail(vmPointer(vm, 10))
 		return 2
@@ -7323,7 +7483,7 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 		return 2
 	}
 	let bytecode int = stringField(program, "abf3")
-	if bytecode != native.Null() { return vmRun(bytecode, start)}
+	if bytecode != native.Null() { return vmRun(bytecode, start, commandOnly)}
 	let cliArguments int = commandArguments(start)
 	var result int = native.Null()
 	if boolValue(stringField(program, "driver")) {

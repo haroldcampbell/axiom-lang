@@ -41,7 +41,8 @@ use compiler.frontend
 //   55 MAPNEW a, key kind (1 integer, 2 text)    56 MAPGET a, map, key
 //   57 MAPGETOK a, map, key (value in a, presence in a + 1)
 //   58 MAPSET map, key, value  59 MAPDEL map, key  60 MAPLEN a, map
-//   61 BTOA a, b ("true" or "false")
+//   61 BTOA a, b ("true" or "false")         62 TLT a, b, c (byte order)
+//   63 ACOPY a, destination, source (copies min(len) elements; a = count)
 // HOSTN runs any other raw host function through the runner's host
 // dispatch; its result count is the host function's.
 // The *32 forms are i32 operations checked as on the tree walker ("i32
@@ -93,6 +94,7 @@ type Emitter struct {
 	Source text
 	Names[] text
 	Registers[] int
+	Types[] text
 	Next int
 	Max int
 	Loops[] Loop
@@ -104,7 +106,7 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		Keys: make(map[text] int), Emitted: make(map[text] int), Order: [] int {}, Code: [] int {},
 		Texts: [] text {}, TextIndex: make(map[text] int), Ints: [] int {}, Files: [] text {},
 		FileIndex: make(map[text] int), Lines: [] FileLines{}, Records: [] frontend.RecordInfo{}, RecordKeys: make(map[text] int), Spans: [] int {}, Starts: [] int {}, Frames: [] int {},
-		Failed: false, Message: "", Module: "", Results: 0, File: 0, Source: "", Names: [] text {}, Registers: [] int {},
+		Failed: false, Message: "", Module: "", Results: 0, File: 0, Source: "", Names: [] text {}, Registers: [] int {}, Types: [] text {},
 		Next: 0, Max: 0, Loops: [] Loop{}}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit frontend.UnitInfo = program.Units[unitIndex]
@@ -114,6 +116,16 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 			e.Records = append(e.Records, record)
 			e.RecordKeys[unit.Module + "." + record.Name] = position
 			if record.Module != "" { e.RecordKeys[record.Module + "." + record.Name] = position}
+			var last int = 0
+			for at := 0; at < len(unit.Module); at ++ {
+				if unit.Module[at] == '.' { last = at + 1}
+			}
+			let short text = unit.Module[last:] + "." + record.Name
+			let existing, taken = e.RecordKeys[short]
+			if ! taken { e.RecordKeys[short] = position}
+			let bare, seen = e.RecordKeys["#" + record.Name]
+			if ! seen { e.RecordKeys["#" + record.Name] = position
+			} else if bare != position { e.RecordKeys["#" + record.Name] =-2}
 		}
 		for index := 0; index < len(unit.Functions); index ++ {
 			let function frontend.FunctionInfo = unit.Functions[index]
@@ -127,14 +139,92 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 			if unit.Module != module { e.Keys[unit.Module + "." + function.Name] = position}
 		}
 	}
-	let entry, found = e.Keys[entryModule + "." + entryName]
-	if ! found { return "", false, "abf3: missing entry " + entryModule + "." + entryName}
-	reference(e, entry)
+	var entryIndex int = 0
+	if entryName == "" {
+		// A driver has no single entry: the runner picks one of these by the
+		// shape of its command line and looks it up by name.
+		let names[] text = DriverEntries()
+		var present bool = false
+		for index := 0; index < len(names); index ++ {
+			let position, found = e.Keys[entryModule + "." + names[index]]
+			if found {
+				reference(e, position)
+				present = true
+			}
+		}
+		if ! present { return "", false, "abf3: driver " + entryModule + " has no entry functions"}
+		entryIndex = DriverEntry()
+	} else {
+		let entry, found = e.Keys[entryModule + "." + entryName]
+		if ! found { return "", false, "abf3: missing entry " + entryModule + "." + entryName}
+		reference(e, entry)
+	}
+	if raw.Getenv("AXIOM_ABF3_REPORT") != "" { return survey(e)}
 	for next := 0; next < len(e.Order); next ++ {
 		emitFunction(e, e.Order[next])
 		if e.Failed{ return "", false, e.Message}
 	}
-	return encode(e, 0), true, ""
+	return encode(e, entryIndex), true, ""
+}
+
+// DriverEntries lists the functions a driver artifact may be entered by.
+fn DriverEntries() -> [] text {
+	return[] text { "build", "bootstrapPair", "check", "checkWithScopePolicy", "checkScopeReport", "inspect", "command"}
+}
+
+// DriverEntry is the entry value that marks a driver artifact.
+fn DriverEntry() -> int {
+	var value int = 65536
+	value = value * 65536
+	return value - 1
+}
+
+// survey emits every function and reports the first unsupported construct
+// of each, grouped by kind. It is a development aid while M55 grows the
+// instruction groups.
+fn survey(e Emitter) -> (text, bool, text) {
+	for index := 0; index < len(e.All); index ++ { reference(e, index)}
+	var kinds map[text] int = make(map[text] int)
+	var order[] text = [] text {}
+	var failed int = 0
+	for next := 0; next < len(e.Order); next ++ {
+		emitFunction(e, e.Order[next])
+		if e.Failed{
+			failed ++
+			var kind text = e.Message
+			let marker int = textIndex(kind, "unsupported ")
+			if marker >= 0 { kind = kind[marker + 12:]}
+			var cut int = len(kind)
+			for at := 0; at < len(kind); at ++ {
+				if cut == len(kind) && (kind[at] == ' ' || kind[at] == '[') && at > 0 && kind[at - 1] != ' ' {
+					let rest text = kind[at:]
+					if len(rest) > 4 && (rest[: 4] == " on " || rest[: 4] == " of ") { cut = at}
+					if kind[at] == '[' { cut = at}
+				}
+			}
+			kind = kind[: cut]
+			if len(kind) > 60 { kind = kind[: 60]}
+			let count, seen = kinds[kind]
+			if ! seen { order = append(order, kind + "\t" + e.Message)}
+			kinds[kind] = count + 1
+			e.Failed = false
+			e.Message = ""
+		}
+	}
+	var report text = "abf3 survey: " + text(len(e.Order)) + " functions, " + text(failed) + " unsupported\n"
+	for index := 0; index < len(order); index ++ {
+		let tab int = textIndex(order[index], "\t")
+		let kind text = order[index][: tab]
+		report = report + text(kinds[kind]) + "\t" + kind + "\t(first: " + order[index][tab + 1:] + ")\n"
+	}
+	return "", false, report
+}
+
+fn textIndex(value text, wanted text) -> int {
+	for index := 0; index + len(wanted) <= len(value); index ++ {
+		if value[index: index + len(wanted)] == wanted { return index}
+	}
+	return-1
 }
 
 fn reference(e Emitter, position int) -> int {
@@ -216,9 +306,35 @@ fn reserve(e Emitter, count int) -> int {
 	return base
 }
 
-fn bind(e Emitter, name text, register int) {
+fn bind(e Emitter, name text, register int) { bindTyped(e, name, register, "")}
+
+fn bindTyped(e Emitter, name text, register int, type text) {
 	e.Names = append(e.Names, name)
 	e.Registers = append(e.Registers, register)
+	e.Types = append(e.Types, type)
+}
+
+// known is a node's type, using what the emitter knows about raw results
+// where the checker only says any.
+fn known(e Emitter, node frontend.BodyNode) -> text {
+	let type text = node.Checked.Type
+	if typeKind(type) != "any" { return type}
+	if node.Kind == "parentheses" { return known(e, node.Operands[0])}
+	if node.Kind == "name" {
+		for index := len(e.Names) - 1; index >= 0; index -- {
+			if e.Names[index] == node.Token.Value{
+				if e.Types[index] != "" { return e.Types[index]}
+				return type
+			}
+		}
+	}
+	if node.Kind == "index" && len(node.Operands) == 2 {
+		let container text = known(e, node.Operands[0])
+		if len(container) > 2 && container[: 2] == "[]" { return container[2:]}
+	}
+	let results[] text = rawResults(node)
+	if len(results) > 0 { return results[0]}
+	return type
 }
 
 fn lookup(e Emitter, name text) -> int {
@@ -254,6 +370,7 @@ fn emitFunction(e Emitter, position int) {
 	e.File = fileFor(e, function.Path, function.Source)
 	e.Names = [] text {}
 	e.Registers = [] int {}
+	e.Types = [] text {}
 	e.Loops = [] Loop{}
 	e.Next = 0
 	e.Max = 0
@@ -277,6 +394,7 @@ fn block(e Emitter, node frontend.BodyNode) -> bool {
 	}
 	e.Names = e.Names[: names]
 	e.Registers = e.Registers[: names]
+	e.Types = e.Types[: names]
 	e.Next = next
 	return true
 }
@@ -355,8 +473,13 @@ fn declareNames(e Emitter, node frontend.BodyNode, names[] frontend.FrontToken, 
 		return fail(e, node.Token.Start, "declaration shape")
 	}
 	e.Next = after
+	var types[] text = [] text {}
+	if len(values) == 1 && len(names) > 1 { types = rawResults(values[0])}
 	for index := 0; index < len(names); index ++ {
-		if names[index].Value != "_" { bind(e, names[index].Value, base + index)}
+		var type text = ""
+		if index < len(types) { type = types[index]}
+		if len(values) == len(names) && typeKind(values[index].Checked.Type) == "any" { type = known(e, values[index])}
+		if names[index].Value != "_" { bindTyped(e, names[index].Value, base + index, type)}
 	}
 	return true
 }
@@ -384,7 +507,7 @@ fn elementSize(kind text) -> int {
 }
 
 fn slice(e Emitter, node frontend.BodyNode, target int) -> bool {
-	let kind text = typeKind(node.Operands[0].Checked.Type)
+	let kind text = typeKind(known(e, node.Operands[0]))
 	var op int = 0
 	if kind == "text" { op = 45}
 	if kind == "bytes" || kind == "words" { op = 46}
@@ -408,11 +531,24 @@ fn record(e Emitter, type text) -> int {
 		let position, found = e.RecordKeys[candidates[index]]
 		if found { return position}
 	}
+	// Only a plain, possibly qualified, name may fall back to its last
+	// segment: never a slice, map or function type that mentions a record.
+	var last int = 0
+	for at := 0; at < len(type); at ++ {
+		let character byte = type[at]
+		if character == '.' { last = at + 1
+		} else if ! (character == '_' || character >= '0' && character <= '9' || character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z') { return-1}
+	}
+	let bare, named = e.RecordKeys["#" + type[last:]]
+	if named && bare >= 0 { return bare}
 	return-1
 }
 
 fn fieldSlot(e Emitter, type text, name text) -> int {
-	let position int = record(e, type)
+	return fieldAt(e, record(e, type), name)
+}
+
+fn fieldAt(e Emitter, position int, name text) -> int {
 	if position < 0 { return-1}
 	let fields[] frontend.FieldInfo = e.Records[position].Fields
 	for index := 0; index < len(fields); index ++ {
@@ -440,7 +576,7 @@ fn recordComposite(e Emitter, node frontend.BodyNode, position int, target int) 
 		var slot int = index
 		var element frontend.BodyNode = elements[index]
 		if element.Kind == "keyed" {
-			slot = fieldSlot(e, node.Checked.Type, element.Operands[0].Token.Value)
+			slot = fieldAt(e, position, element.Operands[0].Token.Value)
 			element = element.Operands[1]
 		}
 		if slot < 0 || slot >= len(fields) { return fail(e, elements[index].Token.Start, "record element")}
@@ -520,7 +656,7 @@ fn returnStatement(e Emitter, node frontend.BodyNode) -> bool {
 		emit(e, 19, 0, 0, 0)
 		return true
 	}
-	if len(values) == 1 && values[0].Kind == "call" {
+	if len(values) == 1 && values[0].Kind == "call" && e.Results > 1 {
 		let results, count, ok = call(e, values[0])
 		if ! ok { return false}
 		if count < 0 { emit(e, 19, results, e.Results, 0)} else { emit(e, 19, results, count, 0)}
@@ -629,6 +765,7 @@ fn loop(e Emitter, node frontend.BodyNode) -> bool {
 	e.Loops = e.Loops[: len(e.Loops) - 1]
 	e.Names = e.Names[: names]
 	e.Registers = e.Registers[: names]
+	e.Types = e.Types[: names]
 	e.Next = next
 	return true
 }
@@ -802,6 +939,10 @@ fn into(e Emitter, node frontend.BodyNode, target int) -> bool {
 				return true
 			}
 		}
+		if node.Token.Value == "nil" {
+			emitTarget(e, 1, target, 0)
+			return true
+		}
 		if node.Token.Value == "true" || node.Token.Value == "false" {
 			var value int = 0
 			if node.Token.Value == "true" { value = 1}
@@ -880,7 +1021,7 @@ fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
 	var ok bool = false
 	left, ok = operand(e, node.Operands[0])
 	if ! ok { return false}
-	var leftType text = typeKind(node.Operands[0].Checked.Type)
+	var leftType text = typeKind(known(e, node.Operands[0]))
 	for index := 0; index < len(node.Operators); index ++ {
 		let operator text = node.Operators[index].Value
 		let start int = node.Operators[index].Start
@@ -905,7 +1046,7 @@ fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
 		} else {
 			let value, valued = operand(e, right)
 			if ! valued { return false}
-			var rightType text = typeKind(right.Checked.Type)
+			var rightType text = typeKind(known(e, right))
 			if rightType == "any" { rightType = leftType}
 			if leftType == "any" { leftType = rightType}
 			var kind text = leftType
@@ -931,6 +1072,18 @@ fn arithmetic(e Emitter, start int, operator text, kind text, destination int, l
 			emit(e, 14, destination, destination, 0)
 			return true
 		}
+		if operator == "<" { emit(e, 62, destination, left, right); return true}
+		if operator == ">" { emit(e, 62, destination, right, left); return true}
+		if operator == "<=" {
+			emit(e, 62, destination, right, left)
+			emit(e, 14, destination, destination, 0)
+			return true
+		}
+		if operator == ">=" {
+			emit(e, 62, destination, left, right)
+			emit(e, 14, destination, destination, 0)
+			return true
+		}
 		return fail(e, start, "text operator " + operator)
 	}
 	if kind == "i32" {
@@ -944,7 +1097,9 @@ fn arithmetic(e Emitter, start int, operator text, kind text, destination int, l
 		}
 		return fail(e, start, "i32 operator " + operator)
 	}
-	if kind != "int" && kind != "byte" && kind != "bool" { return fail(e, start, "operator " + operator + " on " + kind)}
+	if kind != "int" && kind != "byte" && kind != "bool" {
+		if operator != "==" && operator != "!=" { return fail(e, start, "operator " + operator + " on " + kind)}
+	}
 	if operator == "+" { emit(e, 4, destination, left, right); return true}
 	if operator == "-" { emit(e, 5, destination, left, right); return true}
 	if operator == "*" { emit(e, 6, destination, left, right); return true}
@@ -1030,7 +1185,7 @@ fn interpolation(e Emitter, node frontend.BodyNode, target int) -> bool {
 	for index := 0; index < len(node.Operands); index ++ {
 		let saved int = e.Next
 		let value frontend.BodyNode = node.Operands[index]
-		let kind text = typeKind(value.Checked.Type)
+		let kind text = typeKind(known(e, value))
 		let item, ok = operand(e, value)
 		if ! ok { return false}
 		let piece int = temp(e)
@@ -1049,7 +1204,7 @@ fn interpolation(e Emitter, node frontend.BodyNode, target int) -> bool {
 }
 
 fn index(e Emitter, node frontend.BodyNode, target int) -> bool {
-	let kind text = typeKind(node.Operands[0].Checked.Type)
+	let kind text = typeKind(known(e, node.Operands[0]))
 	if kind == "map" {
 		let value, ok = operand(e, node.Operands[0])
 		if ! ok { return false}
@@ -1089,7 +1244,7 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 	if lookup(e, name) >= 0 { return 0, false, false}
 	let arguments[] frontend.BodyNode = node.Operands[1:]
 	if name == "len" && len(arguments) == 1 {
-		let kind text = typeKind(arguments[0].Checked.Type)
+		let kind text = typeKind(known(e, arguments[0]))
 		let value, ok = operand(e, arguments[0])
 		if ! ok { return 0, true, false}
 		if kind == "text" { emit(e, 21, target, value, 0); return 0, true, true}
@@ -1122,6 +1277,17 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		let key, keyed = operand(e, arguments[1])
 		if ! keyed { return 0, true, false}
 		emit(e, 59, table, key, 0)
+		return 0, true, true
+	}
+	if name == "copy" && len(arguments) == 2 {
+		let kind text = typeKind(known(e, arguments[0]))
+		if kind != "bytes" && kind != "words" || typeKind(known(e, arguments[1])) != kind { return 0, true, fail(e, node.Token.Start, "copy of " + arguments[0].Checked.Type)}
+		let destination, ok = operand(e, arguments[0])
+		if ! ok { return 0, true, false}
+		let source, sourced = operand(e, arguments[1])
+		if ! sourced { return 0, true, false}
+		emit(e, 63, target, destination, source)
+		span(e, node.Token.Start)
 		return 0, true, true
 	}
 	if name == "make" && len(arguments) == 2 {
@@ -1203,21 +1369,29 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 	return base, len(function.Results), true
 }
 
-// rawResult is the type of a raw host call's first result when the checker
-// only knows it as any.
-fn rawResult(node frontend.BodyNode) -> text {
-	if node.Kind == "parentheses" { return rawResult(node.Operands[0])}
-	if node.Kind != "call" { return "any"}
+// rawResults are the result types of a raw host call, which the checker
+// only knows as any. Empty when unknown.
+fn rawResults(node frontend.BodyNode) -> [] text {
+	if node.Kind == "parentheses" { return rawResults(node.Operands[0])}
+	if node.Kind != "call" { return[] text {}}
 	let callee frontend.BodyNode = node.Operands[0]
-	if callee.Kind != "select" || len(callee.Operands) != 1 || callee.Operands[0].Token.Value != "raw" { return "any"}
+	if callee.Kind != "select" || len(callee.Operands) != 1 || callee.Operands[0].Token.Value != "raw" { return[] text {}}
 	let name text = callee.Token.Value
-	if name == "SHA256" || name == "ReadBoundedFile" { return "[]byte"}
+	if name == "SHA256" { return[] text { "[]byte"}}
+	if name == "ReadBoundedFile" { return[] text { "[]byte", "int"}}
 	if name == "Hex" || name == "Decimal" || name == "PathJoin" || name == "PathClean" || name == "PathDir" ||
 	name == "PathBase" || name == "Getenv" || name == "TextLower" || name == "TextUpper" || name == "TextTrim" {
-		return "text"
+		return[] text { "text"}
 	}
-	if name == "TextContains" || name == "Exists" || name == "IsRegular" || name == "IsDirectory" || name == "TextValidUTF8" { return "bool"}
-	return "any"
+	if name == "TextContains" || name == "Exists" || name == "IsRegular" || name == "IsDirectory" || name == "TextValidUTF8" {
+		return[] text { "bool"}
+	}
+	if name == "PathRelative" || name == "ReadText" || name == "JSONString" { return[] text { "text", "bool"}}
+	if name == "JSONObject" || name == "JSONArray" { return[] text { "[]text", "bool"}}
+	if name == "JSONInt" { return[] text { "int", "bool"}}
+	if name == "ListTree" || name == "ListDirectory" { return[] text { "[]text", "bool"}}
+	if name == "CheckI64Constant" { return[] text { "text", "text"}}
+	return[] text {}
 }
 
 fn hostArgument(type text) -> int {
@@ -1241,8 +1415,7 @@ fn hostArgument(type text) -> int {
 fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] frontend.BodyNode) -> (int, int, bool) {
 	var codes[] int = [] int {}
 	for index := 0; index < len(arguments); index ++ {
-		var type text = arguments[index].Checked.Type
-		if typeKind(type) == "any" { type = rawResult(arguments[index])}
+		let type text = known(e, arguments[index])
 		let code int = hostArgument(type)
 		if code == 0 { return 0, 0, fail(e, arguments[index].Token.Start, "raw." + name + " argument of type " + arguments[index].Checked.Type)}
 		codes = append(codes, code)
@@ -1295,7 +1468,7 @@ fn hostResults(host int) -> int {
 	return 0
 }
 
-fn encode(e Emitter, unused int) -> text {
+fn encode(e Emitter, entry int) -> text {
 	var names[] int = [] int {}
 	for index := 0; index < len(e.Order); index ++ {
 		names = append(names, textConstant(e, e.AllModules[e.Order[index]] + "." + e.All[e.Order[index]].Name))
@@ -1304,7 +1477,7 @@ fn encode(e Emitter, unused int) -> text {
 	bytes = append(bytes, 'A', 'B', 'F', '3')
 	bytes = put32(bytes, Generation())
 	bytes = put32(bytes, HostSet())
-	bytes = put32(bytes, 0)
+	bytes = put32(bytes, entry)
 	bytes = put32(bytes, len(e.Order))
 	bytes = put32(bytes, len(e.Texts))
 	bytes = put32(bytes, len(e.Ints))
