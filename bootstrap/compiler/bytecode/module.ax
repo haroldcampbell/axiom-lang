@@ -98,6 +98,10 @@ type Emitter struct {
 	Next int
 	Max int
 	Loops[] Loop
+	Current int
+	Closures int
+	Captures map[int] int
+	Defers int
 }
 
 // Emit lowers the program reachable from entry and returns the payload.
@@ -107,7 +111,7 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		Texts: [] text {}, TextIndex: make(map[text] int), Ints: [] int {}, Files: [] text {},
 		FileIndex: make(map[text] int), Lines: [] FileLines{}, Records: [] frontend.RecordInfo{}, RecordKeys: make(map[text] int), Spans: [] int {}, Starts: [] int {}, Frames: [] int {},
 		Failed: false, Message: "", Module: "", Results: 0, File: 0, Source: "", Names: [] text {}, Registers: [] int {}, Types: [] text {},
-		Next: 0, Max: 0, Loops: [] Loop{}}
+		Next: 0, Max: 0, Loops: [] Loop{}, Current: 0, Closures: 0, Captures: make(map[int] int), Defers: - 1}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit frontend.UnitInfo = program.Units[unitIndex]
 		for index := 0; index < len(unit.Records); index ++ {
@@ -328,6 +332,16 @@ fn known(e Emitter, node frontend.BodyNode) -> text {
 			}
 		}
 	}
+	if node.Kind == "slice" && len(node.Operands) > 0 { return known(e, node.Operands[0])}
+	if node.Kind == "binary" && len(node.Operators) > 0 {
+		let operator text = node.Operators[0].Value
+		if operator == "+" || operator == "-" || operator == "*" || operator == "/" || operator == "%" {
+			for index := 0; index < len(node.Operands); index ++ {
+				let operandType text = known(e, node.Operands[index])
+				if typeKind(operandType) != "any" { return operandType}
+			}
+		}
+	}
 	if node.Kind == "index" && len(node.Operands) == 2 {
 		let container text = known(e, node.Operands[0])
 		if len(container) > 2 && container[: 2] == "[]" { return container[2:]}
@@ -364,6 +378,7 @@ fn loadInteger(e Emitter, target int, value int) {
 
 fn emitFunction(e Emitter, position int) {
 	let function frontend.FunctionInfo = e.All[position]
+	e.Current = position
 	e.Module = e.AllModules[position]
 	e.Results = len(function.Results)
 	e.Source = function.Source
@@ -379,7 +394,15 @@ fn emitFunction(e Emitter, position int) {
 		bind(e, function.Params[index].Name, temp(e))
 	}
 	if len(function.Results) > e.Max{ e.Max = len(function.Results)}
+	e.Defers =-1
+	if hasDefer(function.Body) {
+		e.Defers = temp(e)
+		let empty int = temp(e)
+		loadInteger(e, empty, 0)
+		emit(e, 26, e.Defers, empty, 8)
+	}
 	block(e, function.Body)
+	runDefers(e)
 	emit(e, 19, 0, 0, 0)
 	if e.Max == 0 { e.Max = 1}
 	if e.Max > 65535 { fail(e, function.Start, "frame larger than 65535 slots")}
@@ -404,6 +427,7 @@ fn statement(e Emitter, node frontend.BodyNode) -> bool {
 	let saved int = e.Next
 	var ok bool = true
 	if kind == "declare" { return declare(e, node)}
+	if kind == "defer" { return deferStatement(e, node)}
 	if kind == "assign" && node.Token.Value == ":=" { return shortDeclare(e, node)}
 	if kind == "return" { ok = returnStatement(e, node)
 	} else if kind == "if" { ok = ifStatement(e, node)
@@ -526,7 +550,12 @@ fn slice(e Emitter, node frontend.BodyNode, target int) -> bool {
 
 // record returns the record declared for a checked type, or -1.
 fn record(e Emitter, type text) -> int {
-	let candidates[] text = [] text { type, e.Module + "." + type, "main." + type}
+	if len(type) == 0 { return-1}
+	var segment int = 0
+	for at := 0; at < len(e.Module); at ++ {
+		if e.Module[at] == '.' { segment = at + 1}
+	}
+	let candidates[] text = [] text { type, e.Module + "." + type, e.Module[segment:] + "." + type, "main." + type}
 	for index := 0; index < len(candidates); index ++ {
 		let position, found = e.RecordKeys[candidates[index]]
 		if found { return position}
@@ -613,7 +642,9 @@ fn mapComposite(e Emitter, node frontend.BodyNode, target int) -> bool {
 fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if typeKind(node.Checked.Type) == "map" { return mapComposite(e, node, target)}
 	let position int = record(e, node.Checked.Type)
-	if position >= 0 && len(node.EnumDefaults) == 0 { return recordComposite(e, node, position, target)}
+	// Omitted enum fields default to tag 0, which NEWREC's zeroed fields
+	// already hold.
+	if position >= 0 { return recordComposite(e, node, position, target)}
 	let kind text = typeKind(node.Checked.Type)
 	if kind != "bytes" && kind != "words" || len(node.EnumDefaults) > 0 { return fail(e, node.Token.Start, "composite " + node.Checked.Type)}
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
@@ -653,19 +684,31 @@ fn typeKind(type text) -> text {
 fn returnStatement(e Emitter, node frontend.BodyNode) -> bool {
 	let values[] frontend.BodyNode = node.Operands
 	if len(values) == 0 {
+		runDefers(e)
 		emit(e, 19, 0, 0, 0)
 		return true
 	}
 	if len(values) == 1 && values[0].Kind == "call" && e.Results > 1 {
 		let results, count, ok = call(e, values[0])
 		if ! ok { return false}
-		if count < 0 { emit(e, 19, results, e.Results, 0)} else { emit(e, 19, results, count, 0)}
+		var width int = count
+		if count < 0 { width = e.Results}
+		if e.Defers >= 0 {
+			// Keep the results below the registers the deferred calls use.
+			let kept int = reserve(e, width)
+			for index := 0; index < width; index ++ { emit(e, 3, kept + index, results + index, 0)}
+			runDefers(e)
+			emit(e, 19, kept, width, 0)
+			return true
+		}
+		emit(e, 19, results, width, 0)
 		return true
 	}
 	let base int = reserve(e, len(values))
 	for index := 0; index < len(values); index ++ {
 		if ! into(e, values[index], base + index) { return false}
 	}
+	runDefers(e)
 	emit(e, 19, base, len(values), 0)
 	return true
 }
@@ -911,6 +954,15 @@ fn operand(e Emitter, node frontend.BodyNode) -> (int, bool) {
 
 fn into(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if len(node.WideLiteral) > 0 { return fail(e, node.Token.Start, "i64 literal")}
+	if node.IntegerConversion && node.FixedCast == 32 && ! node.ConstantIntKnown && len(node.Operands) == 2 &&
+	len(node.Checked.IntegerBindings) == 0 && len(node.CompareBacking.Name) == 0 && len(node.ResultBranch) == 0 {
+		// i32(x): a checked add of zero fails with the walker's "i32 overflow".
+		let value, ok = operand(e, node.Operands[1])
+		if ! ok { return false}
+		emit(e, 43, target, value, 0)
+		span(e, node.Token.Start)
+		return true
+	}
 	if node.IntegerConversion || len(node.Checked.IntegerBindings) > 0 || len(node.CompareBacking.Name) > 0 ||
 	len(node.ResultBranch) > 0 {
 		return fail(e, node.Token.Start, "fixed-width or enum expression")
@@ -953,6 +1005,8 @@ fn into(e Emitter, node frontend.BodyNode, target int) -> bool {
 			loadInteger(e, target, node.ConstantInt)
 			return true
 		}
+		let position int = resolve(e, node)
+		if position >= 0 { return functionValue(e, position, target)}
 		return fail(e, node.Token.Start, "name " + node.Token.Value)
 	}
 	if kind == "binary" { return binary(e, node, target)}
@@ -960,7 +1014,15 @@ fn into(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if kind == "index" { return index(e, node, target)}
 	if kind == "slice" { return slice(e, node, target)}
 	if kind == "composite" { return composite(e, node, target)}
-	if kind == "select" { return field(e, node, target)}
+	if kind == "select" {
+		let qualified bool = len(node.Operands) == 1 && node.Operands[0].Kind == "name" && lookup(e, node.Operands[0].Token.Value) < 0
+		if len(node.StaticName) > 0 || qualified {
+			let position int = resolve(e, node)
+			if position >= 0 { return functionValue(e, position, target)}
+		}
+		return field(e, node, target)
+	}
+	if kind == "function" { return closure(e, node, target)}
 	if kind == "interpolation" { return interpolation(e, node, target)}
 	if kind == "call" {
 		let builtin, handled, ok = builtinCall(e, node, target)
@@ -1303,7 +1365,7 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		return 0, true, true
 	}
 	if(name == "int" || name == "byte" || name == "text" || name == "bool") && len(arguments) == 1 {
-		let from text = typeKind(arguments[0].Checked.Type)
+		let from text = typeKind(known(e, arguments[0]))
 		if name == "int" && (from == "int" || from == "byte" || from == "i32") { return 0, true, into(e, arguments[0], target)}
 		if name == "bool" && from == "bool" { return 0, true, into(e, arguments[0], target)}
 		if name == "byte" && (from == "int" || from == "byte") {
@@ -1349,7 +1411,11 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 		span(e, node.Token.Start)
 		return base, hostResults(host), true
 	}
+	if callee.Kind == "name" && len(callee.StaticName) == 0 && lookup(e, callee.Token.Value) >= 0 {
+		return valueCall(e, node, callee, arguments)
+	}
 	let position int = resolve(e, callee)
+	if position < 0 && functionResults(known(e, callee)) >= 0 { return valueCall(e, node, callee, arguments)}
 	if position < 0 {
 		return 0, 0, fail(e, callee.Token.Start, "call target " + callee.Kind + " " + callee.Token.Value +
 		" [" + callee.StaticName + "|" + callee.Checked.RuntimeBinding + "|" + callee.Checked.Binding + "]")
@@ -1376,21 +1442,49 @@ fn rawResults(node frontend.BodyNode) -> [] text {
 	if node.Kind != "call" { return[] text {}}
 	let callee frontend.BodyNode = node.Operands[0]
 	if callee.Kind != "select" || len(callee.Operands) != 1 || callee.Operands[0].Token.Value != "raw" { return[] text {}}
-	let name text = callee.Token.Value
-	if name == "SHA256" { return[] text { "[]byte"}}
-	if name == "ReadBoundedFile" { return[] text { "[]byte", "int"}}
-	if name == "Hex" || name == "Decimal" || name == "PathJoin" || name == "PathClean" || name == "PathDir" ||
-	name == "PathBase" || name == "Getenv" || name == "TextLower" || name == "TextUpper" || name == "TextTrim" {
-		return[] text { "text"}
+	return HostResults(callee.Token.Value)
+}
+
+// HostResults lists the result types of a raw host function, which the
+// checker types as any. An empty list means unknown.
+fn HostResults(name text) -> [] text {
+	let table map[text] text = map[text] text {
+		"ArtifactFingerprint": "text", "CapabilityToken": "text", "Decimal": "text", "Getenv": "text",
+		"Hex": "text", "JSONQuote": "text", "PathBase": "text", "PathClean": "text", "PathDir": "text",
+		"PathJoin": "text", "PathKind": "text", "ProcessMetricsJSON": "text", "TextLower": "text",
+		"TextTrim": "text", "TextUpper": "text",
+		"ArtifactInvoke": "int", "ArtifactPublishJSON": "int", "ArtifactPublishManagedJSON": "int",
+		"ArtifactRun": "int", "ArtifactRunConfigured": "int", "HTTPTransport": "int",
+		"MonotonicMillis": "int", "Mode": "int", "TextByteLen": "int",
+		"AtomicWrite": "bool", "Exists": "bool", "FSClose": "bool", "IOWrite": "bool", "IsAbs": "bool",
+		"IsDir": "bool", "IsDirectory": "bool", "IsRegular": "bool", "Mkdir": "bool", "MkdirAll": "bool",
+		"Remove": "bool", "RemoveAll": "bool", "RenameExclusive": "bool", "RenameReplace": "bool",
+		"ReplaceIfUnchanged": "bool", "TestSetWorkspaceMode": "bool", "TestStageFixture": "bool",
+		"TestWorkspaceExists": "bool", "TextContains": "bool", "TextValidUTF8": "bool",
+		"TransportCancelled": "bool", "TransportWait": "bool", "WriteExclusive": "bool",
+		"CLIArgs": "[]text", "ListFiles": "[]text", "SortText": "[]text",
+		"SHA256": "[]byte",
+		"CLIIn": "[]byte,bool", "IORead": "[]byte,bool", "ReadBytes": "[]byte,bool",
+		"ReadBoundedFile": "[]byte,int", "FSOpen": "int,bool", "JSONArray": "[]text,bool",
+		"JSONObject": "[]text,bool", "ListTree": "[]text,bool", "ListDirectory": "[]text,bool",
+		"JSONBool": "bool,bool", "JSONCanonical": "text,bool", "JSONInt": "int,bool",
+		"JSONString": "text,bool", "PathRelative": "text,bool", "PhysicalPath": "text,int",
+		"ReadText": "text,bool", "TempDir": "text,bool", "TempFile": "text,bool",
+		"FileSHA256": "[]byte,int", "FileMetadata": "int,int,bool,int", "ListTreeBounded": "[]text,int", "TextParseI64": "int,bool", "RunExecutable": "text,i32",
+		"CheckI64Constant": "text,text",
+		"ProcessStart": "int,text,int,int,int,[]byte,[]byte,[]int", "ProcessPoll": "int,text,int,int,int,[]byte,[]byte,[]int",
+		"ProcessWait": "int,text,int,int,int,[]byte,[]byte,[]int", "ProcessCancel": "int,text,int,int,int,[]byte,[]byte,[]int"}
+	let joined, found = table[name]
+	if ! found { return[] text {}}
+	var results[] text = [] text {}
+	var start int = 0
+	for index := 0; index <= len(joined); index ++ {
+		if index == len(joined) || joined[index] == ',' {
+			results = append(results, joined[start: index])
+			start = index + 1
+		}
 	}
-	if name == "TextContains" || name == "Exists" || name == "IsRegular" || name == "IsDirectory" || name == "TextValidUTF8" {
-		return[] text { "bool"}
-	}
-	if name == "PathRelative" || name == "ReadText" || name == "JSONString" { return[] text { "text", "bool"}}
-	if name == "JSONObject" || name == "JSONArray" { return[] text { "[]text", "bool"}}
-	if name == "JSONInt" { return[] text { "int", "bool"}}
-	if name == "ListTree" || name == "ListDirectory" { return[] text { "[]text", "bool"}}
-	if name == "CheckI64Constant" { return[] text { "text", "text"}}
+	return results
 	return[] text {}
 }
 
@@ -1416,7 +1510,8 @@ fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] fronten
 	var codes[] int = [] int {}
 	for index := 0; index < len(arguments); index ++ {
 		let type text = known(e, arguments[index])
-		let code int = hostArgument(type)
+		var code int = hostArgument(type)
+		if code == 0 { code = recordArgument(e, type)}
 		if code == 0 { return 0, 0, fail(e, arguments[index].Token.Start, "raw." + name + " argument of type " + arguments[index].Checked.Type)}
 		codes = append(codes, code)
 	}
@@ -1438,6 +1533,204 @@ fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] fronten
 	return base,-1, true
 }
 
+// recordArgument describes a record passed to a raw host function: 256 plus
+// the index of a "Type|Field:code,..." text the VM uses to build the walker
+// record. It returns 0 when a field has no host type code.
+fn recordArgument(e Emitter, type text) -> int {
+	let position int = record(e, type)
+	if position < 0 { return 0}
+	let info frontend.RecordInfo = e.Records[position]
+	var descriptor text = info.Name + "|"
+	for index := 0; index < len(info.Fields); index ++ {
+		var code int = hostArgument(info.Fields[index].Type)
+		if code == 0 && isEnum(e, info.Fields[index].Type) { code = 1}
+		if code == 0 { return 0}
+		if index > 0 { descriptor = descriptor + ","}
+		descriptor = descriptor + info.Fields[index].Name + ":" + text(code)
+	}
+	let index int = textConstant(e, descriptor)
+	if index > 65535 - 256 { return 0}
+	return 256 + index
+}
+
+fn isEnum(e Emitter, type text) -> bool {
+	if typeKind(type) == "int" && len(type) > 5 && type[: 5] == "enum:" { return true}
+	let candidates[] text = [] text { type, e.Module + "." + type}
+	for index := 0; index < len(candidates); index ++ {
+		let info, found = e.Program.Enums[candidates[index]]
+		if found { return true}
+	}
+	return false
+}
+
+// hasDefer reports whether a function body defers a call, outside any
+// function literal it contains.
+fn hasDefer(node frontend.BodyNode) -> bool {
+	if node.Kind == "defer" { return true}
+	if node.Kind == "function" { return false}
+	for index := 0; index < len(node.Operands); index ++ {
+		if hasDefer(node.Operands[index]) { return true}
+	}
+	return false
+}
+
+// deferStatement evaluates the call's arguments now and appends a closure
+// that makes the call to the function's defer list, as Go does.
+fn deferStatement(e Emitter, node frontend.BodyNode) -> bool {
+	let call frontend.BodyNode = node.Operands[0]
+	let arguments[] frontend.BodyNode = call.Operands[1:]
+	let names int = len(e.Names)
+	var operands[] frontend.BodyNode = [] frontend.BodyNode{ call.Operands[0]}
+	let base int = reserve(e, len(arguments) + 1)
+	for index := 0; index < len(arguments); index ++ {
+		if ! into(e, arguments[index], base + index) { return false}
+		let name text = "$defer" + text(index)
+		bindTyped(e, name, base + index, known(e, arguments[index]))
+		let token frontend.FrontToken = frontend.FrontToken{ BodyClose: 0, BodyDepth: 0, Kind: "word", Class: "", Value: name,
+			Start: arguments[index].Token.Start, End: arguments[index].Token.End, Precedence: 0}
+		operands = append(operands, frontend.BodyNode{ Kind: "name", Token: token, Checked: arguments[index].Checked})
+	}
+	let deferred frontend.BodyNode = frontend.BodyNode{ Kind: "call", Token: call.Token, Operands: operands, Checked: call.Checked}
+	let body frontend.BodyNode = frontend.BodyNode{ Kind: "block", Token: node.Token, Operands: [] frontend.BodyNode{ deferred}}
+	let thunk frontend.BodyNode = frontend.BodyNode{ Kind: "function", Token: node.Token, Operands: [] frontend.BodyNode{ body}}
+	let value int = temp(e)
+	let built bool = closure(e, thunk, value)
+	e.Names = e.Names[: names]
+	e.Registers = e.Registers[: names]
+	e.Types = e.Types[: names]
+	if ! built { return false}
+	emit(e, 47, e.Defers, value, 0)
+	return true
+}
+
+// runDefers calls the deferred closures, last first.
+fn runDefers(e Emitter) {
+	if e.Defers >= 0 {
+		let saved int = e.Next
+		let index int = temp(e)
+		let zero int = temp(e)
+		let condition int = temp(e)
+		let value int = temp(e)
+		emit(e, 27, index, e.Defers, 0)
+		loadInteger(e, zero, 0)
+		let top int = here(e)
+		emit(e, 32, index, index, 65535)
+		emit(e, 12, condition, index, zero)
+		let done int = emitTarget(e, 16, condition, 0)
+		emit(e, 28, value, e.Defers, index)
+		let base int = reserve(e, 1)
+		emit(e, 65, value, base, 0)
+		emitTarget(e, 15, 0, top)
+		patch(e, done, here(e))
+		e.Next = saved
+	}
+}
+
+// valueCall calls through a function value (CALLV). The VM appends the
+// value's captures after the arguments.
+fn valueCall(e Emitter, node frontend.BodyNode, callee frontend.BodyNode, arguments[] frontend.BodyNode) -> (int, int, bool) {
+	var results int = functionResults(known(e, callee))
+	if results < 0 { return 0, 0, fail(e, callee.Token.Start, "call through " + callee.Checked.Type)}
+	let function, ok = operand(e, callee)
+	if ! ok { return 0, 0, false}
+	var width int = len(arguments)
+	if results > width { width = results}
+	if width == 0 { width = 1}
+	let base int = reserve(e, width)
+	for index := 0; index < len(arguments); index ++ {
+		if ! into(e, arguments[index], base + index) { return 0, 0, false}
+	}
+	emit(e, 65, function, base, len(arguments))
+	span(e, node.Token.Start)
+	return base, results, true
+}
+
+// functionResults counts the results of a function type, or -1 when the
+// type is not a function.
+fn functionResults(type text) -> int {
+	var start int = 0
+	for start < len(type) && type[start] == ' ' { start ++}
+	if len(type) < start + 3 || type[start: start + 3] != "fn(" { return-1}
+	var depth int = 0
+	var close int =-1
+	for index := start + 2; index < len(type) && close < 0; index ++ {
+		if type[index] == '(' { depth ++}
+		if type[index] == ')' {
+			depth --
+			if depth == 0 { close = index}
+		}
+	}
+	if close < 0 { return-1}
+	var rest int = close + 1
+	for rest < len(type) && type[rest] == ' ' { rest ++}
+	if rest + 2 > len(type) || type[rest: rest + 2] != "->" { return 0}
+	rest = rest + 2
+	for rest < len(type) && type[rest] == ' ' { rest ++}
+	if rest >= len(type) { return 0}
+	if type[rest] != '(' { return 1}
+	var count int = 1
+	depth = 0
+	for index := rest; index < len(type); index ++ {
+		if type[index] == '(' || type[index] == '[' { depth ++}
+		if type[index] == ')' || type[index] == ']' { depth --}
+		if type[index] == ',' && depth == 1 { count ++}
+	}
+	return count
+}
+
+// functionValue builds a value for a declared function: a closure with no
+// captures.
+fn functionValue(e Emitter, position int, target int) -> bool {
+	let index int = reference(e, position)
+	emit(e, 64, target, index, 0)
+	return true
+}
+
+// closure emits a function literal as a function of its own, emitted after
+// the current one. Its parameters are the literal's, then the locals it
+// captures; the checker allows only immutable captures, so copying their
+// values is exact.
+fn closure(e Emitter, node frontend.BodyNode, target int) -> bool {
+	var params map[text] bool = make(map[text] bool)
+	for index := 0; index < len(node.Params); index ++ { params[node.Params[index].Name] = true}
+	let captures[] text = collectCaptures(e, node.Operands[0], params, make(map[text] bool), [] text {})
+	let parent frontend.FunctionInfo = e.All[e.Current]
+	var parameters[] frontend.ParameterInfo = [] frontend.ParameterInfo{}
+	for index := 0; index < len(node.Params); index ++ { parameters = append(parameters, node.Params[index])}
+	for index := 0; index < len(captures); index ++ {
+		parameters = append(parameters, frontend.ParameterInfo{ Name: captures[index], Type: "", SourceType: "", Start: 0, End: 0, TypeEnd: 0})
+	}
+	let name text = parent.Name + "$" + text(e.Closures)
+	e.Closures ++
+	let function frontend.FunctionInfo = frontend.FunctionInfo{ Name: name, Module: parent.Module, RuntimeModule: parent.RuntimeModule,
+		Path: parent.Path, Source: parent.Source, Params: parameters, Results: node.Results, Start: node.Token.Start, Body: node.Operands[0]}
+	let position int = len(e.All)
+	e.All = append(e.All, function)
+	e.AllModules = append(e.AllModules, e.Module)
+	e.Keys[e.Module + "." + name] = position
+	let index int = reference(e, position)
+	e.Captures[index] = len(captures)
+	var width int = len(captures)
+	if width == 0 { width = 1}
+	let base int = reserve(e, width)
+	for at := 0; at < len(captures); at ++ { emit(e, 3, base + at, lookup(e, captures[at]), 0)}
+	emit(e, 64, target, index, base)
+	return true
+}
+
+fn collectCaptures(e Emitter, node frontend.BodyNode, params map[text] bool, seen map[text] bool, found[] text) -> [] text {
+	var result[] text = found
+	if node.Kind == "name" && len(node.StaticName) == 0 {
+		let name text = node.Token.Value
+		if ! params[name] && ! seen[name] && lookup(e, name) >= 0 {
+			seen[name] = true
+			result = append(result, name)
+		}
+	}
+	for index := 0; index < len(node.Operands); index ++ { result = collectCaptures(e, node.Operands[index], params, seen, result)}
+	return result
+}
+
 fn resolve(e Emitter, callee frontend.BodyNode) -> int {
 	var candidates[] text = [] text {}
 	if len(callee.StaticName) > 0 {
@@ -1446,6 +1739,10 @@ fn resolve(e Emitter, callee frontend.BodyNode) -> int {
 	if len(callee.Checked.RuntimeBinding) > 0 { candidates = append(candidates, callee.Checked.RuntimeBinding)}
 	if len(callee.Checked.Binding) > 0 { candidates = append(candidates, callee.Checked.Binding)}
 	if callee.Kind == "name" { candidates = append(candidates, e.Module + "." + callee.Token.Value)}
+	if callee.Kind == "select" && len(callee.Operands) == 1 && callee.Operands[0].Kind == "name" {
+		let alias text = callee.Operands[0].Token.Value
+		candidates = append(candidates, alias + "." + callee.Token.Value, "stdlib." + alias + "." + callee.Token.Value)
+	}
 	for index := 0; index < len(candidates); index ++ {
 		let position, found = e.Keys[candidates[index]]
 		if found { return position}
@@ -1497,7 +1794,7 @@ fn encode(e Emitter, entry int) -> text {
 		bytes = put16(bytes, len(function.Params))
 		bytes = put16(bytes, len(function.Results))
 		bytes = put16(bytes, e.Frames[index])
-		bytes = put16(bytes, 0)
+		bytes = put16(bytes, e.Captures[index])
 	}
 	for index := 0; index < len(e.Code); index ++ { bytes = put16(bytes, e.Code[index])}
 	for index := 0; index < len(e.Spans); index ++ { bytes = put32(bytes, e.Spans[index])}

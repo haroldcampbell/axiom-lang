@@ -341,6 +341,9 @@ fn readArtifactProgram(path int, memo int) -> int {
 		let bytecode int = newDictionary()
 		dictionarySet(bytecode, stringObject("abf3"), payload)
 		dictionarySet(bytecode, stringObject("driver"), boolean(false))
+		dictionarySet(bytecode, stringObject("functions"), newArray())
+		let identity int = message2(classNamed("NSData"), "dataWithBytes:length:", native.PointerAdd(bytes, 20), native.Untag(32))
+		dictionarySet(bytecode, stringObject("artifactFingerprint"), hexValue(bytesValue(identity)))
 		return bytecode
 	}
 	let program int = message3(classNamed("NSJSONSerialization"), "JSONObjectWithData:options:error:", payload, native.Untag(1), native.Null())
@@ -6842,6 +6845,44 @@ fn vmToWalker(code int, word int) -> int {
 	return collectionValue(13, items, namedType("bool"))
 }
 
+// vmRecordToWalker builds a walker record from a VM record, following a
+// "Type|Field:code,..." descriptor from the emitter.
+fn vmRecordToWalker(descriptor int, record int) -> int {
+	if record == native.Null() { return nullObject()}
+	let bytes int = native.PointerAdd(descriptor, 8)
+	let length int = vmLength(descriptor)
+	let bar int = vmScan(bytes, 0, length, 124)
+	let result int = wrapperCode(2)
+	dictionarySet(result, stringObject("type"), textToString(vmWalkerText(vmTextFrom(bytes, bar))))
+	let fields int = newDictionary()
+	dictionarySet(result, stringObject("fields"), fields)
+	var field int = 0
+	var at int = bar + 1
+	for at < length {
+		let colon int = vmScan(bytes, at, length, 58)
+		let end int = vmScan(bytes, colon + 1, length, 44)
+		var code int = 0
+		for digit := colon + 1; digit < end; digit ++ { code = code * 10 + native.LoadU8(native.PointerAdd(bytes, digit)) - 48}
+		let name int = textToString(vmWalkerText(vmTextFrom(native.PointerAdd(bytes, at), colon - at)))
+		dictionarySet(fields, name, vmToWalker(code, vmGet(record, field + 1)))
+		field = field + 1
+		at = end + 1
+	}
+	return result
+}
+
+// vmScan returns the position of byte wanted in bytes[at:length], or length.
+fn vmScan(bytes int, at int, length int, wanted int) -> int {
+	var position int = at
+	var found bool = false
+	for position < length {
+		if native.LoadU8(native.PointerAdd(bytes, position)) == wanted { found = true}
+		if ! found { position = position + 1}
+		if found { return position}
+	}
+	return length
+}
+
 // vmFromWalker converts a host result to a VM word. An unsupported kind
 // sets VM slot 15.
 fn vmFromWalker(vm int, value int) -> int {
@@ -6869,11 +6910,7 @@ fn vmFromWalker(vm int, value int) -> int {
 }
 
 fn vmContext(vm int) -> int {
-	if vmGet(vm, 14) == 0 {
-		let program int = newDictionary()
-		dictionarySet(program, stringObject("functions"), newArray())
-		vmSetPointer(vm, 14, runtimeContext(program, commandArguments(vmGet(vm, 13))))
-	}
+	if vmGet(vm, 14) == 0 { vmSetPointer(vm, 14, runtimeContext(vmPointer(vm, 17), commandArguments(vmGet(vm, 13))))}
 	return vmPointer(vm, 14)
 }
 
@@ -7254,7 +7291,8 @@ fn vmExecute(vm int) -> int {
 				for index := 0; index < c; index ++ {
 					let word int = native.PointerAdd(code, (pc + index / 3) * 8)
 					let kind int = native.LoadU16(native.PointerAdd(word, 2 + (index - index / 3 * 3) * 2))
-					arrayAdd(arguments, vmToWalker(kind, vmGet(base, b + index)))
+					if kind >= 256 { arrayAdd(arguments, vmRecordToWalker(vmPointer(texts, kind - 256), vmPointer(base, b + index)))
+					} else { arrayAdd(arguments, vmToWalker(kind, vmGet(base, b + index)))}
 				}
 				pc = pc + (c + 2) / 3
 				let context int = vmContext(vm)
@@ -7313,6 +7351,34 @@ fn vmExecute(vm int) -> int {
 					if vmLength(left) < vmLength(right) { less = 1}
 				}
 				vmSet(base, a, less)
+			} else if op == 64 {
+				let record int = native.PointerAdd(functions, b * 16)
+				let count int = native.LoadU16(native.PointerAdd(record, 14))
+				let object int = vmAllocate((count + 2) * 8)
+				vmSet(object, 0, b)
+				vmSet(object, 1, count)
+				for index := 0; index < count; index ++ { vmSet(object, index + 2, vmGet(base, c + index))}
+				vmSetPointer(base, a, object)
+			} else if op == 65 {
+				let object int = vmPointer(base, a)
+				if object == native.Null() { vmFail(vm, "call of nil function"); status = 2; running = false
+				} else {
+					let record int = native.PointerAdd(functions, vmGet(object, 0) * 16)
+					let callee int = native.PointerAdd(base, b * 8)
+					let frame int = native.LoadU16(native.PointerAdd(record, 12))
+					if depth >= callCapacity { vmFail(vm, "call depth exceeded"); status = 2; running = false
+					} else if native.RawLess(stackEnd, native.PointerAdd(callee, frame * 8)) { vmFail(vm, "stack overflow"); status = 2; running = false
+					} else {
+						let count int = vmGet(object, 1)
+						for index := 0; index < count; index ++ { vmSet(callee, c + index, vmGet(object, index + 2))}
+						let saved int = native.PointerAdd(calls, depth * 16)
+						vmSet(saved, 0, pc)
+						vmSetPointer(saved, 1, base)
+						depth = depth + 1
+						base = callee
+						pc = vmU32(native.PointerAdd(record, 4))
+					}
+				}
 			} else if op == 63 {
 				let destination int = vmPointer(base, b)
 				let source int = vmPointer(base, c)
@@ -7452,7 +7518,8 @@ fn vmDriver(vm int, commandOnly bool) -> int {
 	return vmGet(vm, 12)
 }
 
-fn vmRun(payloadData int, start int, commandOnly bool) -> int {
+fn vmRun(program int, start int, commandOnly bool) -> int {
+	let payloadData int = stringField(program, "abf3")
 	let vm int = vmLoad(message0(payloadData, "bytes"), native.Tag(message0(payloadData, "length")))
 	if vm == native.Null() {
 		writeCString(2, "artifact: ")
@@ -7461,6 +7528,7 @@ fn vmRun(payloadData int, start int, commandOnly bool) -> int {
 		return 2
 	}
 	vmSet(vm, 13, start)
+	vmSetPointer(vm, 17, program)
 	if vmGet(vm, 9) == vmDriverEntry() { return vmDriver(vm, commandOnly)}
 	if vmExecute(vm) != 0 {
 		writeFailureDetail(vmPointer(vm, 10))
@@ -7483,7 +7551,7 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 		return 2
 	}
 	let bytecode int = stringField(program, "abf3")
-	if bytecode != native.Null() { return vmRun(bytecode, start, commandOnly)}
+	if bytecode != native.Null() { return vmRun(program, start, commandOnly)}
 	let cliArguments int = commandArguments(start)
 	var result int = native.Null()
 	if boolValue(stringField(program, "driver")) {
