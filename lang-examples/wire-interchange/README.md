@@ -12,8 +12,9 @@ axiom run "$out/wire-interchange"
 
 The native wrapper prints `0` when all three values round-trip.
 
-The format selectors are the public integer constants
-`wire.FormatProtobuf`, `wire.FormatMessagePack`, and `wire.FormatGob`. They are
-used by the [`std.wire` implementation](../../bootstrap/stdlib/wire/module.ax).
-They predate Axiom's enum feature and remain integers for compatibility; a
-typed migration needs to preserve the existing wire values and package API.
+The format selectors are the variants of the `wire.Format` enum:
+`wire.Format.Protobuf`, `wire.Format.MessagePack`, and `wire.Format.Gob`,
+declared in the [`std.wire` implementation](../../bootstrap/stdlib/wire/module.ax).
+Their `i32` backing values (1, 2 and 3) are the integers the constants
+`wire.FormatProtobuf`, `wire.FormatMessagePack` and `wire.FormatGob` had
+before M55.

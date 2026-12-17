@@ -384,6 +384,9 @@ type SemanticContext struct {
 	Lambda int
 	SyntaxLimit int
 	Template bool
+	// Callee is set while a call's callee is checked; checkNamedCall
+	// reports unresolved callees itself (M38).
+	Callee bool
 	MacroDepth int
 	QuoteDepth int
 	TemplateParameters[] ParameterInfo
@@ -4262,7 +4265,10 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			let matches[] FunctionInfo = functionMatches(context.Program, context.Unit, "splice")
 			if context.Template || len(matches) == 0 { return checkSplice(context, node)}
 		}
+		let outerCallee bool = context.Callee
+		context.Callee = true
 		var callable ExpressionInfo = checkExpression(context, node.Operands[0])
+		context.Callee = outerCallee
 		let arguments[] ExpressionInfo = checkExpressions(context, node.Operands[1:])
 		if ! checkNamedCall(context, named, callable) {
 			return ExpressionInfo{ Type: "any", Start: callable.Start, End: node.End}
@@ -4601,7 +4607,30 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 	if context.Template{
 		reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "unresolved name in macro template " + name, "macro")
 	}
+	// A standard-library module declares all its public names, so an
+	// unresolved member (such as a pre-M55 constant spelling) is an error
+	// rather than an untyped value.
+	if contains(name, ".") && ! context.Template && ! context.Callee{
+		let qualifier text = prefixName(name)
+		if ! contains(qualifier, ".") && stdImportNamed(context.Unit, qualifier) {
+			reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "unknown name " + name, "checker")
+		}
+	}
 	return ExpressionInfo{ Type: "any", Name: name, Start: start, End: end}
+}
+
+// stdImportNamed reports whether the unit imports a standard-library module
+// under the local name qualifier.
+fn stdImportNamed(unit UnitInfo, qualifier text) -> bool {
+	for index := 0; index < len(unit.Imports); index ++ {
+		let item ImportInfo = unit.Imports[index]
+		if hasPrefix(item.Name, "std.") {
+			var local text = item.Alias
+			if local == "" { local = finalName(item.Name)}
+			if local == qualifier { return true}
+		}
+	}
+	return false
 }
 
 fn declaredFunctionForBinding(program FrontProgram, binding text) -> FunctionInfo{
