@@ -146,11 +146,16 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		Trys: [] TryState{}, Caught: - 1, Handler: - 1, Thunk: ""}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit frontend.UnitInfo = program.Units[unitIndex]
+		// A package instance runs under its own module spelling
+		// (versioned__p1); its functions look records up by that name.
+		var runtime text = ""
+		for index := 0; index < len(unit.Functions) && runtime == ""; index ++ { runtime = unit.Functions[index].RuntimeModule}
 		for index := 0; index < len(unit.Records); index ++ {
 			let record frontend.RecordInfo = unit.Records[index]
 			let position int = len(e.Records)
 			e.Records = append(e.Records, record)
 			e.RecordKeys[unit.Module + "." + record.Name] = position
+			if runtime != "" && runtime != unit.Module{ e.RecordKeys[runtime + "." + record.Name] = position}
 			if record.Module != "" { e.RecordKeys[record.Module + "." + record.Name] = position}
 			var last int = 0
 			for at := 0; at < len(unit.Module); at ++ {
@@ -176,7 +181,15 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		}
 	}
 	var entryIndex int = 0
-	if entryName == "" {
+	if entryName == TestEntries() {
+		// A test artifact has no single entry either: `axiom test` calls
+		// each test function of the root module by its qualified name.
+		for index := 0; index < len(e.All); index ++ {
+			let function frontend.FunctionInfo = e.All[index]
+			if e.AllModules[index] == entryModule && len(function.Name) > 4 && function.Name[: 4] == "Test" { reference(e, index)}
+		}
+		entryIndex = DriverEntry()
+	} else if entryName == "" {
 		// A driver has no single entry: the runner picks one of these by the
 		// shape of its command line and looks it up by name.
 		let names[] text = DriverEntries()
@@ -208,7 +221,11 @@ fn DriverEntries() -> [] text {
 	return[] text { "build", "bootstrapPair", "check", "checkWithScopePolicy", "checkScopeReport", "inspect", "command"}
 }
 
-// DriverEntry is the entry value that marks a driver artifact.
+// TestEntries is the entry name that asks Emit for a test artifact: every
+// Test function of the entry module, entered by name.
+fn TestEntries() -> text { return "*tests"}
+
+// DriverEntry is the entry value that marks a driver or test artifact.
 fn DriverEntry() -> int {
 	var value int = 65536
 	value = value * 65536
@@ -300,7 +317,7 @@ fn fileFor(e Emitter, path text, source text) -> int {
 		if source[index] == '\n' { starts = append(starts, index + 1)}
 	}
 	let index int = len(e.Files)
-	e.Files = append(e.Files, path)
+	e.Files = append(e.Files, frontend.ReportPath(e.Program, path))
 	e.Lines = append(e.Lines, FileLines{ Starts: starts})
 	e.FileIndex[path] = index
 	return index
@@ -426,6 +443,10 @@ fn emitFunction(e Emitter, position int) {
 	e.Next = 0
 	e.Max = 0
 	e.Starts = append(e.Starts, here(e))
+	// The VM does not yet enforce M23 deadlines or M20/M25 entry checks
+	// (M55 S02 D1, D2); refuse rather than run such a function unchecked.
+	if function.DeadlineMillis > 0 { fail(e, function.NameStart, "deadline on " + function.Name)}
+	if function.Protected || len(function.RequiredScopes) > 0 { fail(e, function.NameStart, "authorization on " + function.Name)}
 	for index := 0; index < len(function.Params); index ++ {
 		bind(e, function.Params[index].Name, temp(e))
 	}
@@ -683,7 +704,14 @@ fn record(e Emitter, type text) -> int {
 	for at := 0; at < len(e.Module); at ++ {
 		if e.Module[at] == '.' { segment = at + 1}
 	}
-	let candidates[] text = [] text { type, e.Module + "." + type, e.Module[segment:] + "." + type, "main." + type}
+	var candidates[] text = [] text { type, e.Module + "." + type, e.Module[segment:] + "." + type, "main." + type}
+	// A locked package's type is spelled "package@release:module.Name".
+	for at := len(type) - 1; at >= 0; at -- {
+		if type[at] == ':' {
+			candidates = append(candidates, type[at + 1:])
+			break
+		}
+	}
 	for index := 0; index < len(candidates); index ++ {
 		let position, found = e.RecordKeys[candidates[index]]
 		if found { return position}
@@ -774,7 +802,7 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	// already hold.
 	if position >= 0 { return recordComposite(e, node, position, target)}
 	let kind text = typeKind(node.Checked.Type)
-	if kind != "bytes" && kind != "words" || len(node.EnumDefaults) > 0 { return fail(e, node.Token.Start, "composite " + node.Checked.Type)}
+	if kind != "bytes" && kind != "words" || len(node.EnumDefaults) > 0 { return fail(e, node.Token.Start, "composite " + node.Checked.Type + " in " + e.Module)}
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
 	let array int = temp(e)
 	let length int = temp(e)
@@ -1022,7 +1050,9 @@ fn switchStatement(e Emitter, node frontend.BodyNode) -> bool {
 			let value, ok = operand(e, arm.Operands[0])
 			if ! ok { return false}
 			let test int = temp(e)
-			if kind == "text" { emit(e, 25, test, subject, value)} else { emit(e, 10, test, subject, value)}
+			if kind == "text" { emit(e, 25, test, subject, value)
+			} else if kind == "i64" { emit(e, 82, test, subject, value)
+			} else { emit(e, 10, test, subject, value)}
 			let skip int = emitTarget(e, 17, test, 0)
 			e.Next = saved
 			if ! block(e, arm.Operands[1]) { return false}
@@ -1469,8 +1499,8 @@ fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
 			if leftType == "any" { leftType = rightType}
 			var kind text = leftType
 			if leftType == "text" || rightType == "text" { kind = "text"}
-			if kind == "i32" || rightType == "i32" { kind = "int"}
-			if width == 32 { kind = "i32"}
+			if kind != "text" && (kind == "i32" || rightType == "i32") { kind = "int"}
+			if kind != "text" && width == 32 { kind = "i32"}
 			if kind != "text" && (width == 64 || leftType == "i64" || rightType == "i64") { kind = "i64"}
 			if kind == "text" {
 				left = textOf(e, leftType, left)
@@ -1837,6 +1867,15 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 			return 0, true, true
 		}
 		return 0, true, fail(e, node.Token.Start, name + " conversion from " + arguments[0].Checked.Type)
+	}
+	// i32(x) that the checker did not mark as a conversion needs no check
+	// when x is a literal it validated or already an i32. (A compiler run on
+	// the walker leaves the mark off literal conversions.)
+	if name == "i32" && len(arguments) == 1 && ! node.IntegerConversion{
+		let argument frontend.BodyNode = arguments[0]
+		var literal bool = argument.Kind == "literal"
+		if argument.Kind == "unary" && argument.Token.Value == "-" && len(argument.Operands) == 1 { literal = argument.Operands[0].Kind == "literal"}
+		if literal || typeKind(known(e, argument)) == "i32" { return 0, true, into(e, argument, target)}
 	}
 	return 0, false, false
 }

@@ -2003,7 +2003,24 @@ fn artifactTestCall(path int, name int, caseName int, fixtureRoot int, memo int)
 	dictionarySet(nested, stringObject("captureChannels"), boolean(true))
 	dictionarySet(nested, stringObject("testExecutable"), runningExecutable())
 	dictionarySet(nested, stringObject("testFixtures"), textToString(fixtureRoot))
-	let function int = findRuntimeFunction(nested, textToString(name), stringObject("main"))
+	var vm int = native.Null()
+	var function int = native.Null()
+	if stringField(program, "abf3") != native.Null() {
+		let payloadData int = stringField(program, "abf3")
+		vm = vmLoad(message0(payloadData, "bytes"), native.Tag(message0(payloadData, "length")))
+		if vm == native.Null() { return hostResult3(textFromString(stringObject("")), textFromString(native.GlobalLoad(10)), boxedInteger(2))}
+		let index int = vmFunctionQualified(vm, name)
+		if index >= 0 {
+			vmSet(vm, 9, index)
+			vmSet(vm, 13, native.ArgCount())
+			vmSetPointer(vm, 19, cliArguments)
+			vmSetPointer(vm, 14, nested)
+			vmSetPointer(vm, 17, program)
+			function = boolean(true)
+		}
+	} else {
+		function = findRuntimeFunction(nested, textToString(name), stringObject("main"))
+	}
 	if function == native.Null() { return hostResult3(textFromString(stringObject("")), textFromString(stringObject("missing test function")), boxedInteger(2))}
 	let workTemplate int = temporaryTemplate(textFromString(stringObject("axiom-case-")))
 	if workTemplate == native.Null() { return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot create test directory")), boxedInteger(2))}
@@ -2014,7 +2031,14 @@ fn artifactTestCall(path int, name int, caseName int, fixtureRoot int, memo int)
 	if call2(symbol("getcwd"), previous, native.Untag(4096)) == native.Null() { call1(symbol("free"), previous); removeTestWorkspace(workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot save working directory")), boxedInteger(2))}
 	if native.Tag(call1(symbol("chdir"), work)) != 0 { call1(symbol("free"), previous); removeTestWorkspace(workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot enter test directory")), boxedInteger(2))}
 	dictionarySet(nested, stringObject("testWorkspace"), rawStringObject(work))
-	let results int = callFunction(nested, function, nullObject(), newArray())
+	var results int = native.Null()
+	var vmFailure int = native.Null()
+	if vm != native.Null() {
+		if vmExecute(vm) == 0 { results = newArray()} else { vmFailure = vmFailureText(vm)}
+		vmRelease(vm)
+	} else {
+		results = callFunction(nested, function, nullObject(), newArray())
+	}
 	cleanupOwnedProcesses(nested)
 	call1(symbol("chdir"), previous)
 	call1(symbol("free"), previous)
@@ -2024,7 +2048,8 @@ fn artifactTestCall(path int, name int, caseName int, fixtureRoot int, memo int)
 	var status int = 0
 	if results == native.Null() {
 		status = 1
-		diagnostic = textFromString(runtimeError(nested))
+		if vmFailure != native.Null() { diagnostic = textFromString(vmFailure)
+		} else { diagnostic = textFromString(runtimeError(nested))}
 	}
 	return hostResult3(output, diagnostic, boxedInteger(status))
 }
@@ -3508,6 +3533,7 @@ fn testSupervisor() -> int {
 fn artifactRun(path int, arguments int) -> int {
 	let program int = artifactProgram(textToString(path))
 	if program == native.Null() { return 2}
+	if stringField(program, "abf3") != native.Null() { return vmRunEntry(program, native.Null(), arguments, native.Null())}
 	let result int = evaluateEntry(program, arguments)
 	if result == native.Null() { return 2}
 	return valueInteger(result)
@@ -3518,6 +3544,11 @@ fn artifactRunConfigured(path int, arguments int, capabilities int, policy int) 
 	let context int = runtimeContext(program, arguments)
 	dictionarySet(context, stringObject("manifestCapabilities"), textToString(capabilities))
 	dictionarySet(context, stringObject("manifestFFIPolicy"), textToString(policy))
+	if stringField(program, "abf3") != native.Null() {
+		let status int = vmRunEntry(program, native.Null(), arguments, context)
+		cleanupOwnedProcesses(context)
+		return status
+	}
 	let function int = dictionaryGet(dictionaryGet(context, stringObject("functions")), stringField(program, "entry"))
 	if function == native.Null() { return 2}
 	let values int = callFunction(context, function, nullObject(), newArray())
@@ -3529,6 +3560,7 @@ fn artifactRunConfigured(path int, arguments int, capabilities int, policy int) 
 fn artifactInvoke(path int, name int, arguments int) -> int {
 	let program int = artifactProgram(textToString(path))
 	if program == native.Null() { return 2}
+	if stringField(program, "abf3") != native.Null() { return vmRunEntry(program, name, arguments, native.Null())}
 	let values int = newArray()
 	let items int = dictionaryGet(arguments, stringObject("items"))
 	for index := 0; index < arrayCount(items); index ++ { arrayAdd(values, arrayAt(items, index))}
@@ -3542,11 +3574,16 @@ fn runExecutable(path int) -> int {
 	let arguments int = collectionValue(13, newArray(), namedType("text"))
 	let nested int = runtimeContext(program, arguments)
 	dictionarySet(nested, stringObject("captureChannels"), boolean(true))
+	var status int = 2
+	if stringField(program, "abf3") != native.Null() {
+		status = vmRunEntry(program, native.Null(), arguments, nested)
+		cleanupOwnedProcesses(nested)
+		return hostResult2(textFromData(dictionaryGet(nested, stringObject("capturedOut"))), boxedInteger(status))
+	}
 	let function int = dictionaryGet(dictionaryGet(nested, stringObject("functions")), stringField(program, "entry"))
 	if function == native.Null() { return hostResult2(textFromString(stringObject("")), boxedInteger(2))}
 	let values int = callFunction(nested, function, nullObject(), newArray())
 	cleanupOwnedProcesses(nested)
-	var status int = 2
 	if values != native.Null() {
 		if arrayCount(values) == 1 { status = valueInteger(arrayAt(values, 0))}
 	}
@@ -6794,7 +6831,10 @@ fn vmToWalker(code int, word int) -> int {
 	if code == 3 { return vmWalkerText(native.Untag(word))}
 	if code == 8 { return wideInteger(vmWideValue(native.Untag(word)))}
 	let array int = native.Untag(word)
-	if array == native.Null() { return nullObject()}
+	// A nil slice is the walker's empty value of its type, as a zero field is.
+	if array == native.Null() {
+		if code == 4 { return bytesValue(message0(classNamed("NSMutableData"), "data"))}
+	}
 	if code == 4 { return bytesValue(message2(classNamed("NSMutableData"), "dataWithBytes:length:", vmPointer(array, 3), native.Untag(vmLength(array))))}
 	let items int = newArray()
 	for index := 0; index < vmLength(array); index ++ {
@@ -6996,15 +7036,23 @@ fn vmFits32(value int) -> bool {
 fn vmHost(vm int, host int, frame int) -> bool {
 	if host == 1 {
 		let value int = vmPointer(frame, 0)
-		if vmLength(value) > 0 { call3(symbol("write"), native.Untag(1), native.PointerAdd(value, 8), native.Untag(vmLength(value)))}
+		if vmLength(value) > 0 {
+			if ! vmCaptured(vm, "capturedOut", value) { call3(symbol("write"), native.Untag(1), native.PointerAdd(value, 8), native.Untag(vmLength(value)))}
+		}
 		return true
 	}
 	if host == 2 {
 		let value int = vmPointer(frame, 0)
-		if vmLength(value) > 0 { call3(symbol("write"), native.Untag(2), native.PointerAdd(value, 8), native.Untag(vmLength(value)))}
+		if vmLength(value) > 0 {
+			if ! vmCaptured(vm, "capturedErr", value) { call3(symbol("write"), native.Untag(2), native.PointerAdd(value, 8), native.Untag(vmLength(value)))}
+		}
 		return true
 	}
 	if host == 3 {
+		if vmGet(vm, 19) != 0 {
+			vmSetPointer(frame, 0, vmTexts(vmPointer(vm, 19)))
+			return true
+		}
 		let arguments int = vmNewArray(0, 8)
 		for index := vmGet(vm, 13); index < native.ArgCount(); index ++ {
 			let argument int = native.Arg(index)
@@ -7742,6 +7790,123 @@ fn vmFunctionNamed(vm int, name any) -> int {
 	return 0 - 1
 }
 
+// vmFunctionQualified returns the index of the function a test names as
+// module.Name (Name alone in module main), or -1.
+fn vmFunctionQualified(vm int, name int) -> int {
+	let functions int = vmPointer(vm, 1)
+	let texts int = vmPointer(vm, 2)
+	let bytes int = textBytes(name)
+	let length int = textLength(name)
+	for index := 0; index < vmGet(vm, 4); index ++ {
+		let label int = vmPointer(texts, vmU32(native.PointerAdd(functions, index * 16)))
+		if vmLength(label) == length {
+			if call3(symbol("memcmp"), native.PointerAdd(label, 8), bytes, native.Untag(length)) == native.Null() { return index}
+		}
+		if vmLength(label) == length + 5 {
+			if call3(symbol("memcmp"), native.PointerAdd(label, 8), "main.", native.Untag(5)) == native.Null() {
+				if call3(symbol("memcmp"), native.PointerAdd(label, 13), bytes, native.Untag(length)) == native.Null() { return index}
+			}
+		}
+	}
+	return 0 - 1
+}
+
+// vmCaptured appends text to a test's captured channel when the VM runs
+// under a context that captures output (axiom test).
+fn vmCaptured(vm int, channel any, value int) -> bool {
+	if vmGet(vm, 14) == 0 { return false}
+	let context int = vmPointer(vm, 14)
+	if ! valueTruth(dictionaryGet(context, stringObject("captureChannels"))) { return false}
+	message2(dictionaryGet(context, rawStringObject(channel)), "appendBytes:length:", native.PointerAdd(value, 8), native.Untag(vmLength(value)))
+	return true
+}
+
+// vmFailureText describes a failed run as runtimeError does for the walker.
+fn vmFailureText(vm int) -> int {
+	let exception int = vmPointer(vm, 18)
+	if exception == native.Null() {
+		if vmGet(vm, 10) == 0 { return stringObject("unsupported Axiom program")}
+		return vmPointer(vm, 10)
+	}
+	var result int = appendString(stringObject("uncaught exception "), vmString(vmPointer(exception, 2)))
+	result = appendString(appendString(result, stringObject(" at ")), vmString(vmPointer(exception, 3)))
+	let frames int = vmPointer(exception, 4)
+	for index := 0; index < vmLength(frames); index ++ {
+		result = appendString(appendString(result, stringObject("\n  in ")), vmString(vmPointer(vmPointer(frames, 3), index)))
+	}
+	let secondary int = vmPointer(exception, 5)
+	for index := 0; index < vmLength(secondary); index ++ {
+		let item int = vmPointer(vmPointer(secondary, 3), index)
+		result = appendString(appendString(result, stringObject("\n  secondary exception ")), vmString(vmPointer(item, 2)))
+		result = appendString(appendString(result, stringObject(" at ")), vmString(vmPointer(item, 3)))
+	}
+	if vmGet(exception, 6) != 0 { result = appendString(result, stringObject("\n  exception metadata truncated"))}
+	return result
+}
+
+// vmTexts converts a walker []text collection to a VM array of texts.
+fn vmTexts(collection int) -> int {
+	let items int = dictionaryGet(collection, stringObject("items"))
+	let result int = vmNewArray(0, 8)
+	for index := 0; index < arrayCount(items); index ++ {
+		let item int = arrayAt(items, index)
+		vmAppend(result, native.Tag(vmTextFrom(textBytes(item), textLength(item))))
+	}
+	return result
+}
+
+// vmRunEntry runs a v3 artifact in process for the toolchain: its entry,
+// or with name the main-module function of that name given the argument
+// texts. CLIArgs yields arguments; context, when given, supplies capture
+// and launch configuration. It returns the integer result, or 2 with the
+// failure in global 11.
+fn vmRunEntry(program int, name int, arguments int, context int) -> int {
+	let payloadData int = stringField(program, "abf3")
+	let vm int = vmLoad(message0(payloadData, "bytes"), native.Tag(message0(payloadData, "length")))
+	if vm == native.Null() {
+		native.GlobalStore(11, native.GlobalLoad(10))
+		return 2
+	}
+	vmSetPointer(vm, 17, program)
+	vmSet(vm, 13, native.ArgCount())
+	vmSetPointer(vm, 19, arguments)
+	if context != native.Null() { vmSetPointer(vm, 14, context)}
+	if name != native.Null() {
+		let index int = vmFunctionQualified(vm, name)
+		if index < 0 {
+			native.GlobalStore(11, stringObject("missing function"))
+			return 2
+		}
+		vmSet(vm, 9, index)
+		let items int = dictionaryGet(arguments, stringObject("items"))
+		let stack int = vmPointer(vm, 5)
+		for slot := 0; slot < arrayCount(items); slot ++ {
+			let item int = arrayAt(items, slot)
+			vmSetPointer(stack, slot, vmTextFrom(textBytes(item), textLength(item)))
+		}
+	} else if vmGet(vm, 9) == vmDriverEntry() {
+		native.GlobalStore(11, stringObject("driver artifact has no entry"))
+		return 2
+	}
+	var status int = 0
+	if vmExecute(vm) != 0 {
+		native.GlobalStore(11, vmFailureText(vm))
+		status = 2
+	} else if vmGet(vm, 11) > 0 { status = vmGet(vm, 12)}
+	vmRelease(vm)
+	return status
+}
+
+fn vmString(object int) -> int { return textToString(vmWalkerText(object))}
+
+// vmRelease frees a VM's stacks once its run is over (axiom test loads one
+// VM per test case). Objects stay until the S03 collector.
+fn vmRelease(vm int) {
+	call1(symbol("free"), vmPointer(vm, 5))
+	call1(symbol("free"), vmPointer(vm, 7))
+	call1(symbol("free"), vm)
+}
+
 fn vmTextIs(object int, value any) -> bool {
 	let length int = native.Tag(call1(symbol("strlen"), value))
 	if vmLength(object) != length { return false}
@@ -7853,7 +8018,10 @@ fn vmRun(program int, start int, commandOnly bool) -> int {
 	vmSet(vm, 13, start)
 	vmSetPointer(vm, 17, program)
 	if vmGet(vm, 9) == vmDriverEntry() { return vmDriver(vm, commandOnly)}
-	if vmExecute(vm) != 0 {
+	let failed bool = vmExecute(vm) != 0
+	// As on the walker, processes the program still owns end with it.
+	if vmGet(vm, 14) != 0 { cleanupOwnedProcesses(vmPointer(vm, 14))}
+	if failed {
 		vmWriteFailure(vm)
 		return 2
 	}
