@@ -35,7 +35,9 @@ use compiler.frontend
 //      registers; high -1 means the length)    47 APPEND array, value
 //   48 TFROMB a, b       49 BFROMT a, b       50 NEWREC a, fields, type
 //   51 GETF a, record, field                 52 SETF record, field, value
-//   53 HOSTN name, base, argc, followed by ceil(argc / 3) ARGT words
+//   53 HOSTN name, base, count, followed by ARGT words: count is argc plus
+//      256 times the number of result codes that follow the argument codes
+//      (given when a result is a record), ceil((argc + results) / 3) words
 //   54 ARGT t1, t2, t3 (argument type codes: 1 integer, 2 bool, 3 text,
 //      4 []byte, 5 []text, 6 []int, 7 []bool)
 //   55 MAPNEW a, key kind (1 integer, 2 text)    56 MAPGET a, map, key
@@ -180,6 +182,27 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 			if unit.Module != module { e.Keys[unit.Module + "." + function.Name] = position}
 		}
 	}
+	// Each macro use became an expansion: a function of the macro's module
+	// whose $spliceN parameters are the inputs, returning the template.
+	for index := 0; index < len(program.Expansions); index ++ {
+		let expansion frontend.MacroExpansion = program.Expansions[index]
+		var parameters[] frontend.ParameterInfo = [] frontend.ParameterInfo{}
+		for slot := 0; slot < len(expansion.Parameters); slot ++ {
+			parameters = append(parameters, frontend.ParameterInfo{ Name: "$splice" + text(slot), Type: expansion.Parameters[slot].Type,
+				SourceType: "", Start: 0, End: 0, TypeEnd: 0})
+		}
+		let expression frontend.BodyNode = expansion.Expression
+		let declared frontend.FunctionInfo = macroDeclaration(program, expansion.Module, expression.Token.Start)
+		let body frontend.BodyNode = frontend.BodyNode{ Kind: "block", Token: expression.Token, End: expression.End,
+			Operands: [] frontend.BodyNode{ frontend.BodyNode{ Kind: "return", Token: expression.Token, End: expression.End, Operands: [] frontend.BodyNode{ expression}}}}
+		let function frontend.FunctionInfo = frontend.FunctionInfo{ Name: expansion.Name, Module: expansion.Module, RuntimeModule: "",
+			Path: declared.Path, Source: declared.Source, Params: parameters, Results: [] text { expression.Checked.Type},
+			Start: expression.Token.Start, NameStart: expression.Token.Start, Body: body}
+		let position int = len(e.All)
+		e.All = append(e.All, function)
+		e.AllModules = append(e.AllModules, expansion.Module)
+		e.Keys[expansion.Module + "." + expansion.Name] = position
+	}
 	var entryIndex int = 0
 	if entryName == TestEntries() {
 		// A test artifact has no single entry either: `axiom test` calls
@@ -214,6 +237,23 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		if e.Failed{ return "", false, e.Message}
 	}
 	return encode(e, entryIndex), true, ""
+}
+
+// macroDeclaration finds the macro of a module whose body holds a template
+// position, for the expansion's file and spans.
+fn macroDeclaration(program frontend.FrontProgram, module text, start int) -> frontend.FunctionInfo{
+	var fallback frontend.FunctionInfo = frontend.FunctionInfo{}
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let unit frontend.UnitInfo = program.Units[unitIndex]
+		if unit.Module != module { continue}
+		for index := 0; index < len(unit.Functions); index ++ {
+			let function frontend.FunctionInfo = unit.Functions[index]
+			if ! function.Macro{ continue}
+			if function.BodyStart <= start && start < function.BodyEnd{ return function}
+			if fallback.Path == "" { fallback = function}
+		}
+	}
+	return fallback
 }
 
 // DriverEntries lists the functions a driver artifact may be entered by.
@@ -371,6 +411,7 @@ fn bindTyped(e Emitter, name text, register int, type text) {
 // where the checker only says any.
 fn known(e Emitter, node frontend.BodyNode) -> text {
 	if len(node.WideLiteral) > 0 { return "i64"}
+	if len(node.CompareBacking.Name) > 0 { return node.CompareBacking.Backing}
 	let type text = node.Checked.Type
 	if typeKind(type) != "any" { return type}
 	if node.Kind == "parentheses" { return known(e, node.Operands[0])}
@@ -628,7 +669,18 @@ fn declareNames(e Emitter, node frontend.BodyNode, names[] frontend.FrontToken, 
 	let after int = e.Next
 	if len(values) == len(names) {
 		for index := 0; index < len(values); index ++ {
-			if ! into(e, values[index], base + index) { return false}
+			if ! intoAs(e, values[index], declared, base + index) { return false}
+			if isFixedArray(declared) {
+				// A declared [N]T holds its own copy, as on the walker.
+				var size int = 8
+				if typeKind(declared) == "bytes" { size = 1}
+				let length int = temp(e)
+				let copy int = temp(e)
+				emit(e, 27, length, base + index, 0)
+				emit(e, 26, copy, length, size)
+				emit(e, 63, length, copy, base + index)
+				emit(e, 3, base + index, copy, 0)
+			}
 			e.Next = after
 		}
 	} else if len(values) == 1 && values[0].Kind == "call" {
@@ -766,8 +818,8 @@ fn recordComposite(e Emitter, node frontend.BodyNode, position int, target int) 
 		}
 		if slot < 0 || slot >= len(fields) { return fail(e, elements[index].Token.Start, "record element")}
 		let saved int = e.Next
-		let item, ok = operand(e, element)
-		if ! ok { return false}
+		let item int = temp(e)
+		if ! intoAs(e, element, fields[slot].Type, item) { return false}
 		emit(e, 52, value, slot, item)
 		e.Next = saved
 	}
@@ -778,6 +830,7 @@ fn recordComposite(e Emitter, node frontend.BodyNode, position int, target int) 
 fn mapComposite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	let key int = mapKey(node.Checked.Type)
 	if key == 0 { return fail(e, node.Token.Start, "map key in " + node.Checked.Type)}
+	if textIndex(compactType(node.Checked.Type), "interface") >= 0 { return fail(e, node.Token.Start, "interface elements in " + node.Checked.Type)}
 	let table int = temp(e)
 	emit(e, 55, table, key, 0)
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
@@ -803,6 +856,7 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if position >= 0 { return recordComposite(e, node, position, target)}
 	let kind text = typeKind(node.Checked.Type)
 	if kind != "bytes" && kind != "words" || len(node.EnumDefaults) > 0 { return fail(e, node.Token.Start, "composite " + node.Checked.Type + " in " + e.Module)}
+	if textIndex(compactType(node.Checked.Type), "interface") >= 0 { return fail(e, node.Token.Start, "interface elements in " + node.Checked.Type)}
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
 	let array int = temp(e)
 	let length int = temp(e)
@@ -820,12 +874,30 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	return true
 }
 
-fn typeKind(type text) -> text {
+// compactType is a type's spelling without spaces.
+fn compactType(type text) -> text {
 	var compact text = ""
 	for index := 0; index < len(type); index ++ {
 		if type[index] != ' ' { compact = compact + type[index: index + 1]}
 	}
+	return compact
+}
+
+// isFixedArray reports a fixed-size array type [N]T (M22).
+fn isFixedArray(type text) -> bool {
+	let compact text = compactType(type)
+	return len(compact) > 2 && compact[0] == '[' && compact[1] >= '0' && compact[1] <= '9'
+}
+
+fn typeKind(type text) -> text {
+	let compact text = compactType(type)
 	if compact == "int" || compact == "bool" || compact == "byte" { return compact}
+	// A fixed-size array is an array of its length; only its declaration
+	// differs from a slice (it copies, as on the walker).
+	if isFixedArray(compact) {
+		if compact[textIndex(compact, "]") + 1:] == "byte" { return "bytes"}
+		return "words"
+	}
 	if compact == "number" || compact == "char" { return "int"}
 	if compact == "i32" { return "i32"}
 	if compact == "text" || compact == "string" { return "text"}
@@ -861,8 +933,11 @@ fn returnStatement(e Emitter, node frontend.BodyNode) -> bool {
 		return true
 	}
 	let base int = reserve(e, len(values))
+	let results[] text = e.All[e.Current].Results
 	for index := 0; index < len(values); index ++ {
-		if ! into(e, values[index], base + index) { return false}
+		var wanted text = ""
+		if index < len(results) { wanted = results[index]}
+		if ! intoAs(e, values[index], wanted, base + index) { return false}
 	}
 	if ! exitFunction(e) { return false}
 	emit(e, 19, base, len(values), 0)
@@ -1185,7 +1260,7 @@ fn assign(e Emitter, node frontend.BodyNode) -> bool {
 	if len(left) != len(right) { return fail(e, node.Token.Start, "assignment shape")}
 	let base int = reserve(e, len(right))
 	for index := 0; index < len(right); index ++ {
-		if ! into(e, right[index], base + index) { return false}
+		if ! intoAs(e, right[index], left[index].Checked.Type, base + index) { return false}
 	}
 	for index := 0; index < len(left); index ++ {
 		if ! store(e, left[index], base + index) { return false}
@@ -1291,7 +1366,20 @@ fn into(e Emitter, node frontend.BodyNode, target int) -> bool {
 		return true
 	}
 	if len(node.ResultBranch) > 0 { return resultValue(e, node, target)}
-	if len(node.CompareBacking.Name) > 0 { return fail(e, node.Token.Start, "enum backing comparison")}
+	if len(node.CompareBacking.Name) > 0 {
+		// An enum compared with a backing value compares its backing.
+		let saved int = e.Next
+		let tag int = temp(e)
+		// Records are shared, so clear the mark while the tag is emitted.
+		let backing frontend.EnumInfo = node.CompareBacking
+		node.CompareBacking = frontend.EnumInfo{}
+		let emitted bool = into(e, node, tag)
+		node.CompareBacking = backing
+		if ! emitted { return false}
+		enumChain(e, backing, "Value", tag, target)
+		e.Next = saved
+		return true
+	}
 	if node.IntegerConversion{
 		if len(node.Operands) != 2 { return fail(e, node.Token.Start, "integer conversion shape")}
 		if node.ConstantIntKnown && node.FixedCast != 64 && node.ConstantInt >= - 2147483648 && node.ConstantInt <= 2147483647 {
@@ -1316,6 +1404,51 @@ fn into(e Emitter, node frontend.BodyNode, target int) -> bool {
 		return converted
 	}
 	return intoValue(e, node, target)
+}
+
+// isInterface reports the opaque interface type (M22).
+fn isInterface(type text) -> bool {
+	let kind text = typeKind(type)
+	return kind == "interface" || kind == "interface{}"
+}
+
+// intoAs evaluates node into target for a destination of type wanted. A
+// value becoming an interface is boxed as a record of its type name and
+// the value, since VM words carry no type and typeName reads the box.
+fn intoAs(e Emitter, node frontend.BodyNode, wanted text, target int) -> bool {
+	if ! isInterface(wanted) { return into(e, node, target)}
+	let source text = known(e, node)
+	if isInterface(source) || node.Kind == "name" && node.Token.Value == "nil" { return into(e, node, target)}
+	let name text = dynamicTypeName(e, source)
+	if name == "" { return fail(e, node.Token.Start, "interface value of type " + source)}
+	let saved int = e.Next
+	let value int = temp(e)
+	if ! into(e, node, value) { return false}
+	let box int = temp(e)
+	let label int = temp(e)
+	emit(e, 50, box, 2, 0)
+	emitTarget(e, 20, label, textConstant(e, name))
+	emit(e, 52, box, 0, label)
+	emit(e, 52, box, 1, value)
+	emit(e, 3, target, box, 0)
+	e.Next = saved
+	return true
+}
+
+// dynamicTypeName is what the walker's typeName reports for a value of a
+// concrete reference type, or "" for any other type.
+fn dynamicTypeName(e Emitter, type text) -> text {
+	if isFixedArray(type) { return "array"}
+	let compact text = typeKind(type)
+	if compact == "text" { return "text"}
+	if len(compact) >= 3 && compact[: 3] == "fn(" { return "fn"}
+	if compact == "map" { return "map"}
+	if compact == "bytes" || len(compact) >= 2 && compact[: 2] == "[]" { return "slice"}
+	if compact == "words" { return "slice"}
+	if len(compact) >= 1 && (compact[0] == '*' || compact[0] == '&') { return "pointer"}
+	let position int = record(e, type)
+	if position >= 0 { return e.Records[position].Name}
+	return ""
 }
 
 // convertInteger converts an integer value to width 64 (i64), 63 (int) or
@@ -1367,6 +1500,19 @@ fn intoValue(e Emitter, node frontend.BodyNode, target int) -> bool {
 		return true
 	}
 	let kind text = node.Kind
+	if isSplice(node) {
+		let register int = lookup(e, node.StaticName)
+		if register < 0 { return fail(e, node.Token.Start, "splice outside its expansion")}
+		if register != target { emit(e, 3, target, register, 0)}
+		return true
+	}
+	if kind == "quote" { return quoted(e, node.Operands[0], target)}
+	if kind == "macro-call" {
+		let results, count, called = call(e, node)
+		if ! called { return false}
+		if results != target { emit(e, 3, target, results, 0)}
+		return true
+	}
 	if kind == "parentheses" { return into(e, node.Operands[0], target)}
 	if kind == "literal" { return literal(e, node, target)}
 	if kind == "name" {
@@ -1675,6 +1821,16 @@ fn unary(e Emitter, node frontend.BodyNode, target int) -> bool {
 		emit(e, 14, target, value, 0)
 		return true
 	}
+	if operator == "&" && node.Operands[0].Kind == "name" {
+		// The cell holds a copy of the value, not the variable: a later
+		// `*p` must see the variable's current value (01-language-basics,
+		// "References and copying"). That is sound only while the emitter
+		// refuses unary `*`, so a copy cannot be observed; M55 B7 keeps
+		// address-taken locals in cells to make `*p` exact.
+		emit(e, 50, target, 1, 0)
+		emit(e, 52, target, 0, value)
+		return true
+	}
 	return fail(e, node.Token.Start, "unary " + operator + " on " + node.Checked.Type)
 }
 
@@ -1772,7 +1928,11 @@ fn index(e Emitter, node frontend.BodyNode, target int) -> bool {
 // other call.
 fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, bool) {
 	let callee frontend.BodyNode = node.Operands[0]
-	if len(node.EnumHelper) > 0 { return 0, true, fail(e, node.Token.Start, "enum helper")}
+	if len(node.EnumHelper) > 0 {
+		let results, count, ok = enumHelper(e, node)
+		if ok && results != target { emit(e, 3, target, results, 0)}
+		return 0, true, ok
+	}
 	if callee.Kind == "type" && len(node.Operands) == 2 && typeKind(node.Checked.Type) == "bytes" &&
 	typeKind(node.Operands[1].Checked.Type) == "text" {
 		let value, ok = operand(e, node.Operands[1])
@@ -1784,6 +1944,19 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 	let name text = callee.Token.Value
 	if lookup(e, name) >= 0 { return 0, false, false}
 	let arguments[] frontend.BodyNode = node.Operands[1:]
+	if name == "typeName" && len(arguments) == 1 {
+		let type text = known(e, arguments[0])
+		let value, ok = operand(e, arguments[0])
+		if ! ok { return 0, true, false}
+		if isInterface(type) {
+			emit(e, 51, target, value, 0)
+			return 0, true, true
+		}
+		let static text = dynamicTypeName(e, type)
+		if static == "" { return 0, true, fail(e, node.Token.Start, "typeName of " + type)}
+		emitTarget(e, 20, target, textConstant(e, static))
+		return 0, true, true
+	}
 	if name == "len" && len(arguments) == 1 {
 		let kind text = typeKind(known(e, arguments[0]))
 		let value, ok = operand(e, arguments[0])
@@ -1796,6 +1969,7 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 	if name == "append" && len(arguments) >= 2 {
 		let kind text = typeKind(arguments[0].Checked.Type)
 		if kind != "bytes" && kind != "words" || node.Token.Value == "..." { return 0, true, fail(e, node.Token.Start, "append to " + arguments[0].Checked.Type)}
+		if textIndex(compactType(arguments[0].Checked.Type), "interface") >= 0 { return 0, true, fail(e, node.Token.Start, "append to " + arguments[0].Checked.Type)}
 		let array, ok = operand(e, arguments[0])
 		if ! ok { return 0, true, false}
 		for index := 1; index < len(arguments); index ++ {
@@ -1847,7 +2021,7 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		let from text = typeKind(known(e, arguments[0]))
 		if name == "int" && (from == "int" || from == "byte" || from == "i32") { return 0, true, into(e, arguments[0], target)}
 		if name == "bool" && from == "bool" { return 0, true, into(e, arguments[0], target)}
-		if name == "byte" && (from == "int" || from == "byte") {
+		if name == "byte" && (from == "int" || from == "byte" || from == "i32") {
 			let value, ok = operand(e, arguments[0])
 			if ! ok { return 0, true, false}
 			emit(e, 31, target, value, 0)
@@ -1880,9 +2054,143 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 	return 0, false, false
 }
 
+// enumHelper emits enums.Value, enums.TryParse or enums.IsDefined as a
+// compare chain over the variants, as the walker lowering does. Enum values
+// are variant tags; backings are i32 or text. Returns the result registers.
+fn enumHelper(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
+	let helper text = node.EnumHelper
+	let declared frontend.EnumInfo = node.HelperEnum
+	var argument frontend.BodyNode = node.Operands[1]
+	if helper != "Value" { argument = node.Operands[2]}
+	let base int = reserve(e, 2)
+	let value, ok = operand(e, argument)
+	if ! ok { return 0, 0, false}
+	let count int = enumChain(e, declared, helper, value, base)
+	return base, count, !e.Failed
+}
+
+// enumChain compares value with each variant: its tag for Value, its
+// backing otherwise. Results go to base (and base + 1 for TryParse); the
+// fallback is variant 0's backing, tag 0 and false, or false.
+fn enumChain(e Emitter, declared frontend.EnumInfo, helper text, value int, base int) -> int {
+	let saved int = e.Next
+	let candidate int = temp(e)
+	let matched int = temp(e)
+	var ends[] int = [] int {}
+	for index := 0; index < len(declared.Variants); index ++ {
+		if helper == "Value" {
+			loadInteger(e, candidate, index)
+			emit(e, 10, matched, value, candidate)
+		} else {
+			loadBacking(e, declared, index, candidate)
+			if declared.Backing == "text" { emit(e, 25, matched, value, candidate)} else { emit(e, 10, matched, value, candidate)}
+		}
+		let skip int = emitTarget(e, 17, matched, 0)
+		if helper == "Value" { loadBacking(e, declared, index, base)
+		} else if helper == "TryParse" {
+			loadInteger(e, base, index)
+			emitTarget(e, 1, base + 1, 1)
+		} else { emitTarget(e, 1, base, 1)}
+		ends = append(ends, emitTarget(e, 15, 0, 0))
+		patch(e, skip, here(e))
+	}
+	if helper == "Value" { loadBacking(e, declared, 0, base)
+	} else if helper == "TryParse" {
+		emitTarget(e, 1, base, 0)
+		emitTarget(e, 1, base + 1, 0)
+	} else { emitTarget(e, 1, base, 0)}
+	for index := 0; index < len(ends); index ++ { patch(e, ends[index], here(e))}
+	e.Next = saved
+	if helper == "TryParse" { return 2}
+	return 1
+}
+
+fn loadBacking(e Emitter, declared frontend.EnumInfo, index int, target int) -> bool {
+	let spelling text = declared.Variants[index].Value
+	if declared.Backing == "text" {
+		emitTarget(e, 20, target, textConstant(e, spelling))
+		return true
+	}
+	var negative bool = len(spelling) > 0 && spelling[0] == '-'
+	var digits text = spelling
+	if negative { digits = spelling[1:]}
+	let number, parsed = parseInteger(digits)
+	if ! parsed { return fail(e, declared.Start, "enum backing " + spelling)}
+	if negative { loadInteger(e, target, 0 - number)} else { loadInteger(e, target, number)}
+	return true
+}
+
+// isSplice reports a splice of a macro input inside an expansion: the
+// checker names it by its $spliceN parameter.
+fn isSplice(node frontend.BodyNode) -> bool {
+	return len(node.StaticName) > 7 && node.StaticName[: 7] == "$splice"
+}
+
+// quoted builds the std.syntax Node a quote! expression evaluates to, as the
+// walker lowering does: kind, spelling, checked type, span, children and
+// operators.
+fn quoted(e Emitter, node frontend.BodyNode, target int) -> bool {
+	let position int = record(e, "syntax.Node")
+	if position < 0 { return fail(e, node.Token.Start, "quote without std.syntax")}
+	let info frontend.RecordInfo = e.Records[position]
+	let saved int = e.Next
+	emit(e, 50, target, len(info.Fields), position)
+	let value int = temp(e)
+	var start int = node.Token.Start
+	if node.Checked.End > 0 { start = node.Checked.Start}
+	emitTarget(e, 20, value, textConstant(e, node.Kind))
+	emit(e, 52, target, fieldAt(e, position, "Kind"), value)
+	emitTarget(e, 20, value, textConstant(e, node.Token.Value))
+	emit(e, 52, target, fieldAt(e, position, "Spelling"), value)
+	emitTarget(e, 20, value, textConstant(e, node.Checked.Type))
+	emit(e, 52, target, fieldAt(e, position, "Type"), value)
+	loadInteger(e, value, start)
+	emit(e, 52, target, fieldAt(e, position, "Start"), value)
+	loadInteger(e, value, node.End)
+	emit(e, 52, target, fieldAt(e, position, "End"), value)
+	let length int = temp(e)
+	let at int = temp(e)
+	let item int = temp(e)
+	loadInteger(e, length, len(node.Operands))
+	emit(e, 26, value, length, 8)
+	for index := 0; index < len(node.Operands); index ++ {
+		if ! quoted(e, node.Operands[index], item) { return false}
+		loadInteger(e, at, index)
+		emit(e, 29, value, at, item)
+	}
+	emit(e, 52, target, fieldAt(e, position, "Children"), value)
+	loadInteger(e, length, len(node.Operators))
+	emit(e, 26, value, length, 8)
+	for index := 0; index < len(node.Operators); index ++ {
+		emitTarget(e, 20, item, textConstant(e, node.Operators[index].Value))
+		loadInteger(e, at, index)
+		emit(e, 29, value, at, item)
+	}
+	emit(e, 52, target, fieldAt(e, position, "Operators"), value)
+	e.Next = saved
+	return true
+}
+
 // call emits a function or host call and returns the register of its first
 // result and the result count.
 fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
+	if len(node.EnumHelper) > 0 { return enumHelper(e, node)}
+	if node.Kind == "macro-call" {
+		var key text = node.ExpandedName
+		if textIndex(key, ".") < 0 { key = "main." + key}
+		let position, found = e.Keys[key]
+		if ! found { return 0, 0, fail(e, node.Token.Start, "macro expansion " + node.ExpandedName)}
+		let inputs[] frontend.BodyNode = node.Operands[1:]
+		var width int = len(inputs)
+		if width == 0 { width = 1}
+		let base int = reserve(e, width)
+		for index := 0; index < len(inputs); index ++ {
+			if ! into(e, inputs[index], base + index) { return 0, 0, false}
+		}
+		emit(e, 18, reference(e, position), base, len(inputs))
+		span(e, node.Token.Start)
+		return base, 1, true
+	}
 	let callee frontend.BodyNode = node.Operands[0]
 	let arguments[] frontend.BodyNode = node.Operands[1:]
 	if callee.Kind == "select" && len(callee.Operands) == 1 && callee.Operands[0].Kind == "name" &&
@@ -1916,7 +2224,7 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 	if width == 0 { width = 1}
 	let base int = reserve(e, width)
 	for index := 0; index < len(arguments); index ++ {
-		if ! into(e, arguments[index], base + index) { return 0, 0, false}
+		if ! intoAs(e, arguments[index], function.Params[index].Type, base + index) { return 0, 0, false}
 	}
 	for index := 0; index < len(widths); index ++ {
 		emitWidth(e, function, widths[index], callee, arguments, base + len(arguments) + index)
@@ -1963,6 +2271,8 @@ fn HostResults(name text) -> [] text {
 		"ReadText": "text,bool", "TempDir": "text,bool", "TempFile": "text,bool",
 		"FileSHA256": "[]byte,int", "FileMetadata": "int,int,bool,int", "ListTreeBounded": "[]text,int", "TextParseI64": "i64,bool", "RunExecutable": "text,i32",
 		"CheckI64Constant": "text,text",
+		"ForeignInvoke": "ForeignResult", "ForeignResourceCounts": "ResourceStats", "SQLiteResourceCounts": "ResourceStats",
+		"SQLiteStatementQueryText": "PrimitiveQueryResult", "ProcessInvoke": "ProcessResult", "CInvoke": "Result",
 		"ProcessStart": "int,text,int,int,int,[]byte,[]byte,[]int", "ProcessPoll": "int,text,int,int,int,[]byte,[]byte,[]int",
 		"ProcessWait": "int,text,int,int,int,[]byte,[]byte,[]int", "ProcessCancel": "int,text,int,int,int,[]byte,[]byte,[]int"}
 	let joined, found = table[name]
@@ -2004,6 +2314,7 @@ fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] fronten
 		let type text = known(e, arguments[index])
 		var code int = hostArgument(type)
 		if code == 0 { code = recordArgument(e, type)}
+		if code == 0 { code = functionArgument(e, type)}
 		if code == 0 { return 0, 0, fail(e, arguments[index].Token.Start, "raw." + name + " argument of type " + arguments[index].Checked.Type)}
 		codes = append(codes, code)
 	}
@@ -2013,7 +2324,23 @@ fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] fronten
 	for index := 0; index < len(arguments); index ++ {
 		if ! into(e, arguments[index], base + index) { return 0, 0, false}
 	}
-	emit(e, 53, textConstant(e, "raw." + name), base, len(arguments))
+	// Record results (ForeignResult, ...) follow the argument codes, and
+	// their count is the high byte of c, so the VM can build VM records.
+	var count int = len(arguments)
+	let results[] text = HostResults(name)
+	var records bool = false
+	var resultCodes[] int = [] int {}
+	for index := 0; index < len(results); index ++ {
+		var code int = recordArgument(e, results[index])
+		if code > 0 { records = true}
+		resultCodes = append(resultCodes, code)
+	}
+	if records {
+		if len(arguments) > 255 || len(results) > 255 { return 0, 0, fail(e, node.Token.Start, "raw." + name + " arity")}
+		for index := 0; index < len(resultCodes); index ++ { codes = append(codes, resultCodes[index])}
+		count = len(arguments) + len(results) * 256
+	}
+	emit(e, 53, textConstant(e, "raw." + name), base, count)
 	span(e, node.Token.Start)
 	for index := 0; index < len(codes); index += 3 {
 		var second int = 0
@@ -2043,6 +2370,97 @@ fn recordArgument(e Emitter, type text) -> int {
 	let index int = textConstant(e, descriptor)
 	if index > 65535 - 256 { return 0}
 	return 256 + index
+}
+
+// functionArgument describes a function passed to a raw host function, which
+// the host calls back (M55-VM-03): 256 plus the index of an
+// "fn|codes|codes" text of its parameter and result host type codes. It
+// returns 0 when the type is not a function or a type has no code.
+fn functionArgument(e Emitter, type text) -> int {
+	var start int = 0
+	for start < len(type) && type[start] == ' ' { start ++}
+	if len(type) < start + 3 || type[start: start + 3] != "fn(" { return 0}
+	var depth int = 0
+	var close int =-1
+	for index := start + 2; index < len(type) && close < 0; index ++ {
+		if type[index] == '(' { depth ++}
+		if type[index] == ')' {
+			depth --
+			if depth == 0 { close = index}
+		}
+	}
+	if close < 0 { return 0}
+	let params[] text = typeList(type[start + 3: close])
+	var rest text = trimSpaces(type[close + 1:])
+	var results[] text = [] text {}
+	if len(rest) >= 2 && rest[: 2] == "->" {
+		rest = trimSpaces(rest[2:])
+		if len(rest) > 1 && rest[0] == '(' && rest[len(rest) - 1] == ')' { results = typeList(rest[1: len(rest) - 1])
+		} else if rest != "" { results = [] text { rest}}
+	}
+	var descriptor text = "fn|"
+	for index := 0; index < len(params); index ++ {
+		let code int = valueCode(e, params[index])
+		if code == 0 { return 0}
+		if index > 0 { descriptor = descriptor + ","}
+		descriptor = descriptor + text(code)
+	}
+	descriptor = descriptor + "|"
+	for index := 0; index < len(results); index ++ {
+		let code int = valueCode(e, results[index])
+		if code == 0 { return 0}
+		if index > 0 { descriptor = descriptor + ","}
+		descriptor = descriptor + text(code)
+	}
+	let index int = textConstant(e, descriptor)
+	if index > 65535 - 256 { return 0}
+	return 256 + index
+}
+
+fn valueCode(e Emitter, type text) -> int {
+	var code int = hostArgument(type)
+	if code == 0 && isEnum(e, type) { code = 1}
+	if code == 0 { code = recordArgument(e, type)}
+	return code
+}
+
+// typeList splits a comma-separated list of types at its top level and
+// drops parameter names ("input Request" is "Request").
+fn typeList(list text) -> [] text {
+	var items[] text = [] text {}
+	var depth int = 0
+	var begin int = 0
+	for index := 0; index <= len(list); index ++ {
+		if index < len(list) && (list[index] == '(' || list[index] == '[') { depth ++}
+		if index < len(list) && (list[index] == ')' || list[index] == ']') { depth --}
+		if index == len(list) || list[index] == ',' && depth == 0 {
+			let item text = trimSpaces(list[begin: index])
+			if item != "" { items = append(items, unnamed(item))}
+			begin = index + 1
+		}
+	}
+	return items
+}
+
+fn unnamed(item text) -> text {
+	var space int =-1
+	for index := 0; index < len(item) && space < 0; index ++ {
+		let character byte = item[index]
+		if character == ' ' { space = index
+		} else if ! (character == '_' || character >= '0' && character <= '9' || character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z') { return item}
+	}
+	if space <= 0 { return item}
+	let rest text = trimSpaces(item[space:])
+	if rest == "" || len(rest) >= 2 && rest[: 2] == "->" { return item}
+	return rest
+}
+
+fn trimSpaces(value text) -> text {
+	var low int = 0
+	var high int = len(value)
+	for low < high && value[low] == ' ' { low ++}
+	for high > low && value[high - 1] == ' ' { high --}
+	return value[low: high]
 }
 
 fn isEnum(e Emitter, type text) -> bool {
@@ -2292,6 +2710,13 @@ fn closure(e Emitter, node frontend.BodyNode, target int) -> bool {
 
 fn collectCaptures(e Emitter, node frontend.BodyNode, params map[text] bool, seen map[text] bool, found[] text) -> [] text {
 	var result[] text = found
+	if isSplice(node) {
+		if ! params[node.StaticName] && ! seen[node.StaticName] && lookup(e, node.StaticName) >= 0 {
+			seen[node.StaticName] = true
+			result = append(result, node.StaticName)
+		}
+		return result
+	}
 	if node.Kind == "name" && len(node.StaticName) == 0 {
 		let name text = node.Token.Value
 		if ! params[name] && ! seen[name] && lookup(e, name) >= 0 {

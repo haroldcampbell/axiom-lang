@@ -684,6 +684,9 @@ fn rejectForeignException(context int, boundary text) {
 }
 
 fn exceptionLocation(failure int) -> int {
+	// An exception from VM code carries its location as text.
+	let located int = stringField(failure, "location")
+	if located != native.Null() { return located}
 	let file int = stringField(failure, "file")
 	let start int = valueDescription(stringField(failure, "start"))
 	let end int = valueDescription(stringField(failure, "end"))
@@ -5523,6 +5526,7 @@ fn callValue(context int, callable int, arguments int, environment int, module i
 	if kind == 18 {
 		return callFunction(context, stringField(callable, "function"), stringField(callable, "environment"), arguments)
 	}
+	if kind == 20 { return vmCallback(context, callable, arguments)}
 	if kind == 6 {
 		return callFunction(context, dictionaryGet(callable, stringObject("function")), dictionaryGet(callable, stringObject("environment")), arguments)
 	}
@@ -7197,14 +7201,28 @@ fn vmClosure(functions int, function int, captures int) -> int {
 // vmHostNamed runs HOSTN: the raw host function named by text index name,
 // with the argument type codes in the ARGT words at types. Its results
 // replace the arguments in frame.
-fn vmHostNamed(vm int, types int, name int, frame int, count int) -> bool {
+// vmCode is the index-th type code of the ARGT words at types.
+fn vmCode(types int, index int) -> int {
+	let word int = native.PointerAdd(types, (index / 3) * 8)
+	return native.LoadU16(native.PointerAdd(word, 2 + (index - index / 3 * 3) * 2))
+}
+
+// vmHostNamed calls a raw host function by name. packed is the argument
+// count plus 256 times the number of result codes after the argument codes;
+// a result code of 256 or more names the record descriptor of a result.
+fn vmHostNamed(vm int, types int, name int, frame int, packed int) -> bool {
+	let count int = packed - packed / 256 * 256
+	let described int = packed / 256
 	let texts int = vmPointer(vm, 2)
 	let label int = rawStringObject(native.PointerAdd(vmPointer(texts, name), 8))
 	let arguments int = newArray()
 	for index := 0; index < count; index ++ {
 		let word int = native.PointerAdd(types, (index / 3) * 8)
 		let kind int = native.LoadU16(native.PointerAdd(word, 2 + (index - index / 3 * 3) * 2))
-		if kind >= 256 { arrayAdd(arguments, vmRecordToWalker(vmPointer(texts, kind - 256), vmPointer(frame, index)))
+		if kind >= 256 {
+			let descriptor int = vmPointer(texts, kind - 256)
+			if vmIsCallback(descriptor) { arrayAdd(arguments, vmCallbackValue(vm, descriptor, vmGet(frame, index)))
+			} else { arrayAdd(arguments, vmRecordToWalker(descriptor, vmPointer(frame, index)))}
 		} else { arrayAdd(arguments, vmToWalker(kind, vmGet(frame, index)))}
 	}
 	let context int = vmContext(vm)
@@ -7213,9 +7231,157 @@ fn vmHostNamed(vm int, types int, name int, frame int, count int) -> bool {
 		vmSetPointer(vm, 10, runtimeError(context))
 		return false
 	}
-	for index := 0; index < arrayCount(result); index ++ { vmSet(frame, index, vmFromWalker(vm, arrayAt(result, index)))}
+	for index := 0; index < arrayCount(result); index ++ {
+		var code int = 0
+		if index < described { code = vmCode(types, count + index)}
+		if code >= 256 { vmSetPointer(frame, index, vmRecordFromWalker(vm, vmPointer(texts, code - 256), arrayAt(result, index)))
+		} else { vmSet(frame, index, vmFromWalker(vm, arrayAt(result, index)))}
+	}
 	if vmGet(vm, 15) != 0 { return vmFail(vm, "unsupported host result") != 0}
 	return true
+}
+
+// A function passed to a raw host function (M55-VM-03) becomes a walker
+// callable of kind 20 holding the VM, the closure and an "fn|params|results"
+// descriptor of host type codes (a code of 256 or more names a record
+// descriptor). Calling it runs the closure on a stack of its own, since the
+// VM does not track where the caller's frames end.
+fn vmIsCallback(descriptor int) -> bool {
+	if vmLength(descriptor) < 3 { return false}
+	let bytes int = native.PointerAdd(descriptor, 8)
+	if native.LoadU8(bytes) != 102 { return false}
+	if native.LoadU8(native.PointerAdd(bytes, 1)) != 110 { return false}
+	return native.LoadU8(native.PointerAdd(bytes, 2)) == 124
+}
+
+fn vmCallbackValue(vm int, descriptor int, word int) -> int {
+	if native.Untag(word) == native.Null() { return nullObject()}
+	let result int = wrapperCode(20)
+	dictionarySet(result, stringObject("vm"), boxedInteger(native.Tag(vm)))
+	dictionarySet(result, stringObject("closure"), boxedInteger(word))
+	dictionarySet(result, stringObject("descriptor"), boxedInteger(native.Tag(descriptor)))
+	return result
+}
+
+// vmCodeAt parses the decimal host type code in bytes[at:end].
+fn vmCodeAt(bytes int, at int, end int) -> int {
+	var code int = 0
+	for digit := at; digit < end; digit ++ { code = code * 10 + native.LoadU8(native.PointerAdd(bytes, digit)) - 48}
+	return code
+}
+
+// vmRecordFromWalker builds a VM record from a walker record, following a
+// "Type|Field:code,..." descriptor (the inverse of vmRecordToWalker).
+fn vmRecordFromWalker(vm int, descriptor int, value int) -> int {
+	if isNull(value) { return native.Null()}
+	let bytes int = native.PointerAdd(descriptor, 8)
+	let length int = vmLength(descriptor)
+	let bar int = vmScan(bytes, 0, length, 124)
+	var count int = 0
+	for at := bar + 1; at < length; at ++ {
+		if native.LoadU8(native.PointerAdd(bytes, at)) == 58 { count = count + 1}
+	}
+	let record int = vmAllocate(count * 8 + 8)
+	let fields int = dictionaryGet(value, stringObject("fields"))
+	var field int = 0
+	var at int = bar + 1
+	for at < length {
+		let colon int = vmScan(bytes, at, length, 58)
+		let end int = vmScan(bytes, colon + 1, length, 44)
+		let name int = textToString(vmWalkerText(vmTextFrom(native.PointerAdd(bytes, at), colon - at)))
+		var item int = native.Null()
+		if fields != native.Null() { item = dictionaryGet(fields, name)}
+		vmSet(record, field + 1, vmFromWalker(vm, item))
+		field = field + 1
+		at = end + 1
+	}
+	return record
+}
+
+fn vmCallback(context int, callable int, arguments int) -> int {
+	let vm int = native.Untag(valueInteger(dictionaryGet(callable, stringObject("vm"))))
+	let closure int = native.Untag(valueInteger(dictionaryGet(callable, stringObject("closure"))))
+	let descriptor int = native.Untag(valueInteger(dictionaryGet(callable, stringObject("descriptor"))))
+	let texts int = vmPointer(vm, 2)
+	let bytes int = native.PointerAdd(descriptor, 8)
+	let length int = vmLength(descriptor)
+	let bar int = vmScan(bytes, 3, length, 124)
+	let slots int = 262144
+	let stack int = vmAllocate(slots * 8)
+	let capacity int = 16384
+	let calls int = vmAllocate(capacity * 16)
+	var slot int = 0
+	var at int = 3
+	for at < bar {
+		let end int = vmScan(bytes, at, bar, 44)
+		let code int = vmCodeAt(bytes, at, end)
+		var item int = native.Null()
+		if slot < arrayCount(arguments) { item = arrayAt(arguments, slot)}
+		if code >= 256 { vmSetPointer(stack, slot, vmRecordFromWalker(vm, vmPointer(texts, code - 256), item))
+		} else { vmSet(stack, slot, vmFromWalker(vm, item))}
+		slot = slot + 1
+		at = end + 1
+	}
+	let captured int = vmGet(closure, 1)
+	for index := 0; index < captured; index ++ { vmSet(stack, slot + index, vmGet(closure, index + 2))}
+	let savedStack int = vmGet(vm, 5)
+	let savedEnd int = vmGet(vm, 6)
+	let savedCalls int = vmGet(vm, 7)
+	let savedCapacity int = vmGet(vm, 8)
+	let savedEntry int = vmGet(vm, 9)
+	vmSetPointer(vm, 5, stack)
+	vmSetPointer(vm, 6, native.PointerAdd(stack, (slots - 65536) * 8))
+	vmSetPointer(vm, 7, calls)
+	vmSet(vm, 8, capacity)
+	vmSet(vm, 9, vmGet(closure, 0))
+	let status int = vmExecute(vm)
+	vmSet(vm, 5, savedStack)
+	vmSet(vm, 6, savedEnd)
+	vmSet(vm, 7, savedCalls)
+	vmSet(vm, 8, savedCapacity)
+	vmSet(vm, 9, savedEntry)
+	let results int = newArray()
+	if status == 0 {
+		var index int = 0
+		at = bar + 1
+		for at < length {
+			let end int = vmScan(bytes, at, length, 44)
+			let code int = vmCodeAt(bytes, at, end)
+			if code >= 256 { arrayAdd(results, vmRecordToWalker(vmPointer(texts, code - 256), vmPointer(stack, index)))
+			} else { arrayAdd(results, vmToWalker(code, vmGet(stack, index)))}
+			index = index + 1
+			at = end + 1
+		}
+	}
+	call1(symbol("free"), stack)
+	call1(symbol("free"), calls)
+	if status == 0 { return results}
+	let exception int = vmPointer(vm, 18)
+	if exception == native.Null() { return runtimeFail(context, vmFailureText(vm))}
+	// An exception escaping the callback becomes a walker exception, so the
+	// host reports it at its boundary as it does for walker callbacks.
+	vmSetPointer(vm, 18, native.Null())
+	let failure int = wrapperCode(19)
+	dictionarySet(failure, stringObject("payload"), nullObject())
+	dictionarySet(failure, stringObject("type"), vmString(vmPointer(exception, 2)))
+	dictionarySet(failure, stringObject("location"), vmString(vmPointer(exception, 3)))
+	let frames int = newArray()
+	let vmFrames int = vmPointer(exception, 4)
+	for index := 0; index < vmLength(vmFrames); index ++ { arrayAdd(frames, vmString(vmPointer(vmPointer(vmFrames, 3), index)))}
+	dictionarySet(failure, stringObject("frames"), frames)
+	let secondary int = newArray()
+	let vmSecondary int = vmPointer(exception, 5)
+	for index := 0; index < vmLength(vmSecondary); index ++ {
+		let item int = vmPointer(vmPointer(vmSecondary, 3), index)
+		let entry int = wrapperCode(19)
+		dictionarySet(entry, stringObject("type"), vmString(vmPointer(item, 2)))
+		dictionarySet(entry, stringObject("location"), vmString(vmPointer(item, 3)))
+		arrayAdd(secondary, entry)
+	}
+	dictionarySet(failure, stringObject("secondary"), secondary)
+	dictionarySet(failure, stringObject("truncated"), boolean(vmGet(exception, 6) != 0))
+	dictionarySet(context, stringObject("error"), failure)
+	return native.Null()
 }
 
 // An i64 is a pointer to an 8-byte cell holding its raw bits (nil is 0):
@@ -7672,7 +7838,7 @@ fn vmExecute(vm int) -> int {
 				vmSetPointer(base, a, record)
 			} else if op == 53 {
 				if ! vmHostNamed(vm, native.PointerAdd(code, pc * 8), a, native.PointerAdd(base, b * 8), c) { status = 2; running = false}
-				pc = pc + (c + 2) / 3
+				pc = pc + (c - c / 256 * 256 + c / 256 + 2) / 3
 			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
 		} else {
 			if op == 56 {
