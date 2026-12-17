@@ -49,6 +49,18 @@ use compiler.frontend
 //   68 THROW payload, type text, location text (registers)
 //   69 RAISE a (raise the exception in a again)
 //   70 SECOND primary, secondary (note a cleanup exception, M34)
+// i64 values are pointers to immutable 8-byte cells (nil is 0), since a
+// runner integer and a slot move keep only 63 bits:
+//   71 WK a, text[k] (a literal's spelling)
+//   72 WADD a, b, c  73 WSUB  74 WMUL  75 WDIV  76 WMOD  77 WAND  78 WOR
+//   79 WXOR  80 WSHL  81 WSHR (c is an int count), checked as on the walker
+//   82 WEQ a, b, c  83 WLT  84 WLE   85 WFROM a, int b
+//   86 WTO a, b, width (63 for int, 32 for i32; checked)
+//   87 WTOA a, b     88 WNEG a, b
+// Result values are records: field 0 success, field 1 payload. A generic
+// function gets one hidden parameter per constrained type parameter, after
+// its own: the integer width it is called with (63 int, 32 i32, 64 i64, 0
+// unknown). Constrained arithmetic branches on it.
 // HOSTN runs any other raw host function through the runner's host
 // dispatch; its result count is the host function's.
 // The *32 forms are i32 operations checked as on the tree walker ("i32
@@ -341,6 +353,7 @@ fn bindTyped(e Emitter, name text, register int, type text) {
 // known is a node's type, using what the emitter knows about raw results
 // where the checker only says any.
 fn known(e Emitter, node frontend.BodyNode) -> text {
+	if len(node.WideLiteral) > 0 { return "i64"}
 	let type text = node.Checked.Type
 	if typeKind(type) != "any" { return type}
 	if node.Kind == "parentheses" { return known(e, node.Operands[0])}
@@ -416,6 +429,8 @@ fn emitFunction(e Emitter, position int) {
 	for index := 0; index < len(function.Params); index ++ {
 		bind(e, function.Params[index].Name, temp(e))
 	}
+	let widths[] text = widthParameters(function)
+	for index := 0; index < len(widths); index ++ { bind(e, "$width:" + widths[index], temp(e))}
 	if len(function.Results) > e.Max{ e.Max = len(function.Results)}
 	e.Defers =-1
 	if hasDefer(function.Body) {
@@ -462,6 +477,12 @@ fn statement(e Emitter, node frontend.BodyNode) -> bool {
 	if kind == "declare" { return declare(e, node)}
 	if kind == "defer" { return deferStatement(e, node)}
 	if kind == "try" { return tryStatement(e, node)}
+	if kind == "result-match" {
+		let saved int = e.Next
+		let matched bool = resultMatch(e, node)
+		e.Next = saved
+		return matched
+	}
 	if kind == "throw" { return throwStatement(e, node)}
 	if kind == "assign" && node.Token.Value == ":=" { return shortDeclare(e, node)}
 	if kind == "return" { ok = returnStatement(e, node)
@@ -493,10 +514,82 @@ fn statement(e Emitter, node frontend.BodyNode) -> bool {
 }
 
 fn declare(e Emitter, node frontend.BodyNode) -> bool {
-	if node.EnumZero || len(node.Operands) == 1 && node.Operands[0].Kind == "propagate" {
-		return fail(e, node.Token.Start, "declaration form")
+	if len(node.Operands) == 1 && node.Operands[0].Kind == "propagate" { return propagate(e, node)}
+	if node.EnumZero{
+		for index := 0; index < len(node.Names); index ++ {
+			let register int = temp(e)
+			emitTarget(e, 1, register, 0)
+			if node.Names[index].Value != "_" { bind(e, node.Names[index].Value, register)}
+		}
+		return true
 	}
 	return declareNames(e, node, node.Names, node.Operands, node.Declared.Canonical)
+}
+
+// propagate lowers `let x = f()?`: a failed Result (or a false ok result of a
+// (value, ok) call) is returned at once, through any finally blocks and
+// defers; otherwise x is bound to the payload.
+fn propagate(e Emitter, node frontend.BodyNode) -> bool {
+	let value frontend.BodyNode = node.Operands[0].Operands[0]
+	let bound int = temp(e)
+	if node.Operands[0].TypedPropagation{
+		let result int = temp(e)
+		if ! into(e, value, result) { return false}
+		let flag int = temp(e)
+		emit(e, 51, flag, result, 0)
+		let success int = emitTarget(e, 16, flag, 0)
+		let kept int = reserve(e, 1)
+		emit(e, 3, kept, result, 0)
+		if ! exitFunction(e) { return false}
+		emit(e, 19, kept, 1, 0)
+		patch(e, success, here(e))
+		emit(e, 51, bound, result, 1)
+	} else {
+		if value.Kind != "call" { return fail(e, node.Token.Start, "propagation of " + value.Kind)}
+		let results, count, ok = call(e, value)
+		if ! ok { return false}
+		let success int = emitTarget(e, 16, results + 1, 0)
+		let kept int = reserve(e, 2)
+		emit(e, 3, kept, results, 0)
+		emit(e, 3, kept + 1, results + 1, 0)
+		if ! exitFunction(e) { return false}
+		emit(e, 19, kept, 2, 0)
+		patch(e, success, here(e))
+		emit(e, 3, bound, results, 0)
+	}
+	if len(node.Names) > 0 && node.Names[0].Value != "_" { bind(e, node.Names[0].Value, bound)}
+	return true
+}
+
+// resultMatch runs the arm for the Result's branch with its payload bound.
+fn resultMatch(e Emitter, node frontend.BodyNode) -> bool {
+	let subject int = temp(e)
+	if ! into(e, node.Operands[0], subject) { return false}
+	let flag int = temp(e)
+	emit(e, 51, flag, subject, 0)
+	var exits[] int = [] int {}
+	for index := 1; index < len(node.Operands); index ++ {
+		let arm frontend.BodyNode = node.Operands[index]
+		var jump int = 17
+		if arm.Token.Value != "Ok" { jump = 16}
+		let skip int = emitTarget(e, jump, flag, 0)
+		let names int = len(e.Names)
+		let saved int = e.Next
+		if arm.Names[0].Value != "_" {
+			let payload int = temp(e)
+			emit(e, 51, payload, subject, 1)
+			bind(e, arm.Names[0].Value, payload)
+		}
+		if ! block(e, arm.Operands[0]) { return false}
+		e.Names = e.Names[: names]
+		e.Registers = e.Registers[: names]
+		e.Types = e.Types[: names]
+		e.Next = saved
+		exits = append(exits, emitTarget(e, 15, 0, 0))
+		patch(e, skip, here(e))
+	}
+	for index := 0; index < len(exits); index ++ { patch(e, exits[index], here(e))}
+	return true
 }
 
 fn shortDeclare(e Emitter, node frontend.BodyNode) -> bool {
@@ -545,7 +638,7 @@ fn declareNames(e Emitter, node frontend.BodyNode, names[] frontend.FrontToken, 
 
 fn zero(e Emitter, node frontend.BodyNode, declared text, target int) -> bool {
 	let kind text = typeKind(declared)
-	if kind == "int" || kind == "bool" || kind == "byte" || kind == "i32" {
+	if kind == "int" || kind == "bool" || kind == "byte" || kind == "i32" || kind == "i64" {
 		emitTarget(e, 1, target, 0)
 		return true
 	}
@@ -1019,13 +1112,25 @@ fn assign(e Emitter, node frontend.BodyNode) -> bool {
 		if len(left) != 1 || len(right) != 1 { return fail(e, node.Token.Start, "compound assignment shape")}
 		let operator text = token[: len(token) - 1]
 		let leftKind text = typeKind(left[0].Checked.Type)
-		if len(left[0].Checked.IntegerParameter) > 0 || leftKind != "int" && leftKind != "i32" && leftKind != "text" && leftKind != "byte" {
+		let parameter text = left[0].Checked.IntegerParameter
+		if len(parameter) == 0 && leftKind != "int" && leftKind != "i32" && leftKind != "i64" && leftKind != "text" && leftKind != "byte" {
 			return fail(e, node.Token.Start, "compound assignment on " + left[0].Checked.Type)
 		}
 		let current int = temp(e)
 		if ! into(e, left[0], current) { return false}
-		let value, ok = operand(e, right[0])
+		var value, ok = operand(e, right[0])
 		if ! ok { return false}
+		let rightKind text = typeKind(known(e, right[0]))
+		if len(parameter) > 0 {
+			if ! genericArithmetic(e, node.Token.Start, operator, parameter, current, current, parameter, value, rightKind) { return false}
+			return store(e, left[0], current)
+		}
+		if leftKind == "i64" && rightKind != "i64" && operator != "<<" && operator != ">>" {
+			let wide int = temp(e)
+			emit(e, 85, wide, value, 0)
+			value = wide
+		}
+		if leftKind == "text" { value = textOf(e, rightKind, value)}
 		if ! arithmetic(e, node.Token.Start, operator, leftKind, current, current, value) { return false}
 		return store(e, left[0], current)
 	}
@@ -1102,11 +1207,26 @@ fn store(e Emitter, target frontend.BodyNode, value int) -> bool {
 fn incdec(e Emitter, node frontend.BodyNode) -> bool {
 	let target frontend.BodyNode = node.Operands[0]
 	let kind text = typeKind(target.Checked.Type)
-	if kind != "int" && kind != "i32" || len(target.Checked.IntegerParameter) > 0 {
-		return fail(e, node.Token.Start, node.Token.Value + " on " + target.Checked.Type)
-	}
 	var step int = 1
 	if node.Token.Value == "--" { step =-1}
+	let parameter text = target.Checked.IntegerParameter
+	if kind == "i64" || len(parameter) > 0 {
+		let current int = temp(e)
+		if ! into(e, target, current) { return false}
+		let one int = temp(e)
+		loadInteger(e, one, step)
+		if len(parameter) > 0 {
+			if ! genericArithmetic(e, node.Token.Start, "+", parameter, current, current, parameter, one, "int") { return false}
+		} else {
+			emit(e, 85, one, one, 0)
+			emit(e, 72, current, current, one)
+			span(e, node.Token.Start)
+		}
+		return store(e, target, current)
+	}
+	if kind != "int" && kind != "i32" {
+		return fail(e, node.Token.Start, node.Token.Value + " on " + target.Checked.Type)
+	}
 	var op int = 32
 	if kind == "i32" { op = 43}
 	if target.Kind == "name" {
@@ -1136,27 +1256,80 @@ fn operand(e Emitter, node frontend.BodyNode) -> (int, bool) {
 }
 
 fn into(e Emitter, node frontend.BodyNode, target int) -> bool {
-	if len(node.WideLiteral) > 0 { return fail(e, node.Token.Start, "i64 literal")}
-	if node.IntegerConversion && node.FixedCast == 32 && ! node.ConstantIntKnown && len(node.Operands) == 2 &&
-	len(node.Checked.IntegerBindings) == 0 && len(node.CompareBacking.Name) == 0 && len(node.ResultBranch) == 0 {
-		// i32(x): a checked add of zero fails with the walker's "i32 overflow".
-		let value, ok = operand(e, node.Operands[1])
-		if ! ok { return false}
-		emit(e, 43, target, value, 0)
-		span(e, node.Token.Start)
+	if len(node.WideLiteral) > 0 {
+		emitTarget(e, 71, target, textConstant(e, node.WideLiteral))
 		return true
 	}
-	if node.IntegerConversion || len(node.Checked.IntegerBindings) > 0 || len(node.CompareBacking.Name) > 0 ||
-	len(node.ResultBranch) > 0 {
-		return fail(e, node.Token.Start, "fixed-width or enum expression")
-	}
-	if node.FixedCast > 0 {
-		if node.ConstantIntKnown && node.ConstantInt >= - 2147483648 && node.ConstantInt <= 2147483647 {
+	if len(node.ResultBranch) > 0 { return resultValue(e, node, target)}
+	if len(node.CompareBacking.Name) > 0 { return fail(e, node.Token.Start, "enum backing comparison")}
+	if node.IntegerConversion{
+		if len(node.Operands) != 2 { return fail(e, node.Token.Start, "integer conversion shape")}
+		if node.ConstantIntKnown && node.FixedCast != 64 && node.ConstantInt >= - 2147483648 && node.ConstantInt <= 2147483647 {
 			loadInteger(e, target, node.ConstantInt)
 			return true
 		}
-		return fail(e, node.Token.Start, "fixed-width conversion")
+		let value, ok = operand(e, node.Operands[1])
+		if ! ok { return false}
+		return convertInteger(e, node.Token.Start, node.FixedCast, typeKind(known(e, node.Operands[1])), value, target)
 	}
+	if node.FixedCast > 0 {
+		if node.ConstantIntKnown && node.FixedCast != 64 && node.ConstantInt >= - 2147483648 && node.ConstantInt <= 2147483647 {
+			loadInteger(e, target, node.ConstantInt)
+			return true
+		}
+		// An assignment converts the value to the wanted width.
+		let saved int = e.Next
+		let value int = temp(e)
+		if ! intoValue(e, node, value) { return false}
+		let converted bool = convertInteger(e, node.Token.Start, node.FixedCast, typeKind(known(e, node)), value, target)
+		e.Next = saved
+		return converted
+	}
+	return intoValue(e, node, target)
+}
+
+// convertInteger converts an integer value to width 64 (i64), 63 (int) or
+// 32 (i32), checked as on the walker. A value typed any is taken to hold an
+// i64 when an i64 is wanted, as values typed any only reach i64 that way.
+fn convertInteger(e Emitter, start int, width int, source text, value int, target int) -> bool {
+	if width == 64 {
+		if source == "i64" || source == "any" {
+			if value != target { emit(e, 3, target, value, 0)}
+		} else { emit(e, 85, target, value, 0)}
+		return true
+	}
+	if width == 63 {
+		if source == "i64" || source == "any" {
+			emit(e, 86, target, value, 63)
+			span(e, start)
+		} else if value != target { emit(e, 3, target, value, 0)}
+		return true
+	}
+	if width == 32 {
+		if source == "i64" { emit(e, 86, target, value, 32)} else { emit(e, 43, target, value, 0)}
+		span(e, start)
+		return true
+	}
+	return fail(e, start, "conversion to width " + text(width))
+}
+
+// resultValue builds Ok(x) or Err(x): a record of success and payload.
+fn resultValue(e Emitter, node frontend.BodyNode, target int) -> bool {
+	let saved int = e.Next
+	let payload int = temp(e)
+	if ! into(e, node.Operands[1], payload) { return false}
+	let flag int = temp(e)
+	var success int = 0
+	if node.ResultBranch == "Ok" { success = 1}
+	emitTarget(e, 1, flag, success)
+	emit(e, 50, target, 2, 0)
+	emit(e, 52, target, 0, flag)
+	emit(e, 52, target, 1, payload)
+	e.Next = saved
+	return true
+}
+
+fn intoValue(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if len(node.Checked.EnumTag) > 0 {
 		let tag, parsed = parseInteger(node.Checked.EnumTag)
 		if ! parsed { return fail(e, node.Token.Start, "enum value " + node.Checked.EnumTag)}
@@ -1189,7 +1362,7 @@ fn into(e Emitter, node frontend.BodyNode, target int) -> bool {
 			return true
 		}
 		let position int = resolve(e, node)
-		if position >= 0 { return functionValue(e, position, target)}
+		if position >= 0 { return genericValue(e, node, position, target)}
 		return fail(e, node.Token.Start, "name " + node.Token.Value)
 	}
 	if kind == "binary" { return binary(e, node, target)}
@@ -1201,7 +1374,7 @@ fn into(e Emitter, node frontend.BodyNode, target int) -> bool {
 		let qualified bool = len(node.Operands) == 1 && node.Operands[0].Kind == "name" && lookup(e, node.Operands[0].Token.Value) < 0
 		if len(node.StaticName) > 0 || qualified {
 			let position int = resolve(e, node)
-			if position >= 0 { return functionValue(e, position, target)}
+			if position >= 0 { return genericValue(e, node, position, target)}
 		}
 		return field(e, node, target)
 	}
@@ -1272,9 +1445,9 @@ fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
 		let start int = node.Operators[index].Start
 		var width int = 0
 		if index < len(node.FixedOperations) { width = node.FixedOperations[index]}
-		if width != 0 && width != 32 || index < len(node.GenericOperations) && len(node.GenericOperations[index]) > 0 {
-			return fail(e, start, "fixed-width operator " + operator)
-		}
+		var generic text = ""
+		if index < len(node.GenericOperations) { generic = node.GenericOperations[index]}
+		if width != 0 && width != 32 && width != 64 { return fail(e, start, "fixed-width operator " + operator)}
 		var destination int = target
 		if index + 1 < len(node.Operators) { destination = temp(e)}
 		let right frontend.BodyNode = node.Operands[index + 1]
@@ -1289,7 +1462,7 @@ fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
 			patch(e, skip, here(e))
 			leftType = "bool"
 		} else {
-			let value, valued = operand(e, right)
+			var value, valued = operand(e, right)
 			if ! valued { return false}
 			var rightType text = typeKind(known(e, right))
 			if rightType == "any" { rightType = leftType}
@@ -1298,7 +1471,15 @@ fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
 			if leftType == "text" || rightType == "text" { kind = "text"}
 			if kind == "i32" || rightType == "i32" { kind = "int"}
 			if width == 32 { kind = "i32"}
-			if ! arithmetic(e, start, operator, kind, destination, left, value) { return false}
+			if kind != "text" && (width == 64 || leftType == "i64" || rightType == "i64") { kind = "i64"}
+			if kind == "text" {
+				left = textOf(e, leftType, left)
+				value = textOf(e, rightType, value)
+			}
+			if generic != "" {
+				if ! genericArithmetic(e, start, operator, generic, destination, left, leftType, value, rightType) { return false}
+				kind = generic
+			} else if ! arithmetic(e, start, operator, kind, destination, left, value) { return false}
 			if operator == "==" || operator == "!=" || operator == "<" || operator == "<=" || operator == ">" || operator == ">=" {
 				leftType = "bool"
 			} else { leftType = kind}
@@ -1308,7 +1489,85 @@ fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
 	return true
 }
 
+// textOf converts a value appended to text, as the walker describes it.
+fn textOf(e Emitter, kind text, value int) -> int {
+	if kind == "text" || kind == "any" { return value}
+	let result int = temp(e)
+	if kind == "i64" { emit(e, 87, result, value, 0)
+	} else if kind == "bool" { emit(e, 61, result, value, 0)
+	} else { emit(e, 24, result, value, 0)}
+	return result
+}
+
+// genericArithmetic applies an operator on a constrained type parameter's
+// values, choosing the i64, i32 or int form by the hidden width parameter.
+// An operand of a concrete integer type (a literal) becomes an i64 on the
+// i64 path.
+fn genericArithmetic(e Emitter, start int, operator text, parameter text, destination int, left int, leftKind text, right int, rightKind text) -> bool {
+	let width int = lookup(e, "$width:" + parameter)
+	if width < 0 { return fail(e, start, "integer operation on " + parameter + " without its width")}
+	let saved int = e.Next
+	let constant int = temp(e)
+	let test int = temp(e)
+	loadInteger(e, constant, 64)
+	emit(e, 10, test, width, constant)
+	let notWide int = emitTarget(e, 17, test, 0)
+	var wideLeft int = left
+	var wideRight int = right
+	if leftKind == "int" || leftKind == "i32" {
+		wideLeft = temp(e)
+		emit(e, 85, wideLeft, left, 0)
+	}
+	if(rightKind == "int" || rightKind == "i32") && operator != "<<" && operator != ">>" {
+		wideRight = temp(e)
+		emit(e, 85, wideRight, right, 0)
+	}
+	if ! arithmetic(e, start, operator, "i64", destination, wideLeft, wideRight) { return false}
+	let wideDone int = emitTarget(e, 15, 0, 0)
+	patch(e, notWide, here(e))
+	loadInteger(e, constant, 32)
+	emit(e, 10, test, width, constant)
+	let notNarrow int = emitTarget(e, 17, test, 0)
+	if ! arithmetic(e, start, operator, "i32", destination, left, right) { return false}
+	let narrowDone int = emitTarget(e, 15, 0, 0)
+	patch(e, notNarrow, here(e))
+	if ! arithmetic(e, start, operator, "int", destination, left, right) { return false}
+	patch(e, wideDone, here(e))
+	patch(e, narrowDone, here(e))
+	e.Next = saved
+	return true
+}
+
 fn arithmetic(e Emitter, start int, operator text, kind text, destination int, left int, right int) -> bool {
+	if kind == "i64" {
+		var op int = 0
+		if operator == "+" { op = 72}
+		if operator == "-" { op = 73}
+		if operator == "*" { op = 74}
+		if operator == "/" { op = 75}
+		if operator == "%" { op = 76}
+		if operator == "&" { op = 77}
+		if operator == "|" { op = 78}
+		if operator == "^" { op = 79}
+		if operator == "<<" { op = 80}
+		if operator == ">>" { op = 81}
+		if op > 0 {
+			emit(e, op, destination, left, right)
+			span(e, start)
+			return true
+		}
+		if operator == "==" { emit(e, 82, destination, left, right); return true}
+		if operator == "!=" {
+			emit(e, 82, destination, left, right)
+			emit(e, 14, destination, destination, 0)
+			return true
+		}
+		if operator == "<" { emit(e, 83, destination, left, right); return true}
+		if operator == ">" { emit(e, 83, destination, right, left); return true}
+		if operator == "<=" { emit(e, 84, destination, left, right); return true}
+		if operator == ">=" { emit(e, 84, destination, right, left); return true}
+		return fail(e, start, "i64 operator " + operator)
+	}
 	if kind == "text" {
 		if operator == "+" { emit(e, 23, destination, left, right); return true}
 		if operator == "==" { emit(e, 25, destination, left, right); return true}
@@ -1372,6 +1631,11 @@ fn unary(e Emitter, node frontend.BodyNode, target int) -> bool {
 		emit(e, 9, target, value, 0)
 		return true
 	}
+	if operator == "-" && typeKind(node.Checked.Type) == "i64" {
+		emit(e, 88, target, value, 0)
+		span(e, node.Token.Start)
+		return true
+	}
 	if operator == "-" && typeKind(node.Checked.Type) == "i32" {
 		emit(e, 44, target, value, 0)
 		span(e, node.Token.Start)
@@ -1420,6 +1684,7 @@ fn mapKey(type text) -> int {
 	if end < 0 { return 0}
 	let key text = typeKind(compact[4: end])
 	if key == "text" { return 2}
+	if key == "i64" { return 3}
 	if key == "int" || key == "i32" || key == "byte" || key == "bool" { return 1}
 	return 0
 }
@@ -1437,6 +1702,7 @@ fn interpolation(e Emitter, node frontend.BodyNode, target int) -> bool {
 		if kind == "text" { emit(e, 3, piece, item, 0)
 		} else if kind == "int" || kind == "i32" || kind == "byte" { emit(e, 24, piece, item, 0)
 		} else if kind == "bool" { emit(e, 61, piece, item, 0)
+		} else if kind == "i64" { emit(e, 87, piece, item, 0)
 		} else { return fail(e, value.Token.Start, "interpolation of " + value.Checked.Type)}
 		emit(e, 23, result, result, piece)
 		let segment int = temp(e)
@@ -1604,16 +1870,19 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 		" [" + callee.StaticName + "|" + callee.Checked.RuntimeBinding + "|" + callee.Checked.Binding + "]")
 	}
 	let function frontend.FunctionInfo = e.All[position]
-	if len(function.TypeParameters) > 0 { return 0, 0, fail(e, callee.Token.Start, "generic call " + function.Name)}
 	if len(arguments) != len(function.Params) { return 0, 0, fail(e, callee.Token.Start, "variadic or default call " + function.Name)}
-	var width int = len(arguments)
+	let widths[] text = widthParameters(function)
+	var width int = len(arguments) + len(widths)
 	if len(function.Results) > width { width = len(function.Results)}
 	if width == 0 { width = 1}
 	let base int = reserve(e, width)
 	for index := 0; index < len(arguments); index ++ {
 		if ! into(e, arguments[index], base + index) { return 0, 0, false}
 	}
-	emit(e, 18, reference(e, position), base, len(arguments))
+	for index := 0; index < len(widths); index ++ {
+		emitWidth(e, function, widths[index], callee, arguments, base + len(arguments) + index)
+	}
+	emit(e, 18, reference(e, position), base, len(arguments) + len(widths))
 	span(e, node.Token.Start)
 	return base, len(function.Results), true
 }
@@ -1653,7 +1922,7 @@ fn HostResults(name text) -> [] text {
 		"JSONBool": "bool,bool", "JSONCanonical": "text,bool", "JSONInt": "int,bool",
 		"JSONString": "text,bool", "PathRelative": "text,bool", "PhysicalPath": "text,int",
 		"ReadText": "text,bool", "TempDir": "text,bool", "TempFile": "text,bool",
-		"FileSHA256": "[]byte,int", "FileMetadata": "int,int,bool,int", "ListTreeBounded": "[]text,int", "TextParseI64": "int,bool", "RunExecutable": "text,i32",
+		"FileSHA256": "[]byte,int", "FileMetadata": "int,int,bool,int", "ListTreeBounded": "[]text,int", "TextParseI64": "i64,bool", "RunExecutable": "text,i32",
 		"CheckI64Constant": "text,text",
 		"ProcessStart": "int,text,int,int,int,[]byte,[]byte,[]int", "ProcessPoll": "int,text,int,int,int,[]byte,[]byte,[]int",
 		"ProcessWait": "int,text,int,int,int,[]byte,[]byte,[]int", "ProcessCancel": "int,text,int,int,int,[]byte,[]byte,[]int"}
@@ -1677,6 +1946,7 @@ fn hostArgument(type text) -> int {
 	if kind == "bool" { return 2}
 	if kind == "text" { return 3}
 	if kind == "bytes" { return 4}
+	if kind == "i64" { return 8}
 	var compact text = ""
 	for index := 0; index < len(type); index ++ {
 		if type[index] != ' ' { compact = compact + type[index: index + 1]}
@@ -1880,6 +2150,67 @@ fn functionResults(type text) -> int {
 	return count
 }
 
+// widthParameters are a function's constrained type parameters, each of
+// which gets a hidden width parameter.
+fn widthParameters(function frontend.FunctionInfo) -> [] text {
+	var names[] text = [] text {}
+	for index := 0; index < len(function.TypeParameters); index ++ {
+		let parameter frontend.TypeParameterInfo = function.TypeParameters[index]
+		if parameter.Constraint != "" && parameter.Constraint != "any" { names = append(names, parameter.Name)}
+	}
+	return names
+}
+
+// emitWidth loads the width a generic function's type parameter is called
+// with: from the checker's integer bindings, then explicit type arguments,
+// then the type of an argument declared with that parameter's type.
+fn emitWidth(e Emitter, function frontend.FunctionInfo, parameter text, callee frontend.BodyNode, arguments[] frontend.BodyNode, register int) -> bool {
+	let bindings[] frontend.IntegerBinding = callee.Checked.IntegerBindings
+	for index := 0; index < len(bindings); index ++ {
+		if bindings[index].Parameter == parameter { return loadWidth(e, bindings[index].Type, register)}
+	}
+	for index := 0; index < len(function.TypeParameters); index ++ {
+		if function.TypeParameters[index].Name == parameter && index < len(callee.TypeArguments) {
+			return loadWidth(e, callee.TypeArguments[index], register)
+		}
+	}
+	for index := 0; index < len(function.Params) && index < len(arguments); index ++ {
+		let declared frontend.ParameterInfo = function.Params[index]
+		if declared.Type == parameter || declared.SourceType == parameter {
+			return loadWidth(e, typeKind(known(e, arguments[index])), register)
+		}
+	}
+	loadInteger(e, register, 0)
+	return true
+}
+
+fn loadWidth(e Emitter, type text, register int) -> bool {
+	let kind text = typeKind(type)
+	if kind == "int" { loadInteger(e, register, 63)
+	} else if kind == "i32" { loadInteger(e, register, 32)
+	} else if kind == "i64" { loadInteger(e, register, 64)
+	} else {
+		let known int = lookup(e, "$width:" + type)
+		if known >= 0 { emit(e, 3, register, known, 0)} else { loadInteger(e, register, 0)}
+	}
+	return true
+}
+
+// genericValue is a function value; a generic function's value captures
+// the widths it is specialized with, which CALLV passes as its hidden
+// parameters.
+fn genericValue(e Emitter, node frontend.BodyNode, position int, target int) -> bool {
+	let function frontend.FunctionInfo = e.All[position]
+	let widths[] text = widthParameters(function)
+	if len(widths) == 0 { return functionValue(e, position, target)}
+	let base int = reserve(e, len(widths))
+	for index := 0; index < len(widths); index ++ {
+		emitWidth(e, function, widths[index], node, [] frontend.BodyNode{}, base + index)
+	}
+	emit(e, 64, target, reference(e, position), base)
+	return true
+}
+
 // functionValue builds a value for a declared function: a closure with no
 // captures.
 fn functionValue(e Emitter, position int, target int) -> bool {
@@ -1993,10 +2324,11 @@ fn encode(e Emitter, entry int) -> text {
 		let function frontend.FunctionInfo = e.All[e.Order[index]]
 		bytes = put32(bytes, names[index])
 		bytes = put32(bytes, e.Starts[index])
-		bytes = put16(bytes, len(function.Params))
+		let widths int = len(widthParameters(function))
+		bytes = put16(bytes, len(function.Params) + widths)
 		bytes = put16(bytes, len(function.Results))
 		bytes = put16(bytes, e.Frames[index])
-		bytes = put16(bytes, e.Captures[index])
+		bytes = put16(bytes, e.Captures[index] + widths)
 	}
 	for index := 0; index < len(e.Code); index ++ { bytes = put16(bytes, e.Code[index])}
 	for index := 0; index < len(e.Spans); index ++ { bytes = put32(bytes, e.Spans[index])}

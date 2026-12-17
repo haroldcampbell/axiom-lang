@@ -6723,6 +6723,10 @@ fn vmNewMap(kind int) -> int {
 
 fn vmHash(kind int, key int) -> int {
 	var hash int = key
+	if kind == 3 {
+		let raw int = vmWideValue(native.Untag(key))
+		hash = native.Tag(native.RawAnd(native.RawXor(raw, native.RawShiftRight(raw, native.Untag(31))), native.Untag(1073741823)))
+	}
 	if kind == 2 {
 		let value int = native.Untag(key)
 		let length int = vmLength(value)
@@ -6735,6 +6739,7 @@ fn vmHash(kind int, key int) -> int {
 
 fn vmKeyEqual(kind int, left int, right int) -> bool {
 	if kind == 1 { return left == right}
+	if kind == 3 { return native.RawEqual(vmWideValue(native.Untag(left)), vmWideValue(native.Untag(right)))}
 	let first int = native.Untag(left)
 	let second int = native.Untag(right)
 	let length int = vmLength(first)
@@ -6830,6 +6835,7 @@ fn vmToWalker(code int, word int) -> int {
 	if code == 1 { return boxedInteger(word)}
 	if code == 2 { return boolean(word != 0)}
 	if code == 3 { return vmWalkerText(native.Untag(word))}
+	if code == 8 { return wideInteger(vmWideValue(native.Untag(word)))}
 	let array int = native.Untag(word)
 	if array == native.Null() { return nullObject()}
 	if code == 4 { return bytesValue(message2(classNamed("NSMutableData"), "dataWithBytes:length:", vmPointer(array, 3), native.Untag(vmLength(array))))}
@@ -6904,7 +6910,7 @@ fn vmFromWalker(vm int, value int) -> int {
 		for index := 0; index < arrayCount(items); index ++ { vmAppend(array, vmFromWalker(vm, arrayAt(items, index)))}
 		return native.Tag(array)
 	}
-	if kind == 16 { return native.Tag(integerBits(value))}
+	if kind == 16 { return native.Tag(vmNewWide(integerBits(value)))}
 	vmSet(vm, 15, 1)
 	return 0
 }
@@ -7204,6 +7210,189 @@ fn vmHostNamed(vm int, types int, name int, frame int, count int) -> bool {
 	}
 	for index := 0; index < arrayCount(result); index ++ { vmSet(frame, index, vmFromWalker(vm, arrayAt(result, index)))}
 	if vmGet(vm, 15) != 0 { return vmFail(vm, "unsupported host result") != 0}
+	return true
+}
+
+// An i64 is a pointer to an 8-byte cell holding its raw bits (nil is 0):
+// runner integers are 63-bit, and a slot move keeps only 63 bits. The
+// cells are immutable; every operation allocates its result.
+fn vmRawLoad(address int) -> int {
+	var raw int = native.Null()
+	for index := 3; index >= 0; index -- {
+		raw = native.RawOr(native.RawShiftLeft(raw, native.Untag(16)), native.Untag(native.LoadU16(native.PointerAdd(address, index * 2))))
+	}
+	return raw
+}
+
+fn vmWideValue(cell int) -> int {
+	if cell == native.Null() { return native.Null()}
+	return vmRawLoad(cell)
+}
+
+fn vmNewWide(raw int) -> int {
+	let cell int = vmAllocate(8)
+	for index := 0; index < 4; index ++ {
+		native.StoreU16(native.PointerAdd(cell, index * 2), native.Tag(native.RawAnd(native.RawShiftRight(raw, native.Untag(index * 16)), native.Untag(65535))))
+	}
+	return cell
+}
+
+fn vmWideFits(raw int, width int) -> bool {
+	let limit int = native.RawShiftLeft(native.Untag(1), native.Untag(width - 1))
+	if native.RawLess(raw, native.RawSub(native.Null(), limit)) { return false}
+	return native.RawLess(raw, limit)
+}
+
+// vmWideText formats raw i64 bits in decimal.
+fn vmWideText(raw int) -> int {
+	let buffer int = vmAllocate(32)
+	var at int = 31
+	var rest int = raw
+	let ten int = native.Untag(10)
+	if native.RawEqual(rest, native.Null()) {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48)
+	}
+	for ! native.RawEqual(rest, native.Null()) {
+		var digit int = native.RawSub(rest, native.RawMul(native.RawDiv(rest, ten), ten))
+		if native.RawLess(digit, native.Null()) { digit = native.RawSub(native.Null(), digit)}
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48 + native.Tag(digit))
+		rest = native.RawDiv(rest, ten)
+	}
+	if native.RawLess(raw, native.Null()) {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 45)
+	}
+	let object int = vmTextFrom(native.PointerAdd(buffer, at), 31 - at)
+	call1(symbol("free"), buffer)
+	return object
+}
+
+// vmWideParse reads an i64 literal the checker accepted: an optional sign
+// and decimal digits, with optional underscores.
+fn vmWideParse(literal int) -> int {
+	let length int = vmLength(literal)
+	var at int = 0
+	var negative bool = false
+	if length > 0 {
+		let first int = native.LoadU8(native.PointerAdd(literal, 8))
+		if first == 45 {
+			negative = true
+			at = 1
+		}
+		if first == 43 { at = 1}
+	}
+	var raw int = native.Null()
+	let ten int = native.Untag(10)
+	for index := at; index < length; index ++ {
+		let digit int = native.LoadU8(native.PointerAdd(literal, 8 + index))
+		if digit >= 48 {
+			if digit <= 57 { raw = native.RawSub(native.RawMul(raw, ten), native.Untag(digit - 48))}
+		}
+	}
+	if ! negative { raw = native.RawSub(native.Null(), raw)}
+	return raw
+}
+
+fn vmWideFail(vm int, message text) -> int {
+	vmFail(vm, message)
+	return native.Null()
+}
+
+// vmWideArithmetic is the walker's checked 64-bit operation: op 72 add,
+// 73 subtract, 74 multiply, 75 divide, 76 remainder, 77 and, 78 or,
+// 79 xor, 80 shift left, 81 shift right (count is an int).
+fn vmWideArithmetic(vm int, op int, a int, b int) -> int {
+	let zero int = native.Null()
+	let negativeA bool = native.RawLess(a, zero)
+	let negativeB bool = native.RawLess(b, zero)
+	var result int = zero
+	if op == 72 {
+		result = native.RawAdd(a, b)
+		if negativeA == negativeB {
+			if native.RawLess(result, zero) != negativeA { return vmWideFail(vm, "i64 overflow")}
+		}
+	} else if op == 73 {
+		result = native.RawSub(a, b)
+		if negativeA != negativeB {
+			if native.RawLess(result, zero) != negativeA { return vmWideFail(vm, "i64 overflow")}
+		}
+	} else if op == 74 {
+		result = native.RawMul(a, b)
+		if ! native.RawEqual(b, zero) {
+			if ! native.RawEqual(native.RawDiv(result, b), a) { return vmWideFail(vm, "i64 overflow")}
+			if negativeA == negativeB {
+				if native.RawLess(result, zero) { return vmWideFail(vm, "i64 overflow")}
+			}
+		}
+	} else if op == 75 {
+		if native.RawEqual(b, zero) { return vmWideFail(vm, "division by zero")}
+		result = native.RawDiv(a, b)
+		if negativeA == negativeB {
+			if native.RawLess(result, zero) { return vmWideFail(vm, "i64 overflow")}
+		}
+	} else if op == 76 {
+		if native.RawEqual(b, zero) { return vmWideFail(vm, "division by zero")}
+		result = native.RawSub(a, native.RawMul(native.RawDiv(a, b), b))
+	} else if op == 77 { result = native.RawAnd(a, b)
+	} else if op == 78 { result = native.RawOr(a, b)
+	} else if op == 79 { result = native.RawXor(a, b)
+	} else {
+		if negativeB { return vmWideFail(vm, "fixed-width shift count out of range")}
+		if ! native.RawLess(b, native.Untag(64)) { return vmWideFail(vm, "fixed-width shift count out of range")}
+		if op == 80 {
+			result = native.RawShiftLeft(a, b)
+			if ! native.RawEqual(native.RawShiftRight(result, b), a) { return vmWideFail(vm, "i64 overflow")}
+		} else { result = native.RawShiftRight(a, b)}
+	}
+	return vmNewWide(result)
+}
+
+// vmWide runs the i64 instructions 71-88 (see the emitter's list).
+fn vmWide(vm int, op int, base int, a int, b int, c int) -> bool {
+	if op == 71 {
+		vmSetPointer(base, a, vmNewWide(vmWideParse(vmPointer(vmPointer(vm, 2), b + c * 65536))))
+		return true
+	}
+	if op <= 81 {
+		var right int = native.Untag(vmGet(base, c))
+		if op < 80 { right = vmWideValue(vmPointer(base, c))}
+		let result int = vmWideArithmetic(vm, op, vmWideValue(vmPointer(base, b)), right)
+		if result == native.Null() { return false}
+		vmSetPointer(base, a, result)
+		return true
+	}
+	if op <= 84 {
+		let left int = vmWideValue(vmPointer(base, b))
+		let right int = vmWideValue(vmPointer(base, c))
+		var value bool = false
+		if op == 82 { value = native.RawEqual(left, right)
+		} else if op == 83 { value = native.RawLess(left, right)
+		} else { value = !native.RawLess(right, left)}
+		if value { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+		return true
+	}
+	if op == 85 {
+		vmSetPointer(base, a, vmNewWide(native.Untag(vmGet(base, b))))
+		return true
+	}
+	if op == 86 {
+		let raw int = vmWideValue(vmPointer(base, b))
+		if ! vmWideFits(raw, c) {
+			if c == 32 { return vmFail(vm, "i32 overflow") != 0}
+			return vmFail(vm, "int overflow") != 0
+		}
+		vmSet(base, a, native.Tag(raw))
+		return true
+	}
+	if op == 87 {
+		vmSetPointer(base, a, vmWideText(vmWideValue(vmPointer(base, b))))
+		return true
+	}
+	let result int = vmWideArithmetic(vm, 73, native.Null(), vmWideValue(vmPointer(base, b)))
+	if result == native.Null() { return false}
+	vmSetPointer(base, a, result)
 	return true
 }
 
@@ -7550,6 +7739,8 @@ fn vmExecute(vm int) -> int {
 					raised = vmPointer(base, a)
 					if raised == native.Null() { vmFail(vm, "no active exception to rethrow"); status = 2; running = false}
 				} else if op == 70 { vmRecordSecondary(vmPointer(base, a), vmPointer(base, b))
+				} else if op < 89 {
+					if ! vmWide(vm, op, base, a, b, c) { status = 2; running = false}
 				} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
 			} else if op == 63 { vmSet(base, a, vmCopy(vmPointer(base, b), vmPointer(base, c)))
 			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
