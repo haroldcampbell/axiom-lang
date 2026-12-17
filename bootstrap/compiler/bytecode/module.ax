@@ -59,6 +59,9 @@ use compiler.frontend
 //   82 WEQ a, b, c  83 WLT  84 WLE   85 WFROM a, int b
 //   86 WTO a, b, width (63 for int, 32 for i32; checked)
 //   87 WTOA a, b     88 WNEG a, b
+//   89 DEREF a, b (a = field 0 of the cell in b; nil fails "cannot
+//      dereference value"). A variable whose address is taken lives in a
+//      one-field cell; &x is the cell.
 // Result values are records: field 0 success, field 1 payload. A generic
 // function gets one hidden parameter per constrained type parameter, after
 // its own: the integer width it is called with (63 int, 32 i32, 64 i64, 0
@@ -135,6 +138,8 @@ type Emitter struct {
 	Caught int
 	Handler int
 	Thunk text
+	Addressed map[text] bool
+	Cells map[int] bool
 }
 
 // Emit lowers the program reachable from entry and returns the payload.
@@ -145,7 +150,8 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		FileIndex: make(map[text] int), Lines: [] FileLines{}, Records: [] frontend.RecordInfo{}, RecordKeys: make(map[text] int), Spans: [] int {}, Starts: [] int {}, Frames: [] int {},
 		Failed: false, Message: "", Module: "", Results: 0, File: 0, Source: "", Names: [] text {}, Registers: [] int {}, Types: [] text {},
 		Next: 0, Max: 0, Loops: [] Loop{}, Current: 0, Closures: 0, Captures: make(map[int] int), Defers: - 1,
-		Trys: [] TryState{}, Caught: - 1, Handler: - 1, Thunk: ""}
+		Trys: [] TryState{}, Caught: - 1, Handler: - 1, Thunk: "",
+		Addressed: make(map[text] bool), Cells: make(map[int] bool)}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit frontend.UnitInfo = program.Units[unitIndex]
 		// A package instance runs under its own module spelling
@@ -402,6 +408,16 @@ fn reserve(e Emitter, count int) -> int {
 fn bind(e Emitter, name text, register int) { bindTyped(e, name, register, "")}
 
 fn bindTyped(e Emitter, name text, register int, type text) {
+	// A variable whose address is taken lives in a one-field cell, so `&x`
+	// shares it and `*p` sees later changes (B7).
+	let cell bool = e.Addressed[name]
+	if cell {
+		let box int = temp(e)
+		emit(e, 50, box, 1, 0)
+		emit(e, 52, box, 0, register)
+		emit(e, 3, register, box, 0)
+	}
+	e.Cells[register] = cell
 	e.Names = append(e.Names, name)
 	e.Registers = append(e.Registers, register)
 	e.Types = append(e.Types, type)
@@ -440,6 +456,24 @@ fn known(e Emitter, node frontend.BodyNode) -> text {
 	let results[] text = rawResults(node)
 	if len(results) > 0 { return results[0]}
 	return type
+}
+
+// isCell reports a local held in a cell (its address is taken).
+fn isCell(e Emitter, name text) -> bool {
+	let register int = lookup(e, name)
+	if register < 0 { return false}
+	return e.Cells[register]
+}
+
+// addressed collects the names whose address a body takes, outside the
+// function literals it contains (they are emitted as functions of their own).
+fn addressed(node frontend.BodyNode, found map[text] bool) {
+	if node.Kind != "function" {
+		if node.Kind == "unary" && node.Token.Value == "&" && len(node.Operands) == 1 && node.Operands[0].Kind == "name" {
+			found[node.Operands[0].Token.Value] = true
+		}
+		for index := 0; index < len(node.Operands); index ++ { addressed(node.Operands[index], found)}
+	}
 }
 
 fn lookup(e Emitter, name text) -> int {
@@ -488,7 +522,11 @@ fn emitFunction(e Emitter, position int) {
 	// (M55 S02 D1, D2); refuse rather than run such a function unchecked.
 	if function.DeadlineMillis > 0 { fail(e, function.NameStart, "deadline on " + function.Name)}
 	if function.Protected || len(function.RequiredScopes) > 0 { fail(e, function.NameStart, "authorization on " + function.Name)}
+	e.Addressed = make(map[text] bool)
+	addressed(function.Body, e.Addressed)
 	for index := 0; index < len(function.Params); index ++ {
+		// Parameters fill the first slots in order; a cell would shift them.
+		if e.Addressed[function.Params[index].Name]{ fail(e, function.NameStart, "address of parameter " + function.Params[index].Name)}
 		bind(e, function.Params[index].Name, temp(e))
 	}
 	let widths[] text = widthParameters(function)
@@ -719,7 +757,7 @@ fn zero(e Emitter, node frontend.BodyNode, declared text, target int) -> bool {
 		emitTarget(e, 20, target, textConstant(e, ""))
 		return true
 	}
-	if kind == "bytes" || kind == "words" || kind == "map" || record(e, declared) >= 0 {
+	if kind == "bytes" || kind == "words" || kind == "map" || len(kind) > 0 && kind[0] == '*' || record(e, declared) >= 0 {
 		emitTarget(e, 1, target, 0)
 		return true
 	}
@@ -1274,7 +1312,7 @@ fn store(e Emitter, target frontend.BodyNode, value int) -> bool {
 		if target.Token.Value == "_" { return true}
 		let register int = lookup(e, target.Token.Value)
 		if register < 0 { return fail(e, target.Token.Start, "assignment to " + target.Token.Value)}
-		emit(e, 3, register, value, 0)
+		if e.Cells[register]{ emit(e, 52, register, 0, value)} else { emit(e, 3, register, value, 0)}
 		return true
 	}
 	if target.Kind == "select" {
@@ -1334,7 +1372,7 @@ fn incdec(e Emitter, node frontend.BodyNode) -> bool {
 	}
 	var op int = 32
 	if kind == "i32" { op = 43}
-	if target.Kind == "name" {
+	if target.Kind == "name" && ! isCell(e, target.Token.Value) {
 		let register int = lookup(e, target.Token.Value)
 		if register < 0 { return fail(e, target.Token.Start, node.Token.Value + " on " + target.Token.Value)}
 		emit(e, op, register, register, step)
@@ -1354,7 +1392,7 @@ fn operand(e Emitter, node frontend.BodyNode) -> (int, bool) {
 	if node.Kind == "parentheses" { return operand(e, node.Operands[0])}
 	if node.Kind == "name" && len(node.StaticName) == 0 && len(node.Checked.EnumTag) == 0 && ! node.ConstantIntKnown{
 		let register int = lookup(e, node.Token.Value)
-		if register >= 0 { return register, true}
+		if register >= 0 && ! e.Cells[register]{ return register, true}
 	}
 	let register int = temp(e)
 	return register, into(e, node, register)
@@ -1518,6 +1556,10 @@ fn intoValue(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if kind == "name" {
 		if len(node.StaticName) == 0 {
 			let register int = lookup(e, node.Token.Value)
+			if register >= 0 && e.Cells[register]{
+				emit(e, 51, target, register, 0)
+				return true
+			}
 			if register >= 0 {
 				if register != target { emit(e, 3, target, register, 0)}
 				return true
@@ -1801,6 +1843,10 @@ fn arithmetic(e Emitter, start int, operator text, kind text, destination int, l
 
 fn unary(e Emitter, node frontend.BodyNode, target int) -> bool {
 	let operator text = node.Token.Value
+	if operator == "&" && node.Operands[0].Kind == "name" && isCell(e, node.Operands[0].Token.Value) {
+		emit(e, 3, target, lookup(e, node.Operands[0].Token.Value), 0)
+		return true
+	}
 	let value, ok = operand(e, node.Operands[0])
 	if ! ok { return false}
 	if operator == "-" && typeKind(node.Checked.Type) == "int" && len(node.Checked.IntegerParameter) == 0 {
@@ -1821,14 +1867,10 @@ fn unary(e Emitter, node frontend.BodyNode, target int) -> bool {
 		emit(e, 14, target, value, 0)
 		return true
 	}
-	if operator == "&" && node.Operands[0].Kind == "name" {
-		// The cell holds a copy of the value, not the variable: a later
-		// `*p` must see the variable's current value (01-language-basics,
-		// "References and copying"). That is sound only while the emitter
-		// refuses unary `*`, so a copy cannot be observed; M55 B7 keeps
-		// address-taken locals in cells to make `*p` exact.
-		emit(e, 50, target, 1, 0)
-		emit(e, 52, target, 0, value)
+	if operator == "*" {
+		// DEREF reads the variable's cell; nil fails as on the walker.
+		emit(e, 89, target, value, 0)
+		span(e, node.Token.Start)
 		return true
 	}
 	return fail(e, node.Token.Start, "unary " + operator + " on " + node.Checked.Type)
@@ -1914,6 +1956,18 @@ fn index(e Emitter, node frontend.BodyNode, target int) -> bool {
 	var op int = 0
 	if kind == "text" { op = 22}
 	if kind == "bytes" || kind == "words" { op = 28}
+	if len(kind) > 0 && kind[0] == '*' {
+		// A pointer is not indexable: fail at run time as the walker does.
+		let pointer, ok = operand(e, node.Operands[0])
+		if ! ok { return false}
+		let position, indexed = operand(e, node.Operands[1])
+		if ! indexed { return false}
+		let empty int = temp(e)
+		emitTarget(e, 1, empty, 0)
+		emit(e, 28, target, empty, position)
+		span(e, node.Token.Start)
+		return true
+	}
 	if op == 0 { return fail(e, node.Token.Start, "index on " + node.Operands[0].Checked.Type)}
 	let value, ok = operand(e, node.Operands[0])
 	if ! ok { return false}
@@ -2703,7 +2757,12 @@ fn closure(e Emitter, node frontend.BodyNode, target int) -> bool {
 	var width int = len(captures)
 	if width == 0 { width = 1}
 	let base int = reserve(e, width)
-	for at := 0; at < len(captures); at ++ { emit(e, 3, base + at, lookup(e, captures[at]), 0)}
+	for at := 0; at < len(captures); at ++ {
+		// The checker refuses captures of variables, the only addressable
+		// bindings; a cell would reach the literal as a plain value.
+		if isCell(e, captures[at]) { return fail(e, node.Token.Start, "capture of address-taken " + captures[at])}
+		emit(e, 3, base + at, lookup(e, captures[at]), 0)
+	}
 	emit(e, 64, target, index, base)
 	return true
 }
