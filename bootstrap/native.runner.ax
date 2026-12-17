@@ -6628,7 +6628,9 @@ fn writeFailureDetail(detail int) -> int {
 //
 // VM state slots: 0 code, 1 functions, 2 texts, 3 ints, 4 function count,
 // 5 stack, 6 stack end, 7 calls, 8 call capacity, 9 entry, 10 failure,
-// 11 result count, 12 result.
+// 11 result count, 12 result; 23-31 are the M23 deadline state (see
+// vmCheckpoint). A call record is [return pc, caller base, deadline the
+// callee owns, 1 when the callee is a defer thunk].
 
 fn vmGeneration() -> int { return 1}
 fn vmAllocate(bytes int) -> int { return call2(symbol("calloc"), native.Untag(bytes + 8), native.Untag(1))}
@@ -6944,7 +6946,7 @@ fn vmLoad(payload int, length int) -> int {
 	let ints int = vmU32(native.PointerAdd(payload, 24))
 	let instructions int = vmU32(native.PointerAdd(payload, 28))
 	let files int = vmU32(native.PointerAdd(payload, 36))
-	let vm int = vmAllocate(24 * 8)
+	let vm int = vmAllocate(32 * 8)
 	let textTable int = vmAllocate(texts * 8)
 	var at int = 40
 	for index := 0; index < texts; index ++ {
@@ -6986,9 +6988,10 @@ fn vmLoad(payload int, length int) -> int {
 	vmSet(vm, 4, functions)
 	vmSetPointer(vm, 5, stack)
 	vmSetPointer(vm, 6, native.PointerAdd(stack, (stackSlots - 65536) * 8))
-	vmSetPointer(vm, 7, vmAllocate(callCapacity * 16))
+	vmSetPointer(vm, 7, vmAllocate(callCapacity * 32))
 	vmSet(vm, 8, callCapacity)
 	vmSet(vm, 9, entry)
+	vmSetPointer(vm, 30, vmNewException(0, native.Tag(vmTextFrom("DeadlineExceeded", 16)), 0))
 	return vm
 }
 
@@ -7309,7 +7312,7 @@ fn vmCallback(context int, callable int, arguments int) -> int {
 	let slots int = 262144
 	let stack int = vmAllocate(slots * 8)
 	let capacity int = 16384
-	let calls int = vmAllocate(capacity * 16)
+	let calls int = vmAllocate(capacity * 32)
 	var slot int = 0
 	var at int = 3
 	for at < bar {
@@ -7582,33 +7585,294 @@ fn vmPushHandler(entry int, target int, depth int, base int, register int) {
 	vmSet(entry, 3, register)
 }
 
+// M23 deadlines (M55 S02 D2) follow the walker's callFunction, checkpoint
+// for checkpoint, so the test clock sees the same reads. VM slots: 23 the
+// active deadline, 24 the expired one, 25 cleanup depth, 26 a deadline that
+// expired during cleanup, 27 the clock step in nanoseconds (0 not read yet,
+// -1 the real clock), 28 the test clock, 29 the deadline the entry frame
+// owns, 30 the expiry marker, 31 vmLeave's in-flight result. A deadline is
+// an exception record (secondaries in fields 5 and 6) with 3 its handler
+// + 1, 7 its start, 8 its duration in milliseconds and 9 the deadline it
+// replaced.
+fn vmClock(vm int) -> int {
+	var step int = vmGet(vm, 27)
+	if step == 0 {
+		step =-1
+		let context int = vmPointer(vm, 14)
+		if context != native.Null() {
+			if stringField(context, "testExecutable") != native.Null() {
+				let selected int = call1(symbol("getenv"), "AXIOM_TEST_DEADLINE_STEP")
+				if selected != native.Null() {
+					let millis int = native.Tag(call1(symbol("atoll"), selected))
+					if millis > 0 {
+						if millis <= 1000 { step = millis * 1000000}
+					}
+				}
+			}
+		}
+		vmSet(vm, 27, step)
+	}
+	if step > 0 {
+		let tick int = vmGet(vm, 28)
+		vmSet(vm, 28, tick + step)
+		return tick
+	}
+	return native.Tag(call1(symbol("clock_gettime_nsec_np"), native.Untag(6)))
+}
+
+// vmCheckpoint is the walker's deadlineCheckpoint: false once the active
+// deadline has expired. During cleanup an expiry is held, not raised.
+fn vmCheckpoint(vm int) -> bool {
+	let active int = vmPointer(vm, 23)
+	if active == native.Null() { return true}
+	if vmPointer(vm, 24) != native.Null() { return false}
+	if vmPointer(vm, 26) != native.Null() { return true}
+	let elapsed int = (vmClock(vm) - vmGet(active, 7)) / 1000000
+	if elapsed < vmGet(active, 8) { return true}
+	if vmGet(vm, 25) > 0 {
+		vmSetPointer(vm, 26, active)
+		return true
+	}
+	vmSetPointer(vm, 24, active)
+	return false
+}
+
+// vmStartDeadline starts a deadline unless the active one ends first, as
+// the walker's startDeadline does; it returns the new deadline or nil.
+fn vmStartDeadline(vm int, handler int, duration int) -> int {
+	let now int = vmClock(vm)
+	let previous int = vmPointer(vm, 23)
+	if previous != native.Null() {
+		let remaining int = vmGet(previous, 8) - (now - vmGet(previous, 7)) / 1000000
+		if duration >= remaining { return native.Null()}
+	}
+	let deadline int = vmAllocate(80)
+	vmSet(deadline, 3, handler)
+	vmSetPointer(deadline, 4, vmNewArray(0, 8))
+	vmSetPointer(deadline, 5, vmNewArray(0, 8))
+	vmSet(deadline, 7, now)
+	vmSet(deadline, 8, duration)
+	vmSetPointer(deadline, 9, previous)
+	vmSetPointer(vm, 23, deadline)
+	return deadline
+}
+
+// vmExpire returns the expiry marker; an exception in flight becomes a
+// secondary of the expired deadline.
+fn vmExpire(vm int, current int) -> int {
+	let marker int = vmPointer(vm, 30)
+	if current != native.Null() {
+		if current != marker { vmRecordSecondary(vmPointer(vm, 24), current)}
+	}
+	return marker
+}
+
+// vmOwnerWord is the address that holds the deadline the frame at depth
+// owns.
+fn vmOwnerWord(vm int, depth int) -> int {
+	if depth == 0 { return native.PointerAdd(vm, 29 * 8)}
+	return native.PointerAdd(vmPointer(vm, 7), (depth - 1) * 32 + 16)
+}
+
+// vmIsThunk reports whether function index is a defer thunk (name$dN): the
+// walker calls a deferred function directly, so a thunk reads no clock.
+fn vmIsThunk(vm int, index int) -> bool {
+	let name int = vmPointer(vmPointer(vm, 2), vmU32(native.PointerAdd(vmPointer(vm, 1), index * 16)))
+	let length int = vmLength(name)
+	var marker int = vmScan(native.PointerAdd(name, 8), 0, length, 36)
+	var last int = marker
+	for marker < length {
+		last = marker
+		marker = vmScan(native.PointerAdd(name, 8), marker + 1, length, 36)
+	}
+	if last + 1 < length { return native.LoadU8(native.PointerAdd(name, 9 + last)) == 100}
+	return false
+}
+
+// vmEntryChecks reads the clock as the walker does before a call while a
+// deadline is active: once before a deadline function (its DEADLINE reads
+// the rest), twice before any other. False means the deadline expired.
+fn vmEntryChecks(vm int, index int) -> bool {
+	if ! vmCheckpoint(vm) { return false}
+	let start int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
+	if native.LoadU16(native.PointerAdd(vmPointer(vm, 0), start * 8)) == 90 { return true}
+	return vmCheckpoint(vm)
+}
+
+// vmDeadlineFailure is the walker's deadlineDescription.
+fn vmDeadlineFailure(vm int, deadline int) {
+	var result int = stringObject("DeadlineExceeded")
+	let secondary int = vmPointer(deadline, 5)
+	for index := 0; index < vmLength(secondary); index ++ {
+		let item int = vmPointer(vmPointer(secondary, 3), index)
+		result = appendString(appendString(result, stringObject("\n  secondary exception ")), vmString(vmPointer(item, 2)))
+		result = appendString(appendString(result, stringObject(" at ")), vmString(vmPointer(item, 3)))
+	}
+	if vmGet(deadline, 6) != 0 { result = appendString(result, stringObject("\n  exception metadata truncated"))}
+	vmSetPointer(vm, 10, result)
+}
+
+// vmLeave applies the walker's callFunction rules as the frame at level
+// returns or unwinds with inflight (nil, an exception or the marker): it
+// reads the clock for the active deadline (not for a defer thunk), restores
+// the deadline the frame replaced, and when the frame's own deadline
+// expired runs its handler in the frame's place. It returns 0 with the
+// in-flight value in slot 31, 1 having entered the handler (pc, base and
+// depth in slots 19-21), or 2 when a deadline without a handler failed the
+// run.
+fn vmLeave(vm int, level int, frameBase int, inflight int) -> int {
+	let marker int = vmPointer(vm, 30)
+	var current int = inflight
+	var thunk bool = false
+	if level > 0 { thunk = vmGet(native.PointerAdd(vmPointer(vm, 7), (level - 1) * 32), 3) != 0}
+	if ! thunk {
+		if current != marker {
+			if ! vmCheckpoint(vm) { current = vmExpire(vm, current)}
+		}
+	}
+	let word int = vmOwnerWord(vm, level)
+	let owned int = vmPointer(word, 0)
+	vmSetPointer(vm, 31, current)
+	if owned == native.Null() { return 0}
+	vmSetPointer(word, 0, native.Null())
+	vmSetPointer(vm, 23, vmPointer(owned, 9))
+	if current != marker {
+		if vmPointer(vm, 26) != owned { return 0}
+		vmSetPointer(vm, 26, native.Null())
+		vmSetPointer(vm, 24, owned)
+		current = vmExpire(vm, current)
+		vmSetPointer(vm, 31, current)
+	}
+	if vmPointer(vm, 24) != owned { return 0}
+	vmSetPointer(vm, 24, native.Null())
+	let handler int = vmGet(owned, 3)
+	if handler == 0 {
+		vmDeadlineFailure(vm, owned)
+		return 2
+	}
+	if vmPointer(vm, 23) != native.Null() {
+		if ! vmEntryChecks(vm, handler - 1) { return 0}
+	}
+	vmSetPointer(vm, 31, native.Null())
+	vmSet(vm, 19, vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), (handler - 1) * 16), 4)))
+	vmSetPointer(vm, 20, frameBase)
+	vmSet(vm, 21, level)
+	return 1
+}
+
+// vmLateOp runs DEREF (89), DEADLINE (90), CATCHCHK (91), CLEANUP (92) and
+// CLEANED (93) outside vmExecute, whose dispatch chain is as deep as the
+// walker-hosted compiler can build. It returns the next pc, -1 when the
+// active deadline expired and the marker is raised, or -2 when the run
+// fails.
+fn vmLateOp(vm int, base int, depth int, op int, a int, b int, c int, pc int) -> int {
+	if op == 89 {
+		if vmDeref(vm, base, a, b) { return pc}
+		return 0 - 2
+	}
+	if op > 93 {
+		vmFail(vm, "unsupported instruction")
+		return 0 - 2
+	}
+	let target int = b + c * 65536
+	if op == 90 {
+		vmSetPointer(vmOwnerWord(vm, depth), 0, vmStartDeadline(vm, a, target))
+		if vmCheckpoint(vm) { return pc}
+		return 0 - 1
+	}
+	if op == 91 {
+		if vmPointer(base, a) == vmPointer(vm, 30) { return target}
+		if vmCheckpoint(vm) { return pc}
+		vmSetPointer(base, a, vmExpire(vm, vmPointer(base, a)))
+		return target
+	}
+	if op == 92 { vmBeginCleanup(vm, base, a)
+	} else { vmEndCleanup(vm, base, a, target)}
+	return pc
+}
+
+// vmBeginCleanup is the walker's beginCleanup: an expired deadline is held
+// while a finally block or deferred call runs.
+fn vmBeginCleanup(vm int, base int, pending int) {
+	if vmPointer(base, pending) == vmPointer(vm, 30) { vmSet(base, pending, 0)}
+	let expired int = vmPointer(vm, 24)
+	if expired != native.Null() {
+		vmSetPointer(vm, 26, expired)
+		vmSetPointer(vm, 24, native.Null())
+	}
+	vmSet(vm, 25, vmGet(vm, 25) + 1)
+}
+
+// vmEndCleanup is the walker's endCleanup: a deadline that expired during
+// cleanup takes the pending and cleanup exceptions as secondaries, and
+// expires again (pending becomes the marker) once no cleanup is left.
+fn vmEndCleanup(vm int, base int, pending int, failure int) {
+	vmCheckpoint(vm)
+	let depth int = vmGet(vm, 25) - 1
+	vmSet(vm, 25, depth)
+	let expired int = vmPointer(vm, 26)
+	if expired != native.Null() {
+		let previous int = vmPointer(base, pending)
+		let raised int = vmPointer(base, failure)
+		if previous != native.Null() { vmRecordSecondary(expired, previous)}
+		if raised != native.Null() {
+			if raised != previous { vmRecordSecondary(expired, raised)}
+		}
+		vmSet(base, pending, 0)
+		vmSet(base, failure, 0)
+		if depth == 0 {
+			vmSetPointer(vm, 24, expired)
+			vmSetPointer(vm, 26, native.Null())
+			vmSetPointer(base, pending, vmPointer(vm, 30))
+		}
+	}
+}
+
 // vmUnwind leaves frames up to the innermost handler, recording each frame
 // left, and resumes there: it leaves pc, base, depth and the handler count
-// in VM slots 19-22. With no handler the exception is uncaught: it is kept
-// in slot 18 and vmUnwind returns false.
-fn vmUnwind(vm int, exception int, handlers int, count int, depth int, pc int) -> bool {
+// in VM slots 19-22 and returns 1. Leaving a frame applies the deadline
+// rules (vmLeave), which may run a deadline handler in its place (1) or
+// fail the run (2). With no handler the exception is uncaught: it is kept
+// in slot 18 and vmUnwind returns 0.
+fn vmUnwind(vm int, exception int, handlers int, count int, depth int, pc int, base int) -> int {
 	let calls int = vmPointer(vm, 7)
+	let marker int = vmPointer(vm, 30)
+	var current int = exception
 	var level int = depth
 	var at int = pc
+	var frameBase int = base
 	for level >= 0 {
 		if count > 0 {
 			let entry int = native.PointerAdd(handlers, (count - 1) * 32)
 			if vmGet(entry, 1) == level {
-				let base int = vmPointer(entry, 2)
-				vmSetPointer(base, vmGet(entry, 3), exception)
+				let resume int = vmPointer(entry, 2)
+				vmSetPointer(resume, vmGet(entry, 3), current)
 				vmSet(vm, 19, vmGet(entry, 0))
-				vmSetPointer(vm, 20, base)
+				vmSetPointer(vm, 20, resume)
 				vmSet(vm, 21, level)
 				vmSet(vm, 22, count - 1)
-				return true
+				return 1
 			}
 		}
-		vmExceptionFrame(vm, exception, at - 1)
+		if current != marker { vmExceptionFrame(vm, current, at - 1)}
+		if vmPointer(vm, 23) != native.Null() {
+			let outcome int = vmLeave(vm, level, frameBase, current)
+			if outcome == 1 {
+				vmSet(vm, 22, count)
+				return 1
+			}
+			if outcome == 2 { return 2}
+			current = vmPointer(vm, 31)
+		}
 		level = level - 1
-		if level >= 0 { at = vmGet(native.PointerAdd(calls, level * 16), 0)}
+		if level >= 0 {
+			let record int = native.PointerAdd(calls, level * 32)
+			at = vmGet(record, 0)
+			frameBase = vmPointer(record, 1)
+		}
 	}
-	vmSetPointer(vm, 18, exception)
-	return false
+	vmSetPointer(vm, 18, current)
+	return 0
 }
 
 fn vmWriteText(object int) {
@@ -7688,7 +7952,13 @@ fn vmExecute(vm int) -> int {
 				} else if op == 2 { vmSet(base, a, native.LoadU64(native.PointerAdd(ints, (b + c * 65536) * 8)))
 				} else { running = false}
 			} else {
-				if op == 15 { pc = b + c * 65536
+				if op == 15 {
+					pc = b + c * 65536
+					if a != 0 {
+						if vmPointer(vm, 23) != native.Null() {
+							if ! vmCheckpoint(vm) { raised = vmPointer(vm, 30)}
+						}
+					}
 				} else if op == 12 {
 					if vmGet(base, b) < vmGet(base, c) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
 				} else if op == 10 {
@@ -7720,24 +7990,48 @@ fn vmExecute(vm int) -> int {
 				if depth >= callCapacity { vmFail(vm, "call depth exceeded"); status = 2; running = false
 				} else if native.RawLess(stackEnd, native.PointerAdd(callee, frame * 8)) { vmFail(vm, "stack overflow"); status = 2; running = false
 				} else {
-					let saved int = native.PointerAdd(calls, depth * 16)
-					vmSet(saved, 0, pc)
-					vmSetPointer(saved, 1, base)
-					depth = depth + 1
-					base = callee
-					pc = vmU32(native.PointerAdd(record, 4))
+					var thunk int = 0
+					if vmPointer(vm, 23) != native.Null() {
+						if vmIsThunk(vm, a) { thunk = 1
+						} else if ! vmEntryChecks(vm, a) { raised = vmPointer(vm, 30)}
+					}
+					if raised == native.Null() {
+						let saved int = native.PointerAdd(calls, depth * 32)
+						vmSet(saved, 0, pc)
+						vmSetPointer(saved, 1, base)
+						vmSet(saved, 3, thunk)
+						depth = depth + 1
+						base = callee
+						pc = vmU32(native.PointerAdd(record, 4))
+					}
 				}
 			} else if op == 19 {
 				for index := 0; index < b; index ++ { vmSet(base, index, vmGet(base, a + index))}
-				if depth == 0 {
-					vmSet(vm, 11, b)
-					if b > 0 { vmSet(vm, 12, vmGet(base, 0))}
-					running = false
-				} else {
-					depth = depth - 1
-					let saved int = native.PointerAdd(calls, depth * 16)
-					pc = vmGet(saved, 0)
-					base = vmPointer(saved, 1)
+				var leaving bool = true
+				if vmPointer(vm, 23) != native.Null() {
+					let outcome int = vmLeave(vm, depth, base, native.Null())
+					if outcome == 1 {
+						pc = vmGet(vm, 19)
+						base = vmPointer(vm, 20)
+						depth = vmGet(vm, 21)
+						leaving = false
+					} else if outcome == 2 {
+						status = 2
+						running = false
+						leaving = false
+					} else { raised = vmPointer(vm, 31)}
+				}
+				if leaving {
+					if depth == 0 {
+						vmSet(vm, 11, b)
+						if b > 0 { vmSet(vm, 12, vmGet(base, 0))}
+						running = false
+					} else {
+						depth = depth - 1
+						let saved int = native.PointerAdd(calls, depth * 32)
+						pc = vmGet(saved, 0)
+						base = vmPointer(saved, 1)
+					}
 				}
 			} else if op == 20 { vmSet(base, a, native.LoadU64(native.PointerAdd(texts, (b + c * 65536) * 8)))
 			} else if op == 21 { vmSet(base, a, vmLength(vmPointer(base, b)))
@@ -7773,7 +8067,8 @@ fn vmExecute(vm int) -> int {
 				if length < 0 { vmFail(vm, "make: negative length"); status = 2; running = false
 				} else { vmSetPointer(base, a, vmNewArray(length, c))}
 			} else if op == 30 {
-				if ! vmHost(vm, a, native.PointerAdd(base, b * 8)) { status = 2; running = false}
+				if vmPointer(vm, 23) != native.Null() { vmFail(vm, "host call is unavailable inside a cooperative deadline"); status = 2; running = false
+				} else if ! vmHost(vm, a, native.PointerAdd(base, b * 8)) { status = 2; running = false}
 			} else { vmSet(base, a, vmGet(base, b) & 255)}
 		} else if op < 45 {
 			if op == 32 {
@@ -7845,7 +8140,8 @@ fn vmExecute(vm int) -> int {
 				vmSet(record, 0, c)
 				vmSetPointer(base, a, record)
 			} else if op == 53 {
-				if ! vmHostNamed(vm, native.PointerAdd(code, pc * 8), a, native.PointerAdd(base, b * 8), c) { status = 2; running = false}
+				if vmPointer(vm, 23) != native.Null() { vmFail(vm, "host call is unavailable inside a cooperative deadline"); status = 2; running = false
+				} else if ! vmHostNamed(vm, native.PointerAdd(code, pc * 8), a, native.PointerAdd(base, b * 8), c) { status = 2; running = false}
 				pc = pc + (c - c / 256 * 256 + c / 256 + 2) / 3
 			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
 		} else {
@@ -7894,14 +8190,23 @@ fn vmExecute(vm int) -> int {
 							if depth >= callCapacity { vmFail(vm, "call depth exceeded"); status = 2; running = false
 							} else if native.RawLess(stackEnd, native.PointerAdd(callee, frame * 8)) { vmFail(vm, "stack overflow"); status = 2; running = false
 							} else {
-								let count int = vmGet(object, 1)
-								for index := 0; index < count; index ++ { vmSet(callee, c + index, vmGet(object, index + 2))}
-								let saved int = native.PointerAdd(calls, depth * 16)
-								vmSet(saved, 0, pc)
-								vmSetPointer(saved, 1, base)
-								depth = depth + 1
-								base = callee
-								pc = vmU32(native.PointerAdd(record, 4))
+								let index int = vmGet(object, 0)
+								var thunk int = 0
+								if vmPointer(vm, 23) != native.Null() {
+									if vmIsThunk(vm, index) { thunk = 1
+									} else if ! vmEntryChecks(vm, index) { raised = vmPointer(vm, 30)}
+								}
+								if raised == native.Null() {
+									let count int = vmGet(object, 1)
+									for capture := 0; capture < count; capture ++ { vmSet(callee, c + capture, vmGet(object, capture + 2))}
+									let saved int = native.PointerAdd(calls, depth * 32)
+									vmSet(saved, 0, pc)
+									vmSetPointer(saved, 1, base)
+									vmSet(saved, 3, thunk)
+									depth = depth + 1
+									base = callee
+									pc = vmU32(native.PointerAdd(record, 4))
+								}
 							}
 						}
 					}
@@ -7920,14 +8225,17 @@ fn vmExecute(vm int) -> int {
 				} else if op == 70 { vmRecordSecondary(vmPointer(base, a), vmPointer(base, b))
 				} else if op < 89 {
 					if ! vmWide(vm, op, base, a, b, c) { status = 2; running = false}
-				} else if op == 89 {
-					if ! vmDeref(vm, base, a, b) { status = 2; running = false}
-				} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
+				} else {
+					let next int = vmLateOp(vm, base, depth, op, a, b, c, pc)
+					if next >= 0 { pc = next
+					} else if next == - 1 { raised = vmPointer(vm, 30)
+					} else { status = 2; running = false}
+				}
 			} else if op == 63 { vmSet(base, a, vmCopy(vmPointer(base, b), vmPointer(base, c)))
 			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
 		}
 		if raised != native.Null() {
-			if vmUnwind(vm, raised, handlers, handlerCount, depth, pc) {
+			if vmUnwind(vm, raised, handlers, handlerCount, depth, pc, base) == 1 {
 				pc = vmGet(vm, 19)
 				base = vmPointer(vm, 20)
 				depth = vmGet(vm, 21)

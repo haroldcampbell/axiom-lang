@@ -1,0 +1,71 @@
+module main
+
+// M23 deadlines on the VM (M55 S02, checklist C2/D2): each case expires in
+// an endless loop, so the outcome does not depend on the clock's speed.
+
+fn answer() -> i32 { return 42}
+fn wrong() -> i32 { return 1}
+fn short() -> i32 { return 30}
+
+@deadline(milliseconds: 1000, handler: wrong)
+fn later() -> i32 {
+	for {}
+	return 0
+}
+
+// The outer deadline is sooner, so it owns the expiry inside later.
+@deadline(milliseconds: 5, handler: answer)
+fn earlier() -> i32 { return later() + 1}
+
+@deadline(milliseconds: 3, handler: short)
+fn innerOwns() -> i32 {
+	for {}
+	return 0
+}
+
+@deadline(milliseconds: 1000, handler: wrong)
+fn outerReturns() -> i32 { return innerOwns() + 12}
+
+@complexity("constant") {
+	fn mark(values[] i32, index int) { values[index] = values[index] + 1}
+}
+
+// Catch arms are skipped; finally and defers run once each.
+@deadline(milliseconds: 3, handler: answer)
+fn cleanups(values[] i32) -> i32 {
+	defer mark(values, 2)
+	try {
+		for {}
+	} catch _ {
+		mark(values, 0)
+	} finally {
+		mark(values, 1)
+	}
+	return 1
+}
+
+fn spin() {
+	for {}
+}
+
+// The expiry unwinds through frames that own no deadline.
+@deadline(milliseconds: 3, handler: answer)
+fn deep() -> i32 {
+	spin()
+	return 1
+}
+
+@deadline(milliseconds: 1000)
+fn normal() -> i32 { return 42}
+
+fn main() -> i32 {
+	if earlier() != 42 { return 1}
+	if outerReturns() != 42 { return 2}
+	let values[] i32 = [] i32 { 0, 0, 0}
+	if cleanups(values) != 42 { return 3}
+	if values[0] != 0 || values[1] != 1 || values[2] != 1 { return 4}
+	if deep() != 42 { return 5}
+	if normal() != 42 { return 6}
+	raw.CLIOut("deadlines ok\n")
+	return 0
+}

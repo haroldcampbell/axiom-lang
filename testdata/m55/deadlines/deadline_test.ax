@@ -1,0 +1,104 @@
+module deadlineSteps
+use std.test
+
+// M23 and M34 deadline cases under the test clock
+// (AXIOM_TEST_DEADLINE_STEP=1: each clock read advances 1 ms), so the
+// expiry boundaries are exact. The VM must read the clock where the walker
+// does (M55 S02, checklist C2/D2).
+
+fn Answer() -> i32 { return 42}
+fn WrongFallback() -> i32 { return 1}
+fn ShortFallback() -> i32 { return 30}
+
+@deadline(milliseconds: 1000, handler: WrongFallback)
+fn Later() -> i32 {
+	for {}
+	return 0
+}
+
+@deadline(milliseconds: 7, handler: Answer)
+fn Earlier() -> i32 { return Later() + 1}
+
+@deadline(milliseconds: 7, handler: WrongFallback)
+fn TiedInner() -> i32 {
+	for {}
+	return 0
+}
+
+@deadline(milliseconds: 10, handler: Answer)
+fn TiedOuter() -> i32 { return TiedInner() + 1}
+
+@deadline(milliseconds: 3, handler: WrongFallback)
+fn BeforeBoundary() -> i32 { return 42}
+
+@deadline(milliseconds: 2, handler: ShortFallback)
+fn AtBoundary() -> i32 { return 42}
+
+fn BusyFallback() -> i32 {
+	for {}
+	return 0
+}
+
+@deadline(milliseconds: 3, handler: BusyFallback)
+fn ExpiresIntoFallback(values[] i32) -> i32 {
+	values[0] = 7
+	for {}
+	return 0
+}
+
+@deadline(milliseconds: 15, handler: Answer)
+fn StopsFallback(values[] i32) -> i32 {
+	let result = ExpiresIntoFallback(values)
+	values[1] = 8
+	return result
+}
+
+type DeadlineAbort struct {
+	Code i32
+}
+
+fn bump(values[] i32, index int) { values[index] += 1}
+
+fn expireWithFailure(values[] i32, abort DeadlineAbort) {
+	bump(values, 1)
+	throw abort
+}
+
+@deadline(milliseconds: 3, handler: Answer)
+fn timedDeferred(values[] i32, abort DeadlineAbort) -> i32 {
+	defer bump(values, 0)
+	defer expireWithFailure(values, abort)
+	return 1
+}
+
+@deadline(milliseconds: 6, handler: Answer)
+fn timedLexical(values[] i32) -> i32 {
+	try {
+		for {}
+	} catch _ {
+		bump(values, 0)
+	} finally {
+		bump(values, 1)
+	}
+	return 1
+}
+
+fn TestDeadlineBoundaries() {
+	test.Assert(raw.Getenv("AXIOM_TEST_DEADLINE_STEP") == "1")
+	test.Assert(Earlier() == 42)
+	test.Assert(TiedOuter() == 42)
+	test.Assert(BeforeBoundary() == 42)
+	test.Assert(AtBoundary() == 30)
+	let values = [] i32 { 0, 0}
+	test.Assert(StopsFallback(values) == 42)
+	test.Assert(values[0] == 7 && values[1] == 0)
+}
+
+fn TestDeadlineCleanupOnce() {
+	let lexical = [] i32 { 0, 0}
+	test.Assert(timedLexical(lexical) == 42)
+	test.Assert(lexical[0] == 0 && lexical[1] == 1)
+	let deferred = [] i32 { 0, 0}
+	test.Assert(timedDeferred(deferred, DeadlineAbort{ Code: 7}) == 42)
+	test.Assert(deferred[0] == 1 && deferred[1] == 1)
+}

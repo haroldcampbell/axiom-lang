@@ -62,6 +62,22 @@ use compiler.frontend
 //   89 DEREF a, b (a = field 0 of the cell in b; nil fails "cannot
 //      dereference value"). A variable whose address is taken lives in a
 //      one-field cell; &x is the cell.
+// M23 deadlines follow the walker's callFunction, checkpoint for
+// checkpoint, so the test clock (AXIOM_TEST_DEADLINE_STEP) sees the same
+// reads. An expired deadline unwinds as a marker exception that catch arms
+// skip and cleanups hold, up to the frame that owns it, whose handler then
+// runs in place of the call:
+//   90 DEADLINE handler + 1, T = milliseconds (first instruction of a
+//      deadline function; CALL reads the clock once before it, else twice)
+//   91 CATCHCHK a, T (reads the clock as an exception reaches a try; on
+//      expiry, or when a holds the marker, a becomes the marker and the
+//      arms are skipped: continues at T)
+//   92 CLEANUP pending (begins a finally block or deferred call: holds an
+//      expired deadline; pending drops the marker)
+//   93 CLEANED pending, failure (ends it: a deadline that expired during
+//      cleanup takes pending and failure as secondaries, and pending becomes
+//      the marker once no cleanup is left)
+//   JMP with a = 1 is a loop iteration: it reads the clock first.
 // Result values are records: field 0 success, field 1 payload. A generic
 // function gets one hidden parameter per constrained type parameter, after
 // its own: the integer width it is called with (63 int, 32 i32, 64 i64, 0
@@ -518,9 +534,10 @@ fn emitFunction(e Emitter, position int) {
 	e.Next = 0
 	e.Max = 0
 	e.Starts = append(e.Starts, here(e))
-	// The VM does not yet enforce M23 deadlines or M20/M25 entry checks
-	// (M55 S02 D1, D2); refuse rather than run such a function unchecked.
-	if function.DeadlineMillis > 0 { fail(e, function.NameStart, "deadline on " + function.Name)}
+	// A deadline function starts with DEADLINE; CALL looks for it there.
+	if function.DeadlineMillis > 0 { deadlinePrologue(e, function)}
+	// The VM does not yet enforce M20/M25 entry checks (M55 S02 D1); refuse
+	// rather than run such a function unchecked.
 	if function.Protected || len(function.RequiredScopes) > 0 { fail(e, function.NameStart, "authorization on " + function.Name)}
 	e.Addressed = make(map[text] bool)
 	addressed(function.Body, e.Addressed)
@@ -555,6 +572,20 @@ fn emitFunction(e Emitter, position int) {
 	if e.Max == 0 { e.Max = 1}
 	if e.Max > 65535 { fail(e, function.Start, "frame larger than 65535 slots")}
 	e.Frames = append(e.Frames, e.Max)
+}
+
+// deadlinePrologue emits DEADLINE: the M23 deadline in milliseconds and
+// the handler that replaces the call when it expires (0 for none).
+fn deadlinePrologue(e Emitter, function frontend.FunctionInfo) -> bool {
+	var handler int = 0
+	if len(function.DeadlineHandler) > 0 {
+		let position, found = e.Keys[e.Module + "." + function.DeadlineHandler]
+		if ! found { return fail(e, function.NameStart, "deadline handler " + function.DeadlineHandler)}
+		handler = reference(e, position) + 1
+	}
+	if handler > 65535 || function.DeadlineMillis > 4294967295 { return fail(e, function.NameStart, "deadline on " + function.Name)}
+	emitTarget(e, 90, handler, function.DeadlineMillis)
+	return true
 }
 
 fn block(e Emitter, node frontend.BodyNode) -> bool {
@@ -998,9 +1029,33 @@ fn unwindTrys(e Emitter, depth int) -> bool {
 		let state TryState = e.Trys[index]
 		if state.Handler{ emit(e, 67, 0, 0, 0)}
 		if state.HasFinally{
-			if ! block(e, state.Finally) { return false}
+			let saved int = e.Next
+			let pending int = temp(e)
+			loadInteger(e, pending, 0)
+			if ! cleanupBlock(e, state.Finally, pending) { return false}
+			let finished int = emitTarget(e, 17, pending, 0)
+			emit(e, 69, pending, 0, 0)
+			patch(e, finished, here(e))
+			e.Next = saved
 		}
 	}
+	return true
+}
+
+// cleanupBlock runs a finally block as the walker's beginCleanup and
+// endCleanup do (M23, M34): under a handler, with any expired deadline held
+// while it runs. pending holds the exception in flight, the expiry marker
+// or nil; afterwards it holds what to raise next, or nil.
+fn cleanupBlock(e Emitter, cleanup frontend.BodyNode, pending int) -> bool {
+	let failure int = temp(e)
+	emit(e, 92, pending, 0, 0)
+	loadInteger(e, failure, 0)
+	let handler int = emitTarget(e, 66, failure, 0)
+	if ! block(e, cleanup) { return false}
+	emit(e, 67, 0, 0, 0)
+	patch(e, handler, here(e))
+	emit(e, 93, pending, failure, 0)
+	pendingFrom(e, pending, failure)
 	return true
 }
 
@@ -1047,6 +1102,8 @@ fn tryStatement(e Emitter, node frontend.BodyNode) -> bool {
 	emit(e, 67, 0, 0, 0)
 	var exits[] int = [] int { emitTarget(e, 15, 0, 0)}
 	patch(e, handler, here(e))
+	// An expired deadline skips the catch arms.
+	let unmatched int = emitTarget(e, 91, caught, 0)
 	state.Handler = false
 	if len(catches) > 0 {
 		let type int = temp(e)
@@ -1097,6 +1154,7 @@ fn tryStatement(e Emitter, node frontend.BodyNode) -> bool {
 		}
 	}
 	e.Trys = e.Trys[: len(e.Trys) - 1]
+	patch(e, unmatched, here(e))
 	if ! hasFinally {
 		emit(e, 69, caught, 0, 0)
 		for index := 0; index < len(exits); index ++ { patch(e, exits[index], here(e))}
@@ -1104,14 +1162,7 @@ fn tryStatement(e Emitter, node frontend.BodyNode) -> bool {
 	}
 	emit(e, 3, pending, caught, 0)
 	for index := 0; index < len(exits); index ++ { patch(e, exits[index], here(e))}
-	let cleanupCaught int = temp(e)
-	let cleanupHandler int = emitTarget(e, 66, cleanupCaught, 0)
-	if ! block(e, cleanup) { return false}
-	emit(e, 67, 0, 0, 0)
-	let done int = emitTarget(e, 15, 0, 0)
-	patch(e, cleanupHandler, here(e))
-	pendingFrom(e, pending, cleanupCaught)
-	patch(e, done, here(e))
+	if ! cleanupBlock(e, cleanup, pending) { return false}
 	let finished int = emitTarget(e, 17, pending, 0)
 	emit(e, 69, pending, 0, 0)
 	patch(e, finished, here(e))
@@ -1121,12 +1172,14 @@ fn tryStatement(e Emitter, node frontend.BodyNode) -> bool {
 // pendingFrom makes a cleanup exception the pending one, or a secondary of
 // the pending one when there is one.
 fn pendingFrom(e Emitter, pending int, caught int) {
+	let none int = emitTarget(e, 17, caught, 0)
 	let first int = emitTarget(e, 17, pending, 0)
 	emit(e, 70, pending, caught, 0)
 	let done int = emitTarget(e, 15, 0, 0)
 	patch(e, first, here(e))
 	emit(e, 3, pending, caught, 0)
 	patch(e, done, here(e))
+	patch(e, none, here(e))
 }
 
 fn ifStatement(e Emitter, node frontend.BodyNode) -> bool {
@@ -1202,6 +1255,9 @@ fn loop(e Emitter, node frontend.BodyNode) -> bool {
 		hasPost = post.Kind != "missing"
 		body = node.Operands[3]
 	}
+	// Each iteration starts with a deadline checkpoint, as on the walker:
+	// JMP with a = 1 reads the clock while a deadline is active.
+	emitTarget(e, 15, 1, here(e) + 1)
 	let top int = here(e)
 	var exit int =-1
 	if hasCondition {
@@ -1218,7 +1274,7 @@ fn loop(e Emitter, node frontend.BodyNode) -> bool {
 	if hasPost {
 		if ! statement(e, post) { return false}
 	}
-	emitTarget(e, 15, 0, top)
+	emitTarget(e, 15, 1, top)
 	let end int = here(e)
 	if exit >= 0 { patch(e, exit, end)}
 	for index := 0; index < len(current.Breaks); index ++ { patch(e, current.Breaks[index], end)}
@@ -2573,6 +2629,7 @@ fn deferStatement(e Emitter, node frontend.BodyNode) -> bool {
 // one that throws does not stop the rest (M34). pending holds the exception
 // in flight, or is -1 on a normal exit; a deferred call's exception becomes
 // the pending one or a secondary of it, and is raised after the last call.
+// Each call is a cleanup (CLEANUP, CLEANED), as on the walker.
 fn runDefers(e Emitter, pending int) {
 	if e.Defers >= 0 {
 		let saved int = e.Next
@@ -2593,12 +2650,14 @@ fn runDefers(e Emitter, pending int) {
 		emit(e, 12, condition, index, zero)
 		let done int = emitTarget(e, 16, condition, 0)
 		emit(e, 28, value, e.Defers, index)
+		emit(e, 92, held, 0, 0)
+		loadInteger(e, caught, 0)
 		let handler int = emitTarget(e, 66, caught, 0)
 		let base int = reserve(e, 1)
 		emit(e, 65, value, base, 0)
 		emit(e, 67, 0, 0, 0)
-		emitTarget(e, 15, 0, top)
 		patch(e, handler, here(e))
+		emit(e, 93, held, caught, 0)
 		pendingFrom(e, held, caught)
 		emitTarget(e, 15, 0, top)
 		patch(e, done, here(e))

@@ -16,9 +16,15 @@ fn sameOnVMWith(name text, arguments[] text, expected i32) {
 
 fn sameOnVMIn(name text, arguments[] text, environment[] text, expected i32) {
 	fixture_support.Stage("m55/vm", "vm")
-	fixture_support.Run([] text { "build", "-o", name + ".walk.axb", "vm/" + name + ".ax"}, 0)
+	sameSourceOnVM("vm/" + name + ".ax", name, arguments, environment, expected)
+}
+
+// sameSourceOnVM builds an already staged source both ways and compares
+// the runs.
+fn sameSourceOnVM(source text, name text, arguments[] text, environment[] text, expected i32) {
+	fixture_support.Run([] text { "build", "-o", name + ".walk.axb", source}, 0)
 	let built test.CommandResult = test.RunAxiomWith(test.Command{
-		Args: [] text { "build", "-o", name + ".abf3.axb", "vm/" + name + ".ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
+		Args: [] text { "build", "-o", name + ".abf3.axb", source}, Environment: [] text { "AXIOM_ABF3=1"}})
 	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + name + " failed: " + built.Stderr)
 	var walkerArguments[] text = [] text { "run", name + ".walk.axb", "--"}
 	var machineArguments[] text = [] text { "run", name + ".abf3.axb", "--"}
@@ -130,6 +136,48 @@ fn TestM55PointerIndex() { sameOnVM("b7_pointer_index", 2)}
 // caught and translated inside it (B2, M55-VM-03, M34 3407).
 fn TestM55HostCallbacks() {
 	sameOnVMIn("b2_callbacks", [] text {}, [] text { "AXIOM_CAPABILITIES=process.exec"}, 0)
+}
+
+// VM calls keep their frames off the native stack (C1, M55-VM-02): a call
+// depth that would exhaust a native stack completes. VM only.
+fn TestM55DeepCallsOffNativeStack() {
+	fixture_support.Stage("m55/vm", "vm")
+	buildV3("c1_deep_calls", "deep.axb")
+	let ran test.CommandResult = fixture_support.Run([] text { "run", "deep.axb"}, 0)
+	fixture_support.Require(ran.Stdout == "deep calls ok\n0\n", "deep calls: " + ran.Stdout + ran.Stderr)
+}
+
+// Case 5505 (F5, M55-VM-02): the M43 task, channel and actor programs,
+// with cancellation, supervision and deadlines, match the walker on the VM.
+fn TestM55Case5505TasksOnVM() {
+	let names[] text = [] text { "main", "worker_pool", "supervisor", "task_lifetime", "channel_transfer"}
+	for index := 0; index < len(names); index ++ {
+		fixture_support.Stage("m43-concurrency/" + names[index] + ".ax", names[index] + ".ax")
+		sameSourceOnVM(names[index] + ".ax", names[index], [] text {}, [] text {}, 0)
+	}
+	fixture_support.Stage("m43-concurrency/process_boundary.ax", "process_boundary.ax")
+	sameSourceOnVM("process_boundary.ax", "process_boundary", [] text { raw.TestFixtureRoot(".")},
+	[] text { "AXIOM_CAPABILITIES=process.exec"}, 0)
+}
+
+// M23 deadlines (C2): a handler replaces the expired call, catch arms are
+// skipped, finally blocks and defers run once, and an expiry without a
+// handler fails with DeadlineExceeded and its secondary exceptions.
+fn TestM55Deadlines() { sameOnVM("c_deadlines", 0)}
+fn TestM55DeadlineFailure() { sameOnVM("c_deadline_failure", 2)}
+
+// Under the test clock (1 ms per read) the VM reads the clock where the
+// walker does, so the M23 and M34 expiry boundaries match exactly.
+fn TestM55DeadlineTestClock() {
+	fixture_support.Stage("m55/deadlines", "deadlines")
+	let walker test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "test", "deadlines"},
+		Environment: [] text { "AXIOM_TEST_DEADLINE_STEP=1"}})
+	let machine test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "test", "deadlines"},
+		Environment: [] text { "AXIOM_TEST_DEADLINE_STEP=1", "AXIOM_ABF3=1"}})
+	fixture_support.Require(walker.ExitStatus == 0 && machine.ExitStatus == 0, "deadline tests: walker " + raw.Decimal(walker.ExitStatus) +
+	", VM " + raw.Decimal(machine.ExitStatus) + "\n" + machine.Stdout + machine.Stderr)
+	fixture_support.Require(machine.Stdout == walker.Stdout, "test results differ\nwalker: " + walker.Stdout + "\nVM: " + machine.Stdout)
+	fixture_support.Require(!raw.TextContains(machine.Stderr, "runs on the walker"), "test file fell back to the walker\n" + machine.Stderr)
 }
 
 // With AXIOM_ABF3=1, axiom test builds each test file as an ABF v3
