@@ -1,0 +1,133 @@
+module main
+use std.cli
+
+type Fault struct {
+	Code int
+}
+
+type Minor struct {
+	Code int
+}
+
+fn note(label text) {
+	cli.Out(label + "\n")
+}
+
+fn fault(code int) {
+	throw Fault{ Code: code}
+}
+
+fn minor(code int) {
+	throw Minor{ Code: code}
+}
+
+// A deferred call that throws on a normal return turns the return into an
+// exception; later defers still run.
+fn deferOnReturn() -> int {
+	defer note("last defer")
+	defer minor(1)
+	defer note("first defer")
+	return 5
+}
+
+// Many cleanup exceptions: four secondaries, then truncation.
+fn manyCleanups() {
+	defer minor(6)
+	defer minor(5)
+	defer minor(4)
+	defer minor(3)
+	defer minor(2)
+	fault(1)
+}
+
+fn recurse(depth int) {
+	if depth == 0 { fault(depth)}
+	recurse(depth - 1)
+}
+
+fn nested() -> text {
+	var trace text = ""
+	try {
+		try {
+			trace = trace + "a"
+			fault(1)
+		} catch err Minor{
+			trace = trace + "wrong"
+		} finally {
+			trace = trace + "b"
+		}
+	} catch err Fault{
+		trace = trace + "c" + text(err.Code)
+	} finally {
+		trace = trace + "d"
+	}
+	return trace
+}
+
+fn armExits() -> int {
+	var total int = 0
+	for index := 0; index < 6; index ++ {
+		try {
+			if index % 2 == 0 { fault(index)}
+			total = total + 100
+		} catch err Fault{
+			if err.Code == 4 { break}
+			total = total + err.Code
+			continue
+		} finally {
+			total = total + 1000
+		}
+	}
+	return total
+}
+
+fn returnFromCatch() -> (int, text) {
+	defer note("defer after return")
+	try {
+		fault(9)
+	} catch err Fault{
+		return err.Code, "caught"
+	} finally {
+		note("finally before defer")
+	}
+	return 0, "none"
+}
+
+fn catchThenThrowOther() {
+	try {
+		fault(1)
+	} catch err Fault{
+		minor(err.Code + 1)
+	} finally {
+		note("finally sees minor pending")
+	}
+}
+
+fn main() -> i32 {
+	try {
+		cli.Out($"value ${deferOnReturn()}\n")
+	} catch err Minor{
+		note($"defer threw ${err.Code}")
+	}
+	note(nested())
+	note($"arms ${armExits()}")
+	let code, how = returnFromCatch()
+	note($"${how} ${code}")
+	try {
+		catchThenThrowOther()
+	} catch err Minor{
+		note($"minor ${err.Code}")
+	}
+	try {
+		recurse(40)
+	} catch err Fault{
+		note("deep caught")
+	}
+	try {
+		manyCleanups()
+	} catch err Fault{
+		note($"fault ${err.Code} survived cleanups")
+	}
+	recurse(40)
+	return 0
+}

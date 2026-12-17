@@ -43,6 +43,12 @@ use compiler.frontend
 //   58 MAPSET map, key, value  59 MAPDEL map, key  60 MAPLEN a, map
 //   61 BTOA a, b ("true" or "false")         62 TLT a, b, c (byte order)
 //   63 ACOPY a, destination, source (copies min(len) elements; a = count)
+//   64 CLOS a, function, capture base   65 CALLV closure, base, argc
+//   66 TRY a, T (push a handler: a raise unwinds to this frame, stores the
+//      exception in a and continues at T)   67 UNTRY (pop the handler)
+//   68 THROW payload, type text, location text (registers)
+//   69 RAISE a (raise the exception in a again)
+//   70 SECOND primary, secondary (note a cleanup exception, M34)
 // HOSTN runs any other raw host function through the runner's host
 // dispatch; its result count is the host function's.
 // The *32 forms are i32 operations checked as on the tree walker ("i32
@@ -61,6 +67,15 @@ fn HostSet() -> int { return 1}
 type Loop struct {
 	Breaks[] int
 	Continues[] int
+	Trys int
+}
+
+// TryState is an enclosing try statement: whether a handler of its is
+// active here and the finally block a transfer out of it must run.
+type TryState struct {
+	Handler bool
+	HasFinally bool
+	Finally frontend.BodyNode
 }
 
 type FileLines struct {
@@ -102,6 +117,10 @@ type Emitter struct {
 	Closures int
 	Captures map[int] int
 	Defers int
+	Trys[] TryState
+	Caught int
+	Handler int
+	Thunk text
 }
 
 // Emit lowers the program reachable from entry and returns the payload.
@@ -111,7 +130,8 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		Texts: [] text {}, TextIndex: make(map[text] int), Ints: [] int {}, Files: [] text {},
 		FileIndex: make(map[text] int), Lines: [] FileLines{}, Records: [] frontend.RecordInfo{}, RecordKeys: make(map[text] int), Spans: [] int {}, Starts: [] int {}, Frames: [] int {},
 		Failed: false, Message: "", Module: "", Results: 0, File: 0, Source: "", Names: [] text {}, Registers: [] int {}, Types: [] text {},
-		Next: 0, Max: 0, Loops: [] Loop{}, Current: 0, Closures: 0, Captures: make(map[int] int), Defers: - 1}
+		Next: 0, Max: 0, Loops: [] Loop{}, Current: 0, Closures: 0, Captures: make(map[int] int), Defers: - 1,
+		Trys: [] TryState{}, Caught: - 1, Handler: - 1, Thunk: ""}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit frontend.UnitInfo = program.Units[unitIndex]
 		for index := 0; index < len(unit.Records); index ++ {
@@ -387,6 +407,9 @@ fn emitFunction(e Emitter, position int) {
 	e.Registers = [] int {}
 	e.Types = [] text {}
 	e.Loops = [] Loop{}
+	e.Trys = [] TryState{}
+	e.Caught =-1
+	e.Handler =-1
 	e.Next = 0
 	e.Max = 0
 	e.Starts = append(e.Starts, here(e))
@@ -401,9 +424,19 @@ fn emitFunction(e Emitter, position int) {
 		loadInteger(e, empty, 0)
 		emit(e, 26, e.Defers, empty, 8)
 	}
+	var unwind int =-1
+	if e.Defers >= 0 {
+		// An exception leaving the function runs its defers first.
+		e.Handler = temp(e)
+		unwind = emitTarget(e, 66, e.Handler, 0)
+	}
 	block(e, function.Body)
-	runDefers(e)
+	exitFunction(e)
 	emit(e, 19, 0, 0, 0)
+	if unwind >= 0 {
+		patch(e, unwind, here(e))
+		runDefers(e, e.Handler)
+	}
 	if e.Max == 0 { e.Max = 1}
 	if e.Max > 65535 { fail(e, function.Start, "frame larger than 65535 slots")}
 	e.Frames = append(e.Frames, e.Max)
@@ -428,6 +461,8 @@ fn statement(e Emitter, node frontend.BodyNode) -> bool {
 	var ok bool = true
 	if kind == "declare" { return declare(e, node)}
 	if kind == "defer" { return deferStatement(e, node)}
+	if kind == "try" { return tryStatement(e, node)}
+	if kind == "throw" { return throwStatement(e, node)}
 	if kind == "assign" && node.Token.Value == ":=" { return shortDeclare(e, node)}
 	if kind == "return" { ok = returnStatement(e, node)
 	} else if kind == "if" { ok = ifStatement(e, node)
@@ -684,7 +719,7 @@ fn typeKind(type text) -> text {
 fn returnStatement(e Emitter, node frontend.BodyNode) -> bool {
 	let values[] frontend.BodyNode = node.Operands
 	if len(values) == 0 {
-		runDefers(e)
+		if ! exitFunction(e) { return false}
 		emit(e, 19, 0, 0, 0)
 		return true
 	}
@@ -693,11 +728,11 @@ fn returnStatement(e Emitter, node frontend.BodyNode) -> bool {
 		if ! ok { return false}
 		var width int = count
 		if count < 0 { width = e.Results}
-		if e.Defers >= 0 {
-			// Keep the results below the registers the deferred calls use.
+		if e.Defers >= 0 || len(e.Trys) > 0 {
+			// Keep the results below the registers cleanup code uses.
 			let kept int = reserve(e, width)
 			for index := 0; index < width; index ++ { emit(e, 3, kept + index, results + index, 0)}
-			runDefers(e)
+			if ! exitFunction(e) { return false}
 			emit(e, 19, kept, width, 0)
 			return true
 		}
@@ -708,9 +743,156 @@ fn returnStatement(e Emitter, node frontend.BodyNode) -> bool {
 	for index := 0; index < len(values); index ++ {
 		if ! into(e, values[index], base + index) { return false}
 	}
-	runDefers(e)
+	if ! exitFunction(e) { return false}
 	emit(e, 19, base, len(values), 0)
 	return true
+}
+
+// exitFunction emits what a return runs before RET: the finally blocks of
+// the enclosing try statements, innermost first, then the defers.
+fn exitFunction(e Emitter) -> bool {
+	if ! unwindTrys(e, 0) { return false}
+	if e.Handler >= 0 { emit(e, 67, 0, 0, 0)}
+	runDefers(e,-1)
+	return true
+}
+
+// unwindTrys leaves the try statements above depth: it pops their handlers
+// and runs their finally blocks, innermost first.
+fn unwindTrys(e Emitter, depth int) -> bool {
+	for index := len(e.Trys) - 1; index >= depth; index -- {
+		let state TryState = e.Trys[index]
+		if state.Handler{ emit(e, 67, 0, 0, 0)}
+		if state.HasFinally{
+			if ! block(e, state.Finally) { return false}
+		}
+	}
+	return true
+}
+
+// throwStatement raises a new exception, or the caught one again.
+fn throwStatement(e Emitter, node frontend.BodyNode) -> bool {
+	if len(node.Operands) == 0 {
+		if e.Caught < 0 { return fail(e, node.Token.Start, "rethrow outside a catch block")}
+		emit(e, 69, e.Caught, 0, 0)
+		return true
+	}
+	let payload frontend.BodyNode = node.Operands[0]
+	let base int = reserve(e, 3)
+	if ! into(e, payload, base) { return false}
+	emitTarget(e, 20, base + 1, textConstant(e, node.ExpandedName))
+	let location text = node.StaticName + ":" + text(payload.Checked.Start) + "-" + text(payload.Checked.End)
+	emitTarget(e, 20, base + 2, textConstant(e, location))
+	emit(e, 68, base, base + 1, base + 2)
+	return true
+}
+
+// tryStatement lowers try/catch/finally (M34). The body runs under a
+// handler. Catch arms match the exception's type exactly, innermost try
+// first; an unmatched exception goes on. With a finally block, the catch
+// arms run under a handler too, and the finally block always runs under
+// one: an exception from it becomes the pending one, or a secondary of
+// the pending one, which is raised again after the block.
+fn tryStatement(e Emitter, node frontend.BodyNode) -> bool {
+	var catches[] frontend.BodyNode = [] frontend.BodyNode{}
+	var cleanup frontend.BodyNode = node
+	var hasFinally bool = false
+	for index := 1; index < len(node.Operands); index ++ {
+		if node.Operands[index].Kind == "finally" {
+			cleanup = node.Operands[index].Operands[0]
+			hasFinally = true
+		} else { catches = append(catches, node.Operands[index])}
+	}
+	let pending int = temp(e)
+	loadInteger(e, pending, 0)
+	let caught int = temp(e)
+	let state TryState = TryState{ Handler: true, HasFinally: hasFinally, Finally: cleanup}
+	e.Trys = append(e.Trys, state)
+	let handler int = emitTarget(e, 66, caught, 0)
+	if ! block(e, node.Operands[0]) { return false}
+	emit(e, 67, 0, 0, 0)
+	var exits[] int = [] int { emitTarget(e, 15, 0, 0)}
+	patch(e, handler, here(e))
+	state.Handler = false
+	if len(catches) > 0 {
+		let type int = temp(e)
+		emit(e, 51, type, caught, 1)
+		for index := 0; index < len(catches); index ++ {
+			let arm frontend.BodyNode = catches[index]
+			let name text = arm.Names[0].Value
+			var skip int =-1
+			if name != "_" {
+				let test int = temp(e)
+				emitTarget(e, 20, test, textConstant(e, arm.ExpandedName))
+				emit(e, 25, test, type, test)
+				skip = emitTarget(e, 17, test, 0)
+			}
+			var armHandler int =-1
+			var armCaught int =-1
+			if hasFinally {
+				armCaught = temp(e)
+				armHandler = emitTarget(e, 66, armCaught, 0)
+				state.Handler = true
+			}
+			let names int = len(e.Names)
+			let saved int = e.Next
+			let outer int = e.Caught
+			e.Caught = caught
+			if name != "_" {
+				let value int = temp(e)
+				emit(e, 51, value, caught, 0)
+				bind(e, name, value)
+			}
+			if ! block(e, arm.Operands[0]) { return false}
+			e.Caught = outer
+			e.Names = e.Names[: names]
+			e.Registers = e.Registers[: names]
+			e.Types = e.Types[: names]
+			e.Next = saved
+			if hasFinally {
+				emit(e, 67, 0, 0, 0)
+				state.Handler = false
+			}
+			exits = append(exits, emitTarget(e, 15, 0, 0))
+			if armHandler >= 0 {
+				patch(e, armHandler, here(e))
+				emit(e, 3, pending, armCaught, 0)
+				exits = append(exits, emitTarget(e, 15, 0, 0))
+			}
+			if skip >= 0 { patch(e, skip, here(e))}
+		}
+	}
+	e.Trys = e.Trys[: len(e.Trys) - 1]
+	if ! hasFinally {
+		emit(e, 69, caught, 0, 0)
+		for index := 0; index < len(exits); index ++ { patch(e, exits[index], here(e))}
+		return true
+	}
+	emit(e, 3, pending, caught, 0)
+	for index := 0; index < len(exits); index ++ { patch(e, exits[index], here(e))}
+	let cleanupCaught int = temp(e)
+	let cleanupHandler int = emitTarget(e, 66, cleanupCaught, 0)
+	if ! block(e, cleanup) { return false}
+	emit(e, 67, 0, 0, 0)
+	let done int = emitTarget(e, 15, 0, 0)
+	patch(e, cleanupHandler, here(e))
+	pendingFrom(e, pending, cleanupCaught)
+	patch(e, done, here(e))
+	let finished int = emitTarget(e, 17, pending, 0)
+	emit(e, 69, pending, 0, 0)
+	patch(e, finished, here(e))
+	return true
+}
+
+// pendingFrom makes a cleanup exception the pending one, or a secondary of
+// the pending one when there is one.
+fn pendingFrom(e Emitter, pending int, caught int) {
+	let first int = emitTarget(e, 17, pending, 0)
+	emit(e, 70, pending, caught, 0)
+	let done int = emitTarget(e, 15, 0, 0)
+	patch(e, first, here(e))
+	emit(e, 3, pending, caught, 0)
+	patch(e, done, here(e))
 }
 
 fn ifStatement(e Emitter, node frontend.BodyNode) -> bool {
@@ -793,7 +975,7 @@ fn loop(e Emitter, node frontend.BodyNode) -> bool {
 		exit = emitTarget(e, 17, value, 0)
 		e.Next = saved
 	}
-	e.Loops = append(e.Loops, Loop{ Breaks: [] int {}, Continues: [] int {}})
+	e.Loops = append(e.Loops, Loop{ Breaks: [] int {}, Continues: [] int {}, Trys: len(e.Trys)})
 	let current Loop = e.Loops[len(e.Loops) - 1]
 	if ! block(e, body) { return false}
 	let continueTarget int = here(e)
@@ -816,6 +998,7 @@ fn loop(e Emitter, node frontend.BodyNode) -> bool {
 fn branch(e Emitter, node frontend.BodyNode) -> bool {
 	if len(e.Loops) == 0 || len(node.Names) > 0 { return fail(e, node.Token.Start, "branch")}
 	let current Loop = e.Loops[len(e.Loops) - 1]
+	if ! unwindTrys(e, current.Trys) { return false}
 	let at int = emitTarget(e, 15, 0, 0)
 	if node.Token.Value == "break" {
 		current.Breaks = append(current.Breaks, at)
@@ -1594,7 +1777,9 @@ fn deferStatement(e Emitter, node frontend.BodyNode) -> bool {
 	let body frontend.BodyNode = frontend.BodyNode{ Kind: "block", Token: node.Token, Operands: [] frontend.BodyNode{ deferred}}
 	let thunk frontend.BodyNode = frontend.BodyNode{ Kind: "function", Token: node.Token, Operands: [] frontend.BodyNode{ body}}
 	let value int = temp(e)
+	e.Thunk = "d"
 	let built bool = closure(e, thunk, value)
+	e.Thunk = ""
 	e.Names = e.Names[: names]
 	e.Registers = e.Registers[: names]
 	e.Types = e.Types[: names]
@@ -1603,14 +1788,23 @@ fn deferStatement(e Emitter, node frontend.BodyNode) -> bool {
 	return true
 }
 
-// runDefers calls the deferred closures, last first.
-fn runDefers(e Emitter) {
+// runDefers calls the deferred closures, last first, each under a handler:
+// one that throws does not stop the rest (M34). pending holds the exception
+// in flight, or is -1 on a normal exit; a deferred call's exception becomes
+// the pending one or a secondary of it, and is raised after the last call.
+fn runDefers(e Emitter, pending int) {
 	if e.Defers >= 0 {
 		let saved int = e.Next
+		var held int = pending
+		if held < 0 {
+			held = temp(e)
+			loadInteger(e, held, 0)
+		}
 		let index int = temp(e)
 		let zero int = temp(e)
 		let condition int = temp(e)
 		let value int = temp(e)
+		let caught int = temp(e)
 		emit(e, 27, index, e.Defers, 0)
 		loadInteger(e, zero, 0)
 		let top int = here(e)
@@ -1618,10 +1812,18 @@ fn runDefers(e Emitter) {
 		emit(e, 12, condition, index, zero)
 		let done int = emitTarget(e, 16, condition, 0)
 		emit(e, 28, value, e.Defers, index)
+		let handler int = emitTarget(e, 66, caught, 0)
 		let base int = reserve(e, 1)
 		emit(e, 65, value, base, 0)
+		emit(e, 67, 0, 0, 0)
+		emitTarget(e, 15, 0, top)
+		patch(e, handler, here(e))
+		pendingFrom(e, held, caught)
 		emitTarget(e, 15, 0, top)
 		patch(e, done, here(e))
+		let finished int = emitTarget(e, 17, held, 0)
+		emit(e, 69, held, 0, 0)
+		patch(e, finished, here(e))
 		e.Next = saved
 	}
 }
@@ -1700,7 +1902,7 @@ fn closure(e Emitter, node frontend.BodyNode, target int) -> bool {
 	for index := 0; index < len(captures); index ++ {
 		parameters = append(parameters, frontend.ParameterInfo{ Name: captures[index], Type: "", SourceType: "", Start: 0, End: 0, TypeEnd: 0})
 	}
-	let name text = parent.Name + "$" + text(e.Closures)
+	let name text = parent.Name + "$" + e.Thunk + text(e.Closures)
 	e.Closures ++
 	let function frontend.FunctionInfo = frontend.FunctionInfo{ Name: name, Module: parent.Module, RuntimeModule: parent.RuntimeModule,
 		Path: parent.Path, Source: parent.Source, Params: parameters, Results: node.Results, Start: node.Token.Start, Body: node.Operands[0]}

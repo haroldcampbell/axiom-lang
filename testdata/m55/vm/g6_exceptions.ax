@@ -1,0 +1,101 @@
+module main
+use std.cli
+
+type Abort struct {
+	Code int
+}
+
+type Other struct {
+	Reason text
+}
+
+fn note(label text) {
+	cli.Out(label + "\n")
+}
+
+fn deep(depth int) {
+	defer note($"defer ${depth}")
+	if depth == 0 { throw Abort{ Code: 7}}
+	deep(depth - 1)
+}
+
+fn withFinally(flag int) -> int {
+	try {
+		if flag == 1 { return 10}
+		if flag == 2 { throw Other{ Reason: "two"}}
+		note("body done")
+	} finally {
+		note($"finally ${flag}")
+	}
+	return 20
+}
+
+fn loopFinally() -> int {
+	var count int = 0
+	for index := 0; index < 5; index ++ {
+		try {
+			if index == 1 { continue}
+			if index == 3 { break}
+			count = count + 10
+		} finally {
+			count = count + 1
+		}
+	}
+	return count
+}
+
+fn noisyCleanup() {
+	try {
+		throw Abort{ Code: 1}
+	} finally {
+		throw Other{ Reason: "cleanup"}
+	}
+}
+
+fn rethrows() {
+	try {
+		deep(1)
+	} catch err Abort{
+		note($"caught ${err.Code}, rethrowing")
+		throw
+	}
+}
+
+fn main() -> i32 {
+	try {
+		deep(2)
+	} catch err Abort{
+		note($"abort ${err.Code}")
+	}
+	note($"r1=${withFinally(1)}")
+	note($"r0=${withFinally(0)}")
+	try {
+		withFinally(2)
+	} catch err Other{
+		note("other " + err.Reason)
+	}
+	note($"loop=${loopFinally()}")
+	try {
+		noisyCleanup()
+	} catch _ {
+		note("wildcard")
+	}
+	try {
+		rethrows()
+	} catch err Abort{
+		note($"outer ${err.Code}")
+	}
+	let thrower fn() = fn() { throw Other{ Reason: "closure"}}
+	try {
+		thrower()
+	} catch err Other{
+		note(err.Reason)
+	}
+	try {
+		noisyCleanup()
+	} catch err Other{
+		note("other primary?")
+	}
+	rethrows()
+	return 0
+}
