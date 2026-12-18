@@ -6396,7 +6396,7 @@ fn traceLookup(program int, vm int, name int) -> int {
 }
 
 // vmFunctionLabel is a VM function's qualified name ("main.main").
-fn vmFunctionLabel(vm int, index int) -> int { return vmString(vmPointer(vmPointer(vm, 2), vmU32(native.PointerAdd(vmPointer(vm, 1), index * 16))))}
+fn vmFunctionLabel(vm int, index int) -> int { return vmString(vmFunctionName(vm, index))}
 
 fn findTraceFunction(program int, name int) -> int {
 	let functions int = stringField(program, "functions")
@@ -6682,7 +6682,7 @@ fn writeFailureDetail(detail int) -> int {
 // vmCheckpoint). A call record is [return pc, caller base, deadline the
 // callee owns, 1 when the callee is a defer thunk].
 
-fn vmGeneration() -> int { return 1}
+fn vmGeneration() -> int { return 2}
 fn vmAllocate(bytes int) -> int { return call2(symbol("calloc"), native.Untag(bytes + 8), native.Untag(1))}
 fn vmGet(base int, index int) -> int { return native.LoadU64(native.PointerAdd(base, index * 8))}
 fn vmSet(base int, index int, value int) { native.StoreU64(native.PointerAdd(base, index * 8), value)}
@@ -6980,9 +6980,13 @@ fn vmNewText(length int) -> int {
 }
 
 // vmLoad validates a payload and returns the VM state, or Null with the
-// reason in native global 10.
+// reason in native global 10. The payload is "ABF3", generation, host set,
+// entry, section count and a section table (id, offset, bytes, count);
+// the nine sections follow back to back in id order (see
+// compiler/bytecode: texts, ints, types, functions, code, hosts, files,
+// spans, names).
 fn vmLoad(payload int, length int) -> int {
-	if length < 40 { return rejectArtifact("truncated ABF v3 payload")}
+	if length < 20 { return rejectArtifact("truncated ABF v3 payload")}
 	if call3(symbol("memcmp"), payload, "ABF3", native.Untag(4)) != native.Null() { return rejectArtifact("invalid ABF v3 payload")}
 	let generation int = vmU32(native.PointerAdd(payload, 4))
 	if generation != vmGeneration() {
@@ -6991,42 +6995,58 @@ fn vmLoad(payload int, length int) -> int {
 		return native.Null()
 	}
 	let entry int = vmU32(native.PointerAdd(payload, 12))
-	let functions int = vmU32(native.PointerAdd(payload, 16))
-	let texts int = vmU32(native.PointerAdd(payload, 20))
-	let ints int = vmU32(native.PointerAdd(payload, 24))
-	let instructions int = vmU32(native.PointerAdd(payload, 28))
-	let files int = vmU32(native.PointerAdd(payload, 36))
-	let vm int = vmAllocate(34 * 8)
+	if vmU32(native.PointerAdd(payload, 16)) != 9 { return rejectArtifact("invalid ABF v3 section table")}
+	if length < 20 + 9 * 16 { return rejectArtifact("truncated ABF v3 section table")}
+	var expected int = 20 + 9 * 16
+	for index := 0; index < 9; index ++ {
+		let row int = native.PointerAdd(payload, 20 + index * 16)
+		if vmU32(row) != index + 1 { return rejectArtifact("invalid ABF v3 section table")}
+		if vmU32(native.PointerAdd(row, 4)) != expected { return rejectArtifact("invalid ABF v3 section table")}
+		expected = expected + vmU32(native.PointerAdd(row, 8))
+		let width int = vmSectionWidth(index + 1)
+		if width > 0 {
+			if vmU32(native.PointerAdd(row, 8)) != width * vmU32(native.PointerAdd(row, 12)) { return rejectArtifact("invalid ABF v3 section table")}
+		}
+	}
+	if expected != length { return rejectArtifact("truncated ABF v3 payload")}
+	let texts int = vmSectionCount(payload, 1)
+	let ints int = vmSectionCount(payload, 2)
+	let functions int = vmSectionCount(payload, 4)
+	let instructions int = vmSectionCount(payload, 5)
+	let hosts int = vmSectionCount(payload, 6)
+	if vmSectionCount(payload, 9) != functions { return rejectArtifact("invalid ABF v3 names")}
+	let vm int = vmAllocate(36 * 8)
 	let textTable int = vmAllocate(texts * 8)
-	var at int = 40
+	var at int = vmSectionOffset(payload, 1)
+	let textEnd int = at + vmSectionBytes(payload, 1)
 	for index := 0; index < texts; index ++ {
-		if at + 4 > length { return rejectArtifact("truncated ABF v3 text table")}
+		if at + 4 > textEnd { return rejectArtifact("truncated ABF v3 text table")}
 		let size int = vmU32(native.PointerAdd(payload, at))
-		if at + 4 + size > length { return rejectArtifact("truncated ABF v3 text table")}
+		if at + 4 + size > textEnd { return rejectArtifact("truncated ABF v3 text table")}
 		let object int = vmNewText(size)
 		call3(symbol("memcpy"), native.PointerAdd(object, 8), native.PointerAdd(payload, at + 4), native.Untag(size))
 		vmSetPointer(textTable, index, object)
 		at = at + 4 + (size + 3) / 4 * 4
 	}
-	if at + ints * 8 > length { return rejectArtifact("truncated ABF v3 int table")}
-	let intTable int = native.PointerAdd(payload, at)
-	at = at + ints * 8
-	for index := 0; index < files; index ++ {
-		if at + 4 > length { return rejectArtifact("truncated ABF v3 file table")}
-		let size int = vmU32(native.PointerAdd(payload, at))
-		at = at + 4 + (size + 3) / 4 * 4
-	}
-	let functionTable int = native.PointerAdd(payload, at)
-	at = at + functions * 16
-	let code int = native.PointerAdd(payload, at)
-	at = at + instructions * 8
-	if at > length { return rejectArtifact("truncated ABF v3 code")}
+	let intTable int = native.PointerAdd(payload, vmSectionOffset(payload, 2))
+	let functionTable int = native.PointerAdd(payload, vmSectionOffset(payload, 4))
+	let code int = native.PointerAdd(payload, vmSectionOffset(payload, 5))
+	let names int = native.PointerAdd(payload, vmSectionOffset(payload, 9))
 	if entry >= functions {
 		if entry != vmDriverEntry() { return rejectArtifact("invalid ABF v3 entry")}
 	}
 	for index := 0; index < functions; index ++ {
 		let record int = native.PointerAdd(functionTable, index * 16)
 		if vmU32(native.PointerAdd(record, 4)) >= instructions { return rejectArtifact("invalid ABF v3 function")}
+		if vmU32(native.PointerAdd(names, index * 4)) >= texts { return rejectArtifact("invalid ABF v3 names")}
+	}
+	let hostTable int = vmLoadHosts(payload, hosts, textTable, texts)
+	if hostTable == native.Null() { return rejectArtifact("invalid ABF v3 host-call table")}
+	// HOSTN names a host-call table entry, checked once here.
+	for pc := 0; pc < instructions; pc ++ {
+		if native.LoadU16(native.PointerAdd(code, pc * 8)) == 53 {
+			if native.LoadU16(native.PointerAdd(code, pc * 8 + 2)) >= hosts { return rejectArtifact("invalid ABF v3 host call")}
+		}
 	}
 	let stackSlots int = 2097152
 	let stack int = vmAllocate(stackSlots * 8)
@@ -7042,7 +7062,58 @@ fn vmLoad(payload int, length int) -> int {
 	vmSet(vm, 8, callCapacity)
 	vmSet(vm, 9, entry)
 	vmSetPointer(vm, 30, vmNewException(0, native.Tag(vmTextFrom("DeadlineExceeded", 16)), 0))
+	vmSetPointer(vm, 34, hostTable)
+	vmSetPointer(vm, 35, names)
 	return vm
+}
+
+// vmSectionWidth is the item size of a fixed-width section, or 0.
+fn vmSectionWidth(id int) -> int {
+	if id == 2 { return 8}
+	if id == 4 { return 16}
+	if id == 5 { return 8}
+	if id == 8 { return 16}
+	if id == 9 { return 4}
+	return 0
+}
+
+fn vmSectionOffset(payload int, id int) -> int { return vmU32(native.PointerAdd(payload, 20 + (id - 1) * 16 + 4))}
+
+fn vmSectionBytes(payload int, id int) -> int { return vmU32(native.PointerAdd(payload, 20 + (id - 1) * 16 + 8))}
+
+fn vmSectionCount(payload int, id int) -> int { return vmU32(native.PointerAdd(payload, 20 + (id - 1) * 16 + 12))}
+
+// vmLoadHosts prepares the host-call table: per entry the walker name
+// string, the argument count, the record result count and the codes, so
+// HOSTN converts no name at run time. It returns Null when an entry
+// overruns the section or names no text.
+fn vmLoadHosts(payload int, hosts int, textTable int, texts int) -> int {
+	let table int = vmAllocate(hosts * 8 + 8)
+	var at int = vmSectionOffset(payload, 6)
+	let end int = at + vmSectionBytes(payload, 6)
+	for index := 0; index < hosts; index ++ {
+		if at + 8 > end { return native.Null()}
+		let name int = vmU32(native.PointerAdd(payload, at))
+		let arguments int = native.LoadU16(native.PointerAdd(payload, at + 4))
+		let results int = native.LoadU16(native.PointerAdd(payload, at + 6))
+		let count int = arguments + results
+		if name >= texts { return native.Null()}
+		if at + 8 + (count + count - count / 2 * 2) * 2 > end { return native.Null()}
+		let entry int = vmAllocate((count + 3) * 8)
+		// Retained: the entry outlives any autorelease pool a call drains.
+		vmSetPointer(entry, 0, retainObject(vmString(vmPointer(textTable, name))))
+		vmSet(entry, 1, arguments)
+		vmSet(entry, 2, results)
+		for code := 0; code < count; code ++ { vmSet(entry, code + 3, native.LoadU16(native.PointerAdd(payload, at + 8 + code * 2)))}
+		vmSetPointer(table, index, entry)
+		at = at + 8 + (count + count - count / 2 * 2) * 2
+	}
+	return table
+}
+
+// vmFunctionName is function index's module.name, from the names section.
+fn vmFunctionName(vm int, index int) -> int {
+	return vmPointer(vmPointer(vm, 2), vmU32(native.PointerAdd(vmPointer(vm, 35), index * 4)))
 }
 
 fn vmTrace(pc int, op int) {
@@ -7209,7 +7280,7 @@ fn vmRecordSecondary(primary int, secondary int) {
 // vmExceptionFrame records the function containing pc as a frame the
 // exception left: a function literal is ".", and a defer thunk adds none.
 fn vmExceptionFrame(vm int, exception int, pc int) {
-	let name int = vmPointer(vmPointer(vm, 2), vmU32(native.PointerAdd(vmPointer(vm, 1), vmFunctionAt(vm, pc) * 16)))
+	let name int = vmFunctionName(vm, vmFunctionAt(vm, pc))
 	let length int = vmLength(name)
 	var marker int = vmScan(native.PointerAdd(name, 8), 0, length, 36)
 	var last int = marker
@@ -7279,7 +7350,7 @@ fn vmFailureChain(vm int, depth int, pc int) {
 // (name$N), and nil for a defer thunk (name$dN), which the walker does
 // not call. A macro expansion ($macroN) keeps its name.
 fn vmShortName(vm int, index int) -> int {
-	let label int = vmPointer(vmPointer(vm, 2), vmU32(native.PointerAdd(vmPointer(vm, 1), index * 16)))
+	let label int = vmFunctionName(vm, index)
 	let length int = vmLength(label)
 	var start int = 0
 	var marker int = 0 - 1
@@ -7349,27 +7420,18 @@ fn vmClosure(functions int, function int, captures int) -> int {
 	return object
 }
 
-// vmHostNamed runs HOSTN: the raw host function named by text index name,
-// with the argument type codes in the ARGT words at types. Its results
+// vmHostNamed runs HOSTN: entry is its prepared host-call table entry
+// (walker name, argument count, record result count, then the codes; a
+// code of 256 or more names a record or callback descriptor). The results
 // replace the arguments in frame.
-// vmCode is the index-th type code of the ARGT words at types.
-fn vmCode(types int, index int) -> int {
-	let word int = native.PointerAdd(types, (index / 3) * 8)
-	return native.LoadU16(native.PointerAdd(word, 2 + (index - index / 3 * 3) * 2))
-}
-
-// vmHostNamed calls a raw host function by name. packed is the argument
-// count plus 256 times the number of result codes after the argument codes;
-// a result code of 256 or more names the record descriptor of a result.
-fn vmHostNamed(vm int, types int, name int, frame int, packed int) -> bool {
-	let count int = packed - packed / 256 * 256
-	let described int = packed / 256
+fn vmHostNamed(vm int, entry int, frame int) -> bool {
+	let count int = vmGet(entry, 1)
+	let described int = vmGet(entry, 2)
 	let texts int = vmPointer(vm, 2)
-	let label int = rawStringObject(native.PointerAdd(vmPointer(texts, name), 8))
+	let label int = vmPointer(entry, 0)
 	let arguments int = newArray()
 	for index := 0; index < count; index ++ {
-		let word int = native.PointerAdd(types, (index / 3) * 8)
-		let kind int = native.LoadU16(native.PointerAdd(word, 2 + (index - index / 3 * 3) * 2))
+		let kind int = vmGet(entry, index + 3)
 		if kind >= 256 {
 			let descriptor int = vmPointer(texts, kind - 256)
 			if vmIsCallback(descriptor) { arrayAdd(arguments, vmCallbackValue(vm, descriptor, vmGet(frame, index)))
@@ -7388,7 +7450,7 @@ fn vmHostNamed(vm int, types int, name int, frame int, packed int) -> bool {
 	}
 	for index := 0; index < arrayCount(result); index ++ {
 		var code int = 0
-		if index < described { code = vmCode(types, count + index)}
+		if index < described { code = vmGet(entry, count + index + 3)}
 		if code >= 256 { vmSetPointer(frame, index, vmRecordFromWalker(vm, vmPointer(texts, code - 256), arrayAt(result, index)))
 		} else { vmSet(frame, index, vmFromWalker(vm, arrayAt(result, index)))}
 	}
@@ -7835,7 +7897,7 @@ fn vmOwnerWord(vm int, depth int) -> int {
 // vmIsThunk reports whether function index is a defer thunk (name$dN): the
 // walker calls a deferred function directly, so a thunk reads no clock.
 fn vmIsThunk(vm int, index int) -> bool {
-	let name int = vmPointer(vmPointer(vm, 2), vmU32(native.PointerAdd(vmPointer(vm, 1), index * 16)))
+	let name int = vmFunctionName(vm, index)
 	let length int = vmLength(name)
 	var marker int = vmScan(native.PointerAdd(name, 8), 0, length, 36)
 	var last int = marker
@@ -7953,8 +8015,8 @@ fn vmRequire(vm int, capability int, descriptor int) -> bool {
 }
 
 // vmLateOp runs DEREF (89), DEADLINE (90), CATCHCHK (91), CLEANUP (92),
-// CLEANED (93), REQUIRE (94) and PROTECT (95, a marker only a scope trace
-// reads) outside vmExecuteLoop, whose frame is close to the native
+// CLEANED (93), REQUIRE (94), PROTECT (95, a marker only a scope trace
+// reads), MOVE (96) and DROP (97) outside vmExecuteLoop, whose frame is close to the native
 // backend's cap. It returns the next pc, -1 when the
 // active deadline expired and the marker is raised, or -2 when the run
 // fails.
@@ -7964,7 +8026,14 @@ fn vmLateOp(vm int, base int, depth int, op int, a int, b int, c int, pc int) ->
 		return 0 - 2
 	}
 	if op == 95 { return pc}
-	if op > 95 {
+	// MOVE (96) and DROP (97) are Idea 41's ownership hints: until the S03
+	// collector reads them, MOVE copies like MOV and DROP does nothing.
+	if op == 96 {
+		vmSet(base, a, vmGet(base, b))
+		return pc
+	}
+	if op == 97 { return pc}
+	if op > 97 {
 		vmFail(vm, "unsupported instruction")
 		return 0 - 2
 	}
@@ -8425,8 +8494,7 @@ fn vmExecuteLoop(vm int) -> int {
 				vmSetPointer(base, a, record)
 			} else if op == 53 {
 				if vmPointer(vm, 23) != native.Null() { vmFail(vm, "host call is unavailable inside a cooperative deadline"); status = 2; running = false
-				} else if ! vmHostNamed(vm, native.PointerAdd(code, pc * 8), a, native.PointerAdd(base, b * 8), c) { status = 2; running = false}
-				pc = pc + (c - c / 256 * 256 + c / 256 + 2) / 3
+				} else if ! vmHostNamed(vm, vmPointer(vmPointer(vm, 34), a), native.PointerAdd(base, b * 8)) { status = 2; running = false}
 			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
 		} else {
 			if op == 56 {
@@ -8545,11 +8613,9 @@ fn vmDriverEntry() -> int {
 
 // vmFunctionNamed returns the index of main.<name>, or -1.
 fn vmFunctionNamed(vm int, name any) -> int {
-	let functions int = vmPointer(vm, 1)
-	let texts int = vmPointer(vm, 2)
 	let length int = native.Tag(call1(symbol("strlen"), name))
 	for index := 0; index < vmGet(vm, 4); index ++ {
-		let label int = vmPointer(texts, vmU32(native.PointerAdd(functions, index * 16)))
+		let label int = vmFunctionName(vm, index)
 		if vmLength(label) == length + 5 {
 			if call3(symbol("memcmp"), native.PointerAdd(label, 8), "main.", native.Untag(5)) == native.Null() {
 				if call3(symbol("memcmp"), native.PointerAdd(label, 13), name, native.Untag(length)) == native.Null() { return index}
@@ -8562,12 +8628,10 @@ fn vmFunctionNamed(vm int, name any) -> int {
 // vmFunctionQualified returns the index of the function a test names as
 // module.Name (Name alone in module main), or -1.
 fn vmFunctionQualified(vm int, name int) -> int {
-	let functions int = vmPointer(vm, 1)
-	let texts int = vmPointer(vm, 2)
 	let bytes int = textBytes(name)
 	let length int = textLength(name)
 	for index := 0; index < vmGet(vm, 4); index ++ {
-		let label int = vmPointer(texts, vmU32(native.PointerAdd(functions, index * 16)))
+		let label int = vmFunctionName(vm, index)
 		if vmLength(label) == length {
 			if call3(symbol("memcmp"), native.PointerAdd(label, 8), bytes, native.Untag(length)) == native.Null() { return index}
 		}
