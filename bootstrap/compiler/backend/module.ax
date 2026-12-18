@@ -19,7 +19,12 @@ fn Publish(payload text, output text) -> int {
 		raw.CLIErr("publication: output path is occupied: " + output + "; use an unused -o path\n")
 		return 2
 	}
-	let status int = raw.ArtifactPublishJSON(payload, output)
+	var status int = 0
+	if len(payload) >= 4 && payload[: 4] == "ABF3" {
+		status = publishFramed(payload, output)
+	} else {
+		status = raw.ArtifactPublishJSON(payload, output)
+	}
 	if status != 0 {
 		if raw.Exists(output) {
 			raw.CLIErr("publication: output path became occupied: " + output + "; use an unused -o path\n")
@@ -28,4 +33,21 @@ fn Publish(payload text, output text) -> int {
 		}
 	}
 	return status
+}
+
+// publishFramed writes an ABF v3 artifact with its 52-byte AXIOMABF
+// header (magic, version 3, host ABI 11, payload length, SHA-256 of the
+// payload). The compiler frames it, not the runner that publishes it, so
+// the bytes depend only on the program (M55-ABF-03): an older runner
+// frames any payload as version 1, which made the release's generation 1
+// runner payload differ from generation 2's.
+fn publishFramed(payload text, output text) -> int {
+	var header[] byte = [] byte("AXIOMABF")
+	header = append(header, 3, 0, 11, 0)
+	let length int = len(payload)
+	for index := 0; index < 8; index ++ { header = append(header, byte((length >> (index * 8)) & 255))}
+	let digest[] byte = raw.SHA256([] byte(payload))
+	for index := 0; index < len(digest); index ++ { header = append(header, digest[index])}
+	if ! raw.WriteExclusive(output, text(header) + payload, 420) { return 2}
+	return 0
 }

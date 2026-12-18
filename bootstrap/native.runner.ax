@@ -7044,7 +7044,8 @@ fn vmLoad(payload int, length int) -> int {
 	if hostTable == native.Null() { return rejectArtifact("invalid ABF v3 host-call table")}
 	// HOSTN names a host-call table entry, checked once here.
 	for pc := 0; pc < instructions; pc ++ {
-		if native.LoadU16(native.PointerAdd(code, pc * 8)) == 53 {
+		let named int = native.LoadU16(native.PointerAdd(code, pc * 8))
+		if named == 53 || named == 108 {
 			if native.LoadU16(native.PointerAdd(code, pc * 8 + 2)) >= hosts { return rejectArtifact("invalid ABF v3 host call")}
 		}
 	}
@@ -8020,6 +8021,17 @@ fn vmRequire(vm int, capability int, descriptor int) -> bool {
 // backend's cap. It returns the next pc, -1 when the
 // active deadline expired and the marker is raised, or -2 when the run
 // fails.
+// vmNativeOp stops the run at an instruction above the fused branches.
+// NATIVE (108) is a native-subset intrinsic, built for the native backend;
+// the walker's host dispatch refuses it with the same text.
+fn vmNativeOp(vm int, op int, a int) -> int {
+	if op == 108 {
+		vmSetPointer(vm, 10, appendString(stringObject("unknown host function "), vmPointer(vmPointer(vmPointer(vm, 34), a), 0)))
+		return 0
+	}
+	return vmFail(vm, "unsupported instruction")
+}
+
 fn vmLateOp(vm int, base int, depth int, op int, a int, b int, c int, pc int) -> int {
 	if op == 89 {
 		if vmDeref(vm, base, a, b) { return pc}
@@ -8397,7 +8409,7 @@ fn vmExecuteLoop(vm int) -> int {
 				if left > right { pc = pc + step}
 			} else if relation == 5 {
 				if left >= right { pc = pc + step}
-			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
+			} else { vmNativeOp(vm, op, a); status = 2; running = false}
 		} else if op < 24 {
 			if op == 17 {
 				if vmGet(base, a) == 0 { pc = b + c * 65536}

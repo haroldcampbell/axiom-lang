@@ -1,5 +1,6 @@
 module compiler.bytecode
 use compiler.frontend
+use compiler.intrinsics
 
 // ABF v3 emitter (M55 S01). It lowers checked function bodies to register
 // bytecode for the M55 VM in native.runner.ax. While M55 is in progress it
@@ -106,6 +107,11 @@ use compiler.frontend
 //      (register a against the signed 16-bit immediate in b)
 // Conditions of if and for statements, with their &&, || and !, lower to
 // jumps (condJump) instead of a bool value and JF.
+// Native-subset intrinsics (I1):
+//  108 NATIVE entry, base, argc (a native.* intrinsic named by a host-call
+//      table entry whose argument codes are 0; arguments from base, result in base).
+//      The native backend lowers it to AArch64; the VM fails it as the
+//      walker does ("unknown host function native.Name").
 // Result values are records: field 0 success, field 1 payload. A generic
 // function gets one hidden parameter per constrained type parameter, after
 // its own: the integer width it is called with (63 int, 32 i32, 64 i64, 0
@@ -145,7 +151,7 @@ fn OpNames() -> [] text {
 		"WK", "WADD", "WSUB", "WMUL", "WDIV", "WMOD", "WAND", "WOR", "WXOR", "WSHL", "WSHR", "WEQ",
 		"WLT", "WLE", "WFROM", "WTO", "WTOA", "WNEG", "DEREF", "DEADLINE", "CATCHCHK", "CLEANUP",
 		"CLEANED", "REQUIRE", "PROTECT", "MOVE", "DROP", "JEQ", "JNE", "JLT", "JLE", "JEQI", "JNEI", "JLTI", "JLEI",
-		"JGTI", "JGEI"}
+		"JGTI", "JGEI", "NATIVE"}
 }
 
 // CanFail reports an instruction that can stop the run with a failure or
@@ -158,7 +164,7 @@ fn CanFail(op int) -> bool {
 	if op >= 38 && op <= 47 { return true}
 	if op == 52 || op == 53 || op == 56 || op == 57 || op == 58 || op == 65 || op == 66 || op == 68 { return true}
 	if op >= 71 && op <= 76 || op == 80 || op == 81 || op == 86 || op == 88 { return true}
-	return op == 89 || op == 94
+	return op == 89 || op == 94 || op == 108
 }
 fn HostSet() -> int { return 1}
 
@@ -575,6 +581,9 @@ fn known(e Emitter, node frontend.BodyNode) -> text {
 	}
 	let results[] text = rawResults(node)
 	if len(results) > 0 { return results[0]}
+	// A native.* intrinsic yields a machine word (I1).
+	if node.Kind == "call" && len(node.Operands) > 0 && node.Operands[0].Kind == "select" &&
+	len(node.Operands[0].Operands) == 1 && node.Operands[0].Operands[0].Token.Value == "native" { return "int"}
 	return type
 }
 
@@ -2703,6 +2712,10 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 	let callee frontend.BodyNode = node.Operands[0]
 	let arguments[] frontend.BodyNode = node.Operands[1:]
 	if callee.Kind == "select" && len(callee.Operands) == 1 && callee.Operands[0].Kind == "name" &&
+	callee.Operands[0].Token.Value == "native" && len(callee.StaticName) == 0 {
+		return nativeCall(e, node, callee.Token.Value, arguments)
+	}
+	if callee.Kind == "select" && len(callee.Operands) == 1 && callee.Operands[0].Kind == "name" &&
 	callee.Operands[0].Token.Value == "raw" && len(callee.StaticName) == 0 {
 		let host int = hostFunction(callee.Token.Value)
 		if host == 0 { return genericHost(e, node, callee.Token.Value, arguments)}
@@ -2745,6 +2758,27 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 	emit(e, 18, reference(e, position), base, len(arguments) + len(widths))
 	span(e, node.Token.Start)
 	return base, len(function.Results), true
+}
+
+// nativeCall lowers a native.* intrinsic (compiler/intrinsics) to NATIVE
+// (108), which names a host-call table entry "native.Name" whose argument
+// codes are 0 (an untyped machine word). Only the native backend gives it meaning; on the VM it fails as
+// the walker's host dispatch does ("unknown host function native.Name"),
+// since native-subset programs are built for `linker.axb -- build`.
+// Its one result, if any, is in base.
+fn nativeCall(e Emitter, node frontend.BodyNode, name text, arguments[] frontend.BodyNode) -> (int, int, bool) {
+	if ! intrinsics.KnownCall("native." + name) { return 0, 0, fail(e, node.Token.Start, "native." + name)}
+	var width int = len(arguments)
+	if width == 0 { width = 1}
+	let base int = reserve(e, width)
+	for index := 0; index < len(arguments); index ++ {
+		if ! into(e, arguments[index], base + index) { return 0, 0, false}
+	}
+	var codes[] int = [] int {}
+	for index := 0; index < len(arguments); index ++ { codes = append(codes, 0)}
+	emit(e, 108, hostEntry(e, "native." + name, len(arguments), codes), base, len(arguments))
+	span(e, node.Token.Start)
+	return base, 1, true
 }
 
 // sentArgument is the parameter a channel or actor send moves: its item or
@@ -3593,9 +3627,10 @@ fn operands(op int, a int, b int, c int, pc int, start int, texts[] text, p[] by
 	}
 	if op == 51 { return "r" + digits(a) + ", r" + digits(b) + ", field " + digits(c)}
 	if op == 52 { return "r" + digits(a) + ", field " + digits(b) + ", r" + digits(c)}
-	if op == 53 {
+	if op == 53 || op == 108 {
 		var host text = "?"
 		if a < len(hosts) { host = hosts[a]}
+		if op == 108 { return "host " + digits(a) + " " + host + ", base r" + digits(b) + ", args " + digits(c)}
 		return "host " + digits(a) + " " + host + ", base r" + digits(b)
 	}
 	if op == 55 {
