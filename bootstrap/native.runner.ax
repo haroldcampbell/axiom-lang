@@ -6682,7 +6682,7 @@ fn writeFailureDetail(detail int) -> int {
 // vmCheckpoint). A call record is [return pc, caller base, deadline the
 // callee owns, 1 when the callee is a defer thunk].
 
-fn vmGeneration() -> int { return 2}
+fn vmGeneration() -> int { return 3}
 fn vmAllocate(bytes int) -> int { return call2(symbol("calloc"), native.Untag(bytes + 8), native.Untag(1))}
 fn vmGet(base int, index int) -> int { return native.LoadU64(native.PointerAdd(base, index * 8))}
 fn vmSet(base int, index int, value int) { native.StoreU64(native.PointerAdd(base, index * 8), value)}
@@ -8252,6 +8252,44 @@ fn vmTraceLeave(vm int, base int, success bool) {
 	}
 }
 
+// vmNarrowOp runs the checked i32 operations (38-42, 44) and the bitwise
+// ones (33-37); false after a failure. They are cold, so they live here to
+// leave vmExecuteLoop frame room for the fused branches.
+fn vmNarrowOp(vm int, base int, op int, a int, b int, c int) -> bool {
+	if op >= 38 {
+		let left int = vmGet(base, b)
+		var value int = 0
+		if op == 44 { value = 0 - left
+		} else {
+			let right int = vmGet(base, c)
+			if op == 38 { value = left + right
+			} else if op == 39 { value = left - right
+			} else if op == 40 { value = left * right
+			} else if right == 0 {
+				vmFail(vm, "division by zero")
+				return false
+			} else if op == 41 { value = left / right
+			} else { value = left - left / right * right}
+		}
+		if vmFits32(value) {
+			vmSet(base, a, value)
+			return true
+		}
+		vmFail(vm, "i32 overflow")
+		return false
+	}
+	let left int = native.Untag(vmGet(base, b))
+	let right int = native.Untag(vmGet(base, c))
+	var value int = 0
+	if op == 33 { value = native.RawAnd(left, right)
+	} else if op == 34 { value = native.RawOr(left, right)
+	} else if op == 35 { value = native.RawXor(left, right)
+	} else if op == 36 { value = native.RawShiftLeft(left, right)
+	} else { value = native.RawShiftRight(left, right)}
+	vmSet(base, a, native.Tag(value))
+	return true
+}
+
 // vmExecuteLoop is the dispatch loop: nested range tests on the opcode, hot
 // instructions inline. native.backend.ax gives every function a fixed
 // native frame and refuses one whose locals exceed 7,900 bytes ("frame
@@ -8332,6 +8370,34 @@ fn vmExecuteLoop(vm int) -> int {
 					}
 				} else { vmSet(base, a, 0 - vmGet(base, b))}
 			}
+		} else if op >= 98 {
+			// Fused compare-and-branch (G1), inline because it is hot:
+			// 98-101 compare registers a and b, 102-107 register a with the
+			// signed immediate in b; c is a signed offset from the next
+			// instruction.
+			var right int = b
+			var relation int = op - 98
+			if relation < 4 { right = vmGet(base, b)
+			} else {
+				relation = relation - 4
+				if b >= 32768 { right = b - 65536}
+			}
+			let left int = vmGet(base, a)
+			var step int = c
+			if c >= 32768 { step = c - 65536}
+			if relation == 0 {
+				if left == right { pc = pc + step}
+			} else if relation == 1 {
+				if left != right { pc = pc + step}
+			} else if relation == 2 {
+				if left < right { pc = pc + step}
+			} else if relation == 3 {
+				if left <= right { pc = pc + step}
+			} else if relation == 4 {
+				if left > right { pc = pc + step}
+			} else if relation == 5 {
+				if left >= right { pc = pc + step}
+			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
 		} else if op < 24 {
 			if op == 17 {
 				if vmGet(base, a) == 0 { pc = b + c * 65536}
@@ -8433,34 +8499,7 @@ fn vmExecuteLoop(vm int) -> int {
 				if c >= 32768 { step = c - 65536}
 				let value int = vmGet(base, b) + step
 				if vmFits32(value) { vmSet(base, a, value)} else { vmFail(vm, "i32 overflow"); status = 2; running = false}
-			} else if op >= 38 {
-				let left int = vmGet(base, b)
-				var value int = 0
-				var failed bool = false
-				if op == 44 { value = 0 - left
-				} else {
-					let right int = vmGet(base, c)
-					if op == 38 { value = left + right
-					} else if op == 39 { value = left - right
-					} else if op == 40 { value = left * right
-					} else if right == 0 { vmFail(vm, "division by zero"); failed = true
-					} else if op == 41 { value = left / right
-					} else { value = left - left / right * right}
-				}
-				if failed { status = 2; running = false
-				} else if vmFits32(value) { vmSet(base, a, value)
-				} else { vmFail(vm, "i32 overflow"); status = 2; running = false}
-			} else {
-				let left int = native.Untag(vmGet(base, b))
-				let right int = native.Untag(vmGet(base, c))
-				var value int = 0
-				if op == 33 { value = native.RawAnd(left, right)
-				} else if op == 34 { value = native.RawOr(left, right)
-				} else if op == 35 { value = native.RawXor(left, right)
-				} else if op == 36 { value = native.RawShiftLeft(left, right)
-				} else { value = native.RawShiftRight(left, right)}
-				vmSet(base, a, native.Tag(value))
-			}
+			} else if ! vmNarrowOp(vm, base, op, a, b, c) { status = 2; running = false}
 		} else if op < 54 {
 			if op == 47 {
 				let array int = vmPointer(base, a)
