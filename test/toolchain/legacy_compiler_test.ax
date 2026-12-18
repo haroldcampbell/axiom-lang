@@ -76,6 +76,25 @@ fn TestM61BFrontendSummary() {
 	}
 }
 
+// abf3Digests are the accepted ABF v3 artifacts of the M61B cases (M55
+// A3). The historical tables pin walker-format artifacts; a build with
+// AXIOM_ABF3=1 is checked against these instead. Update them when the
+// emitter's output changes on purpose.
+fn abf3Digests() -> map[text] text {
+	fixture_support.Stage("m55/a3/accepted-abf3.tsv", "accepted-abf3.tsv")
+	let rows text = fixture_support.ReadFixtureText("accepted-abf3.tsv")
+	let digests map[text] text = make(map[text] text)
+	var row int = 0
+	for row < len(rows) {
+		let end int = nextByte(rows, row, '\n')
+		let fields[] text = splitRow(rows[row: end])
+		fixture_support.Require(len(fields) == 2, "invalid ABF v3 accepted artifact row")
+		digests[fields[0]] = fields[1]
+		row = end + 1
+	}
+	return digests
+}
+
 fn TestM61BPortableArtifactEquivalence() {
 	stageCorpus("root-a")
 	stageCorpus("root-b")
@@ -91,6 +110,7 @@ fn TestM61BPortableArtifactEquivalence() {
 		checked[fields[0]] = fields[1]
 		checkedRow = end + 1
 	}
+	let abf3 map[text] text = abf3Digests()
 	let accepted text = fixture_support.ReadFixtureText("accepted.tsv")
 	var row int = 0
 	for row < len(accepted) {
@@ -109,7 +129,9 @@ fn TestM61BPortableArtifactEquivalence() {
 		let bytes[] byte = fixture_support.ReadBytes(artifactA)
 		let hash text = raw.Hex(raw.SHA256(bytes))
 		var expected text = fields[1]
-		if len(checked[fields[0]]) > 0 {
+		if bytes[8] == 3 {
+			expected = abf3[fields[0]]
+		} else if len(checked[fields[0]]) > 0 {
 			fixture_support.Require(bytes[8] == 2, "checked integer artifact must require format 2")
 			expected = checked[fields[0]]
 		}
@@ -123,8 +145,10 @@ fn TestM61BPortableArtifactEquivalence() {
 	fixture_support.Run([] text { "build", "-o", "root-a/main.axb", "root-a/main.ax"}, 0)
 	fixture_support.Run([] text { "build", "-o", "root-b/main.axb", "root-b/main.ax"}, 0)
 	fixture_support.EqualFiles("root-a/main.axb", "root-b/main.axb")
-	let hash text = raw.Hex(raw.SHA256(fixture_support.ReadBytes("root-a/main.axb")))
-	let acceptedHash text = fixture_support.ReadFixtureText("reference.sha256")
+	let backend[] byte = fixture_support.ReadBytes("root-a/main.axb")
+	let hash text = raw.Hex(raw.SHA256(backend))
+	var acceptedHash text = fixture_support.ReadFixtureText("reference.sha256")
+	if backend[8] == 3 { acceptedHash = abf3["616-backend"]}
 	fixture_support.Require(hash == acceptedHash || hash + "\n" == acceptedHash, "case 616 artifact changed: " + hash)
 	package_fixture.Require42("root-a/main.axb")
 }
