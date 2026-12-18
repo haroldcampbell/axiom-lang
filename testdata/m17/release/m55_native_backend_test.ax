@@ -1,0 +1,87 @@
+module m55NativeBackend
+use std.test
+
+// M55 I2, in the native ABI suite because its fixture root is the checkout:
+// the native backend lowers ABF v3 generation 3 and nothing else.
+
+fn Require(condition bool, message text) {
+	if ! condition { raw.TestFail(message)}
+}
+
+fn Stage(source text, destination text) {
+	Require(test.StageFixture(source, destination), "could not stage " + source + " at " + destination)
+}
+
+fn RequireText(actual text, expected text) {
+	Require(raw.TextContains(actual, expected), "expected " + expected + " in:\n" + actual)
+}
+
+fn Run(args[] text, expected i32) -> test.CommandResult{
+	let result test.CommandResult = test.RunAxiom(args)
+	Require(result.ExitStatus == expected, "axiom " + args[0] + " exited " + raw.Decimal(result.ExitStatus) + ": " + result.Stderr)
+	return result
+}
+
+fn ReadBytes(path text) -> [] byte {
+	let bytes, read = raw.ReadBytes(path, 16777216)
+	Require(read, "could not read " + path)
+	return bytes
+}
+
+// resealed writes the AXIOMABF header's SHA-256 of the payload again.
+fn resealed(bytes[] byte) -> [] byte {
+	var result[] byte = bytes
+	let digest[] byte = raw.SHA256(result[52:])
+	for index := 0; index < 32; index ++ { result[20 + index] = digest[index]}
+	return result
+}
+
+// The m62 fixture lowers to a Mach-O image; the walker format, an unresolved call, and a
+// call that needs registers past x15 are refused without publishing.
+fn TestM55NativeBackendReadsABF3() {
+	Stage("bootstrap/native.backend.ax", "bootstrap/native.backend.ax")
+	Stage("bootstrap/native", "bootstrap/native")
+	Stage("testdata/m62/627-aarch64/calls.ax", "calls.ax")
+	Stage("testdata/m55/native/invalid-register.ax", "invalid-register.ax")
+	Run([] text { "build", "-o", "linker.axb", "bootstrap/native.backend.ax"}, 0)
+	let v3[] text = [] text { "AXIOM_ABF3=1"}
+	let built test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "build", "-o", "calls.axb", "calls.ax"}, Environment: v3})
+	Require(built.ExitStatus == 0, "ABF v3 build of calls.ax failed: " + built.Stderr)
+	let lowered test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "run", "linker.axb", "--", "build", "-o", "calls", "calls.axb"}, Environment: [] text { "AXIOM_NATIVE_LISTING=calls.tsv"}})
+	Require(lowered.ExitStatus == 0, "lowering calls.axb failed: " + lowered.Stderr)
+	// Tests cannot start processes; the verifier's AArch64 probes run it (exit 42).
+	// MH_MAGIC_64 in decimal: the walker reads hex literals as 0.
+	let image[] byte = ReadBytes("calls")
+	Require(len(image) > 4 && image[0] == 207 && image[1] == 250 && image[2] == 237 && image[3] == 254, "calls is not a 64-bit Mach-O image")
+	RequireText(text(ReadBytes("calls.tsv")), "\tbl\t")
+
+	let walker test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "build", "-o", "walker.axb", "calls.ax"}, Environment: [] text { "AXIOM_ABF3="}})
+	Require(walker.ExitStatus == 0, "walker build failed: " + walker.Stderr)
+	let old test.CommandResult = Run([] text { "run", "linker.axb", "--", "build", "-o", "walker", "walker.axb"}, 1)
+	RequireText(old.Stderr, "only ABF v3 artifacts are lowered")
+
+	// The first CALL (18) names function 99, which the artifact lacks.
+	var unresolved[] byte = ReadBytes("calls.axb")
+	let code int = 52 + u32(unresolved, 52 + 20 + 4 * 16 + 4)
+	var call int =-1
+	for at := code; call < 0 && at + 8 <= len(unresolved); at += 8 {
+		if unresolved[at] == 18 && unresolved[at + 1] == 0 { call = at}
+	}
+	Require(call > 0, "calls.axb has no CALL")
+	unresolved[call + 2] = 99
+	Require(raw.AtomicWrite("unresolved.axb", resealed(unresolved)), "could not write unresolved.axb")
+	let missing test.CommandResult = Run([] text { "run", "linker.axb", "--", "build", "-o", "unresolved", "unresolved.axb"}, 1)
+	RequireText(missing.Stderr, "unresolved branch target function 99")
+
+	let wide test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "build", "-o", "wide.axb", "invalid-register.ax"}, Environment: v3})
+	Require(wide.ExitStatus == 0, "ABF v3 build of invalid-register.ax failed: " + wide.Stderr)
+	let refused test.CommandResult = Run([] text { "run", "linker.axb", "--", "build", "-o", "wide", "wide.axb"}, 1)
+	RequireText(refused.Stderr, "instruction operands do not fit the AArch64 form")
+	Require(! raw.Exists("walker") && ! raw.Exists("unresolved") && ! raw.Exists("wide"), "a refused native build published its output")
+}
+
+fn u32(bytes[] byte, at int) -> int {
+	return int(bytes[at]) | int(bytes[at + 1]) << 8 | int(bytes[at + 2]) << 16 | int(bytes[at + 3]) << 24
+}
