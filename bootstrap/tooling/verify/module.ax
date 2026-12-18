@@ -701,7 +701,7 @@ fn forbiddenToolEnvironment(axiom text, clean text, scratch text, evidence Evide
 	if ! job(evidence, "build-sentinel-backend", axiom,
 	[] text { "build", "-o", backend, raw.PathJoin(clean, backendSource)}, env, 120000, evidence.MemoryFloor) ||
 	! job(evidence, "build-sentinel", axiom,
-	[] text { "build", "-o", artifact, verificationInput(evidence, clean, "forbiddenTool")}, env, 30000, 0) ||
+	[] text { "build", "-o", artifact, verificationInput(evidence, clean, "forbiddenTool")}, nativeEnvironment(env), 30000, 0) ||
 	! job(evidence, "emit-sentinel", axiom,
 	[] text { "run", backend, "--", "build", "-o", sentinel, artifact}, env, 30000, 0) {
 		return env, false
@@ -744,9 +744,15 @@ fn copyEnvironment(environment[] text) -> [] text {
 	return copy
 }
 
+// Native probe programs are built as ABF v3, the only input the native
+// backend lowers (M55 I3); S05 makes it the default.
+fn nativeEnvironment(environment[] text) -> [] text {
+	return append(copyEnvironment(environment), "AXIOM_ABF3=1")
+}
+
 fn compileProbe(probe NativeProbe, label text, source text, destination text) -> bool {
 	return job(probe.Report, "compile-" + label, probe.Runner,
-	[] text { "run", probe.Compiler, "--", "build", "-o", destination, source}, probe.SubjectEnv, 30000, 0)
+	[] text { "run", probe.Compiler, "--", "build", "-o", destination, source}, nativeEnvironment(probe.SubjectEnv), 30000, 0)
 }
 
 fn compilerTokenLimitJob(probe NativeProbe) -> (ReleaseJob, bool) {
@@ -1008,23 +1014,26 @@ fn verifyNativeBranches(evidence Evidence) -> bool {
 fn verifyNativeRejections(probe NativeProbe) -> bool {
 	let stem text = probe.Work + "/"
 	// The source checker rejects missing names before lowering. Use a minimal
-	// ABF payload to exercise the independent native fixup check as well.
-	let unresolved text = `{"entry":"main","functions":[{"name":"main","params":[],"body":[{"op":"return","exprs":[{"op":"call","x":{"op":"name","name":"missingBranchTarget"},"args":[]}]}]}]}`
-	if ! compileProbe(probe, "unsupported", probeInput(probe, "unsupported"), stem + "unsupported.axb") ||
-	! emitProbe(probe, "unsupported", stem + "unsupported.axb", stem + "unsupported", "", 1) ||
+	// ABF v3 artifact to exercise the independent native call check as well.
+	// The ABF v3 emitter refuses `go`, so the native subset's refusal of it
+	// happens when the probe is built.
+	if ! jobExpected(probe.Report, "compile-unsupported", probe.Runner,
+	[] text { "run", probe.Compiler, "--", "build", "-o", stem + "unsupported.axb", probeInput(probe, "unsupported")},
+	nativeEnvironment(probe.SubjectEnv), 30000, 0, 2) ||
+	! evidenceContains(probe.Report, "compile-unsupported.stderr", "abf3: unsupported name go") ||
 	! jobExpected(probe.Report, "compile-unresolved", probe.Runner,
 	[] text { "run", probe.Compiler, "--", "build", "-o", stem + "unresolved-source.axb", probeInput(probe, "unresolved")},
 	probe.SubjectEnv, 30000, 0, 1) ||
 	! evidenceContains(probe.Report, "compile-unresolved.stderr", "AX102: unresolved call missingBranchTarget") ||
-	raw.ArtifactPublishJSON(unresolved, stem + "unresolved.axb") != 0 ||
+	! raw.AtomicWrite(stem + "unresolved.axb", unresolvedArtifact()) ||
 	! emitProbe(probe, "unresolved", stem + "unresolved.axb", stem + "unresolved", stem + "unresolved.tsv", 1) ||
-	! evidenceContains(probe.Report, "emit-unresolved.stderr", "unresolved branch target missingBranchTarget") ||
+	! evidenceContains(probe.Report, "emit-unresolved.stderr", "unresolved branch target function 5") ||
 	! compileProbe(probe, "invalid-register", probeInput(probe, "invalidRegister"), stem + "invalid-register.axb") ||
 	! emitProbe(probe, "invalid-register", stem + "invalid-register.axb", stem + "invalid-register", "", 1) ||
 	! evidenceContains(probe.Report, "emit-invalid-register.stderr", "instruction operands do not fit the AArch64 form") {
 		return false
 	}
-	let paths[] text = [] text { "unsupported", "unresolved-source.axb", "unresolved", "unresolved.tsv", "invalid-register"}
+	let paths[] text = [] text { "unsupported.axb", "unresolved-source.axb", "unresolved", "unresolved.tsv", "invalid-register"}
 	for i := 0; i < len(paths); i ++ {
 		if raw.Exists(stem + paths[i]) {
 			return failure("rejected native build published " + paths[i])
@@ -1043,6 +1052,41 @@ fn verifyNativeRejections(probe NativeProbe) -> bool {
 		return failure("native publication did not preserve an existing destination")
 	}
 	return true
+}
+
+fn appendU16(bytes[] byte, value int) -> [] byte { return append(bytes, byte(value & 255), byte((value >> 8) & 255))}
+
+fn appendU32(bytes[] byte, value int) -> [] byte { return appendU16(appendU16(bytes, value & 65535), (value >> 16) & 65535)}
+
+fn appendBytes(bytes[] byte, more[] byte) -> [] byte {
+	var result[] byte = bytes
+	for index := 0; index < len(more); index ++ { result = append(result, more[index])}
+	return result
+}
+
+// unresolvedArtifact is an ABF v3 generation 3 artifact whose one function,
+// main.main, calls function 5, which it does not have. Its sections are
+// texts ("main.main"), functions, code and names; the others are empty.
+fn unresolvedArtifact() -> [] byte {
+	var texts[] byte = appendBytes(appendU32([] byte {}, 9), [] byte("main.main"))
+	texts = append(texts, 0, 0, 0)
+	var functions[] byte = appendU32(appendU32([] byte {}, 0), 0)
+	functions = appendU16(appendU16(appendU16(appendU16(functions, 0), 1), 2), 0)
+	// CALL function 5, base r0, no arguments; RET r0, count 1.
+	var code[] byte = appendU16(appendU16(appendU16(appendU16([] byte {}, 18), 5), 0), 0)
+	code = appendU16(appendU16(appendU16(appendU16(code, 19), 0), 1), 0)
+	let names[] byte = appendU32([] byte {}, 0)
+	let sizes[] int = [] int { len(texts), 0, 0, len(functions), len(code), 0, 0, 0, len(names)}
+	let counts[] int = [] int { 1, 0, 0, 1, 2, 0, 0, 0, 1}
+	var payload[] byte = appendU32(appendU32(appendU32(appendU32([] byte("ABF3"), 3), 1), 0), 9)
+	var offset int = 20 + 9 * 16
+	for index := 0; index < 9; index ++ {
+		payload = appendU32(appendU32(appendU32(appendU32(payload, index + 1), offset), sizes[index]), counts[index])
+		offset += sizes[index]
+	}
+	payload = appendBytes(appendBytes(appendBytes(appendBytes(payload, texts), functions), code), names)
+	var artifact[] byte = appendU32(appendU32(appendU16(appendU16([] byte("AXIOMABF"), 3), 11), len(payload)), 0)
+	return appendBytes(appendBytes(artifact, raw.SHA256(payload)), payload)
 }
 
 fn evidenceContains(evidence Evidence, name text, fragment text) -> bool {

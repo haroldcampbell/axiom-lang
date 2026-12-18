@@ -122,9 +122,15 @@ fn generation(g int, runner json.Value, compilerSource text, toolchainSource tex
 	stages = append(stages, processStage("linker" + suffix, "native", after, [] text { hostRunner, hostCompiler, "native-active-sources"},
 	[] text { "linker" + suffix + ".axb"}, hostCompiler, runnerArtifact,
 	[] text { "run", compilerArtifact, "--", "build", "-o", "artifact:linker" + suffix + ".axb", "source:" + name(runner, "linker")}, 0, timeout, 25, ""))
-	stages = append(stages, processStage("runner-payload" + suffix, "native", after, [] text { hostRunner, hostCompiler, "native-active-sources"},
-	[] text { "runner" + suffix + ".axb"}, hostCompiler, runnerArtifact,
-	[] text { "run", compilerArtifact, "--", "build", "-o", "artifact:runner" + suffix + ".axb", "source:" + name(runner, "source")}, 0, timeout, 25, ""))
+	// The native backend lowers only ABF v3 (M55 I2), so this generation's
+	// own compiler builds the runner payload: the previous generation's
+	// may predate ABF v3 (the seed does). The compiler frames the artifact
+	// itself, so generations 1 and 2 publish the same bytes.
+	stages = append(stages, processStage("runner-payload" + suffix, "native", [] text { "compiler" + suffix},
+	[] text { hostRunner, "compiler" + suffix + ".axb", "native-active-sources"},
+	[] text { "runner" + suffix + ".axb"}, "compiler" + suffix + ".axb", runnerArtifact,
+	[] text { "run", "artifact:compiler" + suffix + ".axb", "--", "build", "-o", "artifact:runner" + suffix + ".axb", "source:" + name(runner, "source")}, 0, timeout, 25,
+	",\"environment\":[\"AXIOM_ABF3=1\"]"))
 	stages = append(stages, processStage("runner" + suffix, "native", [] text { "linker" + suffix, "runner-payload" + suffix},
 	[] text { hostRunner, "linker" + suffix + ".axb", "runner" + suffix + ".axb"}, [] text { "axiom" + suffix}, "linker" + suffix + ".axb", runnerArtifact,
 	[] text { "run", "artifact:linker" + suffix + ".axb", "--", "build", "-o", "artifact:axiom" + suffix, "artifact:runner" + suffix + ".axb"}, 0, timeout, 25,
@@ -304,6 +310,7 @@ type Stage struct {
 	AssemblerRunner text
 	AssemblerCompiler text
 	ExecutableOutputs[] text
+	Environment[] text
 	ReceiptFile text
 	ReceiptText text
 	EqualArtifacts[] ArtifactPair
@@ -461,6 +468,16 @@ fn BuildGraph(loaded Loaded) -> (Graph, text) {
 		if field(source, "executableOutputs").Kind != json.Kind.Invalid && ! executableOutputsOK {
 			return Graph{}, "invalid executable outputs for " + id
 		}
+		// A stage's own environment entries follow the recipe's.
+		let environment, environmentOK = strings(source, "environment")
+		if field(source, "environment").Kind != json.Kind.Invalid && ! environmentOK {
+			return Graph{}, "invalid environment for " + id
+		}
+		for entry := 0; entry < len(environment); entry ++ {
+			if ! raw.TextContains(environment[entry], "=") || environment[entry][0] == '=' {
+				return Graph{}, "invalid environment for " + id
+			}
+		}
 		let comparisons json.Value = field(source, "equalArtifacts")
 		var equalArtifacts[] ArtifactPair = [] ArtifactPair{}
 		for pairIndex := 0; pairIndex < len(comparisons.Values); pairIndex ++ {
@@ -478,7 +495,7 @@ fn BuildGraph(loaded Loaded) -> (Graph, text) {
 		authored[id] = Stage{ Job: job, Kind: kind, Builder: builder, FixtureInputs: fixtures,
 			Executable: executable, Arguments: arguments, AcceptedExit: exit,
 			AssemblerRunner: name(action, "runner"), AssemblerCompiler: name(action, "compiler"), ExecutableOutputs: executableOutputs,
-			ReceiptFile: receiptFile, ReceiptText: name(receipt, "contents"), EqualArtifacts: equalArtifacts}
+			Environment: environment, ReceiptFile: receiptFile, ReceiptText: name(receipt, "contents"), EqualArtifacts: equalArtifacts}
 	}
 	let plan, invalid = localrunner.PlanJobs(jobs, slots)
 	if invalid != "" { return Graph{}, invalid}
@@ -607,7 +624,7 @@ fn ProbeInputs() -> map[text] text {
 	inputs["nativeBackend"] = "testdata/m62/627-native-backend/main.ax"
 	inputs["unsupported"] = "testdata/m62/627-aarch64/unsupported.ax"
 	inputs["unresolved"] = "testdata/m64/639-fixups/unresolved.ax"
-	inputs["invalidRegister"] = "testdata/m64/638-aarch64/invalid-register.ax"
+	inputs["invalidRegister"] = "testdata/m55/native/invalid-register.ax"
 	inputs["compilerProbe"] = "testdata/m6/602-language/main.ax"
 	inputs["legacyExampleVerifier"] = "lang-examples/verify.sh"
 	return inputs

@@ -21,7 +21,7 @@ cut -d' ' -f1 toolchain/active-sources.txt | grep '\.ax$' | sed "s|^|$PWD/|" > "
 python3 -I ../.ai/m55/asm.py testdata/m55/go-no-go/lexer.asm "$P/lexer.bin"
 python3 -I ../.ai/m55/bundle.py "$P/files.txt" "$P/bundle.bin"
 axiom build -o "$P/linker.axb" bootstrap/native.backend.ax
-axiom build -o "$P/vm.axb" testdata/m55/go-no-go/vm.ax
+AXIOM_ABF3=1 axiom build -o "$P/vm.axb" testdata/m55/go-no-go/vm.ax  # the native backend reads ABF v3
 axiom run "$P/linker.axb" -- build -o "$P/vm" "$P/vm.axb"
 axiom build -o "$P/baseline.axb" testdata/m55/go-no-go/baseline.ax
 "$P/vm" "$P/lexer.bin" "$P/bundle.bin" 1 1          # tokens, checksum
