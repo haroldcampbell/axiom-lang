@@ -160,6 +160,14 @@ fn TestM55Case5505TasksOnVM() {
 	[] text { "AXIOM_CAPABILITIES=process.exec"}, 0)
 }
 
+// M25 entry checks (D1, case 5507): a granted capability enters, a forged
+// one fails with the walker's diagnostic and status, and without a grant
+// the request is refused.
+fn TestM55RequiresGranted() {
+	sameOnVMIn("d1_requires", [] text {}, [] text { "AXIOM_CAPABILITIES=reports.read"}, 2)
+}
+fn TestM55RequiresNotGranted() { sameOnVMIn("d1_requires", [] text {}, [] text {}, 0)}
+
 // M23 deadlines (C2): a handler replaces the expired call, catch arms are
 // skipped, finally blocks and defers run once, and an expiry without a
 // handler fails with DeadlineExceeded and its secondary exceptions.
@@ -205,4 +213,50 @@ fn TestM55DeepElseIfChain() {
 	fixture_support.Run([] text { "build", "-o", "chain200.axb", "chain200.ax"}, 0)
 	let ran test.CommandResult = fixture_support.Run([] text { "run", "chain200.axb"}, 0)
 	fixture_support.Require(ran.Stdout == "deep chain ok\n0\n", "deep chain: " + ran.Stdout + ran.Stderr)
+}
+
+// traceShape is a scope trace without its timings and artifact digest,
+// which differ between any two runs.
+fn traceShape(name text) -> text {
+	let fields, ok = raw.JSONObject(fixture_support.ReadFixtureText(name))
+	test.Assert(ok)
+	var shape text = ""
+	for index := 0; index + 1 < len(fields); index += 2 {
+		if fields[index] == "events" {
+			let events, eventsOK = raw.JSONArray(fields[index + 1])
+			test.Assert(eventsOK)
+			for event := 0; event < len(events); event ++ {
+				let items, itemsOK = raw.JSONObject(events[event])
+				test.Assert(itemsOK)
+				for item := 0; item + 1 < len(items); item += 2 {
+					if items[item] != "elapsedNS" { shape = shape + items[item] + "=" + items[item + 1] + " "}
+				}
+				shape = shape + "\n"
+			}
+		} else if fields[index] != "artifactSHA256" { shape = shape + fields[index] + "=" + fields[index + 1] + "\n"}
+	}
+	return shape
+}
+
+// The VM writes the walker's M27 scope trace, including a root left by an
+// exception that a caller catches (checklist D1).
+fn TestM55ScopeTrace() {
+	fixture_support.Stage("m55/vm", "vm")
+	fixture_support.Run([] text { "build", "-o", "trace.walk.axb", "vm/d1_trace.ax"}, 0)
+	let built test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "build", "-o", "trace.abf3.axb", "vm/d1_trace.ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
+	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of d1_trace failed: " + built.Stderr)
+	let config text = "{\"roots\":[\"main.Root\"],\"scopes\":[],\"maxEvents\":64,\"output\":\""
+	fixture_support.WriteText("walk.json", config + "walk.trace\"}")
+	fixture_support.WriteText("vm.json", config + "vm.trace\"}")
+	let walker test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "run", "trace.walk.axb"}, Environment: [] text { "AXIOM_SCOPE_TRACE_CONFIG=walk.json"}})
+	let machine test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "run", "trace.abf3.axb"}, Environment: [] text { "AXIOM_SCOPE_TRACE_CONFIG=vm.json"}})
+	fixture_support.Require(walker.ExitStatus == 0 && walker.Stdout == "15\n", "walker: " + walker.Stdout + walker.Stderr)
+	fixture_support.Require(machine.ExitStatus == 0 && machine.Stdout == walker.Stdout, "VM: " + machine.Stdout + machine.Stderr)
+	let expected text = traceShape("walk.trace")
+	fixture_support.RequireText(expected, "outcome=\"error\"")
+	let actual text = traceShape("vm.trace")
+	fixture_support.Require(actual == expected, "trace differs\nwalker:\n" + expected + "VM:\n" + actual)
 }

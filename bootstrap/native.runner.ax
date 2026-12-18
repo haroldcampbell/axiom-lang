@@ -6332,12 +6332,8 @@ fn traceEnter(state int, function int, depth int) {
 }
 
 fn traceLeave(state int, function int, depth int, flow int, success bool) {
-	let frame int = traceFrame(state, depth)
-	let region int = native.LoadU64(native.PointerAdd(state, 48))
-	let parent int = native.LoadU64(native.PointerAdd(frame, 8))
-	let attempt int = native.LoadU64(native.PointerAdd(frame, 24))
-	if attempt > 0 {
-		var status int =-1
+	var status int =-1
+	if native.LoadU64(native.PointerAdd(traceFrame(state, depth), 24)) > 0 {
 		if success {
 			if flow != native.Null() {
 				let keys int = traceKeys(state)
@@ -6346,8 +6342,19 @@ fn traceLeave(state int, function int, depth int, flow int, success bool) {
 				status = valueInteger(dictionaryGet(fields, loadTestPointer(native.PointerAdd(keys, 8))))
 			}
 		}
-		traceRecord(state, 4, attempt, region, function, status, depth)
 	}
+	traceFinish(state, function, depth, status, success)
+}
+
+// traceFinish records a frame's leave: the store.Read result (status, -1
+// for an error) when the frame is an attempt, and the region's completion
+// when the frame is a root.
+fn traceFinish(state int, function int, depth int, status int, success bool) {
+	let frame int = traceFrame(state, depth)
+	let region int = native.LoadU64(native.PointerAdd(state, 48))
+	let parent int = native.LoadU64(native.PointerAdd(frame, 8))
+	let attempt int = native.LoadU64(native.PointerAdd(frame, 24))
+	if attempt > 0 { traceRecord(state, 4, attempt, region, function, status, depth)}
 	if region != parent {
 		var status int = 0
 		if ! success { status = 1}
@@ -6365,6 +6372,31 @@ fn traceFunctionName(function int) -> int {
 	}
 	return appendString(appendString(module, stringObject(".")), name)
 }
+
+// traceExtra is the state's word after the two keys: 0 the VM (nil on the
+// walker), 1 the VM's call depth, 2 the depth + 1 of the protected call
+// in progress (0 for none), 3 the index + 1 of a function whose entry
+// waits for its REQUIREs (0 for none).
+fn traceExtra(state int, slot int) -> int { return native.PointerAdd(traceKeys(state), 16 + slot * 8)}
+
+// traceName names a recorded function: a walker function object, or on
+// the VM its index + 1.
+fn traceName(state int, function int) -> int {
+	let vm int = loadTestPointer(traceExtra(state, 0))
+	if vm == native.Null() { return traceFunctionName(function)}
+	return vmFunctionLabel(vm, function - 1)
+}
+
+fn traceLookup(program int, vm int, name int) -> int {
+	if vm == native.Null() { return findTraceFunction(program, name)}
+	for index := 0; index < vmGet(vm, 4); index ++ {
+		if stringEqual(vmFunctionLabel(vm, index), name) { return index + 1}
+	}
+	return native.Null()
+}
+
+// vmFunctionLabel is a VM function's qualified name ("main.main").
+fn vmFunctionLabel(vm int, index int) -> int { return vmString(vmPointer(vmPointer(vm, 2), vmU32(native.PointerAdd(vmPointer(vm, 1), index * 16))))}
 
 fn findTraceFunction(program int, name int) -> int {
 	let functions int = stringField(program, "functions")
@@ -6390,7 +6422,7 @@ fn loadTraceConfiguration(path int) -> int {
 	return configuration
 }
 
-fn prepareTrace(program int, configuration int) -> int {
+fn prepareTrace(program int, vm int, configuration int) -> int {
 	let roots int = stringField(configuration, "roots")
 	let scopes int = stringField(configuration, "scopes")
 	let capacity int = stringField(configuration, "maxEvents")
@@ -6419,12 +6451,13 @@ fn prepareTrace(program int, configuration int) -> int {
 		let root int = arrayAt(roots, index)
 		if ! objectIsClass(root, native.GlobalLoad(3)) { return native.Null()}
 		if dictionaryGet(selected, root) != native.Null() { return native.Null()}
-		let function int = findTraceFunction(program, root)
+		let function int = traceLookup(program, vm, root)
 		if function == native.Null() { return native.Null()}
-		arrayAdd(functions, function)
+		// Boxed: a VM function is an index, not an object.
+		arrayAdd(functions, boxedInteger(native.Tag(function)))
 		dictionarySet(selected, root, boolean(true))
 	}
-	let state int = call2(symbol("calloc"), native.Untag(1), native.Untag(33392 + maximum * 192))
+	let state int = call2(symbol("calloc"), native.Untag(1), native.Untag(33424 + maximum * 192))
 	if state == native.Null() { return native.Null()}
 	native.StoreU64(state, maximum)
 	let keys int = traceKeys(state)
@@ -6433,17 +6466,18 @@ fn prepareTrace(program int, configuration int) -> int {
 	native.StoreU64(native.PointerAdd(state, 24), native.Tag(clock))
 	native.StoreU64(native.PointerAdd(state, 72), count)
 	for index := 0; index < count; index ++ {
-		native.StoreU64(native.PointerAdd(state, 96 + index * 8), native.Tag(arrayAt(functions, index)))
+		native.StoreU64(native.PointerAdd(state, 96 + index * 8), integerValue(arrayAt(functions, index)))
 	}
 	if arrayCount(scopes) == 1 {
-		var adapter int = findTraceFunction(program, stringObject("stdlib.store.Read"))
-		if adapter == native.Null() { adapter = findTraceFunction(program, stringObject("store.Read"))}
+		var adapter int = traceLookup(program, vm, stringObject("stdlib.store.Read"))
+		if adapter == native.Null() { adapter = traceLookup(program, vm, stringObject("store.Read"))}
 		native.StoreU64(native.PointerAdd(state, 64), native.Tag(adapter))
 	}
+	native.StoreU64(traceExtra(state, 0), native.Tag(vm))
 	return state
 }
 
-fn traceJSONEvent(event int) -> int {
+fn traceJSONEvent(state int, event int) -> int {
 	let result int = newDictionary()
 	let kind int = native.LoadU64(event)
 	let id int = native.LoadU64(native.PointerAdd(event, 16))
@@ -6461,7 +6495,7 @@ fn traceJSONEvent(event int) -> int {
 		dictionarySet(result, stringObject("event"), name)
 		dictionarySet(result, stringObject("regionId"), boxedInteger(id))
 		if parent > 0 { dictionarySet(result, stringObject("parentId"), boxedInteger(parent))}
-		dictionarySet(result, stringObject("root"), traceFunctionName(loadTestPointer(native.PointerAdd(event, 32))))
+		dictionarySet(result, stringObject("root"), traceName(state, loadTestPointer(native.PointerAdd(event, 32))))
 	} else {
 		var name int = stringObject("operation.attempt")
 		if kind == 4 {
@@ -6482,7 +6516,7 @@ fn traceJSONEvent(event int) -> int {
 		var recorded int = length
 		if recorded > 16 { recorded = 16}
 		for index := 0; index < recorded; index ++ {
-			arrayAdd(path, traceFunctionName(loadTestPointer(native.PointerAdd(event, 56 + index * 8))))
+			arrayAdd(path, traceName(state, loadTestPointer(native.PointerAdd(event, 56 + index * 8))))
 		}
 		dictionarySet(result, stringObject("callPath"), path)
 		if length > 16 { dictionarySet(result, stringObject("partialPath"), boolean(true))}
@@ -6495,7 +6529,7 @@ fn exportScopeTrace(program int, state int, fd int) -> bool {
 	let events int = newArray()
 	let count int = native.LoadU64(native.PointerAdd(state, 8))
 	let dropped int = native.LoadU64(native.PointerAdd(state, 16))
-	for index := 0; index < count; index ++ { arrayAdd(events, traceJSONEvent(traceEvent(state, index)))}
+	for index := 0; index < count; index ++ { arrayAdd(events, traceJSONEvent(state, traceEvent(state, index)))}
 	dictionarySet(result, stringObject("schemaVersion"), boxedInteger(1))
 	dictionarySet(result, stringObject("artifactSHA256"), textToString(stringField(program, "artifactFingerprint")))
 	dictionarySet(result, stringObject("events"), events)
@@ -6519,13 +6553,15 @@ fn exportScopeTrace(program int, state int, fd int) -> bool {
 	return true
 }
 
-fn runTracedEntry(program int, arguments int, configPath int) -> int {
+// runTracedEntry runs the entry under AXIOM_SCOPE_TRACE_CONFIG (M27) on
+// the walker, or with vm set on the VM.
+fn runTracedEntry(program int, vm int, arguments int, configPath int) -> int {
 	let configuration int = loadTraceConfiguration(configPath)
 	let output int = stringField(configuration, "output")
 	if ! objectIsClass(output, native.GlobalLoad(3)) { writeCString(2, "scope-trace: invalid configuration\n"); return 2}
 	let destination int = testCString(textFromString(output))
 	if destination == native.Null() { writeCString(2, "scope-trace: invalid output path\n"); return 2}
-	let state int = prepareTrace(program, configuration)
+	let state int = prepareTrace(program, vm, configuration)
 	if state == native.Null() {
 		call1(symbol("free"), destination)
 		writeCString(2, "scope-trace: invalid configuration or unsupported root\n")
@@ -6550,18 +6586,23 @@ fn runTracedEntry(program int, arguments int, configPath int) -> int {
 		return 2
 	}
 	call1(symbol("free"), destination)
+	let clock int = loadTestPointer(native.PointerAdd(state, 24))
+	if vm != native.Null() {
+		vmSetPointer(vm, 32, state)
+		native.StoreU64(native.PointerAdd(state, 32), native.Tag(call1(clock, native.Untag(8))))
+		let failed bool = vmExecute(vm) != 0
+		if vmGet(vm, 14) != 0 { cleanupOwnedProcesses(vmPointer(vm, 14))}
+		vmSet(vm, 32, 0)
+		finishScopeTrace(program, state, fd)
+		return vmReport(vm, failed)
+	}
 	let context int = runtimeContext(program, arguments)
 	let function int = dictionaryGet(dictionaryGet(context, stringObject("functions")), stringField(program, "entry"))
 	dictionarySet(context, native.GlobalLoad(57), boxedInteger(native.Tag(state)))
-	let clock int = loadTestPointer(native.PointerAdd(state, 24))
 	native.StoreU64(native.PointerAdd(state, 32), native.Tag(call1(clock, native.Untag(8))))
 	let values int = callFunction(context, function, nullObject(), newArray())
 	cleanupOwnedProcesses(context)
-	var exported bool = exportScopeTrace(program, state, fd)
-	let closed bool = native.Tag(closeTestFD(fd)) == 0
-	call1(symbol("free"), state)
-	if ! closed { exported = false}
-	if ! exported { writeCString(2, "scope-trace: export failed\n")}
+	finishScopeTrace(program, state, fd)
 	if arrayCount(values) != 1 {
 		native.GlobalStore(11, runtimeError(context))
 		writeRuntimeFailure()
@@ -6570,6 +6611,15 @@ fn runTracedEntry(program int, arguments int, configPath int) -> int {
 	writeDescriptor(1, arrayAt(values, 0))
 	writeCString(1, "\n")
 	return 0
+}
+
+// finishScopeTrace writes the trace, closes its file and frees the state.
+fn finishScopeTrace(program int, state int, fd int) {
+	var exported bool = exportScopeTrace(program, state, fd)
+	let closed bool = native.Tag(closeTestFD(fd)) == 0
+	call1(symbol("free"), state)
+	if ! closed { exported = false}
+	if ! exported { writeCString(2, "scope-trace: export failed\n")}
 }
 
 fn evaluateNamed(program int, name int, values int, cliArguments int) -> int {
@@ -6946,7 +6996,7 @@ fn vmLoad(payload int, length int) -> int {
 	let ints int = vmU32(native.PointerAdd(payload, 24))
 	let instructions int = vmU32(native.PointerAdd(payload, 28))
 	let files int = vmU32(native.PointerAdd(payload, 36))
-	let vm int = vmAllocate(32 * 8)
+	let vm int = vmAllocate(33 * 8)
 	let textTable int = vmAllocate(texts * 8)
 	var at int = 40
 	for index := 0; index < texts; index ++ {
@@ -7531,8 +7581,14 @@ fn vmWideArithmetic(vm int, op int, a int, b int) -> int {
 	return vmNewWide(result)
 }
 
-// vmWide runs the i64 instructions 71-88 (see the emitter's list).
+// vmWide runs the i64 instructions 71-88 (see the emitter's list), and
+// op 70, which records a secondary exception, kept out of vmExecuteLoop's
+// frame.
 fn vmWide(vm int, op int, base int, a int, b int, c int) -> bool {
+	if op == 70 {
+		vmRecordSecondary(vmPointer(base, a), vmPointer(base, b))
+		return true
+	}
 	if op == 71 {
 		vmSetPointer(base, a, vmNewWide(vmWideParse(vmPointer(vmPointer(vm, 2), b + c * 65536))))
 		return true
@@ -7694,9 +7750,17 @@ fn vmIsThunk(vm int, index int) -> bool {
 // the rest), twice before any other. False means the deadline expired.
 fn vmEntryChecks(vm int, index int) -> bool {
 	if ! vmCheckpoint(vm) { return false}
-	let start int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
-	if native.LoadU16(native.PointerAdd(vmPointer(vm, 0), start * 8)) == 90 { return true}
+	var at int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
+	let code int = vmPointer(vm, 0)
+	for vmPrologueOp(native.LoadU16(native.PointerAdd(code, at * 8))) { at = at + 1}
+	if native.LoadU16(native.PointerAdd(code, at * 8)) == 90 { return true}
 	return vmCheckpoint(vm)
+}
+
+// vmPrologueOp reports PROTECT and REQUIRE, which precede DEADLINE.
+fn vmPrologueOp(op int) -> bool {
+	if op == 94 { return true}
+	return op == 95
 }
 
 // vmDeadlineFailure is the walker's deadlineDescription.
@@ -7760,9 +7824,34 @@ fn vmLeave(vm int, level int, frameBase int, inflight int) -> int {
 	return 1
 }
 
-// vmLateOp runs DEREF (89), DEADLINE (90), CATCHCHK (91), CLEANUP (92) and
-// CLEANED (93) outside vmExecute, whose dispatch chain is as deep as the
-// walker-hosted compiler can build. It returns the next pc, -1 when the
+// vmRequire is the walker's requiredCapabilityValid for REQUIRE (M25):
+// the capability record must name the scope and hold a token the run
+// granted for it. descriptor is "scope field,token field|scope|message".
+fn vmRequire(vm int, capability int, descriptor int) -> bool {
+	let bytes int = native.PointerAdd(descriptor, 8)
+	let length int = vmLength(descriptor)
+	let comma int = vmScan(bytes, 0, length, 44)
+	let bar int = vmScan(bytes, comma + 1, length, 124)
+	let second int = vmScan(bytes, bar + 1, length, 124)
+	let wanted int = vmTextFrom(native.PointerAdd(bytes, bar + 1), second - bar - 1)
+	if capability != native.Null() {
+		let scope int = vmPointer(capability, vmCodeAt(bytes, 0, comma) + 1)
+		let token int = vmPointer(capability, vmCodeAt(bytes, comma + 1, bar) + 1)
+		if vmTextEqual(scope, wanted) != 0 {
+			let granted int = dictionaryGet(dictionaryGet(vmContext(vm), stringObject("capabilities")), vmString(token))
+			if granted != native.Null() {
+				if stringEqual(granted, vmString(wanted)) { return true}
+			}
+		}
+	}
+	vmSetPointer(vm, 10, vmString(vmTextFrom(native.PointerAdd(bytes, second + 1), length - second - 1)))
+	return false
+}
+
+// vmLateOp runs DEREF (89), DEADLINE (90), CATCHCHK (91), CLEANUP (92),
+// CLEANED (93), REQUIRE (94) and PROTECT (95, a marker only a scope trace
+// reads) outside vmExecuteLoop, whose frame is close to the native
+// backend's cap. It returns the next pc, -1 when the
 // active deadline expired and the marker is raised, or -2 when the run
 // fails.
 fn vmLateOp(vm int, base int, depth int, op int, a int, b int, c int, pc int) -> int {
@@ -7770,11 +7859,19 @@ fn vmLateOp(vm int, base int, depth int, op int, a int, b int, c int, pc int) ->
 		if vmDeref(vm, base, a, b) { return pc}
 		return 0 - 2
 	}
-	if op > 93 {
+	if op == 95 { return pc}
+	if op > 95 {
 		vmFail(vm, "unsupported instruction")
 		return 0 - 2
 	}
 	let target int = b + c * 65536
+	if op == 94 {
+		if vmRequire(vm, vmPointer(base, a), vmPointer(vmPointer(vm, 2), target)) {
+			if vmGet(vm, 32) != 0 { vmTraceRequired(vm, pc)}
+			return pc
+		}
+		return 0 - 2
+	}
 	if op == 90 {
 		vmSetPointer(vmOwnerWord(vm, depth), 0, vmStartDeadline(vm, a, target))
 		if vmCheckpoint(vm) { return pc}
@@ -7864,6 +7961,7 @@ fn vmUnwind(vm int, exception int, handlers int, count int, depth int, pc int, b
 			if outcome == 2 { return 2}
 			current = vmPointer(vm, 31)
 		}
+		if vmGet(vm, 32) != 0 { vmTraceLeave(vm, frameBase, false)}
 		level = level - 1
 		if level >= 0 {
 			let record int = native.PointerAdd(calls, level * 32)
@@ -7906,7 +8004,82 @@ fn vmWriteFailure(vm int) -> int {
 	return writeCString(2, "\n")
 }
 
-// vmExecute is the dispatch loop: nested range tests on the opcode, hot
+// vmExecute runs the function in slot 9. Under a scope trace (slot 32)
+// it enters that function in the trace and, once the loop stops, leaves
+// as failed every frame a runtime failure left open.
+fn vmExecute(vm int) -> int {
+	if vmGet(vm, 32) == 0 { return vmExecuteLoop(vm)}
+	let state int = vmPointer(vm, 32)
+	let start int = native.LoadU64(traceExtra(state, 1))
+	vmTraceCall(vm, vmGet(vm, 9))
+	let status int = vmExecuteLoop(vm)
+	for native.LoadU64(traceExtra(state, 1)) > start { vmTraceLeave(vm, native.Null(), false)}
+	return status
+}
+
+// vmTraceCall traces a VM call of function index once its frame is
+// pushed. The walker checks @requires before it enters a function in the
+// trace, so a function starting with REQUIRE (after PROTECT) is entered
+// when its last REQUIRE passes (vmTraceRequired); a failed one ends the
+// run with the function never entered.
+fn vmTraceCall(vm int, index int) {
+	let code int = vmPointer(vm, 0)
+	var at int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
+	if native.LoadU16(native.PointerAdd(code, at * 8)) == 95 { at = at + 1}
+	if native.LoadU16(native.PointerAdd(code, at * 8)) == 94 { native.StoreU64(traceExtra(vmPointer(vm, 32), 3), index + 1)
+	} else { vmTraceEnter(vm, index)}
+}
+
+// vmTraceRequired runs after a REQUIRE passes, with pc at the next
+// instruction: after the last one it enters the pending function.
+fn vmTraceRequired(vm int, pc int) {
+	if native.LoadU16(native.PointerAdd(vmPointer(vm, 0), pc * 8)) != 94 {
+		let slot int = traceExtra(vmPointer(vm, 32), 3)
+		let pending int = native.LoadU64(slot)
+		if pending > 0 {
+			native.StoreU64(slot, 0)
+			vmTraceEnter(vm, pending - 1)
+		}
+	}
+}
+
+// vmTraceEnter is the walker's callFunctionManaged and traceEnter for a
+// VM call of function index: it counts calls inside a protected call
+// (M20) and starts a protected call at a function that begins with
+// PROTECT (95). The trace keeps frames for the first 1024 levels.
+fn vmTraceEnter(vm int, index int) {
+	let state int = vmPointer(vm, 32)
+	let depth int = native.LoadU64(traceExtra(state, 1))
+	if native.LoadU64(traceExtra(state, 2)) > 0 { traceIncrement(state, 80)
+	} else {
+		let start int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
+		if native.LoadU16(native.PointerAdd(vmPointer(vm, 0), start * 8)) == 95 { native.StoreU64(traceExtra(state, 2), depth + 1)}
+	}
+	if depth < 1024 { traceEnter(state, index + 1, depth)}
+	native.StoreU64(traceExtra(state, 1), depth + 1)
+}
+
+// vmTraceLeave leaves the innermost traced frame. On a return, base holds
+// the result; a store.Read result's Status is its second field.
+fn vmTraceLeave(vm int, base int, success bool) {
+	let state int = vmPointer(vm, 32)
+	let depth int = native.LoadU64(traceExtra(state, 1)) - 1
+	native.StoreU64(traceExtra(state, 1), depth)
+	if depth < 1024 {
+		let frame int = traceFrame(state, depth)
+		var status int =-1
+		if success {
+			if native.LoadU64(native.PointerAdd(frame, 24)) > 0 { status = vmGet(vmPointer(base, 0), 2)}
+		}
+		traceFinish(state, loadTestPointer(frame), depth, status, success)
+	}
+	if native.LoadU64(traceExtra(state, 2)) == depth + 1 {
+		native.StoreU64(traceExtra(state, 2), 0)
+		traceIncrement(state, 88)
+	}
+}
+
+// vmExecuteLoop is the dispatch loop: nested range tests on the opcode, hot
 // instructions inline. native.backend.ax gives every function a fixed
 // native frame and refuses one whose locals exceed 7,900 bytes ("frame
 // exceeds native stack allocation"); this function is close to that cap,
@@ -7914,7 +8087,7 @@ fn vmWriteFailure(vm int) -> int {
 // vmHostNamed) that the loop calls, not inline here. Nesting depth was a
 // second limit while the runner's main stack was 8 MB; at 256 MB a
 // 200-arm else-if chain builds (TestM55DeepElseIfChain).
-fn vmExecute(vm int) -> int {
+fn vmExecuteLoop(vm int) -> int {
 	let code int = vmPointer(vm, 0)
 	let functions int = vmPointer(vm, 1)
 	let texts int = vmPointer(vm, 2)
@@ -8011,6 +8184,7 @@ fn vmExecute(vm int) -> int {
 						depth = depth + 1
 						base = callee
 						pc = vmU32(native.PointerAdd(record, 4))
+						if vmGet(vm, 32) != 0 { vmTraceCall(vm, a)}
 					}
 				}
 			} else if op == 19 {
@@ -8030,6 +8204,7 @@ fn vmExecute(vm int) -> int {
 					} else { raised = vmPointer(vm, 31)}
 				}
 				if leaving {
+					if vmGet(vm, 32) != 0 { vmTraceLeave(vm, base, true)}
 					if depth == 0 {
 						vmSet(vm, 11, b)
 						if b > 0 { vmSet(vm, 12, vmGet(base, 0))}
@@ -8214,6 +8389,7 @@ fn vmExecute(vm int) -> int {
 									depth = depth + 1
 									base = callee
 									pc = vmU32(native.PointerAdd(record, 4))
+									if vmGet(vm, 32) != 0 { vmTraceCall(vm, index)}
 								}
 							}
 						}
@@ -8230,7 +8406,6 @@ fn vmExecute(vm int) -> int {
 				} else if op == 69 {
 					raised = vmPointer(base, a)
 					if raised == native.Null() { vmFail(vm, "no active exception to rethrow"); status = 2; running = false}
-				} else if op == 70 { vmRecordSecondary(vmPointer(base, a), vmPointer(base, b))
 				} else if op < 89 {
 					if ! vmWide(vm, op, base, a, b, c) { status = 2; running = false}
 				} else {
@@ -8510,9 +8685,17 @@ fn vmRun(program int, start int, commandOnly bool) -> int {
 	vmSet(vm, 13, start)
 	vmSetPointer(vm, 17, program)
 	if vmGet(vm, 9) == vmDriverEntry() { return vmDriver(vm, commandOnly)}
+	let traceConfig int = call1(symbol("getenv"), "AXIOM_SCOPE_TRACE_CONFIG")
+	if traceConfig != native.Null() { return runTracedEntry(program, vm, native.Null(), textFromCString(traceConfig))}
 	let failed bool = vmExecute(vm) != 0
 	// As on the walker, processes the program still owns end with it.
 	if vmGet(vm, 14) != 0 { cleanupOwnedProcesses(vmPointer(vm, 14))}
+	return vmReport(vm, failed)
+}
+
+// vmReport ends a run: the failure on stderr and status 2, or the
+// entry's result on stdout.
+fn vmReport(vm int, failed bool) -> int {
 	if failed {
 		vmWriteFailure(vm)
 		return 2
@@ -8620,7 +8803,7 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 		}
 	} else {
 		let traceConfig int = call1(symbol("getenv"), "AXIOM_SCOPE_TRACE_CONFIG")
-		if traceConfig != native.Null() { return runTracedEntry(program, cliArguments, textFromCString(traceConfig))}
+		if traceConfig != native.Null() { return runTracedEntry(program, native.Null(), cliArguments, textFromCString(traceConfig))}
 		result = evaluateEntry(program, cliArguments)
 	}
 	if result == native.Null() {

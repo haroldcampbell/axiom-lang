@@ -78,6 +78,12 @@ use compiler.frontend
 //      cleanup takes pending and failure as secondaries, and pending becomes
 //      the marker once no cleanup is left)
 //   JMP with a = 1 is a loop iteration: it reads the clock first.
+//   94 REQUIRE parameter, T = descriptor text "scope field,token field|
+//      scope|message" (M25 entry check, before DEADLINE: the capability in
+//      the parameter must name the scope and hold a token granted for it,
+//      or the run fails with the message)
+//   95 PROTECT (first in a protected function, M20; does nothing, but a
+//      scope trace counts the calls it encloses)
 // Result values are records: field 0 success, field 1 payload. A generic
 // function gets one hidden parameter per constrained type parameter, after
 // its own: the integer width it is called with (63 int, 32 i32, 64 i64, 0
@@ -534,11 +540,14 @@ fn emitFunction(e Emitter, position int) {
 	e.Next = 0
 	e.Max = 0
 	e.Starts = append(e.Starts, here(e))
-	// A deadline function starts with DEADLINE; CALL looks for it there.
+	// A protected function (M20) starts with PROTECT, which only a scope
+	// trace reads: it changes how the walker reclaims memory, which the VM
+	// does not do yet. M25 entry checks come next, then DEADLINE, in the
+	// walker's order; CALL looks past PROTECT and REQUIRE for DEADLINE.
+	let protected bool = function.Protected
+	if protected { emit(e, 95, 0, 0, 0)}
+	requirePrologue(e, function)
 	if function.DeadlineMillis > 0 { deadlinePrologue(e, function)}
-	// The VM does not yet enforce M20/M25 entry checks (M55 S02 D1); refuse
-	// rather than run such a function unchecked.
-	if function.Protected || len(function.RequiredScopes) > 0 { fail(e, function.NameStart, "authorization on " + function.Name)}
 	e.Addressed = make(map[text] bool)
 	addressed(function.Body, e.Addressed)
 	for index := 0; index < len(function.Params); index ++ {
@@ -572,6 +581,27 @@ fn emitFunction(e Emitter, position int) {
 	if e.Max == 0 { e.Max = 1}
 	if e.Max > 65535 { fail(e, function.Start, "frame larger than 65535 slots")}
 	e.Frames = append(e.Frames, e.Max)
+}
+
+// requirePrologue emits a REQUIRE for each @requires (M25), in order. Its
+// descriptor text is "scope field,token field|scope|message", the message
+// being the walker's.
+fn requirePrologue(e Emitter, function frontend.FunctionInfo) -> bool {
+	if len(function.RequiredScopes) == 0 { return true}
+	let scopeField int = fieldSlot(e, "authority.Capability", "Scope")
+	let tokenField int = fieldSlot(e, "authority.Capability", "Token")
+	if scopeField < 0 || tokenField < 0 { return fail(e, function.NameStart, "authorization on " + function.Name)}
+	for index := 0; index < len(function.RequiredScopes); index ++ {
+		var parameter int =-1
+		for candidate := 0; candidate < len(function.Params); candidate ++ {
+			if function.Params[candidate].Name == function.RequiredParameters[index]{ parameter = candidate}
+		}
+		if parameter < 0 { return fail(e, function.NameStart, "authorization on " + function.Name)}
+		let scope text = function.RequiredScopes[index]
+		let message text = "authorization denied entering " + function.Name + " requiring scope " + scope
+		emitTarget(e, 94, parameter, textConstant(e, digits(scopeField) + "," + digits(tokenField) + "|" + scope + "|" + message))
+	}
+	return true
 }
 
 // deadlinePrologue emits DEADLINE: the M23 deadline in milliseconds and
@@ -848,6 +878,16 @@ fn record(e Emitter, type text) -> int {
 	let bare, named = e.RecordKeys["#" + type[last:]]
 	if named && bare >= 0 { return bare}
 	return-1
+}
+
+// digits writes a non-negative int in decimal. text(int) on a local
+// misbehaves on the tree walker, which also hosts this emitter.
+fn digits(value int) -> text {
+	let at int = value % 10
+	let all text = "0123456789"
+	let digit text = all[at: at + 1]
+	if value < 10 { return digit}
+	return digits(value / 10) + digit
 }
 
 fn fieldSlot(e Emitter, type text, name text) -> int {
