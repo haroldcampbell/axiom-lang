@@ -60,13 +60,14 @@ use compiler.intrinsics
 //   68 THROW payload, type text, location text (registers)
 //   69 RAISE a (raise the exception in a again)
 //   70 SECOND primary, secondary (note a cleanup exception, M34)
-// i64 values are pointers to immutable 8-byte cells (nil is 0), since a
-// runner integer and a slot move keep only 63 bits:
+// i64 values are raw 64-bit slot words like int (M55 S03); these
+// instructions check overflow as on the walker:
 //   71 WK a, text[k] (a literal's spelling)
 //   72 WADD a, b, c  73 WSUB  74 WMUL  75 WDIV  76 WMOD  77 WAND  78 WOR
-//   79 WXOR  80 WSHL  81 WSHR (c is an int count), checked as on the walker
-//   82 WEQ a, b, c  83 WLT  84 WLE   85 WFROM a, int b
-//   86 WTO a, b, width (63 for int, 32 for i32; checked)
+//   79 WXOR  80 WSHL  81 WSHR (c is an integer count), checked as on the walker
+//   82 WEQ a, b, c  83 WLT  84 WLE   85 WFROM a, int b (a move)
+//   86 WTO a, b, width (63 for int, which every i64 fits on the VM; 32
+//      for i32, checked)
 //   87 WTOA a, b     88 WNEG a, b
 //   89 DEREF a, b (a = field 0 of the cell in b; nil fails "cannot
 //      dereference value"). A variable whose address is taken lives in a
@@ -125,8 +126,9 @@ use compiler.intrinsics
 //
 // Host functions: 1 CLIOut, 2 CLIErr, 3 CLIArgs, 4 ReadBoundedFile,
 // 5 TextValidUTF8.
-// int arithmetic wraps at 63 bits, as on the tree walker. Integers wider than
-// 32 bits load from the int table.
+// int arithmetic wraps at 64 bits on the VM, whose slots are untagged (M55
+// S03); the tree walker wraps at 63. Integers wider than 32 bits load from
+// the int table.
 //
 // The bytes depend only on the program (M55-ABF-03): every table is filled
 // in first-reference order while functions are emitted in reference order
@@ -1145,12 +1147,13 @@ fn isFixedArray(type text) -> bool {
 }
 
 // referenceType reports a declared type whose values are heap objects:
-// texts, arrays, maps, i64 cells, records, function values and pointers.
+// texts, arrays, maps, records, function values and pointers (an i64 is
+// a slot word since M55 S03).
 // Unknown and generic types are not, so a hint never names a scalar.
 fn referenceType(e Emitter, type text) -> bool {
 	if type == "" { return false}
 	let kind text = typeKind(type)
-	if kind == "text" || kind == "bytes" || kind == "words" || kind == "map" || kind == "i64" { return true}
+	if kind == "text" || kind == "bytes" || kind == "words" || kind == "map" { return true}
 	let compact text = compactType(type)
 	if len(compact) > 3 && compact[: 3] == "fn(" { return true}
 	if len(compact) > 1 && compact[0] == '*' { return true}

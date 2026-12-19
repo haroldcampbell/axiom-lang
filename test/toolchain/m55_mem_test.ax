@@ -1,0 +1,34 @@
+module m55Mem
+use std.test
+use fixture_support
+
+// M55 S03 (values and memory): untagged 64-bit slots, object headers and
+// packed arrays, and the collector. These are VM behaviors the tree walker
+// does not share (it keeps 63-bit ints, M55-EQ-01), so each fixture in
+// testdata/m55/mem has checked-in expected output instead of a walker run.
+
+// onVM builds a staged fixture as ABF v3 and runs it with environment.
+fn onVM(name text, arguments[] text, environment[] text) -> test.CommandResult{
+	fixture_support.Stage("m55/mem", "mem")
+	let built test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "build", "-o", name + ".abf3.axb", "mem/" + name + ".ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
+	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + name + " failed: " + built.Stderr)
+	var runArguments[] text = [] text { "run", name + ".abf3.axb", "--"}
+	for index := 0; index < len(arguments); index ++ { runArguments = append(runArguments, arguments[index])}
+	return test.RunAxiomWith(test.Command{ Args: runArguments, Environment: environment})
+}
+
+// expectOnVM compares a fixture's run with mem/NAME.stdout, the expected
+// stderr and exit status.
+fn expectOnVM(name text, stderr text, status i32) {
+	let run test.CommandResult = onVM(name, [] text {}, [] text {})
+	let expected text = fixture_support.ReadFixtureText("mem/" + name + ".stdout")
+	fixture_support.Require(run.ExitStatus == status, name + ": exit " + raw.Decimal(run.ExitStatus) + ": " + run.Stderr)
+	fixture_support.Require(run.Stdout == expected, name + ": stdout differs\nexpected: " + expected + "\nVM: " + run.Stdout)
+	fixture_support.Require(run.Stderr == stderr, name + ": stderr differs\nexpected: " + stderr + "\nVM: " + run.Stderr)
+}
+
+// M55-MEM-01: int is a full 64-bit integer that wraps at 64 bits; i64
+// values, map keys and shift counts keep all 64 bits; an int that does not
+// fit i32 fails the conversion even when its low 63 bits would.
+fn TestM55RawSlots() { expectOnVM("b_int64", "runtime: i32 overflow\n", 2)}
