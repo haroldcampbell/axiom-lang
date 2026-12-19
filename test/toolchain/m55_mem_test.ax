@@ -92,3 +92,50 @@ fn TestM55Case5509Collector() {
 	fixture_support.Require(numberAfter(plain, "collections ") >= 1000, "plain: did not collect\n" + plain)
 	collectorRun("files", "files closed 400\n")
 }
+
+// mapOf is the reference map line axiom inspect prints for a function.
+fn mapOf(listing text, name text) -> text {
+	var at int = text.Index(listing, " " + name + " params ")
+	fixture_support.Require(at >= 0, "no function " + name + " in\n" + listing)
+	at = at + text.Index(listing[at:], "\n") + 1
+	let end int = at + text.Index(listing[at:], "\n")
+	return text.Trim(listing[at: end])
+}
+
+// M55-MEM-01: each function carries a reference map, and the collector
+// traces only the slots it names. A function of integers names none; one
+// with a text and an int parameter names the text's slot, not the int's;
+// a closure's capture is a reference, its int parameter is not. An 8 MB
+// array whose only reference is a returned function's stale slot is live
+// in no collection after that function returns, though the next call
+// collects at every safepoint over the same stack (before S03's maps it
+// stayed live in about 3,000).
+fn TestM55ReferenceMaps() {
+	let run test.CommandResult = onVM("e_maps", [] text {}, [] text { "AXIOM_VM_HEAP=trace", "AXIOM_VM_GC=stress"})
+	fixture_support.Require(run.ExitStatus == 0, "e_maps: exit " + raw.Decimal(run.ExitStatus) + ": " + run.Stderr)
+	fixture_support.RequireText(run.Stdout, "9900 n:42 1000007 2890\n")
+	var holding int = 0
+	var collections int = 0
+	var rest text = run.Stderr
+	for text.HasPrefix(rest, "gc ") {
+		collections ++
+		let line text = rest[: text.Index(rest, "\n")]
+		let live text = line[text.Index(line, ": live ") + 7:]
+		if numberAfter(live, "/") > 1000000 { holding ++}
+		rest = rest[len(line) + 1:]
+	}
+	fixture_support.Require(collections > 1000, "e_maps: too few collections\n" + run.Stderr)
+	fixture_support.Require(holding <= 1, "e_maps: the array stayed live in " + raw.Decimal(holding) + " collections")
+	let listing test.CommandResult = fixture_support.Run([] text { "inspect", "e_maps.abf3.axb"}, 0)
+	fixture_support.Require(mapOf(listing.Stdout, "main.sum") == "refs none", "sum: " + mapOf(listing.Stdout, "main.sum"))
+	let labelMap text = mapOf(listing.Stdout, "main.label")
+	fixture_support.Require(text.HasPrefix(labelMap, "refs r0 ") && ! text.Contains(labelMap, "r1 ") && ! text.Contains(labelMap, "r0-"),
+	"label: " + labelMap)
+	fixture_support.Stage("m55/vm", "vm")
+	let built test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "build", "-o", "closures.abf3.axb", "vm/g5_closures.ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
+	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of g5_closures failed: " + built.Stderr)
+	let closures test.CommandResult = fixture_support.Run([] text { "inspect", "closures.abf3.axb"}, 0)
+	fixture_support.RequireText(closures.Stdout, " main.main$0 params 2 results 1 frame 3 captures 1\n")
+	fixture_support.Require(mapOf(closures.Stdout, "main.main$0") == "refs r1", "closure: " + mapOf(closures.Stdout, "main.main$0"))
+}

@@ -6689,11 +6689,12 @@ fn writeFailureDetail(detail int) -> int {
 //
 // VM state slots: 0 code, 1 functions, 2 texts, 3 ints, 4 function count,
 // 5 stack, 6 stack end, 7 calls, 8 call capacity, 9 entry, 10 failure,
-// 11 result count, 12 result; 23-31 are the M23 deadline state (see
-// vmCheckpoint). A call record is [return pc, caller base, deadline the
-// callee owns, 1 when the callee is a defer thunk].
+// 11 result count, 12 result, 16 reference maps; 23-31 are the M23
+// deadline state (see vmCheckpoint). A call record is [return pc,
+// caller base, deadline the callee owns, 1 when the callee is a defer
+// thunk].
 
-fn vmGeneration() -> int { return 3}
+fn vmGeneration() -> int { return 4}
 fn vmAllocate(bytes int) -> int { return call2(vmLibc(304), native.Untag(bytes + 8), native.Untag(1))}
 
 // vmLibc is a C function the heap calls for every object, looked up once:
@@ -7048,10 +7049,11 @@ fn vmHeapReport(vm int) {
 // returns; and it runs no program code: there are no finalizers
 // (M55-MEM-04). Roots are the VM state slots, every live frame of every
 // stack segment (a callback runs on a stack of its own) and the call
-// records (they hold the deadlines frames own). A word is traced only when
-// it is the exact address of a heap object (vmHeapHas), so a slot holding
-// an integer, or a dead temporary, can retain an object but never
-// corrupt one.
+// records (they hold the deadlines frames own). In a frame, only the slots
+// its function's reference map names are traced (vmMarkFrame). A word is
+// traced only when it is the exact address of a heap object (vmHeapHas),
+// so a mapped slot that holds a dead temporary can retain an object but
+// never corrupt one.
 
 fn vmSafepoint(vm int, base int, pc int, depth int) {
 	var allowed bool = vmGet(vm, 55) == 0
@@ -7064,12 +7066,6 @@ fn vmSafepoint(vm int, base int, pc int, depth int) {
 		let stats int = vmPointer(vm, 54)
 		vmSet(stats, 16, vmGet(stats, 16) + 1)
 	}
-}
-
-// vmFrameTop is the end of the frame at base whose function holds pc.
-fn vmFrameTop(vm int, base int, pc int) -> int {
-	let record int = native.PointerAdd(vmPointer(vm, 1), vmFunctionAt(vm, pc) * 16)
-	return native.PointerAdd(base, native.LoadU16(native.PointerAdd(record, 12)) * 8)
 }
 
 // vmMark marks word's object, when word is the address of one, and pushes
@@ -7155,24 +7151,48 @@ fn vmTraceObject(vm int, object int) {
 	}
 }
 
-// vmMarkSegment marks a stack segment's live frames (from start to the
-// highest frame end of its call chain) and its call records.
-fn vmMarkSegment(vm int, start int, base int, pc int, depth int, calls int) {
-	var top int = vmFrameTop(vm, base, pc)
+// vmMarkSegment marks a stack segment's live frames, the current one and
+// each caller its call records hold, and the call records themselves.
+fn vmMarkSegment(vm int, base int, pc int, depth int, calls int) {
+	vmMarkFrame(vm, base, pc)
 	for level := 0; level < depth; level ++ {
 		let record int = native.PointerAdd(calls, level * 32)
 		for word := 0; word < 4; word ++ { vmMark(vm, vmWord(record, word))}
-		let callerTop int = vmFrameTop(vm, vmPointer(record, 1), vmGet(record, 0))
-		if native.RawLess(top, callerTop) { top = callerTop}
+		vmMarkFrame(vm, vmPointer(record, 1), vmGet(record, 0))
 	}
+}
+
+// vmClearFrame zeroes a frame's slots after its parameters (and a
+// closure's captures) as the function is entered, so a slot its reference
+// map names never holds a word an earlier call left there.
+fn vmClearFrame(frame int, params int, slots int) {
+	if slots > params { call3(vmLibc(320), native.PointerAdd(frame, params * 8), native.Null(), native.Untag((slots - params) * 8))}
+}
+
+// vmMarkFrame marks the slots of the frame at base, whose function holds
+// pc, that the function's reference map names (M55-MEM-01); scalar slots
+// are skipped. A caller's frame overlaps its callee's from the call's
+// base, so a slot there is traced when either map names it.
+fn vmMarkFrame(vm int, base int, pc int) {
+	let record int = native.PointerAdd(vmPointer(vm, 1), vmFunctionAt(vm, pc) * 16)
+	let frame int = native.LoadU16(native.PointerAdd(record, 12))
+	let refs int = native.PointerAdd(vmPointer(vm, 16), vmU32(record) * 4)
 	let region int = native.LoadU64(native.PointerAdd(vm, 296))
 	let limit int = native.LoadU64(native.PointerAdd(vm, 496))
-	var at int = start
-	for native.RawLess(at, top) {
-		let word int = native.LoadWord(at)
-		let offset int = native.Tag(word) - region
-		if offset >= 16 && offset < limit { vmMark(vm, word)}
-		at = native.PointerAdd(at, 8)
+	var first int = 0
+	for first < frame {
+		var bits int = vmU32(native.PointerAdd(refs, first / 8))
+		var slot int = first
+		for bits != 0 {
+			if bits & 1 != 0 {
+				let word int = vmWord(base, slot)
+				let offset int = native.Tag(word) - region
+				if offset >= 16 && offset < limit { vmMark(vm, word)}
+			}
+			bits = bits >> 1
+			slot = slot + 1
+		}
+		first = first + 32
 	}
 }
 
@@ -7187,10 +7207,10 @@ fn vmCollect(vm int, base int, pc int, depth int) {
 	vmSet(vm, 62, vmGet(heap, 1) * 65536)
 	vmSetPointer(vm, 63, vmPointer(heap, 3))
 	for slot := 0; slot < 36; slot ++ { vmMark(vm, vmWord(vm, slot))}
-	vmMarkSegment(vm, vmPointer(vm, 5), base, pc, depth, vmPointer(vm, 7))
+	vmMarkSegment(vm, base, pc, depth, vmPointer(vm, 7))
 	for index := 0; index < vmGet(vm, 50); index ++ {
 		let segment int = native.PointerAdd(vmPointer(vm, 49), index * 40)
-		vmMarkSegment(vm, vmPointer(segment, 0), vmPointer(segment, 1), vmGet(segment, 2), vmGet(segment, 3), vmPointer(segment, 4))
+		vmMarkSegment(vm, vmPointer(segment, 1), vmGet(segment, 2), vmGet(segment, 3), vmPointer(segment, 4))
 	}
 	var count int = vmGet(vm, 57)
 	for count > 0 {
@@ -7634,9 +7654,9 @@ fn vmNewText(length int) -> int {
 // vmLoad validates a payload and returns the VM state, or Null with the
 // reason in native global 10. The payload is "ABF3", generation, host set,
 // entry, section count and a section table (id, offset, bytes, count);
-// the nine sections follow back to back in id order (see
+// the ten sections follow back to back in id order (see
 // compiler/bytecode: texts, ints, types, functions, code, hosts, files,
-// spans, names).
+// spans, names, refs).
 fn vmLoad(payload int, length int) -> int {
 	if length < 20 { return rejectArtifact("truncated ABF v3 payload")}
 	if call3(symbol("memcmp"), payload, "ABF3", native.Untag(4)) != native.Null() { return rejectArtifact("invalid ABF v3 payload")}
@@ -7647,10 +7667,10 @@ fn vmLoad(payload int, length int) -> int {
 		return native.Null()
 	}
 	let entry int = vmU32(native.PointerAdd(payload, 12))
-	if vmU32(native.PointerAdd(payload, 16)) != 9 { return rejectArtifact("invalid ABF v3 section table")}
-	if length < 20 + 9 * 16 { return rejectArtifact("truncated ABF v3 section table")}
-	var expected int = 20 + 9 * 16
-	for index := 0; index < 9; index ++ {
+	if vmU32(native.PointerAdd(payload, 16)) != 10 { return rejectArtifact("invalid ABF v3 section table")}
+	if length < 20 + 10 * 16 { return rejectArtifact("truncated ABF v3 section table")}
+	var expected int = 20 + 10 * 16
+	for index := 0; index < 10; index ++ {
 		let row int = native.PointerAdd(payload, 20 + index * 16)
 		if vmU32(row) != index + 1 { return rejectArtifact("invalid ABF v3 section table")}
 		if vmU32(native.PointerAdd(row, 4)) != expected { return rejectArtifact("invalid ABF v3 section table")}
@@ -7687,6 +7707,7 @@ fn vmLoad(payload int, length int) -> int {
 	let functionTable int = native.PointerAdd(payload, vmSectionOffset(payload, 4))
 	let code int = native.PointerAdd(payload, vmSectionOffset(payload, 5))
 	let names int = native.PointerAdd(payload, vmSectionOffset(payload, 9))
+	let refs int = vmSectionCount(payload, 10)
 	if entry >= functions {
 		if entry != vmDriverEntry() { return rejectArtifact("invalid ABF v3 entry")}
 	}
@@ -7694,6 +7715,8 @@ fn vmLoad(payload int, length int) -> int {
 		let record int = native.PointerAdd(functionTable, index * 16)
 		if vmU32(native.PointerAdd(record, 4)) >= instructions { return rejectArtifact("invalid ABF v3 function")}
 		if vmU32(native.PointerAdd(names, index * 4)) >= texts { return rejectArtifact("invalid ABF v3 names")}
+		// The reference map has a bit for every frame slot.
+		if vmU32(record) + (native.LoadU16(native.PointerAdd(record, 12)) + 31) / 32 > refs { return rejectArtifact("invalid ABF v3 reference map")}
 	}
 	let hostTable int = vmLoadHosts(payload, hosts, textTable, texts)
 	if hostTable == native.Null() { return rejectArtifact("invalid ABF v3 host-call table")}
@@ -7720,6 +7743,7 @@ fn vmLoad(payload int, length int) -> int {
 	vmSetPointer(vm, 30, vmNewException(0, native.Tag(vmTextFrom("DeadlineExceeded", 16)), 0))
 	vmSetPointer(vm, 34, hostTable)
 	vmSetPointer(vm, 35, names)
+	vmSetPointer(vm, 16, native.PointerAdd(payload, vmSectionOffset(payload, 10)))
 	return vm
 }
 
@@ -7730,6 +7754,7 @@ fn vmSectionWidth(id int) -> int {
 	if id == 5 { return 8}
 	if id == 8 { return 16}
 	if id == 9 { return 4}
+	if id == 10 { return 4}
 	return 0
 }
 
@@ -9124,6 +9149,7 @@ fn vmExecuteLoop(vm int) -> int {
 						depth = depth + 1
 						base = callee
 						pc = vmU32(native.PointerAdd(record, 4))
+						vmClearFrame(callee, native.LoadU16(native.PointerAdd(record, 8)), frame)
 						if vmGet(vm, 32) != 0 { vmTraceCall(vm, a)}
 					}
 				}
@@ -9305,6 +9331,7 @@ fn vmExecuteLoop(vm int) -> int {
 									depth = depth + 1
 									base = callee
 									pc = vmU32(native.PointerAdd(record, 4))
+									vmClearFrame(callee, native.LoadU16(native.PointerAdd(record, 8)), frame)
 									if vmGet(vm, 32) != 0 { vmTraceCall(vm, index)}
 								}
 							}

@@ -16,8 +16,9 @@ use compiler.intrinsics
 //   2 ints:      i64 each
 //   3 types:     u32 name text, u32 fields, u32 text per field name; a
 //                record's NEWREC names its entry + 1 (0: untyped record)
-//   4 functions: u32 reserved (0), u32 first instruction, u16 parameters,
-//                u16 results, u16 frame slots, u16 captures
+//   4 functions: u32 first word of its reference map in section 10, u32
+//                first instruction, u16 parameters, u16 results, u16 frame
+//                slots, u16 captures
 //   5 code:      u16 op, u16 a, u16 b, u16 c per instruction
 //   6 hosts:     host-call table: u32 name text, u16 arguments, u16 record
 //                result codes, u16 code each (argument codes, then result
@@ -27,6 +28,10 @@ use compiler.intrinsics
 //                instruction order; every instruction that can fail has one
 //   9 names:     u32 text per function: its module.name (failure chains,
 //                scope traces and driver and test entries read it)
+//  10 refs:      u32 words of reference maps: per function, one bit a
+//                frame slot (bit k of word j is slot 32j + k), set when the
+//                slot can hold a reference; the collector traces only
+//                those (M55-MEM-01)
 //
 // Instructions (registers are frame slots; T is a 32-bit target in b, c):
 //    0 HALT              1 LI a, imm32        2 LK a, int[k]      3 MOV a, b
@@ -138,9 +143,10 @@ use compiler.intrinsics
 // section holds doubles; one would store IEEE-754 bit patterns like ints.
 // Generation 2 added the section table, the types, host-call and names
 // sections, and MOVE and DROP; generation 3 the fused compare-and-branch
-// instructions. A runner refuses other generations.
+// instructions; generation 4 the reference maps. A runner refuses other
+// generations.
 
-fn Generation() -> int { return 3}
+fn Generation() -> int { return 4}
 
 // OpNames names each instruction by its number ("-" is unused).
 fn OpNames() -> [] text {
@@ -247,6 +253,10 @@ type Emitter struct {
 	At int
 	Heap map[int] bool
 	Fails[] bool
+	Refs[] int
+	RefStarts[] int
+	Scalars map[text] bool
+	Writers[] bool
 }
 
 // Emit lowers the program reachable from entry and returns the payload.
@@ -257,7 +267,7 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		FileIndex: make(map[text] int), Lines: [] FileLines{}, Records: [] frontend.RecordInfo{}, RecordModules: [] text {}, RecordKeys: make(map[text] int),
 		TypeTable: [] int {}, TypeIndex: make(map[int] int), Hosts: [] HostEntry{}, HostIndex: make(map[text] int), Spans: [] int {}, Starts: [] int {}, Frames: [] int {},
 		Failed: false, Message: "", Module: "", Results: 0, File: 0, Source: "", Names: [] text {}, Registers: [] int {}, Types: [] text {},
-		Next: 0, Max: 0, Loops: [] Loop{}, Current: 0, Closures: 0, Captures: make(map[int] int), Defers: - 1,
+		Next: 0, Max: 0, Loops: [] Loop{}, Current: 0, Closures: 0, Captures: make(map[int] int), Defers: - 1, Refs: [] int {}, RefStarts: [] int {}, Scalars: make(map[text] bool), Writers: referenceWriters(),
 		Trys: [] TryState{}, Caught: - 1, Handler: - 1, Thunk: "",
 		Addressed: make(map[text] bool), Cells: make(map[int] bool), Blocks: 0, At: 0, Heap: make(map[int] bool), Fails: [] bool {}}
 	let opCount int = len(OpNames())
@@ -693,6 +703,114 @@ fn emitFunction(e Emitter, position int) {
 	if e.Max == 0 { e.Max = 1}
 	if e.Max > 65535 { fail(e, function.Start, "frame larger than 65535 slots")}
 	e.Frames = append(e.Frames, e.Max)
+	referenceMap(e, function, e.Starts[len(e.Starts) - 1], e.Max)
+}
+
+// referenceMap records which of a function's frame slots can hold a
+// reference (M55-MEM-01): the collector traces only those. Temporaries
+// carry no type, so the map comes from the code: a slot is scalar when
+// every write to it yields a scalar (an integer, bool or byte operation, a
+// scalar parameter or a call result declared scalar) or copies a scalar
+// slot. Any other write, a write whose type is unknown (a closure or host
+// call's results, a capture) or an entry slot of unknown type makes it a
+// reference. The map may name more slots than hold references, never
+// fewer. One bit a slot, 32 to a word, appended to e.Refs.
+fn referenceMap(e Emitter, function frontend.FunctionInfo, first int, frame int) {
+	let refs[] bool = make([] bool, frame)
+	// Entry slots: parameters by declared type (a closure's captures are
+	// parameters with no type), then hidden width parameters, which are
+	// integers unless captures share the entry slots.
+	let params int = len(function.Params)
+	for index := 0; index < params && index < frame; index ++ { refs[index] = !scalarType(e, function.Params[index].Type)}
+	if e.Captures[len(e.Starts) - 1] > 0 {
+		let widths int = len(widthParameters(function))
+		for index := params; index < params + widths && index < frame; index ++ { refs[index] = true}
+	}
+	let code[] int = e.Code
+	let writers[] bool = e.Writers
+	var copies[] int = [] int {}
+	for at := first * 4; at < len(code); at += 4 {
+		let op int = code[at]
+		if op == 3 || op == 96 {
+			copies = append(copies, code[at + 1], code[at + 2])
+		} else if op == 18 {
+			let b int = code[at + 2]
+			let callee frontend.FunctionInfo = e.All[e.Order[code[at + 1]]]
+			for index := 0; index < len(callee.Results) && b + index < frame; index ++ {
+				if ! scalarType(e, callee.Results[index]) { refs[b + index] = true}
+			}
+		} else if op == 19 {
+			let b int = code[at + 2]
+			for index := 0; index < b && index < frame; index ++ {
+				if index >= len(function.Results) || ! scalarType(e, function.Results[index]) { refs[index] = true}
+			}
+		} else if op == 30 || op == 53 || op == 65 || op == 108 {
+			// Results of unknown count and type replace the arguments.
+			for slot := code[at + 2]; slot < frame; slot ++ { refs[slot] = true}
+		} else if op == 93 {
+			refs[code[at + 1]] = true
+			refs[code[at + 2]] = true
+		} else if writers[op]{ refs[code[at + 1]] = true}
+	}
+	// Copies carry a reference from slot to slot until nothing changes.
+	var changed bool = len(copies) > 0
+	for changed {
+		changed = false
+		for at := 0; at < len(copies); at += 2 {
+			if refs[copies[at + 1]] && ! refs[copies[at]]{
+				refs[copies[at]] = true
+				changed = true
+			}
+		}
+	}
+	e.RefStarts = append(e.RefStarts, len(e.Refs))
+	for word := 0; word * 32 < frame; word ++ {
+		var bits int = 0
+		var mask int = 1
+		for bit := 0; bit < 32 && word * 32 + bit < frame; bit ++ {
+			if refs[word * 32 + bit]{ bits = bits | mask}
+			mask = mask * 2
+		}
+		e.Refs = append(e.Refs, bits)
+	}
+}
+
+// scalarType reports a declared type whose values are slot words, never
+// heap objects. Unknown, generic and interface types are not scalar. The
+// answer is kept per type text: reading a type is the pass's main cost.
+fn scalarType(e Emitter, type text) -> bool {
+	if type == "" { return false}
+	let known, found = e.Scalars[type]
+	if found { return known}
+	let kind text = typeKind(type)
+	let scalar bool = kind == "int" || kind == "bool" || kind == "byte" || kind == "i32" || kind == "i64"
+	e.Scalars[type] = scalar
+	return scalar
+}
+
+// referenceWriters marks, by instruction number, those whose register a
+// may receive a reference (see writesReference).
+fn referenceWriters() -> [] bool {
+	var writers[] bool = [] bool {}
+	for op := 0; op < len(OpNames()); op ++ { writers = append(writers, writesReference(op))}
+	return writers
+}
+
+// writesReference reports an instruction whose register a may receive a
+// reference: every instruction except those that write a scalar there
+// and those whose a is not a written register (CALL, HOST, HOSTN, CALLV
+// and NATIVE write a range of results instead; RET, CLEANED and the
+// copies MOV and MOVE are handled by referenceMap).
+fn writesReference(op int) -> bool {
+	// Scalar results in a.
+	if op == 1 || op == 2 || (op >= 4 && op <= 14) || op == 21 || op == 22 || op == 25 || op == 27 { return false}
+	if op >= 31 && op <= 44 { return false}
+	if op == 60 || op == 62 || op == 63 || (op >= 71 && op <= 86) || op == 88 { return false}
+	// a is not a written register.
+	if op == 0 || op == 15 || op == 16 || op == 17 || op == 18 || op == 19 || op == 29 || op == 30 { return false}
+	if op == 47 || op == 52 || op == 53 || op == 58 || op == 59 || op == 65 || op == 67 || op == 68 { return false}
+	if op == 69 || op == 70 || op == 90 || op == 94 || op == 95 || op == 97 || op >= 98 { return false}
+	return true
 }
 
 // requirePrologue emits a REQUIRE for each @requires (M25), in order. Its
@@ -3342,7 +3460,7 @@ fn hostResults(host int) -> int {
 
 // Sections, in this order (Sections lists their ids).
 fn Sections() -> [] text {
-	return[] text { "texts", "ints", "types", "functions", "code", "hosts", "files", "spans", "names"}
+	return[] text { "texts", "ints", "types", "functions", "code", "hosts", "files", "spans", "names", "refs"}
 }
 
 fn encode(e Emitter, entry int) -> text {
@@ -3359,7 +3477,7 @@ fn encode(e Emitter, entry int) -> text {
 		for field := 0; field < len(info.Fields); field ++ { textConstant(e, info.Fields[field].Name)}
 	}
 	let counts[] int = [] int { len(e.Texts), len(e.Ints), len(e.TypeTable), len(e.Order), len(e.Code) / 4, len(e.Hosts),
-		len(e.Files), len(e.Spans) / 4, len(names)}
+		len(e.Files), len(e.Spans) / 4, len(names), len(e.Refs)}
 	// The section table is written with zero offsets and sizes, then each
 	// section is appended in place and its row filled in.
 	var bytes[] byte = [] byte {}
@@ -3393,7 +3511,7 @@ fn encode(e Emitter, entry int) -> text {
 	for index := 0; index < len(e.Order); index ++ {
 		let function frontend.FunctionInfo = e.All[e.Order[index]]
 		let widths int = len(widthParameters(function))
-		bytes = put32(bytes, 0)
+		bytes = put32(bytes, e.RefStarts[index])
 		bytes = put32(bytes, e.Starts[index])
 		bytes = put16(bytes, len(function.Params) + widths)
 		bytes = put16(bytes, len(function.Results))
@@ -3418,6 +3536,8 @@ fn encode(e Emitter, entry int) -> text {
 	start = section(bytes, 8, start)
 	for index := 0; index < len(names); index ++ { bytes = put32(bytes, names[index])}
 	start = section(bytes, 9, start)
+	for index := 0; index < len(e.Refs); index ++ { bytes = put32(bytes, e.Refs[index])}
+	start = section(bytes, 10, start)
 	return text(bytes)
 }
 
@@ -3576,7 +3696,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 			out = add(out, "\nfunction " + digits(function - 1) + " " + names[function - 1] + " params " + digits(u16(p, record + 8)) +
 			" results " + digits(u16(p, record + 10)) + " frame " + digits(u16(p, record + 12)))
 			if u16(p, record + 14) > 0 { out = add(out, " captures " + digits(u16(p, record + 14)))}
-			out = add(out, "\n")
+			out = add(out, "\n  refs " + referenceSlots(p, offsets[9], counts[9], u32(p, record), u16(p, record + 12)) + "\n")
 			current = pc
 		}
 		let word int = offsets[4] + pc * 8
@@ -3589,6 +3709,29 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		out = add(out, line + "\n")
 	}
 	return text(out), true, ""
+}
+
+// referenceSlots lists the frame slots a function's reference map names,
+// with runs as rA-rB ("none" when it names none).
+fn referenceSlots(p[] byte, offset int, count int, first int, frame int) -> text {
+	var out text = ""
+	var slot int = 0
+	for slot < frame {
+		let word int = first + slot / 32
+		var set bool = false
+		if word < count { set = (u32(p, offset + word * 4) >>(slot % 32)) & 1 == 1}
+		if ! set { slot ++
+		} else {
+			var end int = slot
+			for end + 1 < frame && first + (end + 1) / 32 < count && (u32(p, offset + (first + (end + 1) / 32) * 4) >>((end + 1) % 32)) & 1 == 1 { end ++}
+			if out != "" { out = out + " "}
+			out = out + "r" + digits(slot)
+			if end > slot { out = out + "-r" + digits(end)}
+			slot = end + 1
+		}
+	}
+	if out == "" { return "none"}
+	return out
 }
 
 // operands formats an instruction's operands for Inspect; registers are rN
