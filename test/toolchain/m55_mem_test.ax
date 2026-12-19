@@ -1,5 +1,6 @@
 module m55Mem
 use std.test
+use std.text
 use fixture_support
 
 // M55 S03 (values and memory): untagged 64-bit slots, object headers and
@@ -7,12 +8,15 @@ use fixture_support
 // does not share (it keeps 63-bit ints, M55-EQ-01), so each fixture in
 // testdata/m55/mem has checked-in expected output instead of a walker run.
 
-// onVM builds a staged fixture as ABF v3 and runs it with environment.
+// onVM builds a staged fixture as ABF v3, once a test, and runs it with
+// environment.
 fn onVM(name text, arguments[] text, environment[] text) -> test.CommandResult{
-	fixture_support.Stage("m55/mem", "mem")
-	let built test.CommandResult = test.RunAxiomWith(test.Command{
-		Args: [] text { "build", "-o", name + ".abf3.axb", "mem/" + name + ".ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
-	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + name + " failed: " + built.Stderr)
+	if ! test.WorkspaceExists("mem") { fixture_support.Stage("m55/mem", "mem")}
+	if ! test.WorkspaceExists(name + ".abf3.axb") {
+		let built test.CommandResult = test.RunAxiomWith(test.Command{
+			Args: [] text { "build", "-o", name + ".abf3.axb", "mem/" + name + ".ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
+		fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + name + " failed: " + built.Stderr)
+	}
 	var runArguments[] text = [] text { "run", name + ".abf3.axb", "--"}
 	for index := 0; index < len(arguments); index ++ { runArguments = append(runArguments, arguments[index])}
 	return test.RunAxiomWith(test.Command{ Args: runArguments, Environment: environment})
@@ -32,3 +36,59 @@ fn expectOnVM(name text, stderr text, status i32) {
 // values, map keys and shift counts keep all 64 bits; an int that does not
 // fit i32 fails the conversion even when its low 63 bits would.
 fn TestM55RawSlots() { expectOnVM("b_int64", "runtime: i32 overflow\n", 2)}
+
+// Case 5508 (M55-MEM-01, M55-MEM-02), with AXIOM_VM_HEAP=1 as the
+// inspection probe: a []i32 of a million elements owns a 4,000,000-byte
+// buffer (the []Point of 1,000 references adds 8,000), and each of the
+// 1,000 Point records is one 56-byte block: a 16-byte header, its type
+// and four 8-byte fields, the i32 among them (the other record is the
+// VM's deadline marker exception). i32 extremes survive packed storage.
+fn TestM55Case5508PackedLayout() {
+	let run test.CommandResult = onVM("c_layout", [] text {}, [] text { "AXIOM_VM_HEAP=1"})
+	fixture_support.Require(run.ExitStatus == 0, "c_layout: exit " + raw.Decimal(run.ExitStatus) + ": " + run.Stderr)
+	fixture_support.RequireText(run.Stdout, "-2147483648 2147483647 0 1000000 499500\n")
+	fixture_support.RequireText(run.Stderr, "heap: buffers 4/4008000 ")
+	fixture_support.RequireText(run.Stderr, " record 1001/56072 ")
+}
+
+// numberAfter reads the decimal number that follows marker in report.
+fn numberAfter(report text, marker text) -> int {
+	var at int = text.Index(report, marker)
+	fixture_support.Require(at >= 0, "no \"" + marker + "\" in " + report)
+	at = at + len(marker)
+	var number int = 0
+	for at < len(report) && report[at] >= '0' && report[at] <= '9' {
+		number = number * 10 + int(report[at] - '0')
+		at ++
+	}
+	return number
+}
+
+// collectorRun runs d_collector in mode with a collection at every
+// safepoint and the heap report.
+fn collectorRun(mode text, stdout text) -> text {
+	let run test.CommandResult = onVM("d_collector", [] text { mode}, [] text { "AXIOM_VM_HEAP=1", "AXIOM_VM_GC=stress"})
+	fixture_support.Require(run.ExitStatus == 0, "d_collector " + mode + ": exit " + raw.Decimal(run.ExitStatus) + ": " + run.Stderr)
+	fixture_support.RequireText(run.Stdout, stdout)
+	return run.Stderr
+}
+
+// Case 5509 (M55-MEM-03, M55-MEM-04): 20,000 cyclic graphs of two records
+// and two closures are reclaimed (the collector traces, it does not
+// count); a protected (M20) function's safepoints defer the collection
+// that comes due until it returns, while the same unprotected loop
+// collects; and defer closes every file handle at scope exit while a
+// collection runs at every safepoint: nothing waits for a finalizer.
+fn TestM55Case5509Collector() {
+	let cycles text = collectorRun("cycles", "cycles 200010000\n")
+	fixture_support.Require(numberAfter(cycles, " closure ") == 40000, "cycles: closures\n" + cycles)
+	fixture_support.Require(numberAfter(cycles, " freed ") >= 119900, "cycles: graphs not reclaimed\n" + cycles)
+	fixture_support.Require(numberAfter(cycles, " live ") < 100, "cycles: graphs still live\n" + cycles)
+	let kernel text = collectorRun("kernel", "kernel kernel 499500\n")
+	let plain text = collectorRun("plain", "plain plain 499500\n")
+	fixture_support.Require(numberAfter(kernel, " deferred ") >= 1000, "kernel: no deferred safepoints\n" + kernel)
+	fixture_support.Require(numberAfter(kernel, "collections ") < 20, "kernel: collected while protected\n" + kernel)
+	fixture_support.Require(numberAfter(plain, " deferred ") == 0, "plain: deferred\n" + plain)
+	fixture_support.Require(numberAfter(plain, "collections ") >= 1000, "plain: did not collect\n" + plain)
+	collectorRun("files", "files closed 400\n")
+}

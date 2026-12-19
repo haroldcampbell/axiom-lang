@@ -36,6 +36,7 @@ use compiler.intrinsics
 //   16 JT a, T          17 JF a, T           18 CALL fn, base, argc
 //   19 RET base, count  20 TK a, text[k]     21 TLEN a, b        22 TIDX a, b, c
 //   23 TCAT a, b, c     24 ITOA a, b         25 TEQ a, b, c      26 MAKE a, len, size
+//      (size: element bytes, 1 for []byte, 4 for []i32, else 8)
 //   27 ALEN a, b        28 ALD a, b, c       29 AST a, b, c      30 HOST id, base, argc
 //   31 BYTE a, b        32 ADDI a, b, imm16  33 AND              34 OR
 //   35 XOR              36 SHL               37 SHR              38 ADD32
@@ -904,8 +905,7 @@ fn declareNames(e Emitter, node frontend.BodyNode, names[] frontend.FrontToken, 
 			if ! intoAs(e, values[index], declared, base + index) { return false}
 			if isFixedArray(declared) {
 				// A declared [N]T holds its own copy, as on the walker.
-				var size int = 8
-				if typeKind(declared) == "bytes" { size = 1}
+				let size int = elementSize(declared)
 				let length int = temp(e)
 				let copy int = temp(e)
 				emit(e, 27, length, base + index, 0)
@@ -963,8 +963,15 @@ fn zero(e Emitter, node frontend.BodyNode, declared text, target int) -> bool {
 	return fail(e, node.Token.Start, "zero value of " + declared)
 }
 
-fn elementSize(kind text) -> int {
+// elementSize is the bytes an element of an array or slice type takes:
+// []byte and []i32 are packed (M55-MEM-02), every other element is a
+// slot word. The VM reads the size from each array, so arrays built by
+// host calls (8-byte elements) and packed ones mix safely.
+fn elementSize(type text) -> int {
+	let compact text = compactType(type)
+	let kind text = typeKind(compact)
 	if kind == "bytes" { return 1}
+	if kind == "words" && compact[textIndex(compact, "]") + 1:] == "i32" { return 4}
 	return 8
 }
 
@@ -1118,7 +1125,7 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	let array int = temp(e)
 	let length int = temp(e)
 	loadInteger(e, length, len(elements))
-	emit(e, 26, array, length, elementSize(kind))
+	emit(e, 26, array, length, elementSize(node.Checked.Type))
 	for index := 0; index < len(elements); index ++ {
 		if elements[index].Kind == "keyed" { return fail(e, elements[index].Token.Start, "keyed slice element")}
 		let position int = temp(e)
@@ -2528,10 +2535,8 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 	}
 	if name == "make" && len(arguments) == 2 {
 		let kind text = typeKind(node.Checked.Type)
-		var size int = 0
-		if kind == "bytes" { size = 1}
-		if kind == "words" { size = 8}
-		if size == 0 { return 0, true, fail(e, node.Token.Start, "make of " + node.Checked.Type)}
+		if kind != "bytes" && kind != "words" { return 0, true, fail(e, node.Token.Start, "make of " + node.Checked.Type)}
+		let size int = elementSize(node.Checked.Type)
 		let length, ok = operand(e, arguments[1])
 		if ! ok { return 0, true, false}
 		emit(e, 26, target, length, size)

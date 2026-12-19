@@ -160,8 +160,15 @@ fn initializeFoundation() -> int {
 	native.GlobalStore(41, call2(native.GlobalLoad(0), nullClass, nullSelector))
 	native.GlobalStore(42, call3(native.GlobalLoad(0), native.GlobalLoad(7), boolSelector, native.Untag(1)))
 	native.GlobalStore(43, call3(native.GlobalLoad(0), native.GlobalLoad(7), boolSelector, native.Untag(0)))
-	let bytes int = call1(symbol("malloc"), native.Untag(296))
+	let bytes int = call1(symbol("malloc"), native.Untag(336))
 	if bytes == native.Null() { return 0}
+	// Offset 296 holds the active VM heap (M55 S03), none yet; 304-328 the
+	// C functions the heap calls for every object (vmLibc).
+	native.StoreU64(native.PointerAdd(bytes, 296), native.Tag(native.Null()))
+	native.StoreU64(native.PointerAdd(bytes, 304), native.Tag(native.Symbol("calloc")))
+	native.StoreU64(native.PointerAdd(bytes, 312), native.Tag(native.Symbol("free")))
+	native.StoreU64(native.PointerAdd(bytes, 320), native.Tag(native.Symbol("memset")))
+	native.StoreU64(native.PointerAdd(bytes, 328), native.Tag(native.Symbol("memcpy")))
 	for index := 0; index < 256; index ++ { native.StoreU8(native.PointerAdd(bytes, index), index)}
 	let createNameTable int = symbol("CFDictionaryCreateMutable")
 	let strings int = call4(createNameTable, native.Null(), native.Null(), native.Null(), native.Null())
@@ -6687,7 +6694,15 @@ fn writeFailureDetail(detail int) -> int {
 // callee owns, 1 when the callee is a defer thunk].
 
 fn vmGeneration() -> int { return 3}
-fn vmAllocate(bytes int) -> int { return call2(symbol("calloc"), native.Untag(bytes + 8), native.Untag(1))}
+fn vmAllocate(bytes int) -> int { return call2(vmLibc(304), native.Untag(bytes + 8), native.Untag(1))}
+
+// vmLibc is a C function the heap calls for every object, looked up once:
+// 304 calloc, 312 free, 320 memset, 328 memcpy (offsets in the runner's
+// global buffer).
+fn vmLibc(offset int) -> int { return native.Untag(native.LoadU64(native.PointerAdd(native.GlobalLoad(4), offset)))}
+
+// vmFree frees a block from vmAllocate.
+fn vmFree(block int) { call1(vmLibc(312), block)}
 fn vmGet(base int, index int) -> int { return native.LoadU64(native.PointerAdd(base, index * 8))}
 fn vmSet(base int, index int, value int) { native.StoreU64(native.PointerAdd(base, index * 8), value)}
 fn vmWord(base int, index int) -> int { return native.LoadWord(native.PointerAdd(base, index * 8))}
@@ -6706,12 +6721,640 @@ fn vmLength(object int) -> int {
 	return vmGet(object, 0)
 }
 
+// M55 S03 heap (M55-MEM-02). Every VM object has a 16-byte header before
+// its address: word -2 is its kind (1 text, 2 array, 3 map, 4 record,
+// 5 closure) + 16 when marked + 32 once a DROP hint named it, word -1 its
+// size in bytes. Records are flat: [type][fields], one word a field. An
+// array's elements and a map's slots live in a buffer the object owns,
+// packed at 1 byte for []byte and 4 for []i32, and are freed with it or
+// when they grow (no other object refers to the buffer). Text literals
+// are not heap objects: they live as long as the VM.
+//
+// Objects live in a region of 64 KB pages the heap reserves (vmPageHeap).
+// A page holds slots of one size, or is part of one large object; the page
+// table says which. The collector traces a word only when it is the exact
+// address of a live object (vmHeapHas), so an integer or a stale slot can
+// retain an object but never corrupt one.
+//
+// The heap's state is in VM slots 36-61: 36 the page heap, 38 live
+// objects, 39 bytes allocated since the last collection, 40 the
+// collection threshold, 41 collections, 42 the protected (M20) root's
+// depth + 1, 43 mode (0 normal, 1 stress, 2 off), 44 objects freed,
+// 45 live bytes after the last collection, 46-48 the base, pc and depth
+// of the latest host call (a callback's outer frames), 49 stack segments
+// of callbacks, 50 their count, 51 collection due, 52 objects allocated,
+// 53 bytes allocated, 54 statistics (objects and bytes by kind; kind 0
+// counts owned buffers; 16 safepoints a protected function deferred), 55 protected callers of callbacks, 56 mark
+// stack, 57 its count, 58 its capacity, 59 report (AXIOM_VM_HEAP),
+// 60 objects marked, 61 the heap active before this VM; during a
+// collection 37, 62 and 63 hold the region's start, the bytes of its
+// pages in use and its page table (vmMark).
+
+fn vmHeap() -> int { return native.Untag(native.LoadU64(native.PointerAdd(native.GlobalLoad(4), 296)))}
+fn vmSetHeap(vm int) { native.StoreU64(native.PointerAdd(native.GlobalLoad(4), 296), native.Tag(vm))}
+
+// vmMinimumThreshold is the allocation that starts the first collection
+// and the least between two (8 MB).
+fn vmMinimumThreshold() -> int { return 8388608}
+
+fn vmHeapInit(vm int) {
+	vmSetPointer(vm, 61, vmHeap())
+	vmSetPointer(vm, 36, vmPageHeap())
+	vmSet(vm, 40, vmMinimumThreshold())
+	vmSetPointer(vm, 49, vmAllocate(256 * 40))
+	vmSetPointer(vm, 54, vmAllocate(17 * 8))
+	vmSetPointer(vm, 56, vmAllocate(4096 * 8))
+	vmSet(vm, 58, 4096)
+	let mode int = call1(symbol("getenv"), "AXIOM_VM_GC")
+	if mode != native.Null() {
+		if call2(symbol("strcmp"), mode, "stress") == native.Null() { vmSet(vm, 43, 1)}
+		if call2(symbol("strcmp"), mode, "off") == native.Null() { vmSet(vm, 43, 2)}
+	}
+	let report int = call1(symbol("getenv"), "AXIOM_VM_HEAP")
+	if report != native.Null() {
+		vmSet(vm, 59, 1)
+		if call2(symbol("strcmp"), report, "trace") == native.Null() { vmSet(vm, 59, 2)}
+	}
+	vmSetHeap(vm)
+}
+
+// vmRegionBytes is the address space a heap reserves (32 GB); pages hold
+// memory only once they are used.
+fn vmRegionBytes() -> int { return 34359738368}
+
+// vmPageHeap reserves a heap's region and makes its page state: [0] the
+// region's address (a number), [1] pages in use from its start, [2] pages
+// in the region, [3] the page table (a word a page), [4] free page runs
+// ([first page, count] pairs), [5] their count, [6] their capacity; for
+// each slot size s (16 to 2048 bytes, index s / 16): [8 + index] its free
+// list, [137 + index] the next unused slot of its current page and
+// [266 + index] that page's end (numbers).
+fn vmPageHeap() -> int {
+	let heap int = vmAllocate(395 * 8)
+	let base int = call6(symbol("mmap"), native.Null(), native.Untag(vmRegionBytes()), native.Untag(3), native.Untag(4098), native.Untag(-1), native.Null())
+	if native.Tag(base) == - 1 { vmOutOfMemory()}
+	vmSet(heap, 0, native.Tag(base))
+	vmSet(heap, 2, vmRegionBytes() / 65536)
+	vmSetPointer(heap, 3, vmAllocate(vmRegionBytes() / 65536 * 8))
+	vmSetPointer(heap, 4, vmAllocate(256 * 16))
+	vmSet(heap, 6, 256)
+	return heap
+}
+
+fn vmOutOfMemory() {
+	writeCString(2, "runtime: out of memory\n")
+	call1(symbol("exit"), native.Untag(2))
+}
+
+// vmSlotSize is the slot an object of total bytes (header included) takes:
+// a multiple of 16 up to 256 bytes, then of 64, 128 and 256 up to 2048.
+// Larger objects take whole pages.
+fn vmSlotSize(total int) -> int {
+	if total <= 256 { return(total + 15) / 16 * 16}
+	if total <= 512 { return(total + 63) / 64 * 64}
+	if total <= 1024 { return(total + 127) / 128 * 128}
+	return(total + 255) / 256 * 256
+}
+
+fn vmPageAddress(heap int, page int) -> int { return native.Untag(vmGet(heap, 0) + page * 65536)}
+
+// vmTakePages returns the first of count free pages in a row, zeroed: a
+// freed run (first fit) or pages past those in use, which are zero already.
+fn vmTakePages(heap int, count int) -> int {
+	let runs int = vmPointer(heap, 4)
+	for index := 0; index < vmGet(heap, 5); index ++ {
+		let first int = vmGet(runs, index * 2)
+		let length int = vmGet(runs, index * 2 + 1)
+		if length >= count {
+			if length == count {
+				let last int = vmGet(heap, 5) - 1
+				vmSet(runs, index * 2, vmGet(runs, last * 2))
+				vmSet(runs, index * 2 + 1, vmGet(runs, last * 2 + 1))
+				vmSet(heap, 5, last)
+			} else {
+				vmSet(runs, index * 2, first + count)
+				vmSet(runs, index * 2 + 1, length - count)
+			}
+			call3(vmLibc(320), vmPageAddress(heap, first), native.Null(), native.Untag(count * 65536))
+			return first
+		}
+	}
+	let first int = vmGet(heap, 1)
+	if first + count > vmGet(heap, 2) { vmOutOfMemory()}
+	vmSet(heap, 1, first + count)
+	return first
+}
+
+// vmFreePages returns count pages from first to the free runs, joined with
+// the runs next to them, and lets the system reclaim their memory.
+fn vmFreePages(heap int, first int, count int) {
+	let table int = vmPointer(heap, 3)
+	for page := first; page < first + count; page ++ { vmSet(table, page, 0)}
+	call3(symbol("madvise"), vmPageAddress(heap, first), native.Untag(count * 65536), native.Untag(5))
+	var start int = first
+	var length int = count
+	let runs int = vmPointer(heap, 4)
+	var index int = 0
+	for index < vmGet(heap, 5) {
+		let other int = vmGet(runs, index * 2)
+		let otherLength int = vmGet(runs, index * 2 + 1)
+		if other + otherLength == start || start + length == other {
+			if other < start { start = other}
+			length = length + otherLength
+			let last int = vmGet(heap, 5) - 1
+			vmSet(runs, index * 2, vmGet(runs, last * 2))
+			vmSet(runs, index * 2 + 1, vmGet(runs, last * 2 + 1))
+			vmSet(heap, 5, last)
+		} else { index = index + 1}
+	}
+	let count2 int = vmGet(heap, 5)
+	if count2 == vmGet(heap, 6) {
+		let grown int = vmAllocate(count2 * 32)
+		call3(vmLibc(328), grown, runs, native.Untag(count2 * 16))
+		vmFree(runs)
+		vmSetPointer(heap, 4, grown)
+		vmSet(heap, 6, count2 * 2)
+	}
+	vmSet(vmPointer(heap, 4), count2 * 2, start)
+	vmSet(vmPointer(heap, 4), count2 * 2 + 1, length)
+	vmSet(heap, 5, count2 + 1)
+}
+
+// vmObject allocates a zeroed VM object of kind with bytes of payload: a
+// slot of its size class, or pages of its own when it is larger than 2048
+// bytes. Without an active heap (runner set-up) it is never freed.
+fn vmObject(kind int, bytes int) -> int {
+	let vm int = vmHeap()
+	var block int = native.Null()
+	if vm == native.Null() { block = vmAllocate(bytes + 16)
+	} else {
+		let heap int = vmPointer(vm, 36)
+		var total int = bytes + 16
+		if total < 32 { total = 32}
+		if total <= 2048 {
+			let size int = vmSlotSize(total)
+			let index int = size / 16
+			block = vmPointer(heap, 8 + index)
+			if block != native.Null() { vmSetPointer(heap, 8 + index, vmPointer(block, 1))
+			} else {
+				var next int = vmGet(heap, 137 + index)
+				if next == 0 || next + size > vmGet(heap, 266 + index) {
+					let page int = vmTakePages(heap, 1)
+					vmSet(vmPointer(heap, 3), page, size)
+					next = vmGet(heap, 0) + page * 65536
+					vmSet(heap, 266 + index, next + 65536)
+				}
+				block = native.Untag(next)
+				vmSet(heap, 137 + index, next + size)
+			}
+		} else {
+			let count int = (total + 65535) / 65536
+			let page int = vmTakePages(heap, count)
+			let table int = vmPointer(heap, 3)
+			vmSet(table, page, 65536 + count)
+			for more := 1; more < count; more ++ { vmSet(table, page + more, 1)}
+			block = vmPageAddress(heap, page)
+		}
+		vmSet(vm, 38, vmGet(vm, 38) + 1)
+		vmSet(vm, 52, vmGet(vm, 52) + 1)
+		let stats int = vmPointer(vm, 54)
+		vmSet(stats, kind, vmGet(stats, kind) + 1)
+		vmSet(stats, kind + 6, vmGet(stats, kind + 6) + bytes + 16)
+		vmHeapCharge(vm, bytes + 16)
+	}
+	vmSet(block, 0, kind)
+	vmSet(block, 1, bytes)
+	return native.PointerAdd(block, 16)
+}
+
+// vmBuffer allocates an owned element or slot buffer and counts it.
+fn vmBuffer(bytes int) -> int {
+	let vm int = vmHeap()
+	if vm != native.Null() {
+		let stats int = vmPointer(vm, 54)
+		vmSet(stats, 0, vmGet(stats, 0) + 1)
+		vmSet(stats, 6, vmGet(stats, 6) + bytes)
+		vmHeapCharge(vm, bytes)
+	}
+	return vmAllocate(bytes)
+}
+
+fn vmHeapCharge(vm int, bytes int) {
+	vmSet(vm, 53, vmGet(vm, 53) + bytes)
+	vmSet(vm, 39, vmGet(vm, 39) + bytes)
+	if vmGet(vm, 43) == 1 { vmSet(vm, 51, 1)
+	} else if vmGet(vm, 43) == 0 {
+		if vmGet(vm, 39) >= vmGet(vm, 40) { vmSet(vm, 51, 1)}
+	}
+}
+
+// vmHeapHas reports whether word is the address of a live object in the
+// heap: inside the pages in use, at a slot boundary of its page's size
+// (or 16 bytes into a large object's first page), with a header.
+fn vmHeapHas(vm int, word int) -> bool {
+	let heap int = vmPointer(vm, 36)
+	let offset int = native.Tag(word) - vmGet(heap, 0)
+	if offset < 16 { return false}
+	if offset >= vmGet(heap, 1) * 65536 { return false}
+	if offset & 15 != 0 { return false}
+	let size int = vmGet(vmPointer(heap, 3), offset / 65536)
+	let within int = (offset & 65535) - 16
+	if size <= 1 { return false}
+	if size > 65536 {
+		if within != 0 { return false}
+	} else {
+		if within < 0 { return false}
+		if within - within / size * size != 0 { return false}
+	}
+	return vmGet(vmHeader(word), 0) != 0
+}
+
+fn vmHeader(object int) -> int { return native.PointerAdd(object, 0 - 16)}
+
+// vmDropHint notes a DROP (97) of a heap object for the coverage report
+// (Idea 41 guard 2): statistics 14 counts objects a hint named, 15 those
+// a later collection found dead.
+fn vmDropHint(vm int, word int) {
+	if vmGet(vm, 59) != 0 {
+		if vmHeapHas(vm, word) {
+			let header int = vmHeader(word)
+			let flags int = vmGet(header, 0)
+			if flags & 32 == 0 {
+				vmSet(header, 0, flags + 32)
+				let stats int = vmPointer(vm, 54)
+				vmSet(stats, 14, vmGet(stats, 14) + 1)
+			}
+		}
+	}
+}
+
+// vmHeapReport writes AXIOM_VM_HEAP's summary to stderr.
+fn vmHeapReport(vm int) {
+	let stats int = vmPointer(vm, 54)
+	writeCString(2, "heap: collections ")
+	vmWriteDecimal(vmGet(vm, 41))
+	writeCString(2, " allocated ")
+	vmWriteDecimal(vmGet(vm, 52))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(vm, 53))
+	writeCString(2, " freed ")
+	vmWriteDecimal(vmGet(vm, 44))
+	writeCString(2, " live ")
+	vmWriteDecimal(vmGet(vm, 38))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(vm, 45))
+	writeCString(2, " gc-ms ")
+	vmWriteDecimal(vmGet(stats, 12) / 1000000)
+	writeCString(2, " max-pause-ms ")
+	vmWriteDecimal(vmGet(stats, 13) / 1000000)
+	writeCString(2, " dropped ")
+	vmWriteDecimal(vmGet(stats, 14))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 15))
+	writeCString(2, " deferred ")
+	vmWriteDecimal(vmGet(stats, 16))
+	writeCString(2, "\nheap: buffers ")
+	vmWriteDecimal(vmGet(stats, 0))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 6))
+	writeCString(2, " text ")
+	vmWriteDecimal(vmGet(stats, 1))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 7))
+	writeCString(2, " array ")
+	vmWriteDecimal(vmGet(stats, 2))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 8))
+	writeCString(2, " map ")
+	vmWriteDecimal(vmGet(stats, 3))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 9))
+	writeCString(2, " record ")
+	vmWriteDecimal(vmGet(stats, 4))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 10))
+	writeCString(2, " closure ")
+	vmWriteDecimal(vmGet(stats, 5))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 11))
+	writeCString(2, "\n")
+}
+
+// M55-MEM-03 collector: non-moving mark-sweep. It runs only between
+// instructions (vmSafepoint, at the bottom of the dispatch loop) once
+// allocation since the last collection reaches the threshold, so code
+// that does not allocate never triggers one; never while a protected (M20)
+// function is on the stack, which defers it until the protected root
+// returns; and it runs no program code: there are no finalizers
+// (M55-MEM-04). Roots are the VM state slots, every live frame of every
+// stack segment (a callback runs on a stack of its own) and the call
+// records (they hold the deadlines frames own). A word is traced only when
+// it is the exact address of a heap object (vmHeapHas), so a slot holding
+// an integer, or a dead temporary, can retain an object but never
+// corrupt one.
+
+fn vmSafepoint(vm int, base int, pc int, depth int) {
+	var allowed bool = vmGet(vm, 55) == 0
+	let root int = vmGet(vm, 42)
+	if root != 0 {
+		if depth + 1 >= root { allowed = false} else { vmSet(vm, 42, 0)}
+	}
+	if allowed { vmCollect(vm, base, pc, depth)
+	} else {
+		let stats int = vmPointer(vm, 54)
+		vmSet(stats, 16, vmGet(stats, 16) + 1)
+	}
+}
+
+// vmFrameTop is the end of the frame at base whose function holds pc.
+fn vmFrameTop(vm int, base int, pc int) -> int {
+	let record int = native.PointerAdd(vmPointer(vm, 1), vmFunctionAt(vm, pc) * 16)
+	return native.PointerAdd(base, native.LoadU16(native.PointerAdd(record, 12)) * 8)
+}
+
+// vmMark marks word's object, when word is the address of one, and pushes
+// it on the mark stack. It is vmHeapHas inlined, with the region's start
+// (slot 37), the bytes of its pages in use (62) and its page table (63)
+// that vmCollect sets.
+fn vmMark(vm int, word int) {
+	let offset int = native.Tag(word) - native.LoadU64(native.PointerAdd(vm, 296))
+	if offset >= 16 && offset < native.LoadU64(native.PointerAdd(vm, 496)) && offset & 15 == 0 {
+		let size int = native.LoadU64(native.PointerAdd(native.Untag(native.LoadU64(native.PointerAdd(vm, 504))), (offset >> 16) * 8))
+		let within int = (offset & 65535) - 16
+		var valid bool = false
+		if size > 65536 { valid = within == 0
+		} else if size > 1 && within >= 0 { valid = within - within / size * size == 0}
+		if valid {
+			let header int = native.PointerAdd(word,-16)
+			let flags int = native.LoadU64(header)
+			if flags != 0 && flags & 16 == 0 {
+				native.StoreU64(header, flags + 16)
+				native.StoreU64(native.PointerAdd(vm, 480), native.LoadU64(native.PointerAdd(vm, 480)) + 1)
+				if flags & 15 != 1 {
+					// A text refers to nothing: it is not traced.
+					let count int = native.LoadU64(native.PointerAdd(vm, 456))
+					if count == native.LoadU64(native.PointerAdd(vm, 464)) { vmGrowMarkStack(vm, count)}
+					native.StoreWord(native.PointerAdd(native.Untag(native.LoadU64(native.PointerAdd(vm, 448))), count * 8), word)
+					native.StoreU64(native.PointerAdd(vm, 456), count + 1)
+				}
+			}
+		}
+	}
+}
+
+fn vmGrowMarkStack(vm int, count int) {
+	let grown int = vmAllocate(count * 16)
+	call3(vmLibc(328), grown, vmPointer(vm, 56), native.Untag(count * 8))
+	vmFree(vmPointer(vm, 56))
+	vmSetPointer(vm, 56, grown)
+	vmSet(vm, 58, count * 2)
+}
+
+// vmTrace marks what a marked object refers to: an array's 8-byte
+// elements, a map's values (and text keys), every word of a record or
+// closure. Texts and packed arrays hold no references. A word outside the
+// region's pages in use (an integer, nil, a text literal) is skipped
+// before vmMark.
+fn vmTraceObject(vm int, object int) {
+	let kind int = native.LoadU64(native.PointerAdd(object,-16)) & 15
+	let base int = native.LoadU64(native.PointerAdd(vm, 296))
+	let limit int = native.LoadU64(native.PointerAdd(vm, 496))
+	if kind == 2 {
+		if native.LoadU64(native.PointerAdd(object, 16)) == 8 {
+			let data int = native.Untag(native.LoadU64(native.PointerAdd(object, 24)))
+			let end int = native.PointerAdd(data, native.LoadU64(object) * 8)
+			var at int = data
+			for native.RawLess(at, end) {
+				let word int = native.LoadWord(at)
+				let offset int = native.Tag(word) - base
+				if offset >= 16 && offset < limit { vmMark(vm, word)}
+				at = native.PointerAdd(at, 8)
+			}
+		}
+	} else if kind == 3 {
+		let slots int = native.Untag(native.LoadU64(native.PointerAdd(object, 24)))
+		let textKeys bool = native.LoadU64(native.PointerAdd(object, 16)) == 2
+		let end int = native.PointerAdd(slots, native.LoadU64(native.PointerAdd(object, 8)) * 24)
+		var entry int = slots
+		for native.RawLess(entry, end) {
+			if native.LoadU64(entry) == 1 {
+				if textKeys { vmMark(vm, native.LoadWord(native.PointerAdd(entry, 8)))}
+				vmMark(vm, native.LoadWord(native.PointerAdd(entry, 16)))
+			}
+			entry = native.PointerAdd(entry, 24)
+		}
+	} else if kind >= 4 {
+		let end int = native.PointerAdd(object, native.LoadU64(native.PointerAdd(object,-8)))
+		var at int = object
+		for native.RawLess(at, end) {
+			let word int = native.LoadWord(at)
+			let offset int = native.Tag(word) - base
+			if offset >= 16 && offset < limit { vmMark(vm, word)}
+			at = native.PointerAdd(at, 8)
+		}
+	}
+}
+
+// vmMarkSegment marks a stack segment's live frames (from start to the
+// highest frame end of its call chain) and its call records.
+fn vmMarkSegment(vm int, start int, base int, pc int, depth int, calls int) {
+	var top int = vmFrameTop(vm, base, pc)
+	for level := 0; level < depth; level ++ {
+		let record int = native.PointerAdd(calls, level * 32)
+		for word := 0; word < 4; word ++ { vmMark(vm, vmWord(record, word))}
+		let callerTop int = vmFrameTop(vm, vmPointer(record, 1), vmGet(record, 0))
+		if native.RawLess(top, callerTop) { top = callerTop}
+	}
+	let region int = native.LoadU64(native.PointerAdd(vm, 296))
+	let limit int = native.LoadU64(native.PointerAdd(vm, 496))
+	var at int = start
+	for native.RawLess(at, top) {
+		let word int = native.LoadWord(at)
+		let offset int = native.Tag(word) - region
+		if offset >= 16 && offset < limit { vmMark(vm, word)}
+		at = native.PointerAdd(at, 8)
+	}
+}
+
+fn vmNow() -> int { return native.Tag(call1(symbol("clock_gettime_nsec_np"), native.Untag(4)))}
+
+fn vmCollect(vm int, base int, pc int, depth int) {
+	let started int = vmNow()
+	vmSet(vm, 57, 0)
+	vmSet(vm, 60, 0)
+	let heap int = vmPointer(vm, 36)
+	vmSet(vm, 37, vmGet(heap, 0))
+	vmSet(vm, 62, vmGet(heap, 1) * 65536)
+	vmSetPointer(vm, 63, vmPointer(heap, 3))
+	for slot := 0; slot < 36; slot ++ { vmMark(vm, vmWord(vm, slot))}
+	vmMarkSegment(vm, vmPointer(vm, 5), base, pc, depth, vmPointer(vm, 7))
+	for index := 0; index < vmGet(vm, 50); index ++ {
+		let segment int = native.PointerAdd(vmPointer(vm, 49), index * 40)
+		vmMarkSegment(vm, vmPointer(segment, 0), vmPointer(segment, 1), vmGet(segment, 2), vmGet(segment, 3), vmPointer(segment, 4))
+	}
+	var count int = vmGet(vm, 57)
+	for count > 0 {
+		count = count - 1
+		native.StoreU64(native.PointerAdd(vm, 456), count)
+		vmTraceObject(vm, native.LoadWord(native.PointerAdd(native.Untag(native.LoadU64(native.PointerAdd(vm, 448))), count * 8)))
+		count = native.LoadU64(native.PointerAdd(vm, 456))
+	}
+	let marked int = vmNow()
+	vmSweep(vm, false)
+	// The next collection comes due after allocating 3/4 of the live bytes
+	// (at least 8 MB): the heap peaks near 1.75 times its live data.
+	var threshold int = vmGet(vm, 45) * 3 / 4
+	if threshold < vmMinimumThreshold() { threshold = vmMinimumThreshold()}
+	vmSet(vm, 40, threshold)
+	vmSet(vm, 39, 0)
+	vmSet(vm, 51, 0)
+	vmSet(vm, 41, vmGet(vm, 41) + 1)
+	let stats int = vmPointer(vm, 54)
+	let pause int = vmNow() - started
+	vmSet(stats, 12, vmGet(stats, 12) + pause)
+	if pause > vmGet(stats, 13) { vmSet(stats, 13, pause)}
+	if vmGet(vm, 59) == 2 {
+		// AXIOM_VM_HEAP=trace: one line a collection, with the peak RSS so far.
+		let usage int = vmAllocate(160)
+		call2(symbol("getrusage"), native.Null(), usage)
+		writeCString(2, "gc ")
+		vmWriteDecimal(vmGet(vm, 41))
+		writeCString(2, ": live ")
+		vmWriteDecimal(vmGet(vm, 38))
+		writeCString(2, "/")
+		vmWriteDecimal(vmGet(vm, 45))
+		writeCString(2, " pause-ms ")
+		vmWriteDecimal(pause / 1000000)
+		writeCString(2, " mark-ms ")
+		vmWriteDecimal((marked - started) / 1000000)
+		writeCString(2, " max-rss-mb ")
+		vmWriteDecimal(vmGet(usage, 4) / 1048576)
+		writeCString(2, "\n")
+		call1(symbol("free"), usage)
+	}
+}
+
+// vmSweep frees every unmarked object, unmarks the others and records the
+// live bytes (objects and the buffers they own) that set the next
+// threshold. A freed slot is zeroed and joins its size's free list; a
+// freed large object's pages join the free runs. With release (the VM is
+// done) it only frees the buffers objects own.
+fn vmSweep(vm int, release bool) {
+	let heap int = vmPointer(vm, 36)
+	let table int = vmPointer(heap, 3)
+	let stats int = vmPointer(vm, 54)
+	let memset int = vmLibc(320)
+	var live int = 0
+	var kept int = 0
+	var freed int = 0
+	var page int = 0
+	for page < vmGet(heap, 1) {
+		let size int = native.LoadU64(native.PointerAdd(table, page * 8))
+		var step int = 1
+		if size > 1 {
+			var slotSize int = size
+			if size > 65536 {
+				step = size - 65536
+				slotSize = 65536
+			}
+			let start int = vmPageAddress(heap, page)
+			let end int = native.PointerAdd(start, 65536 - slotSize + 1)
+			let list int = native.PointerAdd(heap, (8 + size / 16) * 8)
+			var block int = start
+			for native.RawLess(block, end) {
+				let flags int = native.LoadU64(block)
+				if flags != 0 {
+					let object int = native.PointerAdd(block, 16)
+					let kind int = flags & 15
+					if flags & 16 != 0 && ! release {
+						native.StoreU64(block, flags - 16)
+						kept = kept + 1
+						live = live + native.LoadU64(native.PointerAdd(block, 8)) + 16
+						if kind == 2 { live = live + native.LoadU64(native.PointerAdd(object, 8)) * native.LoadU64(native.PointerAdd(object, 16))}
+						if kind == 3 { live = live + native.LoadU64(native.PointerAdd(object, 8)) * 24}
+					} else {
+						if flags & 32 != 0 { vmSet(stats, 15, vmGet(stats, 15) + 1)}
+						if kind == 2 || kind == 3 { vmFree(native.Untag(native.LoadU64(native.PointerAdd(object, 24))))}
+						freed = freed + 1
+						if ! release {
+							if size > 65536 { vmFreePages(heap, page, step)
+							} else {
+								call3(memset, block, native.Null(), native.Untag(size))
+								native.StoreWord(native.PointerAdd(block, 8), native.LoadWord(list))
+								native.StoreWord(list, block)
+							}
+						}
+					}
+				}
+				block = native.PointerAdd(block, slotSize)
+			}
+		}
+		page = page + step
+	}
+	vmSet(vm, 38, kept)
+	vmSet(vm, 44, vmGet(vm, 44) + freed)
+	vmSet(vm, 45, live)
+}
+
+// vmHeapFree frees every object of a VM that is done (a nested artifact
+// run) and makes the heap that was active before it active again.
+fn vmHeapFree(vm int) {
+	vmSweep(vm, true)
+	let heap int = vmPointer(vm, 36)
+	call2(symbol("munmap"), vmPageAddress(heap, 0), native.Untag(vmRegionBytes()))
+	vmFree(vmPointer(heap, 3))
+	vmFree(vmPointer(heap, 4))
+	vmFree(heap)
+	vmFree(vmPointer(vm, 49))
+	vmFree(vmPointer(vm, 54))
+	vmFree(vmPointer(vm, 56))
+	vmSetHeap(vmPointer(vm, 61))
+}
+
+// vmWriteDecimal writes a non-negative count to stderr without
+// allocating in the heap it reports on.
+fn vmWriteDecimal(value int) {
+	let buffer int = vmAllocate(32)
+	var at int = 31
+	var rest int = value
+	if rest == 0 {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48)
+	}
+	for rest > 0 {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48 + rest - rest / 10 * 10)
+		rest = rest / 10
+	}
+	call3(symbol("write"), native.Untag(2), native.PointerAdd(buffer, at), native.Untag(31 - at))
+	call1(symbol("free"), buffer)
+}
+
+// vmElementWord reads element index of an array as a VM word, whatever
+// its element size.
+fn vmElementWord(array int, index int) -> int {
+	let size int = vmGet(array, 2)
+	let data int = vmPointer(array, 3)
+	if size == 8 { return vmWord(data, index)}
+	if size == 4 { return native.Untag(native.LoadS32(native.PointerAdd(data, index * 4)))}
+	return native.Untag(native.LoadU8(native.PointerAdd(data, index)))
+}
+
+// vmSetElementWord writes a VM word as element index of an array.
+fn vmSetElementWord(array int, index int, word int) {
+	let size int = vmGet(array, 2)
+	let data int = vmPointer(array, 3)
+	if size == 8 { vmSetWord(data, index, word)
+	} else if size == 4 { native.StoreU32(native.PointerAdd(data, index * 4), native.Tag(word))
+	} else { native.StoreU8(native.PointerAdd(data, index), native.Tag(native.RawAnd(word, native.Untag(255))))}
+}
+
 fn vmNewArray(length int, size int) -> int {
-	let array int = vmAllocate(32)
+	let array int = vmObject(2, 32)
 	vmSet(array, 0, length)
 	vmSet(array, 1, length)
 	vmSet(array, 2, size)
-	vmSetPointer(array, 3, vmAllocate(length * size))
+	vmSetPointer(array, 3, vmBuffer(length * size))
 	return array
 }
 
@@ -6735,13 +7378,14 @@ fn vmAppendWord(array int, word int) {
 	if length == vmGet(array, 1) {
 		var capacity int = length * 2
 		if capacity < 4 { capacity = 4}
-		let data int = vmAllocate(capacity * size)
-		call3(symbol("memcpy"), data, vmPointer(array, 3), native.Untag(length * size))
+		let data int = vmBuffer(capacity * size)
+		let old int = vmPointer(array, 3)
+		call3(vmLibc(328), data, old, native.Untag(length * size))
+		vmFree(old)
 		vmSetPointer(array, 3, data)
 		vmSet(array, 1, capacity)
 	}
-	if size == 1 { native.StoreU8(native.PointerAdd(vmPointer(array, 3), length), native.Tag(native.RawAnd(word, native.Untag(255))))
-	} else { vmSetWord(vmPointer(array, 3), length, word)}
+	vmSetElementWord(array, length, word)
 	vmSet(array, 0, length + 1)
 }
 
@@ -6775,10 +7419,10 @@ fn vmSlice(vm int, value int, low int, high int, text bool) -> int {
 // (0 empty, 1 used, 2 deleted), key and value. Keys and values are VM words;
 // an i64 key is an integer key since S03.
 fn vmNewMap(kind int) -> int {
-	let table int = vmAllocate(40)
+	let table int = vmObject(3, 40)
 	vmSet(table, 1, 8)
 	vmSet(table, 2, kind)
-	vmSetPointer(table, 3, vmAllocate(8 * 24))
+	vmSetPointer(table, 3, vmBuffer(8 * 24))
 	return table
 }
 
@@ -6860,11 +7504,12 @@ fn vmMapGrow(table int) {
 	vmSet(table, 0, 0)
 	vmSet(table, 1, next)
 	vmSet(table, 4, 0)
-	vmSetPointer(table, 3, vmAllocate(next * 24))
+	vmSetPointer(table, 3, vmBuffer(next * 24))
 	for slot := 0; slot < capacity; slot ++ {
 		let entry int = native.PointerAdd(slots, slot * 24)
 		if vmGet(entry, 0) == 1 { vmMapInsert(table, vmWord(entry, 1), vmWord(entry, 2))}
 	}
+	call1(symbol("free"), slots)
 }
 
 fn vmMapSet(table int, key int, value int) {
@@ -6901,7 +7546,7 @@ fn vmToWalker(code int, word int) -> int {
 	if code == 4 { return bytesValue(message2(classNamed("NSMutableData"), "dataWithBytes:length:", vmPointer(array, 3), native.Untag(vmLength(array))))}
 	let items int = newArray()
 	for index := 0; index < vmLength(array); index ++ {
-		let item int = vmWord(vmPointer(array, 3), index)
+		let item int = vmElementWord(array, index)
 		if code == 5 { arrayAdd(items, vmWalkerText(item))
 		} else if code == 6 { arrayAdd(items, boxedInteger(native.Tag(item)))
 		} else { arrayAdd(items, boolean(!native.RawEqual(item, native.Null())))}
@@ -6981,7 +7626,7 @@ fn vmContext(vm int) -> int {
 }
 
 fn vmNewText(length int) -> int {
-	let object int = vmAllocate(length + 8)
+	let object int = vmObject(1, length + 8)
 	vmSet(object, 0, length)
 	return object
 }
@@ -7022,7 +7667,8 @@ fn vmLoad(payload int, length int) -> int {
 	let instructions int = vmSectionCount(payload, 5)
 	let hosts int = vmSectionCount(payload, 6)
 	if vmSectionCount(payload, 9) != functions { return rejectArtifact("invalid ABF v3 names")}
-	let vm int = vmAllocate(36 * 8)
+	let vm int = vmAllocate(64 * 8)
+	vmHeapInit(vm)
 	let textTable int = vmAllocate(texts * 8)
 	var at int = vmSectionOffset(payload, 1)
 	let textEnd int = at + vmSectionBytes(payload, 1)
@@ -7030,7 +7676,9 @@ fn vmLoad(payload int, length int) -> int {
 		if at + 4 > textEnd { return rejectArtifact("truncated ABF v3 text table")}
 		let size int = vmU32(native.PointerAdd(payload, at))
 		if at + 4 + size > textEnd { return rejectArtifact("truncated ABF v3 text table")}
-		let object int = vmNewText(size)
+		// Literal texts live as long as the VM, outside the heap.
+		let object int = vmAllocate(size + 8)
+		vmSet(object, 0, size)
 		call3(symbol("memcpy"), native.PointerAdd(object, 8), native.PointerAdd(payload, at + 4), native.Untag(size))
 		vmSetPointer(textTable, index, object)
 		at = at + 4 + (size + 3) / 4 * 4
@@ -7152,7 +7800,11 @@ fn vmHostCall(vm int, host int, frame int) -> bool {
 		vmFail(vm, "host call is unavailable inside a cooperative deadline")
 		return false
 	}
-	return vmHost(vm, host, frame)
+	let pool int = newAutoreleasePool()
+	let done bool = vmHost(vm, host, frame)
+	if ! done { retainObject(vmPointer(vm, 10))}
+	drainAutoreleasePool(pool)
+	return done
 }
 
 fn vmIndexFailure(vm int) -> int { return vmFail(vm, "index out of range")}
@@ -7259,7 +7911,7 @@ fn vmHost(vm int, host int, frame int) -> bool {
 // 1 type text, 2 location text, 3 frames, 4 secondary exceptions,
 // 5 truncated.
 fn vmNewException(payload int, type int, location int) -> int {
-	let object int = vmAllocate(56)
+	let object int = vmObject(4, 56)
 	vmSetWord(object, 1, payload)
 	vmSet(object, 2, type)
 	vmSet(object, 3, location)
@@ -7411,7 +8063,11 @@ fn vmCopy(destination int, source int) -> int {
 	if vmLength(source) < count { count = vmLength(source)}
 	if count > 0 {
 		let size int = vmGet(destination, 2)
-		call3(symbol("memmove"), vmPointer(destination, 3), vmPointer(source, 3), native.Untag(count * size))
+		if size == vmGet(source, 2) { call3(symbol("memmove"), vmPointer(destination, 3), vmPointer(source, 3), native.Untag(count * size))
+		} else {
+			// A host-built array holds 8-byte elements; a packed one may not.
+			for index := 0; index < count; index ++ { vmSetElementWord(destination, index, vmElementWord(source, index))}
+		}
 	}
 	return count
 }
@@ -7421,7 +8077,7 @@ fn vmCopy(destination int, source int) -> int {
 fn vmClosure(functions int, function int, captures int) -> int {
 	let record int = native.PointerAdd(functions, function * 16)
 	let count int = native.LoadU16(native.PointerAdd(record, 14))
-	let object int = vmAllocate((count + 2) * 8)
+	let object int = vmObject(5, (count + 2) * 8)
 	vmSet(object, 0, function)
 	vmSet(object, 1, count)
 	for index := 0; index < count; index ++ { vmSetWord(object, index + 2, vmWord(captures, index))}
@@ -7433,6 +8089,17 @@ fn vmClosure(functions int, function int, captures int) -> int {
 // code of 256 or more names a record or callback descriptor). The results
 // replace the arguments in frame.
 fn vmHostNamed(vm int, entry int, frame int) -> bool {
+	// The walker values a host call makes are released when it returns
+	// (M55 S03): its results are VM objects by then, a failure message is
+	// retained, and the run context, made first, lives in the outer pool.
+	vmContext(vm)
+	let pool int = newAutoreleasePool()
+	let done bool = vmHostNamedIn(vm, entry, frame)
+	drainAutoreleasePool(pool)
+	return done
+}
+
+fn vmHostNamedIn(vm int, entry int, frame int) -> bool {
 	let count int = vmGet(entry, 1)
 	let described int = vmGet(entry, 2)
 	let texts int = vmPointer(vm, 2)
@@ -7453,7 +8120,7 @@ fn vmHostNamed(vm int, entry int, frame int) -> bool {
 	var failed bool = result == native.Null()
 	if ! runtimeOK(context) { failed = true}
 	if failed {
-		vmSetPointer(vm, 10, runtimeError(context))
+		vmSetPointer(vm, 10, retainObject(runtimeError(context)))
 		return false
 	}
 	for index := 0; index < arrayCount(result); index ++ {
@@ -7462,7 +8129,10 @@ fn vmHostNamed(vm int, entry int, frame int) -> bool {
 		if code >= 256 { vmSetPointer(frame, index, vmRecordFromWalker(vm, vmPointer(texts, code - 256), arrayAt(result, index)))
 		} else { vmSetWord(frame, index, vmFromWalker(vm, arrayAt(result, index)))}
 	}
-	if vmGet(vm, 15) != 0 { return vmFail(vm, "unsupported host result") != 0}
+	if vmGet(vm, 15) != 0 {
+		vmSetPointer(vm, 10, retainObject(stringObject("unsupported host result")))
+		return false
+	}
 	return true
 }
 
@@ -7506,7 +8176,7 @@ fn vmRecordFromWalker(vm int, descriptor int, value int) -> int {
 	for at := bar + 1; at < length; at ++ {
 		if native.LoadU8(native.PointerAdd(bytes, at)) == 58 { count = count + 1}
 	}
-	let record int = vmAllocate(count * 8 + 8)
+	let record int = vmObject(4, count * 8 + 8)
 	let fields int = dictionaryGet(value, stringObject("fields"))
 	var field int = 0
 	var at int = bar + 1
@@ -7554,6 +8224,21 @@ fn vmCallback(context int, callable int, arguments int) -> int {
 	let savedCalls int = vmGet(vm, 7)
 	let savedCapacity int = vmGet(vm, 8)
 	let savedEntry int = vmGet(vm, 9)
+	// The caller's frames stay live on their own stack: a segment records
+	// where (its start, the host call's base, pc and depth, and its call
+	// records) for the collector. A protected caller keeps the callback
+	// from collecting.
+	if vmGet(vm, 50) >= 256 { return runtimeFail(context, stringObject("callbacks nested too deeply"))}
+	let segment int = native.PointerAdd(vmPointer(vm, 49), vmGet(vm, 50) * 40)
+	vmSet(segment, 0, savedStack)
+	vmSet(segment, 1, vmGet(vm, 46))
+	vmSet(segment, 2, vmGet(vm, 47))
+	vmSet(segment, 3, vmGet(vm, 48))
+	vmSet(segment, 4, savedCalls)
+	vmSet(vm, 50, vmGet(vm, 50) + 1)
+	let savedRoot int = vmGet(vm, 42)
+	if savedRoot != 0 { vmSet(vm, 55, vmGet(vm, 55) + 1)}
+	vmSet(vm, 42, 0)
 	vmSetPointer(vm, 5, stack)
 	vmSetPointer(vm, 6, native.PointerAdd(stack, (slots - 65536) * 8))
 	vmSetPointer(vm, 7, calls)
@@ -7565,6 +8250,9 @@ fn vmCallback(context int, callable int, arguments int) -> int {
 	vmSet(vm, 7, savedCalls)
 	vmSet(vm, 8, savedCapacity)
 	vmSet(vm, 9, savedEntry)
+	vmSet(vm, 50, vmGet(vm, 50) - 1)
+	vmSet(vm, 42, savedRoot)
+	if savedRoot != 0 { vmSet(vm, 55, vmGet(vm, 55) - 1)}
 	let results int = newArray()
 	if status == 0 {
 		var index int = 0
@@ -7848,7 +8536,8 @@ fn vmStartDeadline(vm int, handler int, duration int) -> int {
 		let remaining int = vmGet(previous, 8) - (now - vmGet(previous, 7)) / 1000000
 		if duration >= remaining { return native.Null()}
 	}
-	let deadline int = vmAllocate(80)
+	// A heap record, so the collector traces its arrays.
+	let deadline int = vmObject(4, 80)
 	vmSet(deadline, 3, handler)
 	vmSetPointer(deadline, 4, vmNewArray(0, 8))
 	vmSetPointer(deadline, 5, vmNewArray(0, 8))
@@ -8018,14 +8707,21 @@ fn vmLateOp(vm int, base int, depth int, op int, a int, b int, c int, pc int) ->
 		if vmDeref(vm, base, a, b) { return pc}
 		return 0 - 2
 	}
-	if op == 95 { return pc}
+	if op == 95 {
+		// PROTECT (M20): no collection until this frame returns.
+		if vmGet(vm, 42) == 0 { vmSet(vm, 42, depth + 1)}
+		return pc
+	}
 	// MOVE (96) and DROP (97) are Idea 41's ownership hints: until the S03
 	// collector reads them, MOVE copies like MOV and DROP does nothing.
 	if op == 96 {
 		vmSetWord(base, a, vmWord(base, b))
 		return pc
 	}
-	if op == 97 { return pc}
+	if op == 97 {
+		vmDropHint(vm, vmWord(base, a))
+		return pc
+	}
 	if op > 97 {
 		vmFail(vm, "unsupported instruction")
 		return 0 - 2
@@ -8174,6 +8870,18 @@ fn vmWriteFailure(vm int) -> int {
 // it enters that function in the trace and, once the loop stops, leaves
 // as failed every frame a runtime failure left open.
 fn vmExecute(vm int) -> int {
+	if vmGet(vm, 59) != 0 {
+		if vmGet(vm, 50) == 0 {
+			// AXIOM_VM_HEAP: report once the outermost run ends.
+			let result int = vmExecuteTraced(vm)
+			vmHeapReport(vm)
+			return result
+		}
+	}
+	return vmExecuteTraced(vm)
+}
+
+fn vmExecuteTraced(vm int) -> int {
 	if vmGet(vm, 32) == 0 { return vmExecuteLoop(vm)}
 	let state int = vmPointer(vm, 32)
 	let start int = native.LoadU64(traceExtra(state, 1))
@@ -8436,6 +9144,7 @@ fn vmExecuteLoop(vm int) -> int {
 					} else { raised = vmPointer(vm, 31)}
 				}
 				if leaving {
+					if vmGet(vm, 42) == depth + 1 { vmSet(vm, 42, 0)}
 					if vmGet(vm, 32) != 0 { vmTraceLeave(vm, base, true)}
 					if depth == 0 {
 						vmSet(vm, 11, b)
@@ -8464,16 +9173,16 @@ fn vmExecuteLoop(vm int) -> int {
 				if array == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
 				} else if position < 0 { vmIndexFailure(vm); status = 2; running = false
 				} else if position >= vmGet(array, 0) { vmArrayRangeFailure(vm, array, position); status = 2; running = false
-				} else if vmGet(array, 2) == 1 { vmSet(base, a, native.LoadU8(native.PointerAdd(vmPointer(array, 3), position)))
-				} else { vmSetWord(base, a, vmWord(vmPointer(array, 3), position))}
+				} else if vmGet(array, 2) == 8 { vmSetWord(base, a, vmWord(vmPointer(array, 3), position))
+				} else { vmSetWord(base, a, vmElementWord(array, position))}
 			} else if op == 29 {
 				let array int = vmPointer(base, a)
 				let position int = vmGet(base, b)
 				if array == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
 				} else if position < 0 { vmIndexFailure(vm); status = 2; running = false
 				} else if position >= vmGet(array, 0) { vmIndexFailure(vm); status = 2; running = false
-				} else if vmGet(array, 2) == 1 { native.StoreU8(native.PointerAdd(vmPointer(array, 3), position), vmGet(base, c) & 255)
-				} else { vmSetWord(vmPointer(array, 3), position, vmWord(base, c))}
+				} else if vmGet(array, 2) == 8 { vmSetWord(vmPointer(array, 3), position, vmWord(base, c))
+				} else { vmSetElementWord(array, position, vmWord(base, c))}
 			} else if op == 27 { vmSet(base, a, vmLength(vmPointer(base, b)))
 			} else if op == 24 { vmSetPointer(base, a, vmWideText(vmWord(base, b)))
 			} else if op == 25 { vmSet(base, a, vmTextEqual(vmPointer(base, b), vmPointer(base, c)))
@@ -8523,10 +9232,14 @@ fn vmExecuteLoop(vm int) -> int {
 				if record == native.Null() { vmFail(vm, "unknown field"); status = 2; running = false
 				} else { vmSetWord(record, b + 1, vmWord(base, c))}
 			} else if op == 50 {
-				let record int = vmAllocate(b * 8 + 8)
+				let record int = vmObject(4, b * 8 + 8)
 				vmSet(record, 0, c)
 				vmSetPointer(base, a, record)
 			} else if op == 53 {
+				// Where this frame is, in case the host calls back (a segment).
+				vmSetPointer(vm, 46, base)
+				vmSet(vm, 47, pc)
+				vmSet(vm, 48, depth)
 				if vmPointer(vm, 23) != native.Null() { vmFail(vm, "host call is unavailable inside a cooperative deadline"); status = 2; running = false
 				} else if ! vmHostNamed(vm, vmPointer(vmPointer(vm, 34), a), native.PointerAdd(base, b * 8)) { status = 2; running = false}
 			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
@@ -8626,12 +9339,14 @@ fn vmExecuteLoop(vm int) -> int {
 				base = vmPointer(vm, 20)
 				depth = vmGet(vm, 21)
 				handlerCount = vmGet(vm, 22)
+				if vmGet(vm, 42) > depth + 1 { vmSet(vm, 42, 0)}
 			} else {
 				status = 2
 				running = false
 			}
 			raised = native.Null()
 		}
+		if vmGet(vm, 51) != 0 { vmSafepoint(vm, base, pc, depth)}
 	}
 	if status != 0 { vmFailureChain(vm, depth, pc)}
 	return status
@@ -8769,6 +9484,7 @@ fn vmString(object int) -> int { return textToString(vmWalkerText(object))}
 // vmRelease frees a VM's stacks once its run is over (axiom test loads one
 // VM per test case). Objects stay until the S03 collector.
 fn vmRelease(vm int) {
+	vmHeapFree(vm)
 	call1(symbol("free"), vmPointer(vm, 5))
 	call1(symbol("free"), vmPointer(vm, 7))
 	call1(symbol("free"), vm)

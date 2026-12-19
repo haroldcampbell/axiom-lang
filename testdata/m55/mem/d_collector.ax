@@ -1,0 +1,86 @@
+module main
+use std.cli
+use std.fs
+
+// M55 S03 case 5509 fixture (M55-MEM-03, M55-MEM-04), run with
+// AXIOM_VM_HEAP=1 and AXIOM_VM_GC=stress by m55_mem_test.ax.
+//   cycles  each call builds a cyclic graph: two records that point at each
+//           other's variables, with a closure that captures one pointer
+//   kernel  a protected (M20) kernel loop that allocates texts: the
+//           collection that comes due waits at each safepoint (the heap
+//           report's deferred count) until the kernel returns
+//   plain   the same loop without protection collects at its safepoints
+//   files   opens this file 400 times in a function whose defer closes
+//           the handle at scope exit: closing it again then fails, under
+//           a collection at every safepoint (no finalizers)
+
+type Node struct {
+	Peer * Node
+	Run fn() -> int
+}
+
+fn cycle(seed int) -> int {
+	var a Node
+	var b Node
+	let first * Node =&a
+	let second * Node =&b
+	a = Node{ Peer: second, Run: fn() -> int { return seed}}
+	b = Node{ Peer: first, Run: fn() -> int { return(*first).Run() + 1}}
+	return b.Run()
+}
+
+@permitted_scopes("memory")
+@rejected_scopes("memory.gc", "memory.reclaim") {
+	fn Kernel(rounds int) -> int {
+		var total int = 0
+		for index := 0; index < rounds; index ++ { total += Step(index)}
+		return total
+	}
+
+	fn Step(index int) -> int { return len($"${index}") - len($"${index}") + index}
+}
+
+fn plainKernel(rounds int) -> int {
+	var total int = 0
+	for index := 0; index < rounds; index ++ { total += plainStep(index)}
+	return total
+}
+
+fn plainStep(index int) -> int { return len($"${index}") - len($"${index}") + index}
+
+fn closeHandle(handle int) {
+	if ! fs.Close(handle) { cli.Out("close failed\n")}
+}
+
+// openOnce returns the handle it opened, closed again at its return.
+fn openOnce(path text) -> int {
+	let handle, ok = fs.Open(path, false)
+	if ! ok { return-1}
+	defer closeHandle(handle)
+	return handle
+}
+
+fn main() -> i32 {
+	let args[] text = cli.Args()
+	if len(args) < 1 { cli.Out("usage: d_collector cycles|kernel|plain|files\n"); return 2}
+	let mode text = args[0]
+	if mode == "cycles" {
+		var total int = 0
+		for index := 0; index < 20000; index ++ { total += cycle(index)}
+		cli.Out($"cycles ${total}\n")
+	} else if mode == "kernel" {
+		let label text = "kernel " + mode
+		cli.Out($"${label} ${Kernel(1000)}\n")
+	} else if mode == "plain" {
+		let label text = "plain " + mode
+		cli.Out($"${label} ${plainKernel(1000)}\n")
+	} else if mode == "files" {
+		var closed int = 0
+		for index := 0; index < 400; index ++ {
+			let handle int = openOnce("mem/d_collector.ax")
+			if handle > 0 && ! fs.Close(handle) { closed ++}
+		}
+		cli.Out($"files closed ${closed}\n")
+	}
+	return 0
+}
