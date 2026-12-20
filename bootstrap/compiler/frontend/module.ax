@@ -301,6 +301,9 @@ type Cursor struct {
 type BindingInfo struct {
 	Name text
 	Type text
+	// Dynamic: declared any, or bound from such a value (M55 S05 B1); a
+	// raw host result the checker types any is not dynamic.
+	Dynamic bool
 	Mutable bool
 	Previous int
 	Scope int
@@ -3349,7 +3352,7 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, rec
 fn addParameters(context SemanticContext, parameters[] ParameterInfo, scope int) {
 	for index := 0; index < len(parameters); index ++ {
 		let parameter ParameterInfo = parameters[index]
-		pushBinding(context, BindingInfo{ Name: parameter.Name, Type: parameter.Type, Mutable: false, Scope: scope,
+		pushBinding(context, BindingInfo{ Name: parameter.Name, Type: parameter.Type, Dynamic: parameter.Type == "any", Mutable: false, Scope: scope,
 			Lambda: context.Lambda, Start: parameter.Start, End: parameter.End})
 	}
 }
@@ -3675,8 +3678,56 @@ fn checkLocalDeclaration(context SemanticContext, node BodyNode) -> bool {
 			return false
 		}
 		bind(context, names[index], bindingType, node.Token.Value == "var")
+		var dynamic bool = declared == "any"
+		if declared == "" && len(node.Operands) == len(names) { dynamic = dynamicNode(context, node.Operands[index])}
+		if dynamic { context.Bindings[findBinding(context, names[index].Value)].Dynamic = true}
 	}
 	return false
+}
+
+// dynamicNode reports a checked value that is a dynamic any (M55 S05 B1):
+// a binding declared any or bound from one, a field or element declared
+// any, or the result of an Axiom function declared any. Raw host and
+// native results, which the checker also types any, are not.
+fn dynamicNode(context SemanticContext, node BodyNode) -> bool {
+	if node.Kind == "parentheses" && len(node.Operands) == 1 { return dynamicNode(context, node.Operands[0])}
+	if node.Checked.Type != "any" { return false}
+	if node.Kind == "name" {
+		let index int = findBinding(context, node.Token.Value)
+		return index >= 0 && context.Bindings[index].Dynamic == true
+	}
+	if node.Kind == "index" && len(node.Operands) == 2 { return anyElements(node.Operands[0].Checked.Type)}
+	var target BodyNode = node
+	if node.Kind == "call" {
+		if len(node.Operands) == 0 { return false}
+		target = node.Operands[0]
+	} else if node.Kind != "select" { return false}
+	if target.Kind == "select" && len(target.Operands) == 1 && target.Operands[0].Kind == "name" {
+		let prefix text = target.Operands[0].Token.Value
+		if(prefix == "raw" || prefix == "native") && findBinding(context, prefix) < 0 { return false}
+	}
+	return true
+}
+
+// anyElements reports a slice, array or map type whose elements are any.
+fn anyElements(type text) -> bool {
+	var compact text = ""
+	for index := 0; index < len(type); index ++ {
+		if type[index] != ' ' { compact = compact + type[index: index + 1]}
+	}
+	if len(compact) < 5 || compact[len(compact) - 3:] != "any" { return false}
+	if hasPrefix(compact, "map[") {
+		var depth int = 0
+		for index := 3; index < len(compact); index ++ {
+			if compact[index] == '[' { depth ++}
+			if compact[index] == ']' {
+				depth --
+				if depth == 0 { return compact[index + 1:] == "any"}
+			}
+		}
+		return false
+	}
+	return compact[0] == '[' && compact[len(compact) - 4] == ']'
 }
 
 fn checkCondition(context SemanticContext, node BodyNode) -> bool {
@@ -4224,7 +4275,8 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 				}
 			}
 			let leftType text = result.Type
-			result = binaryExpression(context, result, operator, right)
+			let bothDynamic bool = index == 0 && dynamicNode(context, node.Operands[0]) && dynamicNode(context, rightNode)
+			result = binaryExpression(context, result, operator, right, bothDynamic)
 			var width int = fixedWidth(result.Type)
 			if width == 64 {
 				if index == 0 { wideConstant = knownI64(node.Operands[0])}
@@ -4934,11 +4986,17 @@ fn selectExpression(context SemanticContext, base ExpressionInfo, field text, st
 	return resolveName(context, base.Name + "." + field, base.Start, end)
 }
 
-fn binaryExpression(context SemanticContext, left ExpressionInfo, operator FrontToken, right ExpressionInfo) -> ExpressionInfo{
+fn binaryExpression(context SemanticContext, left ExpressionInfo, operator FrontToken, right ExpressionInfo, bothDynamic bool) -> ExpressionInfo{
 	let start int = left.Start
 	let end int = right.End
 	if hasPrefix(left.Type, "Result<") || hasPrefix(right.Type, "Result<") {
 		reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "use match or ? to access a Result payload", "checker")
+		return ExpressionInfo{ Type: "any", Start: start, End: end}
+	}
+	// Two any values have no type to operate on: the operation is chosen
+	// from a concrete side (M55 S05 B1). == and != compare type and value.
+	if bothDynamic && operator.Value != "==" && operator.Value != "!=" && operator.Value != "&&" && operator.Value != "||" {
+		reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "operator " + operator.Value + " needs a concrete operand, but both sides are any; convert one first, for example let n int = value", "checker")
 		return ExpressionInfo{ Type: "any", Start: start, End: end}
 	}
 	if(left.Type == "i64" || right.Type == "i64") && left.Type != right.Type{
@@ -5330,7 +5388,7 @@ fn bind(context SemanticContext, token FrontToken, bindingType text, mutable boo
 	if previous >= 0 && context.Bindings[previous].Scope >= context.Scope{
 		reject(context.Program, context.Function.Path, context.Function.Source, token.Start, token.End, "AX102", "duplicate declaration " + token.Value, "checker")
 	}
-	pushBinding(context, BindingInfo{ Name: token.Value, Type: bindingType, Mutable: mutable, Scope: context.Scope,
+	pushBinding(context, BindingInfo{ Name: token.Value, Type: bindingType, Dynamic: false, Mutable: mutable, Scope: context.Scope,
 		Lambda: context.Lambda, Start: token.Start, End: token.End})
 }
 

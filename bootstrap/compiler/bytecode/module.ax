@@ -2383,12 +2383,16 @@ fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
 		if index + 1 < len(node.Operators) { destination = temp(e)}
 		let right frontend.BodyNode = node.Operands[index + 1]
 		if operator == "&&" || operator == "||" {
+			if index == 0 && boxed(e, node.Operands[0]) {
+				unboxValue(e, start, left, "bool", destination)
+				left = destination
+			}
 			if destination != left { emit(e, 3, destination, left, 0)}
 			var jump int = 17
 			if operator == "||" { jump = 16}
 			let skip int = emitTarget(e, jump, destination, 0)
 			let saved int = e.Next
-			if ! into(e, right, destination) { return false}
+			if ! intoAs(e, right, "bool", destination) { return false}
 			e.Next = saved
 			patch(e, skip, here(e))
 			leftType = "bool"
@@ -2541,7 +2545,13 @@ fn condJump(e Emitter, node frontend.BodyNode, when bool) -> ([] int, bool) {
 	let fused, handled, ok = compareBranch(e, node, when)
 	e.Next = saved
 	if handled { return[] int { fused}, ok}
-	let value, valued = operand(e, node)
+	var value, valued = operand(e, node)
+	if valued && boxed(e, node) {
+		// An any condition holds a bool (B1).
+		let flag int = temp(e)
+		unboxValue(e, node.Token.Start, value, "bool", flag)
+		value = flag
+	}
 	e.Next = saved
 	if ! valued { return[] int {}, false}
 	var op int = 17
@@ -2772,7 +2782,10 @@ fn unary(e Emitter, node frontend.BodyNode, target int) -> bool {
 		return true
 	}
 	if operator == "!" {
-		emit(e, 14, target, value, 0)
+		if boxed(e, node.Operands[0]) {
+			unboxValue(e, node.Token.Start, value, "bool", target)
+			emit(e, 14, target, target, 0)
+		} else { emit(e, 14, target, value, 0)}
 		return true
 	}
 	if operator == "*" {
