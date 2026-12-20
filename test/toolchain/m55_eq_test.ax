@@ -116,3 +116,54 @@ fn TestM55EQ01IntLiterals64() {
 	let checked test.CommandResult = test.RunAxiom([] text { "check", "eq/int_literals_64.ax"})
 	fixture_support.Require(checked.ExitStatus == 0, "check: " + checked.Stderr)
 }
+
+// Integer literals (S05 C1, M55-EQ-04): the front end reads each literal
+// once and records its value in decimal, so the emitter parses no
+// spellings and range checks compare values. The walker-format artifact
+// carries the value too, so both engines print the same.
+fn TestM55EQ04IntLiteralBases() {
+	fixture_support.Stage("m55/eq", "eq")
+	expect(onVM("eq/int_literals_bases.ax", "int_literals_bases", [] text {}), fixture_support.ReadFixtureText("eq/int_literals_bases.stdout"), "", 0)
+}
+
+// A literal expression takes its type from its context and is folded in
+// it; check and build agree.
+fn TestM55EQ04IntLiteralContext() {
+	fixture_support.Stage("m55/eq", "eq")
+	expect(onVM("eq/int_literals_context.ax", "int_literals_context", [] text {}), fixture_support.ReadFixtureText("eq/int_literals_context.stdout"), "", 0)
+	let checked test.CommandResult = test.RunAxiom([] text { "check", "eq/int_literals_context.ax"})
+	fixture_support.Require(checked.ExitStatus == 0, "check: " + checked.Stderr)
+}
+
+// checkLiteral checks `let v DECLARATION` in a file of its own, which the
+// formatter could not take, and expects one diagnostic.
+fn checkLiteral(index int, declaration text, expected text) {
+	let name text = "literal" + raw.Decimal(index) + ".ax"
+	fixture_support.WriteText(name, "module main\n\nfn main() -> i32 {\n\tlet v " + declaration + "\n\treturn 0\n}\n")
+	let checked test.CommandResult = test.RunAxiom([] text { "check", name})
+	fixture_support.Require(checked.ExitStatus == 1, declaration + ": check exit " + raw.Decimal(checked.ExitStatus))
+	fixture_support.Require(checked.Stderr == name + ":4:" + expected + "\n", declaration + ": check stderr: " + checked.Stderr)
+}
+
+// Malformed spellings are AX101 at the literal; values outside the type,
+// and folding failures in the context's type, are AX102.
+fn TestM55EQ04IntLiteralDiagnostics() {
+	let cases[] text = [] text {
+		"int = 12abc", "14: AX101: invalid digit a in decimal literal 12abc",
+		"int = 0x", "14: AX101: integer literal 0x has no digits",
+		"int = 1__0", "14: AX101: misplaced _ in integer literal 1__0; a single _ may only separate digits",
+		"int = 10_", "14: AX101: misplaced _ in integer literal 10_; a single _ may only separate digits",
+		"int = 0755", "14: AX101: leading zero in integer literal 0755; write 0o755 for octal or 755 for decimal",
+		"int = 0b102", "14: AX101: invalid digit 2 in binary literal 0b102",
+		"[0x10] int", "9: AX101: array length must be a decimal integer",
+		"i32 = 0x80000000", "14: AX102: integer literal out of i32 range",
+		"byte = 0x100", "15: AX102: integer literal out of byte range",
+		"i32 = 2147483647 + 1", "14: AX102: constant overflows i32",
+		"int = 9223372036854775807 + 1", "34: AX102: constant overflows int",
+		"int = 1 << 64", "16: AX102: fixed-width shift count out of range",
+		"i64 = 1 << 64", "16: AX102: fixed-width shift count out of range",
+		"= 1 << 40", "12: AX102: fixed-width shift count out of range",
+		"= i64(1 << 40)", "16: AX102: fixed-width shift count out of range",
+	}
+	for index := 0; index < len(cases); index += 2 { checkLiteral(index / 2, cases[index], cases[index + 1])}
+}

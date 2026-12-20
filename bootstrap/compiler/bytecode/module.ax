@@ -2250,7 +2250,7 @@ fn resultValue(e Emitter, node frontend.BodyNode, target int) -> bool {
 
 fn intoValue(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if len(node.Checked.EnumTag) > 0 {
-		let tag, parsed = parseInteger(node.Checked.EnumTag)
+		let tag, parsed = parseDecimal(node.Checked.EnumTag)
 		if ! parsed { return fail(e, node.Token.Start, "enum value " + node.Checked.EnumTag)}
 		loadInteger(e, target, tag)
 		return true
@@ -2331,7 +2331,7 @@ fn intoValue(e Emitter, node frontend.BodyNode, target int) -> bool {
 fn literal(e Emitter, node frontend.BodyNode, target int) -> bool {
 	let token frontend.FrontToken = node.Token
 	if token.Class == "number" {
-		let value, ok = parseInteger(token.Value)
+		let value, ok = parseDecimal(token.Value)
 		if ! ok { return fail(e, token.Start, "number " + token.Value)}
 		loadInteger(e, target, value)
 		return true
@@ -2346,28 +2346,17 @@ fn literal(e Emitter, node frontend.BodyNode, target int) -> bool {
 	return true
 }
 
-fn parseInteger(spelling text) -> (int, bool) {
-	var base int = 10
-	var at int = 0
-	if len(spelling) > 2 && spelling[0] == '0' {
-		if spelling[1] == 'x' || spelling[1] == 'X' { base = 16; at = 2}
-		if spelling[1] == 'b' || spelling[1] == 'B' { base = 2; at = 2}
-		if spelling[1] == 'o' || spelling[1] == 'O' { base = 8; at = 2}
-	}
+// parseDecimal reads a value the front end recorded in decimal: literals
+// (M55-EQ-04), enum tags and backing values. The emitter parses no
+// literal spellings.
+fn parseDecimal(digits text) -> (int, bool) {
 	var value int = 0
-	var digits int = 0
-	for position := at; position < len(spelling); position ++ {
-		let current byte = spelling[position]
-		if current == '_' { continue}
-		var digit int =-1
-		if current >= '0' && current <= '9' { digit = int(current - '0')}
-		if current >= 'a' && current <= 'f' { digit = int(current - 'a') + 10}
-		if current >= 'A' && current <= 'F' { digit = int(current - 'A') + 10}
-		if digit < 0 || digit >= base { return 0, false}
-		value = value * base + digit
-		digits ++
+	for position := 0; position < len(digits); position ++ {
+		let current byte = digits[position]
+		if current < '0' || current > '9' { return 0, false}
+		value = value * 10 + int(current - '0')
 	}
-	return value, digits > 0
+	return value, len(digits) > 0
 }
 
 fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
@@ -2457,7 +2446,7 @@ fn smallConstant(node frontend.BodyNode) -> (int, bool) {
 	if node.FixedCast > 0 && node.FixedCast != 32 { return 0, false}
 	var value int = 0
 	if node.Token.Class == "number" {
-		let parsed, ok = parseInteger(node.Token.Value)
+		let parsed, ok = parseDecimal(node.Token.Value)
 		if ! ok { return 0, false}
 		value = parsed
 	} else if node.Token.Class == "string" {
@@ -3133,7 +3122,7 @@ fn loadBacking(e Emitter, declared frontend.EnumInfo, index int, target int) -> 
 	var negative bool = len(spelling) > 0 && spelling[0] == '-'
 	var digits text = spelling
 	if negative { digits = spelling[1:]}
-	let number, parsed = parseInteger(digits)
+	let number, parsed = parseDecimal(digits)
 	if ! parsed { return fail(e, declared.Start, "enum backing " + spelling)}
 	if negative { loadInteger(e, target, 0 - number)} else { loadInteger(e, target, number)}
 	return true

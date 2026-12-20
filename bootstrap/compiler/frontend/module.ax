@@ -402,6 +402,9 @@ type SemanticContext struct {
 	CatchDepth int
 	FinallyDepth int
 	FinallyLoops int
+	// LiteralType is int or i64 while a literal expression is checked in
+	// that context (M55-EQ-04, checkExpressionAs).
+	LiteralType text
 }
 
 type BodyParser struct {
@@ -1542,8 +1545,9 @@ fn enumLiteral(backing text, token FrontToken, sign text) -> (text, bool) {
 	var limit int = 2147483647
 	if sign == "-" { limit ++}
 	var number int = 0
-	for index := 0; index < len(token.Value); index ++ {
-		let character byte = token.Value[index]
+	let value text = IntegerValue(token.Value)
+	for index := 0; index < len(value); index ++ {
+		let character byte = value[index]
 		if ! digit(character) { return "", false}
 		number = number * 10 + int(character - '0')
 		if number > limit { return "", false}
@@ -1719,7 +1723,11 @@ fn parseTypeSyntax(cursor Cursor) -> TypeSyntax{
 	if cursor.Token.Value == "[" {
 		advance(cursor)
 		var size text = ""
-		if cursor.Token.Class == "number" { size = cursor.Token.Value; advance(cursor)}
+		if cursor.Token.Class == "number" {
+			if ! decimalLiteral(cursor.Token.Value) { fail(cursor, cursor.Token.Start, cursor.Token.End, "array length must be a decimal integer")}
+			size = cursor.Token.Value
+			advance(cursor)
+		}
 		expect(cursor, "]")
 		let element TypeSyntax = parseTypeSyntax(cursor)
 		var length int =-1
@@ -1976,6 +1984,8 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 			let start int = pos
 			pos ++
 			for pos < length && classes[source[pos]] >= 2 { pos ++}
+			let problem text = integerSpellingProblem(source[start: pos])
+			if len(problem) > 0 { return tokens, false, start, pos, problem}
 			tokens = append(tokens, FrontToken{ Kind: "number", Class: "number", Value: source[start: pos], Start: start, End: pos})
 		} else if currentByte == '$' && pos + 1 < length && source[pos + 1] == '"' {
 			let start int = pos
@@ -3013,6 +3023,14 @@ fn readPrimary(parser BodyParser) -> BodyNode{
 	if token.Class == "interpolated" { return readInterpolated(parser, token)}
 	if token.Class == "number" || token.Class == "string" || token.Class == "char" {
 		advance(cursor)
+		if token.Class == "number" {
+			// The checked tree carries the value in decimal (M55-EQ-04); the
+			// lexer's token keeps the spelling.
+			let value text = IntegerValue(token.Value)
+			if value != token.Value{
+				return BodyNode{ Kind: "literal", Token: FrontToken{ Kind: token.Kind, Class: token.Class, Value: value, Start: token.Start, End: token.End}, End: token.End}
+			}
+		}
 		return BodyNode{ Kind: "literal", Token: token, End: token.End}
 	}
 	if token.Value == "fn" { return readFunctionLiteral(parser, token)}
@@ -3607,7 +3625,7 @@ fn checkResultMatch(context SemanticContext, node BodyNode) -> bool {
 
 fn checkReturn(context SemanticContext, node BodyNode) -> bool {
 	let function FunctionInfo = context.Function
-	let expressions[] ExpressionInfo = fitUnknown(expandExpressions(checkExpressions(context, node.Operands)), len(function.Results))
+	let expressions[] ExpressionInfo = fitUnknown(expandExpressions(checkExpressionsAs(context, node.Operands, function.Results)), len(function.Results))
 	if len(expressions) != len(function.Results) {
 		reject(context.Program, function.Path, function.Source, node.Token.Start, node.End, "AX102", "wrong return value count", "checker")
 		return true
@@ -3652,7 +3670,9 @@ fn checkLocalDeclaration(context SemanticContext, node BodyNode) -> bool {
 		return false
 	}
 	context.PropagationAllowed = propagates
-	let values[] ExpressionInfo = fitUnknown(expandExpressions(checkAssignmentExpressions(context, node.Operands, len(names))), len(names))
+	var wanted[] text = [] text {}
+	for index := 0; declared != "" && index < len(node.Operands); index ++ { wanted = append(wanted, declared)}
+	let values[] ExpressionInfo = fitUnknown(expandExpressions(checkAssignmentExpressions(context, node.Operands, len(names), wanted)), len(names))
 	context.PropagationAllowed = false
 	if len(values) > 0 && len(values) != len(names) {
 		if len(values) != 1 || ! hasPrefix(values[0].Type, "tuple(") {
@@ -3760,7 +3780,9 @@ fn checkLoop(context SemanticContext, node BodyNode) {
 fn checkSimpleStatement(context SemanticContext, node BodyNode) {
 	if node.Kind == "assign" {
 		let left[] ExpressionInfo = checkExpressions(context, node.Operands[0].Operands)
-		let right[] ExpressionInfo = fitUnknown(expandExpressions(checkAssignmentExpressions(context, node.Operands[1].Operands, len(left))), len(left))
+		var wanted[] text = [] text {}
+		for index := 0; node.Token.Value != ":=" && index < len(left); index ++ { wanted = append(wanted, left[index].Type)}
+		let right[] ExpressionInfo = fitUnknown(expandExpressions(checkAssignmentExpressions(context, node.Operands[1].Operands, len(left), wanted)), len(left))
 		if len(left) != len(right) && !(len(right) == 1 && hasPrefix(right[0].Type, "tuple(")) {
 			reject(context.Program, context.Function.Path, context.Function.Source, left[0].Start, left[0].End, "AX102", "assignment count mismatch", "checker")
 		}
@@ -3798,11 +3820,11 @@ fn commaOKIndex(node BodyNode) -> bool {
 	return node.Kind == "index"
 }
 
-fn checkAssignmentExpressions(context SemanticContext, nodes[] BodyNode, targets int) -> [] ExpressionInfo{
+fn checkAssignmentExpressions(context SemanticContext, nodes[] BodyNode, targets int, wanted[] text) -> [] ExpressionInfo{
 	if targets == 2 && len(nodes) == 1 && commaOKIndex(nodes[0]) {
 		return[] ExpressionInfo{ checkCommaOKIndex(context, nodes[0])}
 	}
-	return checkExpressions(context, nodes)
+	return checkExpressionsAs(context, nodes, wanted)
 }
 
 fn checkCommaOKIndex(context SemanticContext, node BodyNode) -> ExpressionInfo{
@@ -3835,6 +3857,62 @@ fn checkExpressions(context SemanticContext, nodes[] BodyNode) -> [] ExpressionI
 		values = append(values, checkExpression(context, nodes[index]))
 	}
 	return values
+}
+
+// checkExpressionsAs checks each node in the context of the matching
+// wanted type, where there is one.
+fn checkExpressionsAs(context SemanticContext, nodes[] BodyNode, wanted[] text) -> [] ExpressionInfo{
+	var values[] ExpressionInfo = [] ExpressionInfo{}
+	for index := 0; index < len(nodes); index ++ {
+		var type text = ""
+		if index < len(wanted) { type = wanted[index]}
+		values = append(values, checkExpressionAs(context, nodes[index], type))
+	}
+	return values
+}
+
+// checkExpressionAs checks node where its value must have type wanted. A
+// literal expression takes an int or i64 context's type, and is folded in
+// it (M55-EQ-04); i32 is the default type, so it needs no context.
+fn checkExpressionAs(context SemanticContext, node BodyNode, wanted text) -> ExpressionInfo{
+	if(wanted == "int" || wanted == "i64") && len(context.LiteralType) == 0 && literalExpression(node) {
+		context.LiteralType = wanted
+		let checked ExpressionInfo = checkExpression(context, node)
+		context.LiteralType = ""
+		return checked
+	}
+	return checkExpression(context, node)
+}
+
+// literalExpression reports an integer constant expression made only of
+// literals, with at least one binary operator.
+fn literalExpression(node BodyNode) -> bool {
+	if node.Kind == "parentheses" { return literalExpression(node.Operands[0])}
+	if node.Kind == "unary" { return(node.Token.Value == "-" || node.Token.Value == "+") && literalExpression(node.Operands[0])}
+	if node.Kind != "binary" { return false}
+	for index := 0; index < len(node.Operators); index ++ {
+		let symbol text = node.Operators[index].Value
+		if symbol != "+" && symbol != "-" && symbol != "*" && symbol != "/" && symbol != "%" &&
+		symbol != "&" && symbol != "|" && symbol != "^" && symbol != "<<" && symbol != ">>" { return false}
+	}
+	for index := 0; index < len(node.Operands); index ++ {
+		if ! literalOperand(node.Operands[index]) { return false}
+	}
+	return true
+}
+
+fn literalOperand(node BodyNode) -> bool {
+	if node.Kind == "literal" { return node.Token.Class == "number"}
+	if node.Kind == "parentheses" { return literalOperand(node.Operands[0])}
+	if node.Kind == "unary" { return(node.Token.Value == "-" || node.Token.Value == "+") && literalOperand(node.Operands[0])}
+	return literalExpression(node)
+}
+
+fn shiftOperator(symbol text) -> bool { return symbol == "<<" || symbol == ">>"}
+
+fn literalArgument(nodes[] BodyNode) -> bool {
+	for index := 0; index < len(nodes); index ++ { if literalExpression(nodes[index]) { return true}}
+	return false
 }
 
 fn expandExpressions(values[] ExpressionInfo) -> [] ExpressionInfo{
@@ -4056,7 +4134,7 @@ fn checkAssignment(context SemanticContext, wanted text, nodes[] BodyNode, index
 			constructor.ResultBranch = constructor.Operands[0].Token.Value
 			return true
 		}
-		if wanted == "i32" || wanted == "i64" || wanted == "int" || got.Type == "wide-number" {
+		if wanted == "i32" || wanted == "i64" || wanted == "int" || wanted == "byte" || got.Type == "wide-number" {
 			if checkIntegerLiteral(context, node, wanted) { return true}
 		}
 		if wanted == "i32" && (got.Type == "int" || got.Type == "any") { node.FixedCast = 32}
@@ -4119,6 +4197,11 @@ fn checkIntegerLiteral(context SemanticContext, node BodyNode, wanted text) -> b
 		width = wanted
 		limit = "9223372036854775807"
 		if negative { limit = "9223372036854775808"}
+	}
+	if wanted == "byte" {
+		width = wanted
+		limit = "255"
+		if negative { limit = "0"}
 	}
 	if ! decimalMagnitudeFits(spelling, limit) {
 		reject(context.Program, context.Function.Path, context.Function.Source, node.Checked.Start, node.End, "AX102", "integer literal out of " + width + " range", "checker")
@@ -4237,6 +4320,12 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			literalType = "int"
 			if ! decimalMagnitudeFits(token.Value, "9223372036854775807") { literalType = "wide-number"}
 		}
+		// A literal in a literal expression takes the context's type
+		// (M55-EQ-04).
+		if token.Class == "number" && len(context.LiteralType) > 0 && literalType != "wide-number" {
+			checkIntegerLiteral(context, node, context.LiteralType)
+			literalType = context.LiteralType
+		}
 		return ExpressionInfo{ Type: literalType, Start: token.Start, End: node.End}
 	}
 	if node.Kind == "name" {
@@ -4250,14 +4339,34 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	if node.Kind == "binary" {
 		node.FixedOperations = [] int {}
 		node.GenericOperations = [] text {}
-		var result ExpressionInfo = checkExpression(context, node.Operands[0])
+		// Inside a literal expression in an int or i64 context, everything
+		// but a shift count has that type (M55-EQ-04). Outside one, a literal
+		// expression operand takes the other operand's type.
+		let literalType text = context.LiteralType
+		var result ExpressionInfo
+		var first ExpressionInfo
+		let leftFirst bool = len(literalType) == 0 && ! shiftOperator(node.Operators[0].Value) &&
+		literalExpression(node.Operands[0]) && ! literalOperand(node.Operands[1])
+		if leftFirst {
+			first = checkExpression(context, node.Operands[1])
+			result = checkExpressionAs(context, node.Operands[0], first.Type)
+		} else { result = checkExpression(context, node.Operands[0])}
 		var constant, known = i32Constant(node.Operands[0])
 		var wideConstant text = ""
 		for index := 0; index < len(node.Operators) && ! context.Program.Failed; index ++ {
 			let rightNode BodyNode = node.Operands[index + 1]
-			let right ExpressionInfo = checkExpression(context, rightNode)
 			let operator FrontToken = node.Operators[index]
-			let shift bool = operator.Value == "<<" || operator.Value == ">>"
+			let shift bool = shiftOperator(operator.Value)
+			var right ExpressionInfo
+			if index == 0 && leftFirst {
+				right = first
+			} else if shift && len(literalType) > 0 {
+				context.LiteralType = ""
+				right = checkExpression(context, rightNode)
+				context.LiteralType = literalType
+			} else if ! shift && len(literalType) == 0 {
+				right = checkExpressionAs(context, rightNode, result.Type)
+			} else { right = checkExpression(context, rightNode)}
 			if result.Type == "i64" && ! shift && checkIntegerLiteral(context, rightNode, "i64") { right.Type = "i64"}
 			if index == 0 && right.Type == "i64" && checkIntegerLiteral(context, node.Operands[0], "i64") { result.Type = "i64"}
 			if(operator.Value == "==" || operator.Value == "!=") && result.Type != right.Type{
@@ -4279,9 +4388,9 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			let bothDynamic bool = index == 0 && dynamicNode(context, node.Operands[0]) && dynamicNode(context, rightNode)
 			result = binaryExpression(context, result, operator, right, bothDynamic)
 			var width int = fixedWidth(result.Type)
-			if width == 64 {
+			if width == 64 || literalType == "int" && result.Type == "int" {
 				if index == 0 { wideConstant = knownI64(node.Operands[0])}
-				wideConstant = checkI64Constant(context, operator, wideConstant, knownI64(rightNode))
+				wideConstant = checkWideConstant(context, operator, wideConstant, knownI64(rightNode), result.Type)
 			} else { wideConstant = ""}
 			let rightConstant, rightKnown = i32Constant(rightNode)
 			if width == 32 && known && rightKnown {
@@ -4325,7 +4434,10 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		context.Callee = true
 		var callable ExpressionInfo = checkExpression(context, node.Operands[0])
 		context.Callee = outerCallee
-		let arguments[] ExpressionInfo = checkExpressions(context, node.Operands[1:])
+		// A parameter's type is a literal expression argument's context.
+		var parameters[] text = [] text {}
+		if hasPrefix(callable.Type, "fn(") && literalArgument(node.Operands[1:]) { parameters = callSignature(context.Program, callable.Type).Expected}
+		let arguments[] ExpressionInfo = checkExpressionsAs(context, node.Operands[1:], parameters)
 		if ! checkNamedCall(context, named, callable) {
 			return ExpressionInfo{ Type: "any", Start: callable.Start, End: node.End}
 		}
@@ -4413,7 +4525,7 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 }
 
 fn checkFixedElement(context SemanticContext, node BodyNode, wanted text) {
-	let got ExpressionInfo = checkExpression(context, node)
+	let got ExpressionInfo = checkExpressionAs(context, node, wanted)
 	if fixedWidth(wanted) > 0 && ! checkAssignment(context, wanted, [] BodyNode{ node}, 0, got) {
 		reject(context.Program, context.Function.Path, context.Function.Source, got.Start, got.End, "AX102", "collection element must have type " + wanted, "checker")
 	}
@@ -4442,7 +4554,7 @@ fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] Body
 			name = fields[index].Name
 			wanted = fields[index].Type
 		}
-		item = checkExpression(context, valueNode)
+		item = checkExpressionAs(context, valueNode, wanted)
 		if name != "" { initialized[name] = true}
 		if(hasPrefix(wanted, "enum:") || hasPrefix(item.Type, "enum:") || fixedWidth(wanted) > 0) &&
 		! checkAssignment(context, wanted, [] BodyNode{ valueNode}, 0, item) {
@@ -4515,8 +4627,8 @@ fn checkUnary(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	// -9223372036854775808 is the smallest int, though its magnitude is not
 	// one (S05 B4).
 	if resultType == "wide-number" && operator.Value == "-" && decimalMagnitudeFits(signedDecimal(node), "9223372036854775808") { resultType = "int"}
-	if resultType == "i64" && operator.Value == "-" {
-		node.ConstantWide = checkI64Constant(context, operator, "0", knownI64(node.Operands[0]))
+	if(resultType == "i64" || resultType == "int" && context.LiteralType == "int") && operator.Value == "-" {
+		node.ConstantWide = checkWideConstant(context, operator, "0", knownI64(node.Operands[0]), resultType)
 	}
 	if resultType == "i32" && operator.Value == "-" {
 		let value, known = i32Constant(node.Operands[0])
@@ -5063,10 +5175,18 @@ fn knownI64(node BodyNode) -> text {
 }
 
 fn checkI64Constant(context SemanticContext, token FrontToken, left text, right text) -> text {
+	return checkWideConstant(context, token, left, right, "i64")
+}
+
+// checkWideConstant folds a 64-bit constant operation. int is 64 bits on
+// the VM and folds with i64's checked rules (M55-EQ-04).
+fn checkWideConstant(context SemanticContext, token FrontToken, left text, right text, type text) -> text {
 	if len(left) == 0 || len(right) == 0 { return ""}
 	let result, failure = raw.CheckI64Constant(token.Value, left, right)
 	if len(failure) > 0 {
-		reject(context.Program, context.Function.Path, context.Function.Source, token.Start, token.End, "AX102", failure, "checker")
+		var message text = failure
+		if type == "int" && failure == "i64 overflow" { message = "constant overflows int"}
+		reject(context.Program, context.Function.Path, context.Function.Source, token.Start, token.End, "AX102", message, "checker")
 	}
 	return result
 }
@@ -5623,6 +5743,80 @@ fn decimalLiteral(value text) -> bool {
 	if len(value) == 0 { return false}
 	for index := 0; index < len(value); index ++ { if ! digit(value[index]) { return false}}
 	return true
+}
+
+// integerBase is a literal's base and where its digits start: 0x, 0o and
+// 0b prefixes, in either case, else decimal.
+fn integerBase(spelling text) -> (int, int) {
+	if len(spelling) < 2 || spelling[0] != '0' { return 10, 0}
+	let mark byte = spelling[1]
+	if mark == 'x' || mark == 'X' { return 16, 2}
+	if mark == 'o' || mark == 'O' { return 8, 2}
+	if mark == 'b' || mark == 'B' { return 2, 2}
+	return 10, 0
+}
+
+fn digitValue(value byte) -> int {
+	if value >= '0' && value <= '9' { return int(value - '0')}
+	if value >= 'a' && value <= 'z' { return int(value - 'a') + 10}
+	if value >= 'A' && value <= 'Z' { return int(value - 'A') + 10}
+	return 99
+}
+
+// integerSpellingProblem checks a number token (M55-EQ-04, Idea 47 slice
+// 1): decimal, 0x, 0o or 0b digits, where a single _ may separate two
+// digits or follow the prefix. It returns "" or the AX101 message.
+fn integerSpellingProblem(spelling text) -> text {
+	let base, at = integerBase(spelling)
+	var digits int = 0
+	for position := at; position < len(spelling); position ++ {
+		let current byte = spelling[position]
+		if current == '_' {
+			if spelling[position - 1] == '_' { return "misplaced _ in integer literal " + spelling + "; a single _ may only separate digits"}
+		} else if digitValue(current) >= base {
+			var name text = "decimal"
+			if base == 16 { name = "hexadecimal"}
+			if base == 8 { name = "octal"}
+			if base == 2 { name = "binary"}
+			return "invalid digit " + text([] byte { current}) + " in " + name + " literal " + spelling
+		} else { digits ++}
+	}
+	if digits == 0 { return "integer literal " + spelling + " has no digits"}
+	if spelling[len(spelling) - 1] == '_' { return "misplaced _ in integer literal " + spelling + "; a single _ may only separate digits"}
+	if base == 10 && len(spelling) > 1 && spelling[0] == '0' {
+		var start int = 0
+		for start < len(spelling) - 1 && (spelling[start] == '0' || spelling[start] == '_') { start ++}
+		return "leading zero in integer literal " + spelling + "; write 0o" + spelling[1:] + " for octal or " + spelling[start:] + " for decimal"
+	}
+	return ""
+}
+
+// IntegerValue is a checked literal's value in decimal, without prefix or
+// separators (M55-EQ-04). It is computed in decimal digits, so no engine's
+// integer width limits it; range checks compare the result.
+fn IntegerValue(spelling text) -> text {
+	let base, at = integerBase(spelling)
+	if base == 10 && ! contains(spelling, "_") { return spelling}
+	var digits[] int = [] int { 0}
+	for position := at; position < len(spelling); position ++ {
+		if spelling[position] != '_' {
+			var carry int = digitValue(spelling[position])
+			for index := 0; index < len(digits); index ++ {
+				let current int = digits[index] * base + carry
+				digits[index] = current % 10
+				carry = current / 10
+			}
+			for carry > 0 {
+				digits = append(digits, carry % 10)
+				carry = carry / 10
+			}
+		}
+	}
+	var top int = len(digits) - 1
+	for top > 0 && digits[top] == 0 { top --}
+	var result[] byte = [] byte {}
+	for index := top; index >= 0; index -- { result = append(result, byte(digits[index]) + '0')}
+	return text(result)
 }
 
 fn CheckScopes(program FrontProgram, allowed[] text, checkEntry bool, policy text) -> int {
