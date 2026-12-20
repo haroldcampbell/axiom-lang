@@ -319,6 +319,9 @@ type ExpressionInfo struct {
 	End int
 	Assignable bool
 	Mutable bool
+	// ArrayElement: an element of a fixed array, mutable only through a
+	// var array (M55-EQ-05).
+	ArrayElement bool
 	Binding text
 	RuntimeBinding text
 	EnumTag text
@@ -4502,8 +4505,18 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			}
 		}
 		var element text = indexedType(base.Type)
-		if node.Kind == "slice" { element = base.Type}
+		let fixed bool = fixedArrayLength(base.Type) > 0
+		if node.Kind == "slice" {
+			// A slice of [N]E is a []E holding a copy of the elements
+			// (M55-EQ-05), as []E(array) is.
+			if fixed { element = "[]" + element} else { element = base.Type}
+		}
 		if element == "" { element = "any"}
+		// An element of a fixed array is written through the array, so a
+		// let array or an array parameter is read-only (M55-EQ-05).
+		if fixed && node.Kind == "index" {
+			return ExpressionInfo{ Type: element, Start: base.Start, End: node.End, Assignable: true, Mutable: base.Mutable, ArrayElement: true}
+		}
 		return ExpressionInfo{ Type: element, Start: base.Start, End: node.End, Assignable: true, Mutable: true}
 	}
 	if node.Kind == "function" { return checkFunctionLiteral(context, node)}
@@ -5559,7 +5572,9 @@ fn trimBindings(context SemanticContext, scope int) {
 }
 
 fn requireMutable(context SemanticContext, expression ExpressionInfo) {
-	if ! expression.Assignable || ! expression.Mutable{
+	if expression.ArrayElement && ! expression.Mutable{
+		reject(context.Program, context.Function.Path, context.Function.Source, expression.Start, expression.End, "AX102", "cannot assign through a let array or an array parameter", "checker")
+	} else if ! expression.Assignable || ! expression.Mutable{
 		reject(context.Program, context.Function.Path, context.Function.Source, expression.Start, expression.End, "AX102", "cannot assign to a let binding", "checker")
 	}
 }

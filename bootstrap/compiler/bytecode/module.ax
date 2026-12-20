@@ -135,6 +135,11 @@ use compiler.intrinsics
 // the i32 range fails "i32 overflow". c holds the count, of any integer
 // type. & | ^ on i32 use AND, OR and XOR: two i32 words give an i32 word.
 //  112 SHL32 a, b, c   113 SHR32 a, b, c
+// Arrays are values (M55 S05 C5): storing a fixed array from a place
+// copies it, and every fixed array nested in it.
+//  114 ACLONE a, b, depth (a = a new array with b's length, element size
+//      and elements; at depth > 1 each element is an array, cloned to
+//      depth - 1; nil stays nil). b is read before a is written.
 // Result values are records: field 0 success, field 1 payload. A generic
 // function gets one hidden parameter per constrained type parameter, after
 // its own: the integer width it is called with (63 int, 32 i32, 64 i64, 0
@@ -176,7 +181,7 @@ fn OpNames() -> [] text {
 		"WK", "WADD", "WSUB", "WMUL", "WDIV", "WMOD", "WAND", "WOR", "WXOR", "WSHL", "WSHR", "WEQ",
 		"WLT", "WLE", "WFROM", "WTO", "WTOA", "WNEG", "DEREF", "DEADLINE", "CATCHCHK", "CLEANUP",
 		"CLEANED", "REQUIRE", "PROTECT", "MOVE", "DROP", "JEQ", "JNE", "JLT", "JLE", "JEQI", "JNEI", "JLTI", "JLEI",
-		"JGTI", "JGEI", "NATIVE", "AEQ", "ATOA", "UNBOX", "SHL32", "SHR32"}
+		"JGTI", "JGEI", "NATIVE", "AEQ", "ATOA", "UNBOX", "SHL32", "SHR32", "ACLONE"}
 }
 
 // CanFail reports an instruction that can stop the run with a failure or
@@ -1049,17 +1054,7 @@ fn declareNames(e Emitter, node frontend.BodyNode, names[] frontend.FrontToken, 
 	let after int = e.Next
 	if len(values) == len(names) {
 		for index := 0; index < len(values); index ++ {
-			if ! intoAs(e, values[index], declared, base + index) { return false}
-			if isFixedArray(declared) {
-				// A declared [N]T holds its own copy, as on the walker.
-				let size int = elementSize(declared)
-				let length int = temp(e)
-				let copy int = temp(e)
-				emit(e, 27, length, base + index, 0)
-				emit(e, 26, copy, length, size)
-				emit(e, 63, length, copy, base + index)
-				emit(e, 3, base + index, copy, 0)
-			}
+			if ! storeAs(e, values[index], declared, base + index) { return false}
 			e.Next = after
 		}
 	} else if len(values) == 1 && values[0].Kind == "call" {
@@ -1069,6 +1064,7 @@ fn declareNames(e Emitter, node frontend.BodyNode, names[] frontend.FrontToken, 
 		for index := 0; index < len(names); index ++ { emit(e, 3, base + index, results + index, 0)}
 	} else if len(values) == 1 && len(names) == 2 && commaIndex(values[0]) {
 		if ! mapLookup(e, values[0], base) { return false}
+		copyLookup(e, values[0], base)
 	} else if len(values) == 0 {
 		for index := 0; index < len(names); index ++ {
 			if ! zero(e, node, declared, base + index) { return false}
@@ -1104,6 +1100,8 @@ fn zero(e Emitter, node frontend.BodyNode, declared text, target int) -> bool {
 		emitTarget(e, 20, target, textConstant(e, ""))
 		return true
 	}
+	// A fixed array holds N zero elements (M55-EQ-05).
+	if arrayDepth(declared) > 0 { return zeroArray(e, node, declared, target)}
 	if kind == "bytes" || kind == "words" || kind == "map" || len(kind) > 0 && kind[0] == '*' || record(e, declared) >= 0 || kind == "any" || isInterface(declared) {
 		emitTarget(e, 1, target, 0)
 		return true
@@ -1124,7 +1122,8 @@ fn elementSize(type text) -> int {
 }
 
 fn slice(e Emitter, node frontend.BodyNode, target int) -> bool {
-	let kind text = typeKind(known(e, node.Operands[0]))
+	let source text = known(e, node.Operands[0])
+	let kind text = typeKind(source)
 	var op int = 0
 	if kind == "text" { op = 45}
 	if kind == "bytes" || kind == "words" { op = 46}
@@ -1138,6 +1137,10 @@ fn slice(e Emitter, node frontend.BodyNode, target int) -> bool {
 	} else if ! into(e, node.Operands[2], bounds + 1) { return false}
 	emit(e, op, target, value, bounds)
 	span(e, node.Token.Start)
+	// ASLICE copies the elements; a slice of [N][M]E copies the arrays
+	// in them too (M55-EQ-05).
+	let depth int = arrayDepth(source)
+	if depth > 1 { emit(e, 114, target, target, depth)}
 	return true
 }
 
@@ -1221,6 +1224,7 @@ fn recordComposite(e Emitter, node frontend.BodyNode, position int, target int) 
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
 	let value int = temp(e)
 	emit(e, 50, value, len(fields), typeReference(e, position))
+	var given[] bool = make([] bool, len(fields))
 	for index := 0; index < len(elements); index ++ {
 		var slot int = index
 		var element frontend.BodyNode = elements[index]
@@ -1231,9 +1235,20 @@ fn recordComposite(e Emitter, node frontend.BodyNode, position int, target int) 
 		if slot < 0 || slot >= len(fields) { return fail(e, elements[index].Token.Start, "record element")}
 		let saved int = e.Next
 		let item int = temp(e)
-		if ! intoAs(e, element, fields[slot].Type, item) { return false}
+		if ! storeAs(e, element, fields[slot].Type, item) { return false}
 		emit(e, 52, value, slot, item)
 		e.Next = saved
+		given[slot] = true
+	}
+	// An omitted fixed-array field holds its zero array (M55-EQ-05).
+	for slot := 0; slot < len(fields); slot ++ {
+		if ! given[slot] && arrayDepth(fields[slot].Type) > 0 {
+			let saved int = e.Next
+			let item int = temp(e)
+			if ! zeroArray(e, node, fields[slot].Type, item) { return false}
+			emit(e, 52, value, slot, item)
+			e.Next = saved
+		}
 	}
 	emit(e, 3, target, value, 0)
 	return true
@@ -1303,6 +1318,95 @@ fn isFixedArray(type text) -> bool {
 	return len(compact) > 2 && compact[0] == '[' && compact[1] >= '0' && compact[1] <= '9'
 }
 
+// arrayDepth is how many fixed-array levels a type nests: [2][3]int is
+// 2, [2][]int is 1, a slice or any other type 0.
+fn arrayDepth(type text) -> int {
+	if len(type) < 3 || type[0] != '[' || type[1] < '0' || type[1] > '9' { return 0}
+	var compact text = compactType(type)
+	var depth int = 0
+	for isFixedArray(compact) {
+		depth ++
+		compact = compact[textIndex(compact, "]") + 1:]
+	}
+	return depth
+}
+
+// arrayPlace is the array depth of a place (below) that holds a fixed
+// array, or 0. The checker types every fixed array [N]T, so the costlier
+// known type is read only for a type that starts with [ and a digit.
+fn arrayPlace(e Emitter, node frontend.BodyNode) -> int {
+	let checked text = node.Checked.Type
+	if len(checked) < 3 || checked[0] != '[' || checked[1] < '0' || checked[1] > '9' || ! place(node) { return 0}
+	return arrayDepth(known(e, node))
+}
+
+// place reports an expression that names existing storage: a binding, a
+// field, an element or a dereference. A literal, a conversion or a call's
+// result is a fresh value.
+fn place(node frontend.BodyNode) -> bool {
+	if node.Kind == "parentheses" { return place(node.Operands[0])}
+	if node.Kind == "unary" { return node.Token.Value == "*"}
+	return node.Kind == "name" || node.Kind == "select" || node.Kind == "index"
+}
+
+// storeAs is intoAs for a value being stored: in a binding, a field, an
+// element or a map entry, or returned. Arrays are values (M55-EQ-05): a
+// fixed array from a place is copied with every array nested in it
+// (ACLONE), so the store holds an array of its own. A fresh array is
+// stored as it is, and an argument is not copied (array parameters are
+// read-only).
+fn storeAs(e Emitter, node frontend.BodyNode, wanted text, target int) -> bool {
+	let depth int = arrayPlace(e, node)
+	if depth == 0 || boxed(e, node) { return intoAs(e, node, wanted, target)}
+	let source text = known(e, node)
+	let saved int = e.Next
+	let value, ok = operand(e, node)
+	if ! ok { return false}
+	if isAny(e, wanted) || isInterface(wanted) {
+		var name text = dynamicTypeName(e, source)
+		if isAny(e, wanted) { name = anyTypeName(e, source)}
+		if name == "" { return fail(e, node.Token.Start, "boxed value of type " + source)}
+		let copy int = temp(e)
+		emit(e, 114, copy, value, depth)
+		boxValue(e, copy, name, target)
+	} else { emit(e, 114, target, value, depth)}
+	e.Next = saved
+	return true
+}
+
+// zeroArray makes the zero value of a fixed array type: N elements, each
+// the element type's zero. MAKE zeroes the elements, which is the zero of
+// numbers, bools and references; text elements are "" and nested arrays
+// their own zero arrays, filled in a loop.
+fn zeroArray(e Emitter, node frontend.BodyNode, type text, target int) -> bool {
+	let compact text = compactType(type)
+	let close int = textIndex(compact, "]")
+	let element text = compact[close + 1:]
+	let saved int = e.Next
+	let length int = temp(e)
+	let array int = temp(e)
+	var count int = 0
+	for index := 1; index < close; index ++ { count = count * 10 + int(compact[index] - '0')}
+	loadInteger(e, length, count)
+	emit(e, 26, array, length, elementSize(compact))
+	if isFixedArray(element) || typeKind(element) == "text" {
+		let position int = temp(e)
+		let item int = temp(e)
+		loadInteger(e, position, 0)
+		let top int = here(e)
+		let exit int = emit(e, 101, length, position, 0)
+		if typeKind(element) == "text" { emitTarget(e, 20, item, textConstant(e, ""))
+		} else if ! zeroArray(e, node, element, item) { return false}
+		emit(e, 29, array, position, item)
+		emit(e, 32, position, position, 1)
+		emitTarget(e, 15, 0, top)
+		patch(e, exit, here(e))
+	}
+	emit(e, 3, target, array, 0)
+	e.Next = saved
+	return true
+}
+
 // referenceType reports a declared type whose values are heap objects:
 // texts, arrays, maps, records, function values and pointers (an i64 is
 // a slot word since M55 S03).
@@ -1365,7 +1469,7 @@ fn returnStatement(e Emitter, node frontend.BodyNode) -> bool {
 	for index := 0; index < len(values); index ++ {
 		var wanted text = ""
 		if index < len(results) { wanted = results[index]}
-		if ! intoAs(e, values[index], wanted, base + index) { return false}
+		if ! storeAs(e, values[index], wanted, base + index) { return false}
 	}
 	if ! exitFunction(e) { return false}
 	emit(e, 19, base, len(values), 0)
@@ -1710,6 +1814,7 @@ fn assign(e Emitter, node frontend.BodyNode) -> bool {
 		if commaIndex(right[0]) && len(left) == 2 {
 			let pair int = reserve(e, 2)
 			if ! mapLookup(e, right[0], pair) { return false}
+			copyLookup(e, right[0], pair)
 			for index := 0; index < 2; index ++ {
 				if ! store(e, left[index], pair + index) { return false}
 			}
@@ -1725,14 +1830,15 @@ fn assign(e Emitter, node frontend.BodyNode) -> bool {
 	}
 	if len(left) != len(right) { return fail(e, node.Token.Start, "assignment shape")}
 	// An element set from a plain local reads it in place (G1).
+	// A fixed array is copied instead (storeAs).
 	if len(left) == 1 && left[0].Kind == "index" && ! isInterface(left[0].Checked.Type) && ! isAny(e, destinationType(e, left[0])) &&
-	! boxed(e, right[0]) && plainNode(right[0]) {
+	! boxed(e, right[0]) && plainNode(right[0]) && arrayPlace(e, right[0]) == 0 {
 		let local int = plainLocal(e, right[0])
 		if local >= 0 { return store(e, left[0], local)}
 	}
 	let base int = reserve(e, len(right))
 	for index := 0; index < len(right); index ++ {
-		if ! intoAs(e, right[index], destinationType(e, left[index]), base + index) { return false}
+		if ! storeAs(e, right[index], destinationType(e, left[index]), base + index) { return false}
 	}
 	for index := 0; index < len(left); index ++ {
 		if ! store(e, left[index], base + index) { return false}
@@ -2121,11 +2227,11 @@ fn anyElements(e Emitter, container text) -> text {
 // container whose element type is element (from anyElements): boxed into
 // a register of its own for any; a box for a concrete element is unboxed.
 fn intoElement(e Emitter, node frontend.BodyNode, element text, container text) -> (int, bool) {
-	if element == "" && ! boxed(e, node) { return operand(e, node)}
+	if element == "" && ! boxed(e, node) && arrayPlace(e, node) == 0 { return operand(e, node)}
 	var wanted text = element
 	if wanted == "" { wanted = elementType(container)}
 	let register int = temp(e)
-	return register, intoAs(e, node, wanted, register)
+	return register, storeAs(e, node, wanted, register)
 }
 
 // dynamicStep lowers an operator with an any box on one side or both
@@ -2812,6 +2918,16 @@ fn mapLookup(e Emitter, node frontend.BodyNode, target int) -> bool {
 	return true
 }
 
+// copyLookup copies a fixed array that a comma-ok map lookup stored in
+// target, as storeAs copies a map entry read in place (M55-EQ-05).
+fn copyLookup(e Emitter, node frontend.BodyNode, target int) {
+	if node.Kind == "parentheses" { copyLookup(e, node.Operands[0], target)
+	} else {
+		let depth int = arrayDepth(elementType(known(e, node.Operands[0])))
+		if depth > 0 { emit(e, 114, target, target, depth)}
+	}
+}
+
 // mapKey is the key kind of a map type: 1 for integer-like keys, 2 for
 // text, 0 for keys the VM does not support yet.
 fn mapKey(type text) -> int {
@@ -2908,9 +3024,8 @@ fn isSliceType(type text) -> bool {
 }
 
 // sliceConversion emits []E(value) (S05 B2). Arrays are values: a fixed
-// array [N]E is copied into a new slice, as a declared [N]E copies (ALEN,
-// MAKE with the element size, ACOPY into a fresh register, so the source
-// is never overwritten). A slice of the same type is the slice itself.
+// array [N]E is copied into a new slice with every array nested in it
+// (ACLONE, M55-EQ-05). A slice of the same type is the slice itself.
 // The checker refuses every other source type.
 fn sliceConversion(e Emitter, node frontend.BodyNode, argument frontend.BodyNode, target int) -> bool {
 	let from text = known(e, argument)
@@ -2919,13 +3034,7 @@ fn sliceConversion(e Emitter, node frontend.BodyNode, argument frontend.BodyNode
 	let saved int = e.Next
 	let value, ok = operand(e, argument)
 	if ! ok { return false}
-	let length int = temp(e)
-	let copy int = temp(e)
-	emit(e, 27, length, value, 0)
-	emit(e, 26, copy, length, elementSize(node.Checked.Type))
-	span(e, node.Token.Start)
-	emit(e, 63, length, copy, value)
-	emit(e, 3, target, copy, 0)
+	emit(e, 114, target, value, arrayDepth(from))
 	e.Next = saved
 	return true
 }
@@ -3240,13 +3349,23 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 		if index == moved && arguments[index].Kind == "name" && lookup(e, arguments[index].Token.Value) >= 0 && ! isCell(e, arguments[index].Token.Value) {
 			// A channel or actor send moves its value (Idea 41, guard 3).
 			emit(e, 96, base + index, lookup(e, arguments[index].Token.Value), 0)
-		} else if ! intoAs(e, arguments[index], function.Params[index].Type, base + index) { return 0, 0, false}
+		} else if arrayDepth(function.Params[index].Type) > 0 {
+			// An array parameter is read-only: the argument is not copied.
+			if ! intoAs(e, arguments[index], function.Params[index].Type, base + index) { return 0, 0, false}
+		} else if ! storeAs(e, arguments[index], function.Params[index].Type, base + index) { return 0, 0, false}
 	}
 	for index := 0; index < len(widths); index ++ {
 		emitWidth(e, function, widths[index], callee, arguments, base + len(arguments) + index)
 	}
 	emit(e, 18, reference(e, position), base, len(arguments) + len(widths))
 	span(e, node.Token.Start)
+	// Generic code is emitted once, so it stores a T without copying: an
+	// array enters a parameter not declared as an array as a copy (above),
+	// and leaves through such a result as a copy (M55-EQ-05).
+	if len(function.Results) == 1 && arrayDepth(function.Results[0]) == 0 {
+		let depth int = arrayDepth(node.Checked.Type)
+		if depth > 0 { emit(e, 114, base, base, depth)}
+	}
 	return base, len(function.Results), true
 }
 
@@ -3769,10 +3888,23 @@ fn closure(e Emitter, node frontend.BodyNode, target int) -> bool {
 		// The checker refuses captures of variables, the only addressable
 		// bindings; a cell would reach the literal as a plain value.
 		if isCell(e, captures[at]) { return fail(e, node.Token.Start, "capture of address-taken " + captures[at])}
-		emit(e, 3, base + at, lookup(e, captures[at]), 0)
+		// A captured array parameter is copied: the caller may write its
+		// own array after the call (M55-EQ-05). A let array already holds
+		// its own copy.
+		let depth int = arrayDepth(parameterType(parent, captures[at]))
+		if depth > 0 { emit(e, 114, base + at, lookup(e, captures[at]), depth)
+		} else { emit(e, 3, base + at, lookup(e, captures[at]), 0)}
 	}
 	emit(e, 64, target, index, base)
 	return true
+}
+
+// parameterType is the declared type of a function's parameter, or "".
+fn parameterType(function frontend.FunctionInfo, name text) -> text {
+	for index := 0; index < len(function.Params); index ++ {
+		if function.Params[index].Name == name { return function.Params[index].Type}
+	}
+	return ""
 }
 
 fn collectCaptures(e Emitter, node frontend.BodyNode, params map[text] bool, seen map[text] bool, found[] text) -> [] text {

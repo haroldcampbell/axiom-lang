@@ -197,3 +197,39 @@ fn TestM55EQ05ArrayLiteralDiagnostics() {
 	}
 	for index := 0; index < len(cases); index += 2 { checkLiteral(100 + index / 2, cases[index], cases[index + 1])}
 }
+
+// Arrays are values (S05 C5, M55-EQ-05): storing an array from a binding,
+// field or element copies it with every array nested in it, and a zero
+// [N]T holds N zero elements. The walker shares arrays and its zero array
+// is empty (approved differences).
+fn TestM55EQ05ArrayValues() {
+	fixture_support.Stage("m55/eq", "eq")
+	expect(onVM("eq/array_values.ax", "array_values", [] text {}), fixture_support.ReadFixtureText("eq/array_values.stdout"), "", 0)
+	let checked test.CommandResult = test.RunAxiom([] text { "check", "eq/array_values.ax"})
+	fixture_support.Require(checked.ExitStatus == 0, "check: " + checked.Stderr)
+}
+
+fn TestM55EQ05ZeroArrays() {
+	fixture_support.Stage("m55/eq", "eq")
+	expect(onVM("eq/array_zero.ax", "array_zero", [] text {}), fixture_support.ReadFixtureText("eq/array_zero.stdout"), "", 0)
+}
+
+// A let array and an array parameter are read-only, at every depth and
+// for every kind of assignment, so check and build agree on every engine.
+fn TestM55EQ05ReadOnlyArrays() {
+	let statements[] text = [] text { "a[0] = 7", "a[1] += 1", "a[1]++", "g[1][0] = 9"}
+	for index := 0; index < len(statements); index ++ {
+		checkArrayWrite("let" + raw.Decimal(index) + ".ax", "module main\n\nfn main() -> i32 {\n\tlet a [2]int = [2]int{1, 2}\n" +
+		"\tlet g [2][2]int = [2][2]int{[2]int{1, 2}, [2]int{3, 4}}\n\t" + statements[index] + "\n\treturn i32(a[0] + g[0][0])\n}\n", 6)
+		checkArrayWrite("parameter" + raw.Decimal(index) + ".ax", "module main\n\nfn poke(a [2]int, g [2][2]int) {\n\t" + statements[index] +
+		"\n}\n\nfn main() -> i32 {\n\tpoke([2]int{1, 2}, [2][2]int{[2]int{1, 2}, [2]int{3, 4}})\n\treturn 0\n}\n", 4)
+	}
+}
+
+fn checkArrayWrite(name text, source text, line int) {
+	fixture_support.WriteText(name, source)
+	let checked test.CommandResult = test.RunAxiom([] text { "check", name})
+	fixture_support.Require(checked.ExitStatus == 1, name + ": check exit " + raw.Decimal(checked.ExitStatus))
+	fixture_support.Require(checked.Stderr == name + ":" + raw.Decimal(line) + ":2: AX102: cannot assign through a let array or an array parameter\n",
+	name + ": check stderr: " + checked.Stderr)
+}

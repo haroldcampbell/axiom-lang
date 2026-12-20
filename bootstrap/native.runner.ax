@@ -8126,6 +8126,22 @@ fn vmTextLess(left int, right int) -> int {
 	return 0
 }
 
+// vmClone copies an array for ACLONE (M55 S05 C5): a new array with the
+// same length, element size and elements; at depth > 1 each element is
+// an array, cloned to depth - 1. nil stays nil. The collector runs only
+// between instructions, so the arrays built here need no root.
+fn vmClone(array int, depth int) -> int {
+	if array == native.Null() { return array}
+	let length int = vmLength(array)
+	let copy int = vmNewArray(length, vmGet(array, 2))
+	vmCopy(copy, array)
+	if depth > 1 {
+		let data int = vmPointer(copy, 3)
+		for index := 0; index < length; index ++ { vmSetPointer(data, index, vmClone(vmPointer(data, index), depth - 1))}
+	}
+	return copy
+}
+
 fn vmCopy(destination int, source int) -> int {
 	var count int = vmLength(destination)
 	if vmLength(source) < count { count = vmLength(source)}
@@ -9102,10 +9118,14 @@ fn vmTraceLeave(vm int, base int, success bool) {
 }
 
 // vmNarrowOp runs the checked i32 operations (38-42, 44, and the shifts
-// SHL32 and SHR32, 112-113) and the bitwise ones (33-37); false after a
-// failure. They are cold, so they live here to leave vmExecuteLoop frame
-// room for the fused branches.
+// SHL32 and SHR32, 112-113), the bitwise ones (33-37) and ACLONE (114);
+// false after a failure. They are cold, so they live here to leave
+// vmExecuteLoop frame room for the fused branches.
 fn vmNarrowOp(vm int, base int, op int, a int, b int, c int) -> bool {
+	if op == 114 {
+		vmSetPointer(base, a, vmClone(vmPointer(base, b), c))
+		return true
+	}
 	if op >= 112 {
 		// As on the walker: the count must be below 32, and a left shift
 		// that leaves the i32 range overflows. An i32 shifted by at most 31
