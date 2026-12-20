@@ -9101,10 +9101,33 @@ fn vmTraceLeave(vm int, base int, success bool) {
 	}
 }
 
-// vmNarrowOp runs the checked i32 operations (38-42, 44) and the bitwise
-// ones (33-37); false after a failure. They are cold, so they live here to
-// leave vmExecuteLoop frame room for the fused branches.
+// vmNarrowOp runs the checked i32 operations (38-42, 44, and the shifts
+// SHL32 and SHR32, 112-113) and the bitwise ones (33-37); false after a
+// failure. They are cold, so they live here to leave vmExecuteLoop frame
+// room for the fused branches.
 fn vmNarrowOp(vm int, base int, op int, a int, b int, c int) -> bool {
+	if op >= 112 {
+		// As on the walker: the count must be below 32, and a left shift
+		// that leaves the i32 range overflows. An i32 shifted by at most 31
+		// bits fits an int, so the shift itself cannot lose bits.
+		let left int = vmGet(base, b)
+		let count int = vmGet(base, c)
+		if count < 0 || count >= 32 {
+			vmFail(vm, "fixed-width shift count out of range")
+			return false
+		}
+		if op == 113 {
+			vmSet(base, a, left >> count)
+			return true
+		}
+		let value int = left << count
+		if vmFits32(value) {
+			vmSet(base, a, value)
+			return true
+		}
+		vmFail(vm, "i32 overflow")
+		return false
+	}
 	if op >= 38 {
 		let left int = vmGet(base, b)
 		var value int = 0
@@ -9246,6 +9269,8 @@ fn vmExecuteLoop(vm int) -> int {
 				if native.RawLess(right, left) { pc = pc + step}
 			} else if relation == 5 {
 				if ! native.RawLess(left, right) { pc = pc + step}
+			} else if op > 111 {
+				if ! vmNarrowOp(vm, base, op, a, b, c) { status = 2; running = false}
 			} else if op > 108 {
 				if ! vmAnyOp(vm, base, op, a, b, c) { status = 2; running = false}
 			} else { vmNativeOp(vm, op, a); status = 2; running = false}

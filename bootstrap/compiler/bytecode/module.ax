@@ -130,6 +130,11 @@ use compiler.intrinsics
 //  111 UNBOX a, b, c (a = the value of box b, for the type named by the
 //      text in register c; integer types convert with a range check, nil
 //      gives a reference type's zero, any other type fails)
+// i32 shifts (M55 S05 B3), checked as on the walker: a count outside 0-31
+// fails "fixed-width shift count out of range"; a left shift that leaves
+// the i32 range fails "i32 overflow". c holds the count, of any integer
+// type. & | ^ on i32 use AND, OR and XOR: two i32 words give an i32 word.
+//  112 SHL32 a, b, c   113 SHR32 a, b, c
 // Result values are records: field 0 success, field 1 payload. A generic
 // function gets one hidden parameter per constrained type parameter, after
 // its own: the integer width it is called with (63 int, 32 i32, 64 i64, 0
@@ -171,7 +176,7 @@ fn OpNames() -> [] text {
 		"WK", "WADD", "WSUB", "WMUL", "WDIV", "WMOD", "WAND", "WOR", "WXOR", "WSHL", "WSHR", "WEQ",
 		"WLT", "WLE", "WFROM", "WTO", "WTOA", "WNEG", "DEREF", "DEADLINE", "CATCHCHK", "CLEANUP",
 		"CLEANED", "REQUIRE", "PROTECT", "MOVE", "DROP", "JEQ", "JNE", "JLT", "JLE", "JEQI", "JNEI", "JLTI", "JLEI",
-		"JGTI", "JGEI", "NATIVE", "AEQ", "ATOA", "UNBOX"}
+		"JGTI", "JGEI", "NATIVE", "AEQ", "ATOA", "UNBOX", "SHL32", "SHR32"}
 }
 
 // CanFail reports an instruction that can stop the run with a failure or
@@ -184,7 +189,7 @@ fn CanFail(op int) -> bool {
 	if op >= 38 && op <= 47 { return true}
 	if op == 52 || op == 53 || op == 56 || op == 57 || op == 58 || op == 65 || op == 66 || op == 68 { return true}
 	if op >= 71 && op <= 76 || op == 80 || op == 81 || op == 86 || op == 88 { return true}
-	return op == 89 || op == 94 || op == 108 || op == 110 || op == 111
+	return op == 89 || op == 94 || op == 108 || op == 110 || op == 111 || op == 112 || op == 113
 }
 fn HostSet() -> int { return 1}
 
@@ -829,7 +834,7 @@ fn writesReference(op int) -> bool {
 	// Scalar results in a.
 	if op == 1 || op == 2 || (op >= 4 && op <= 14) || op == 21 || op == 22 || op == 25 || op == 27 { return false}
 	if op >= 31 && op <= 44 { return false}
-	if op == 60 || op == 62 || op == 63 || (op >= 71 && op <= 86) || op == 88 { return false}
+	if op == 60 || op == 62 || op == 63 || (op >= 71 && op <= 86) || op == 88 || op == 112 || op == 113 { return false}
 	// a is not a written register.
 	if op == 0 || op == 15 || op == 16 || op == 17 || op == 18 || op == 19 || op == 29 || op == 30 { return false}
 	if op == 47 || op == 52 || op == 53 || op == 58 || op == 59 || op == 65 || op == 67 || op == 68 { return false}
@@ -2732,6 +2737,11 @@ fn arithmetic(e Emitter, start int, operator text, kind text, destination int, l
 		if operator == "*" { emit(e, 40, destination, left, right); span(e, start); return true}
 		if operator == "/" { emit(e, 41, destination, left, right); span(e, start); return true}
 		if operator == "%" { emit(e, 42, destination, left, right); span(e, start); return true}
+		if operator == "<<" { emit(e, 112, destination, left, right); span(e, start); return true}
+		if operator == ">>" { emit(e, 113, destination, left, right); span(e, start); return true}
+		if operator == "&" || operator == "|" || operator == "^" {
+			return arithmetic(e, start, operator, "int", destination, left, right)
+		}
 		if operator == "==" || operator == "!=" || operator == "<" || operator == "<=" || operator == ">" || operator == ">=" {
 			return arithmetic(e, start, operator, "int", destination, left, right)
 		}
