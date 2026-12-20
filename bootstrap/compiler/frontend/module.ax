@@ -2552,6 +2552,16 @@ fn functionType(params[] text, results[] text) -> text {
 	return result + ")"
 }
 
+// fixedArrayLength is the length of a fixed array type's "[N]" prefix,
+// or 0 when type is not a fixed array.
+fn fixedArrayLength(type text) -> int {
+	if len(type) < 3 || type[0] != '[' || ! digit(type[1]) { return 0}
+	var index int = 1
+	for index < len(type) && digit(type[index]) { index ++}
+	if index >= len(type) || type[index] != ']' { return 0}
+	return index + 1
+}
+
 fn finalName(value text) -> text {
 	let dot int = lastDot(value)
 	if dot < 0 { return value}
@@ -4508,10 +4518,20 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			checkRecordEnumFields(context, node, elements)
 			return ExpressionInfo{ Type: node.Declared.Canonical, Start: token.Start, End: node.End}
 		}
+		// An array literal has exactly N elements, and array and slice
+		// literals take no keys (M55-EQ-05).
+		let isMap bool = hasPrefix(node.Declared.Canonical, "map[")
+		if node.Declared.Kind == "slice" && node.Declared.Length >= 0 && len(elements) != node.Declared.Length{
+			reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102",
+			"array literal " + node.Declared.Canonical + " needs exactly " + raw.Decimal(node.Declared.Length) + " elements, found " + raw.Decimal(len(elements)), "checker")
+		}
 		for index := 0; index < len(elements) && ! context.Program.Failed; index ++ {
 			let element BodyNode = elements[index]
 			let wanted text = indexedType(node.Declared.Canonical)
 			var valueNode BodyNode = element
+			if element.Kind == "keyed" && ! isMap {
+				reject(context.Program, context.Function.Path, context.Function.Source, element.Operands[0].Token.Start, element.End, "AX102", "array and slice literal elements take no keys", "checker")
+			}
 			if element.Kind == "keyed" {
 				let key BodyNode = element.Operands[0]
 				checkFixedElement(context, key, mapKey(node.Declared.Canonical))
@@ -5552,6 +5572,12 @@ fn assignable(wanted text, got text) -> bool {
 	if got == "interface" { return wanted == "any"}
 	if wanted == "any" || got == "any" { return true}
 	if hasPrefix(wanted, "[]") && hasPrefix(got, "[]") { return assignable(wanted[2:], got[2:])}
+	// An array's element type name resolves like any other (M55-EQ-05):
+	// [2]P is [2]main.P. The lengths must match.
+	let wantedLength int = fixedArrayLength(wanted)
+	if wantedLength > 0 || fixedArrayLength(got) > 0 {
+		return wantedLength == fixedArrayLength(got) && assignable(wanted[wantedLength:], got[wantedLength:])
+	}
 	if hasPrefix(wanted, "*") && hasPrefix(got, "*") { return assignable(wanted[1:], got[1:])}
 	if hasPrefix(wanted, "map[") && hasPrefix(got, "map[") {
 		return assignable(mapKey(wanted), mapKey(got)) && assignable(indexedType(wanted), indexedType(got))
