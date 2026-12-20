@@ -2013,6 +2013,7 @@ fn artifactTestCall(path int, name int, caseName int, fixtureRoot int, memo int)
 	dictionarySet(nested, stringObject("captureChannels"), boolean(true))
 	dictionarySet(nested, stringObject("testExecutable"), runningExecutable())
 	dictionarySet(nested, stringObject("testFixtures"), textToString(fixtureRoot))
+	dictionarySet(nested, stringObject("testCase"), textToString(name))
 	var vm int = native.Null()
 	var function int = native.Null()
 	if stringField(program, "abf3") != native.Null() {
@@ -3299,6 +3300,47 @@ fn captureCommands(executable int, commands int, timeout int, limit int, interru
 	return results
 }
 
+// AXIOM_EQ_TRACE=FILE appends one JSON line for every test command: the
+// test case, arguments, stdout, stderr, status and outcome. The M55-EQ-01
+// differential job runs each suite on both engines and compares the lines.
+fn eqTraceText(value int) -> int {
+	let decoded int = textToString(value)
+	if decoded != native.Null() { return decoded}
+	let encoded int = message1(textData(value), "base64EncodedStringWithOptions:", native.Untag(0))
+	return appendString(stringObject("base64:"), encoded)
+}
+
+fn eqTrace(context int, items int, result int, pair int) -> int {
+	let path int = call1(symbol("getenv"), "AXIOM_EQ_TRACE")
+	if path == native.Null() { return result}
+	let record int = newDictionary()
+	var label int = stringField(context, "testCase")
+	if label == native.Null() { label = stringObject("")}
+	dictionarySet(record, stringObject("case"), label)
+	let args int = newArray()
+	for index := 0; index < arrayCount(items); index ++ { arrayAdd(args, eqTraceText(arrayAt(items, index)))}
+	dictionarySet(record, stringObject("args"), args)
+	dictionarySet(record, stringObject("stdout"), eqTraceText(arrayAt(result, 0)))
+	dictionarySet(record, stringObject("stderr"), eqTraceText(arrayAt(result, 1)))
+	dictionarySet(record, stringObject("status"), arrayAt(result, 2))
+	dictionarySet(record, stringObject("outcome"), arrayAt(result, 3))
+	// The two commands of a pair run at once; the job compares them unordered.
+	if pair >= 0 { dictionarySet(record, stringObject("pair"), boxedInteger(pair))}
+	let line int = jsonEncode(record)
+	if line == native.Null() { return result}
+	let data int = message0(textData(line), "mutableCopy")
+	message2(data, "appendBytes:length:", "\n", native.Untag(1))
+	// O_WRONLY | O_APPEND | O_CREAT: one write a line keeps concurrent children whole.
+	// open's mode is variadic, which this target does not pass; fchmod sets it.
+	let fdRaw int = call3(symbol("open"), path, native.Untag(521), native.Untag(420))
+	if native.Tag(fdRaw) < 0 { return result}
+	call2(symbol("fchmod"), fdRaw, native.Untag(420))
+	call3(symbol("write"), fdRaw, message0(data, "bytes"), native.Untag(native.Tag(message0(data, "length"))))
+	call1(symbol("close"), fdRaw)
+	message0(data, "release")
+	return result
+}
+
 fn captureTestCommands(executable int, commands int, timeout int, limit int, interruptProbe bool) -> int {
 	return captureCommands(executable, commands, timeout, limit, interruptProbe, 0, false)
 }
@@ -4003,13 +4045,14 @@ fn hostCore(context int, name int, arguments int) -> int {
 	if stringEqual(name, stringObject("raw.TestRunAxiom")) {
 		let executable int = dictionaryGet(context, stringObject("testExecutable"))
 		let items int = dictionaryGet(arrayAt(arguments, 0), stringObject("items"))
-		return captureTestCommand(executable, items, 30000, 1048576, false)
+		return eqTrace(context, items, captureTestCommand(executable, items, 30000, 1048576, false), 0 - 1)
 	}
 	if stringEqual(name, stringObject("raw.TestRunAxiomWith")) {
 		let executable int = dictionaryGet(context, stringObject("testExecutable"))
 		let commands int = newArray()
 		arrayAdd(commands, testCommandFromRecord(arrayAt(arguments, 0)))
-		return arrayAt(captureTestCommands(executable, commands, 30000, 1048576, false), 0)
+		let result int = arrayAt(captureTestCommands(executable, commands, 30000, 1048576, false), 0)
+		return eqTrace(context, dictionaryGet(arrayAt(commands, 0), stringObject("items")), result, 0 - 1)
 	}
 	if stringEqual(name, stringObject("raw.TestRunAxiomPair")) {
 		let executable int = dictionaryGet(context, stringObject("testExecutable"))
@@ -4019,7 +4062,7 @@ fn hostCore(context int, name int, arguments int) -> int {
 		let results int = captureTestCommands(executable, commands, 30000, 1048576, false)
 		let flattened int = newArray()
 		for index := 0; index < 2; index ++ {
-			let result int = arrayAt(results, index)
+			let result int = eqTrace(context, dictionaryGet(arrayAt(commands, index), stringObject("items")), arrayAt(results, index), index)
 			for field := 0; field < 4; field ++ { arrayAdd(flattened, arrayAt(result, field))}
 		}
 		return flattened
