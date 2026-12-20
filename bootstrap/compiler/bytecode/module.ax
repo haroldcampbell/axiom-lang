@@ -2902,6 +2902,35 @@ fn index(e Emitter, node frontend.BodyNode, target int) -> bool {
 	return true
 }
 
+// isSliceType reports a slice type []T.
+fn isSliceType(type text) -> bool {
+	let compact text = compactType(type)
+	return len(compact) > 2 && compact[: 2] == "[]"
+}
+
+// sliceConversion emits []E(value) (S05 B2). Arrays are values: a fixed
+// array [N]E is copied into a new slice, as a declared [N]E copies (ALEN,
+// MAKE with the element size, ACOPY into a fresh register, so the source
+// is never overwritten). A slice of the same type is the slice itself.
+// The checker refuses every other source type.
+fn sliceConversion(e Emitter, node frontend.BodyNode, argument frontend.BodyNode, target int) -> bool {
+	let from text = known(e, argument)
+	if isSliceType(from) && typeKind(from) == typeKind(node.Checked.Type) { return into(e, argument, target)}
+	if ! isFixedArray(from) { return fail(e, node.Token.Start, "conversion from " + argument.Checked.Type + " to " + node.Checked.Type)}
+	let saved int = e.Next
+	let value, ok = operand(e, argument)
+	if ! ok { return false}
+	let length int = temp(e)
+	let copy int = temp(e)
+	emit(e, 27, length, value, 0)
+	emit(e, 26, copy, length, elementSize(node.Checked.Type))
+	span(e, node.Token.Start)
+	emit(e, 63, length, copy, value)
+	emit(e, 3, target, copy, 0)
+	e.Next = saved
+	return true
+}
+
 // builtinCall handles len, make and conversions. handled is false for any
 // other call.
 fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, bool) {
@@ -2917,6 +2946,9 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		if ! ok { return 0, true, false}
 		emit(e, 49, target, value, 0)
 		return 0, true, true
+	}
+	if callee.Kind == "type" && len(node.Operands) == 2 && isSliceType(node.Checked.Type) {
+		return 0, true, sliceConversion(e, node, node.Operands[1], target)
 	}
 	if callee.Kind != "name" || len(callee.StaticName) > 0 { return 0, false, false}
 	let name text = callee.Token.Value
