@@ -8770,6 +8770,86 @@ fn vmNativeOp(vm int, op int, a int) -> int {
 	return vmFail(vm, "unsupported instruction")
 }
 
+// vmAnyOp runs the dynamic any instructions (M55 S05 B1; see the
+// emitter's list): AEQ (109), ATOA (110) and UNBOX (111). A box is a
+// record of its type name (word 1) and its value (word 2); nil is no box.
+fn vmAnyOp(vm int, base int, op int, a int, b int, c int) -> bool {
+	let box int = vmPointer(base, b)
+	if op == 109 {
+		vmSet(base, a, vmAnyEqual(box, vmPointer(base, c)))
+		return true
+	}
+	if op == 110 {
+		if box == native.Null() {
+			vmSetPointer(base, a, vmTextFrom("<nil>", 5))
+			return true
+		}
+		let kind int = vmAnyKind(vmPointer(box, 1))
+		if kind == 1 { vmSetPointer(base, a, vmWideText(vmWord(box, 2)))
+		} else if kind == 2 {
+			if vmGet(box, 2) == 0 { vmSetPointer(base, a, vmTextFrom("false", 5))} else { vmSetPointer(base, a, vmTextFrom("true", 4))}
+		} else if kind == 3 { vmSetWord(base, a, vmWord(box, 2))
+		} else {
+			vmSetPointer(vm, 10, appendString(appendString(stringObject("cannot convert any value of type "), vmString(vmPointer(box, 1))), stringObject(" to text")))
+			return false
+		}
+		return true
+	}
+	if op == 111 {
+		let wanted int = vmPointer(base, c)
+		if box == native.Null() {
+			if vmAnyKind(wanted) == 0 {
+				vmSet(base, a, 0)
+				return true
+			}
+			vmSetPointer(vm, 10, appendString(stringObject("any value is nil, not "), vmString(wanted)))
+			return false
+		}
+		let tag int = vmPointer(box, 1)
+		let word int = vmWord(box, 2)
+		if vmTextEqual(tag, wanted) == 1 {
+			vmSetWord(base, a, word)
+			return true
+		}
+		if vmAnyKind(tag) == 1 && vmAnyKind(wanted) == 1 {
+			if vmTextIs(wanted, "i32") && ! vmWideFits(word, 32) { return vmFail(vm, "i32 overflow") != 0}
+			if vmTextIs(wanted, "byte") && (native.RawLess(word, native.Null()) || native.RawLess(native.Untag(255), word)) { return vmFail(vm, "byte overflow") != 0}
+			vmSetWord(base, a, word)
+			return true
+		}
+		vmSetPointer(vm, 10, appendString(appendString(appendString(stringObject("any value of type "), vmString(tag)), stringObject(" is not ")), vmString(wanted)))
+		return false
+	}
+	return vmFail(vm, "unsupported instruction") != 0
+}
+
+// vmAnyKind classifies a box's type name: 1 an integer type, 2 bool,
+// 3 text, 0 any other.
+fn vmAnyKind(tag int) -> int {
+	if vmTextIs(tag, "int") || vmTextIs(tag, "i64") || vmTextIs(tag, "i32") || vmTextIs(tag, "byte") { return 1}
+	if vmTextIs(tag, "bool") { return 2}
+	if vmTextIs(tag, "text") { return 3}
+	return 0
+}
+
+// vmAnyEqual compares two boxes: both nil, or the same type (any two
+// integer types count as one) and the same value, texts by content.
+fn vmAnyEqual(left int, right int) -> int {
+	if left == native.Null() || right == native.Null() {
+		if left == right { return 1}
+		return 0
+	}
+	let leftTag int = vmPointer(left, 1)
+	let rightTag int = vmPointer(right, 1)
+	let kind int = vmAnyKind(leftTag)
+	if vmTextEqual(leftTag, rightTag) == 0 {
+		if kind != 1 || vmAnyKind(rightTag) != 1 { return 0}
+	}
+	if kind == 3 { return vmTextEqual(vmPointer(left, 2), vmPointer(right, 2))}
+	if native.RawEqual(vmWord(left, 2), vmWord(right, 2)) { return 1}
+	return 0
+}
+
 fn vmLateOp(vm int, base int, depth int, op int, a int, b int, c int, pc int) -> int {
 	if op == 89 {
 		if vmDeref(vm, base, a, b) { return pc}
@@ -9166,6 +9246,8 @@ fn vmExecuteLoop(vm int) -> int {
 				if native.RawLess(right, left) { pc = pc + step}
 			} else if relation == 5 {
 				if ! native.RawLess(left, right) { pc = pc + step}
+			} else if op > 108 {
+				if ! vmAnyOp(vm, base, op, a, b, c) { status = 2; running = false}
 			} else { vmNativeOp(vm, op, a); status = 2; running = false}
 		} else if op < 24 {
 			if op == 17 {

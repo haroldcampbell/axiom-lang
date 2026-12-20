@@ -119,6 +119,17 @@ use compiler.intrinsics
 //      table entry whose argument codes are 0; arguments from base, result in base).
 //      The native backend lowers it to AArch64; the VM fails it as the
 //      walker does ("unknown host function native.Name").
+// Dynamic any (M55 S05 B1). A value entering any is boxed as a record of
+// its type name and the value, as for interface (intoAs); nil is no box.
+// In a native-subset program any is a raw machine word and is not boxed.
+//  109 AEQ a, b, c (a = box b equals box c: both nil, or the same type,
+//      any two integer types counting as one, and the same value; texts
+//      compare by content)
+//  110 ATOA a, b (a = the text of box b: an integer in decimal, true or
+//      false, a text itself, <nil>; other types fail)
+//  111 UNBOX a, b, c (a = the value of box b, for the type named by the
+//      text in register c; integer types convert with a range check, nil
+//      gives a reference type's zero, any other type fails)
 // Result values are records: field 0 success, field 1 payload. A generic
 // function gets one hidden parameter per constrained type parameter, after
 // its own: the integer width it is called with (63 int, 32 i32, 64 i64, 0
@@ -160,7 +171,7 @@ fn OpNames() -> [] text {
 		"WK", "WADD", "WSUB", "WMUL", "WDIV", "WMOD", "WAND", "WOR", "WXOR", "WSHL", "WSHR", "WEQ",
 		"WLT", "WLE", "WFROM", "WTO", "WTOA", "WNEG", "DEREF", "DEADLINE", "CATCHCHK", "CLEANUP",
 		"CLEANED", "REQUIRE", "PROTECT", "MOVE", "DROP", "JEQ", "JNE", "JLT", "JLE", "JEQI", "JNEI", "JLTI", "JLEI",
-		"JGTI", "JGEI", "NATIVE"}
+		"JGTI", "JGEI", "NATIVE", "AEQ", "ATOA", "UNBOX"}
 }
 
 // CanFail reports an instruction that can stop the run with a failure or
@@ -173,7 +184,7 @@ fn CanFail(op int) -> bool {
 	if op >= 38 && op <= 47 { return true}
 	if op == 52 || op == 53 || op == 56 || op == 57 || op == 58 || op == 65 || op == 66 || op == 68 { return true}
 	if op >= 71 && op <= 76 || op == 80 || op == 81 || op == 86 || op == 88 { return true}
-	return op == 89 || op == 94 || op == 108
+	return op == 89 || op == 94 || op == 108 || op == 110 || op == 111
 }
 fn HostSet() -> int { return 1}
 
@@ -257,6 +268,11 @@ type Emitter struct {
 	RefStarts[] int
 	Scalars map[text] bool
 	Writers[] bool
+	// Boxed marks the registers of bindings that hold any boxes (B1);
+	// RawAny keeps any a raw word in a native-subset program.
+	Boxed map[int] bool
+	HasBoxes bool
+	RawAny bool
 }
 
 // Emit lowers the program reachable from entry and returns the payload.
@@ -269,7 +285,8 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		Failed: false, Message: "", Module: "", Results: 0, File: 0, Source: "", Names: [] text {}, Registers: [] int {}, Types: [] text {},
 		Next: 0, Max: 0, Loops: [] Loop{}, Current: 0, Closures: 0, Captures: make(map[int] int), Defers: - 1, Refs: [] int {}, RefStarts: [] int {}, Scalars: make(map[text] bool), Writers: referenceWriters(),
 		Trys: [] TryState{}, Caught: - 1, Handler: - 1, Thunk: "",
-		Addressed: make(map[text] bool), Cells: make(map[int] bool), Blocks: 0, At: 0, Heap: make(map[int] bool), Fails: [] bool {}}
+		Addressed: make(map[text] bool), Cells: make(map[int] bool), Blocks: 0, At: 0, Heap: make(map[int] bool), Fails: [] bool {},
+		Boxed: make(map[int] bool), HasBoxes: false, RawAny: program.NativeSubset}
 	let opCount int = len(OpNames())
 	for op := 0; op < opCount; op ++ { e.Fails = append(e.Fails, CanFail(op))}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
@@ -557,6 +574,7 @@ fn bindTyped(e Emitter, name text, register int, type text) {
 	}
 	e.Cells[register] = cell
 	e.Heap[register] = false
+	if e.HasBoxes{ e.Boxed[register] = false}
 	e.Names = append(e.Names, name)
 	e.Registers = append(e.Registers, register)
 	e.Types = append(e.Types, type)
@@ -659,6 +677,10 @@ fn emitFunction(e Emitter, position int) {
 	e.Blocks = 0
 	e.Caught =-1
 	e.Handler =-1
+	if e.HasBoxes{
+		e.Boxed = make(map[int] bool)
+		e.HasBoxes = false
+	}
 	e.Next = 0
 	e.Max = 0
 	e.Starts = append(e.Starts, here(e))
@@ -675,7 +697,9 @@ fn emitFunction(e Emitter, position int) {
 	for index := 0; index < len(function.Params); index ++ {
 		// Parameters fill the first slots in order; a cell would shift them.
 		if e.Addressed[function.Params[index].Name]{ fail(e, function.NameStart, "address of parameter " + function.Params[index].Name)}
-		bind(e, function.Params[index].Name, temp(e))
+		let register int = temp(e)
+		bind(e, function.Params[index].Name, register)
+		if isAny(e, function.Params[index].Type) { markBox(e, register)}
 	}
 	let widths[] text = widthParameters(function)
 	for index := 0; index < len(widths); index ++ { bind(e, "$width:" + widths[index], temp(e))}
@@ -809,7 +833,7 @@ fn writesReference(op int) -> bool {
 	// a is not a written register.
 	if op == 0 || op == 15 || op == 16 || op == 17 || op == 18 || op == 19 || op == 29 || op == 30 { return false}
 	if op == 47 || op == 52 || op == 53 || op == 58 || op == 59 || op == 65 || op == 67 || op == 68 { return false}
-	if op == 69 || op == 70 || op == 90 || op == 94 || op == 95 || op == 97 || op >= 98 { return false}
+	if op == 69 || op == 70 || op == 90 || op == 94 || op == 95 || op == 97 || op >= 98 && op <= 109 { return false}
 	return true
 }
 
@@ -1056,6 +1080,7 @@ fn declareNames(e Emitter, node frontend.BodyNode, names[] frontend.FrontToken, 
 		if len(values) == len(names) && typeKind(values[index].Checked.Type) == "any" { type = known(e, values[index])}
 		if names[index].Value != "_" {
 			bindTyped(e, names[index].Value, base + index, type)
+			if declaredBox(e, declared, values, len(names), index) { markBox(e, base + index)}
 			var held text = declared
 			if held == "" && len(values) == len(names) { held = values[index].Checked.Type}
 			e.Heap[base + index] = referenceType(e, held)
@@ -1074,7 +1099,7 @@ fn zero(e Emitter, node frontend.BodyNode, declared text, target int) -> bool {
 		emitTarget(e, 20, target, textConstant(e, ""))
 		return true
 	}
-	if kind == "bytes" || kind == "words" || kind == "map" || len(kind) > 0 && kind[0] == '*' || record(e, declared) >= 0 {
+	if kind == "bytes" || kind == "words" || kind == "map" || len(kind) > 0 && kind[0] == '*' || record(e, declared) >= 0 || kind == "any" || isInterface(declared) {
 		emitTarget(e, 1, target, 0)
 		return true
 	}
@@ -1216,12 +1241,13 @@ fn mapComposite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	let table int = temp(e)
 	emit(e, 55, table, key, 0)
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
+	let element text = anyElements(e, node.Checked.Type)
 	for index := 0; index < len(elements); index ++ {
 		if elements[index].Kind != "keyed" { return fail(e, elements[index].Token.Start, "map element")}
 		let saved int = e.Next
 		let keyValue, ok = operand(e, elements[index].Operands[0])
 		if ! ok { return false}
-		let item, valued = operand(e, elements[index].Operands[1])
+		let item, valued = intoElement(e, elements[index].Operands[1], element, node.Checked.Type)
 		if ! valued { return false}
 		emit(e, 58, table, keyValue, item)
 		e.Next = saved
@@ -1240,6 +1266,7 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if kind != "bytes" && kind != "words" || len(node.EnumDefaults) > 0 { return fail(e, node.Token.Start, "composite " + node.Checked.Type + " in " + e.Module)}
 	if textIndex(compactType(node.Checked.Type), "interface") >= 0 { return fail(e, node.Token.Start, "interface elements in " + node.Checked.Type)}
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
+	let element text = anyElements(e, node.Checked.Type)
 	let array int = temp(e)
 	let length int = temp(e)
 	loadInteger(e, length, len(elements))
@@ -1248,7 +1275,7 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 		if elements[index].Kind == "keyed" { return fail(e, elements[index].Token.Start, "keyed slice element")}
 		let position int = temp(e)
 		loadInteger(e, position, index)
-		let value, ok = operand(e, elements[index])
+		let value, ok = intoElement(e, elements[index], element, node.Checked.Type)
 		if ! ok { return false}
 		emit(e, 29, array, position, value)
 	}
@@ -1650,7 +1677,16 @@ fn assign(e Emitter, node frontend.BodyNode) -> bool {
 		if ! into(e, left[0], current) { return false}
 		var value, ok = operand(e, right[0])
 		if ! ok { return false}
-		let rightKind text = typeKind(known(e, right[0]))
+		var rightKind text = typeKind(known(e, right[0]))
+		if boxed(e, right[0]) {
+			let concrete int = temp(e)
+			if leftKind == "text" {
+				emit(e, 110, concrete, value, 0)
+				span(e, node.Token.Start)
+			} else { unboxValue(e, node.Token.Start, value, leftKind, concrete)}
+			value = concrete
+			rightKind = leftKind
+		}
 		if len(parameter) > 0 {
 			if ! genericArithmetic(e, node.Token.Start, operator, parameter, current, current, parameter, value, rightKind) { return false}
 			return store(e, left[0], current)
@@ -1684,18 +1720,34 @@ fn assign(e Emitter, node frontend.BodyNode) -> bool {
 	}
 	if len(left) != len(right) { return fail(e, node.Token.Start, "assignment shape")}
 	// An element set from a plain local reads it in place (G1).
-	if len(left) == 1 && left[0].Kind == "index" && ! isInterface(left[0].Checked.Type) && plainNode(right[0]) {
+	if len(left) == 1 && left[0].Kind == "index" && ! isInterface(left[0].Checked.Type) && ! isAny(e, destinationType(e, left[0])) &&
+	! boxed(e, right[0]) && plainNode(right[0]) {
 		let local int = plainLocal(e, right[0])
 		if local >= 0 { return store(e, left[0], local)}
 	}
 	let base int = reserve(e, len(right))
 	for index := 0; index < len(right); index ++ {
-		if ! intoAs(e, right[index], left[index].Checked.Type, base + index) { return false}
+		if ! intoAs(e, right[index], destinationType(e, left[index]), base + index) { return false}
 	}
 	for index := 0; index < len(left); index ++ {
 		if ! store(e, left[index], base + index) { return false}
 	}
 	return true
+}
+
+// destinationType is the type an assigned value converts to. Where the
+// checker says any, an element takes its container's known type, and a
+// name is any only when it holds a box: a raw host result typed any is no
+// box (B1).
+fn destinationType(e Emitter, target frontend.BodyNode) -> text {
+	if target.Kind == "parentheses" { return destinationType(e, target.Operands[0])}
+	if ! isAny(e, target.Checked.Type) { return target.Checked.Type}
+	if target.Kind == "name" {
+		let register int = lookup(e, target.Token.Value)
+		if register >= 0 && !(e.HasBoxes && e.Boxed[register]) { return ""}
+	}
+	if target.Kind == "index" && len(target.Operands) == 2 { return elementType(known(e, target.Operands[0]))}
+	return target.Checked.Type
 }
 
 fn store(e Emitter, target frontend.BodyNode, value int) -> bool {
@@ -1854,17 +1906,43 @@ fn isInterface(type text) -> bool {
 }
 
 // intoAs evaluates node into target for a destination of type wanted. A
-// value becoming an interface is boxed as a record of its type name and
-// the value, since VM words carry no type and typeName reads the box.
+// value becoming an interface or any is boxed as a record of its type name
+// and the value, since VM words carry no type: typeName, AEQ, ATOA and
+// UNBOX read the box. A box reaching a concrete type is unboxed (B1).
 fn intoAs(e Emitter, node frontend.BodyNode, wanted text, target int) -> bool {
-	if ! isInterface(wanted) { return into(e, node, target)}
-	let source text = known(e, node)
-	if isInterface(source) || node.Kind == "name" && node.Token.Value == "nil" { return into(e, node, target)}
-	let name text = dynamicTypeName(e, source)
-	if name == "" { return fail(e, node.Token.Start, "interface value of type " + source)}
+	if isAny(e, wanted) {
+		if boxed(e, node) || isNil(node) { return into(e, node, target)}
+		let source text = known(e, node)
+		if typeKind(source) == "any" { return fail(e, node.Token.Start, "any value from a raw result of unknown type")}
+		let name text = anyTypeName(e, source)
+		if name == "" { return fail(e, node.Token.Start, "any value of type " + source)}
+		return box(e, node, name, target)
+	}
+	if isInterface(wanted) {
+		let source text = known(e, node)
+		if isInterface(source) || isNil(node) { return into(e, node, target)}
+		let name text = dynamicTypeName(e, source)
+		if name == "" { return fail(e, node.Token.Start, "interface value of type " + source)}
+		return box(e, node, name, target)
+	}
+	if boxed(e, node) { return unbox(e, node, wanted, target)}
+	return into(e, node, target)
+}
+
+fn isNil(node frontend.BodyNode) -> bool { return node.Kind == "name" && node.Token.Value == "nil"}
+
+// box evaluates node and boxes it with the type name.
+fn box(e Emitter, node frontend.BodyNode, name text, target int) -> bool {
 	let saved int = e.Next
 	let value int = temp(e)
 	if ! into(e, node, value) { return false}
+	boxValue(e, value, name, target)
+	e.Next = saved
+	return true
+}
+
+fn boxValue(e Emitter, value int, name text, target int) {
+	let saved int = e.Next
 	let box int = temp(e)
 	let label int = temp(e)
 	emit(e, 50, box, 2, 0)
@@ -1873,7 +1951,239 @@ fn intoAs(e Emitter, node frontend.BodyNode, wanted text, target int) -> bool {
 	emit(e, 52, box, 1, value)
 	emit(e, 3, target, box, 0)
 	e.Next = saved
+}
+
+// unbox takes the value of the box node holds for the concrete type
+// wanted; UNBOX fails at run time when the box holds another type. A
+// wanted type with no box name (inferred, generic) keeps the box.
+fn unbox(e Emitter, node frontend.BodyNode, wanted text, target int) -> bool {
+	var name text = ""
+	if wanted != "" && ! anyText(wanted) { name = anyTypeName(e, wanted)}
+	if name == "" { return into(e, node, target)}
+	let saved int = e.Next
+	// The box itself: a width conversion the checker marked applies to
+	// the unboxed value, which UNBOX range-checks.
+	let value int = temp(e)
+	if ! intoValue(e, node, value) { return false}
+	unboxValue(e, node.Token.Start, value, name, target)
+	e.Next = saved
 	return true
+}
+
+fn unboxValue(e Emitter, start int, value int, name text, target int) {
+	let saved int = e.Next
+	let label int = temp(e)
+	emitTarget(e, 20, label, textConstant(e, name))
+	emit(e, 111, target, value, label)
+	span(e, start)
+	e.Next = saved
+}
+
+// markBox records that a binding's register holds an any box.
+fn markBox(e Emitter, register int) {
+	e.Boxed[register] = true
+	e.HasBoxes = true
+}
+
+// isAny reports a type that is dynamic any: everywhere except in a
+// native-subset program, where any is a raw machine word.
+fn isAny(e Emitter, type text) -> bool { return !e.RawAny && anyText(type)}
+
+// anyText reports the type any. It runs for every value the emitter
+// converts and every operand, so it rejects other types by their first
+// character before compacting the spelling.
+fn anyText(type text) -> bool {
+	if type == "any" { return true}
+	if len(type) < 4 || type[0] != ' ' && type[0] != 'a' { return false}
+	return compactType(type) == "any"
+}
+
+// boxed reports a value that is an any box (B1): a binding declared any or
+// bound from a box, a field, element or map value declared any, or the
+// result of an Axiom function declared any. Any other value the checker
+// types any is a raw host result, which is not boxed.
+fn boxed(e Emitter, node frontend.BodyNode) -> bool {
+	if e.RawAny{ return false}
+	if node.Kind == "parentheses" { return boxed(e, node.Operands[0])}
+	if ! anyText(node.Checked.Type) { return false}
+	if node.Kind == "name" {
+		if len(node.StaticName) > 0 || ! e.HasBoxes{ return false}
+		let register int = lookup(e, node.Token.Value)
+		return register >= 0 && e.Boxed[register]
+	}
+	if node.Kind == "select" { return len(node.Operands) == 1 && fieldSlot(e, node.Operands[0].Checked.Type, node.Token.Value) >= 0}
+	if node.Kind == "index" && len(node.Operands) == 2 { return anyText(elementType(known(e, node.Operands[0])))}
+	if node.Kind == "call" && len(node.Operands) > 0 {
+		let results[] text = callResults(e, node.Operands[0])
+		return len(results) > 0 && anyText(results[0])
+	}
+	return false
+}
+
+// declaredBox reports a declared name that holds a box: one declared any,
+// or one bound from a box or from an Axiom function's any result.
+fn declaredBox(e Emitter, declared text, values[] frontend.BodyNode, count int, index int) -> bool {
+	if e.RawAny{ return false}
+	if declared != "" { return anyText(declared)}
+	if len(values) == count { return boxed(e, values[index])}
+	if len(values) != 1 { return false}
+	if count == 2 && commaIndex(values[0]) { return index == 0 && anyText(elementType(known(e, values[0].Operands[0])))}
+	if values[0].Kind != "call" || len(values[0].Operands) == 0 { return false}
+	let results[] text = callResults(e, values[0].Operands[0])
+	return index < len(results) && anyText(results[index])
+}
+
+// callResults are the declared result types of an Axiom function or a
+// function value; empty for raw host calls and native intrinsics.
+fn callResults(e Emitter, callee frontend.BodyNode) -> [] text {
+	if callee.Kind == "select" && len(callee.Operands) == 1 && callee.Operands[0].Kind == "name" && len(callee.StaticName) == 0 {
+		let prefix text = callee.Operands[0].Token.Value
+		if(prefix == "raw" || prefix == "native") && lookup(e, prefix) < 0 { return[] text {}}
+	}
+	if !(callee.Kind == "name" && len(callee.StaticName) == 0 && lookup(e, callee.Token.Value) >= 0) {
+		let position int = resolve(e, callee)
+		if position >= 0 { return e.All[position].Results}
+	}
+	let params, results, ok = functionSignature(known(e, callee))
+	return results
+}
+
+// functionSignature splits a function type into its parameter and result
+// types; ok is false for any other type.
+fn functionSignature(type text) -> ([] text, [] text, bool) {
+	var start int = 0
+	for start < len(type) && type[start] == ' ' { start ++}
+	if len(type) < start + 3 || type[start: start + 3] != "fn(" { return[] text {}, [] text {}, false}
+	var depth int = 0
+	var close int =-1
+	for index := start + 2; index < len(type) && close < 0; index ++ {
+		if type[index] == '(' { depth ++}
+		if type[index] == ')' {
+			depth --
+			if depth == 0 { close = index}
+		}
+	}
+	if close < 0 { return[] text {}, [] text {}, false}
+	let params[] text = typeList(type[start + 3: close])
+	var rest text = trimSpaces(type[close + 1:])
+	if len(rest) < 2 || rest[: 2] != "->" { return params, [] text {}, true}
+	rest = trimSpaces(rest[2:])
+	if len(rest) > 1 && rest[0] == '(' && rest[len(rest) - 1] == ')' { return params, typeList(rest[1: len(rest) - 1]), true}
+	return params, [] text { rest}, true
+}
+
+// elementType is the element type of a slice, array or map type, or "".
+fn elementType(type text) -> text {
+	let compact text = compactType(type)
+	if len(compact) > 4 && compact[: 4] == "map[" {
+		var depth int = 0
+		for index := 3; index < len(compact); index ++ {
+			if compact[index] == '[' { depth ++}
+			if compact[index] == ']' {
+				depth --
+				if depth == 0 { return compact[index + 1:]}
+			}
+		}
+		return ""
+	}
+	if len(compact) > 1 && compact[0] == '[' { return compact[textIndex(compact, "]") + 1:]}
+	return ""
+}
+
+// anyTypeName is the type name an any box records for a value of type:
+// the scalar kind (an enum is an int), else what typeName reports for a
+// reference (dynamicTypeName), or "" for a type with none.
+fn anyTypeName(e Emitter, type text) -> text {
+	let kind text = typeKind(type)
+	if kind == "int" || kind == "i32" || kind == "i64" || kind == "bool" || kind == "byte" { return kind}
+	if isEnum(e, type) { return "int"}
+	return dynamicTypeName(e, type)
+}
+
+// anyElements is the element type of a container whose elements are any,
+// or "" (B1). It checks the spelling's end before splitting it.
+fn anyElements(e Emitter, container text) -> text {
+	if e.RawAny{ return ""}
+	var end int = len(container)
+	for end > 0 && container[end - 1] == ' ' { end --}
+	if end < 3 || container[end - 3: end] != "any" { return ""}
+	let element text = elementType(container)
+	if anyText(element) { return element}
+	return ""
+}
+
+// intoElement evaluates an element, map value or appended value of a
+// container whose element type is element (from anyElements): boxed into
+// a register of its own for any; a box for a concrete element is unboxed.
+fn intoElement(e Emitter, node frontend.BodyNode, element text, container text) -> (int, bool) {
+	if element == "" && ! boxed(e, node) { return operand(e, node)}
+	var wanted text = element
+	if wanted == "" { wanted = elementType(container)}
+	let register int = temp(e)
+	return register, intoAs(e, node, wanted, register)
+}
+
+// dynamicStep lowers an operator with an any box on one side or both
+// (B1): == and != compare boxes (AEQ), boxing a concrete side; + with a
+// text side appends the box's text (ATOA); any other operator unboxes to
+// the concrete side's type. nil is the nil box. Returns the result's kind.
+fn dynamicStep(e Emitter, start int, operator text, left int, leftType text, leftBoxed bool, right frontend.BodyNode, destination int) -> (text, bool) {
+	let rightBoxed bool = boxed(e, right) || isNil(right)
+	var value, ok = operand(e, right)
+	if ! ok { return "", false}
+	let rightType text = typeKind(known(e, right))
+	if operator == "==" || operator == "!=" {
+		var leftBox int = left
+		var rightBox int = value
+		if ! leftBoxed {
+			let name text = anyTypeName(e, leftType)
+			if name == "" { return "", fail(e, start, "comparison of " + leftType + " with any")}
+			leftBox = temp(e)
+			boxValue(e, left, name, leftBox)
+		}
+		if ! rightBoxed {
+			let name text = anyTypeName(e, rightType)
+			if name == "" { return "", fail(e, start, "comparison of any with " + rightType)}
+			rightBox = temp(e)
+			boxValue(e, value, name, rightBox)
+		}
+		emit(e, 109, destination, leftBox, rightBox)
+		if operator == "!=" { emit(e, 14, destination, destination, 0)}
+		return "bool", true
+	}
+	if leftBoxed && rightBoxed { return "", fail(e, start, "operator " + operator + " on two any values")}
+	if operator == "+" && (leftType == "text" || rightType == "text") {
+		var leftText int = left
+		var rightText int = value
+		if leftBoxed {
+			leftText = temp(e)
+			emit(e, 110, leftText, left, 0)
+			span(e, start)
+		} else { leftText = textOf(e, leftType, left)}
+		if rightBoxed {
+			rightText = temp(e)
+			emit(e, 110, rightText, value, 0)
+			span(e, start)
+		} else { rightText = textOf(e, rightType, value)}
+		emit(e, 23, destination, leftText, rightText)
+		return "text", true
+	}
+	var kind text = leftType
+	if leftBoxed { kind = rightType}
+	let name text = anyTypeName(e, kind)
+	if name == "" { return "", fail(e, start, "operator " + operator + " on any and " + kind)}
+	var concreteLeft int = left
+	var concreteRight int = value
+	if leftBoxed {
+		concreteLeft = temp(e)
+		unboxValue(e, start, left, name, concreteLeft)
+	} else {
+		concreteRight = temp(e)
+		unboxValue(e, start, value, name, concreteRight)
+	}
+	if ! arithmetic(e, start, operator, kind, destination, concreteLeft, concreteRight) { return "", false}
+	if operator == "<" || operator == "<=" || operator == ">" || operator == ">=" { return "bool", true}
+	return kind, true
 }
 
 // dynamicTypeName is what the walker's typeName reports for a value of a
@@ -2082,6 +2392,11 @@ fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
 			e.Next = saved
 			patch(e, skip, here(e))
 			leftType = "bool"
+		} else if index == 0 && boxed(e, node.Operands[0]) || boxed(e, right) {
+			let leftBox bool = index == 0 && (boxed(e, node.Operands[0]) || isNil(node.Operands[0]))
+			let kind, stepped = dynamicStep(e, start, operator, left, leftType, leftBox, right, destination)
+			if ! stepped { return false}
+			leftType = kind
 		} else if immediateStep(e, operator, generic, width, leftType, right, destination, left, start) {
 			leftType = operationKind(leftType, typeKind(known(e, right)), width)
 		} else {
@@ -2264,6 +2579,7 @@ fn compareBranch(e Emitter, node frontend.BodyNode, when bool) -> (int, bool, bo
 		if node.Operators[0].Value == relations[index]{ relation = index}
 	}
 	if relation < 0 { return 0, false, true}
+	if boxed(e, node.Operands[0]) || boxed(e, node.Operands[1]) { return 0, false, true}
 	var width int = 0
 	if len(node.FixedOperations) > 0 { width = node.FixedOperations[0]}
 	if len(node.GenericOperations) > 0 && node.GenericOperations[0] != "" { return 0, false, true}
@@ -2519,7 +2835,10 @@ fn interpolation(e Emitter, node frontend.BodyNode, target int) -> bool {
 		let item, ok = operand(e, value)
 		if ! ok { return false}
 		let piece int = temp(e)
-		if kind == "text" { emit(e, 3, piece, item, 0)
+		if boxed(e, value) {
+			emit(e, 110, piece, item, 0)
+			span(e, value.Token.Start)
+		} else if kind == "text" { emit(e, 3, piece, item, 0)
 		} else if kind == "int" || kind == "i32" || kind == "byte" { emit(e, 24, piece, item, 0)
 		} else if kind == "bool" { emit(e, 61, piece, item, 0)
 		} else if kind == "i64" { emit(e, 87, piece, item, 0)
@@ -2618,8 +2937,9 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		if textIndex(compactType(arguments[0].Checked.Type), "interface") >= 0 { return 0, true, fail(e, node.Token.Start, "append to " + arguments[0].Checked.Type)}
 		let array, ok = operand(e, arguments[0])
 		if ! ok { return 0, true, false}
+		let element text = anyElements(e, arguments[0].Checked.Type)
 		for index := 1; index < len(arguments); index ++ {
-			let value, valued = operand(e, arguments[index])
+			let value, valued = intoElement(e, arguments[index], element, arguments[0].Checked.Type)
 			if ! valued { return 0, true, false}
 			emit(e, 47, array, value, 0)
 		}
@@ -3257,8 +3577,11 @@ fn valueCall(e Emitter, node frontend.BodyNode, callee frontend.BodyNode, argume
 	if results > width { width = results}
 	if width == 0 { width = 1}
 	let base int = reserve(e, width)
+	let params, returns, typed = functionSignature(known(e, callee))
 	for index := 0; index < len(arguments); index ++ {
-		if ! into(e, arguments[index], base + index) { return 0, 0, false}
+		var wanted text = ""
+		if index < len(params) { wanted = params[index]}
+		if ! intoAs(e, arguments[index], wanted, base + index) { return 0, 0, false}
 	}
 	emit(e, 65, function, base, len(arguments))
 	span(e, node.Token.Start)
@@ -3379,7 +3702,11 @@ fn closure(e Emitter, node frontend.BodyNode, target int) -> bool {
 	var parameters[] frontend.ParameterInfo = [] frontend.ParameterInfo{}
 	for index := 0; index < len(node.Params); index ++ { parameters = append(parameters, node.Params[index])}
 	for index := 0; index < len(captures); index ++ {
-		parameters = append(parameters, frontend.ParameterInfo{ Name: captures[index], Type: "", SourceType: "", Start: 0, End: 0, TypeEnd: 0})
+		// A captured box stays a box: its parameter is typed any.
+		var type text = ""
+		let register int = lookup(e, captures[index])
+		if register >= 0 && e.HasBoxes && e.Boxed[register]{ type = "any"}
+		parameters = append(parameters, frontend.ParameterInfo{ Name: captures[index], Type: type, SourceType: "", Start: 0, End: 0, TypeEnd: 0})
 	}
 	let name text = parent.Name + "$" + e.Thunk + text(e.Closures)
 	e.Closures ++
@@ -3800,7 +4127,7 @@ fn operands(op int, a int, b int, c int, pc int, start int, texts[] text, p[] by
 	if op == 69 || op == 92 || op == 97 { return "r" + digits(a)}
 	if op == 93 { return "r" + digits(a) + ", r" + digits(wide)}
 	if op == 3 || op == 9 || op == 14 || op == 21 || op == 24 || op == 27 || op == 31 || op == 44 || op == 47 || op == 48 || op == 49 ||
-	op == 59 || op == 60 || op == 61 || op == 70 || op == 85 || op == 87 || op == 88 || op == 89 || op == 96 {
+	op == 59 || op == 60 || op == 61 || op == 70 || op == 85 || op == 87 || op == 88 || op == 89 || op == 96 || op == 110 {
 		return "r" + digits(a) + ", r" + digits(b)
 	}
 	return "r" + digits(a) + ", r" + digits(b) + ", r" + digits(c)
