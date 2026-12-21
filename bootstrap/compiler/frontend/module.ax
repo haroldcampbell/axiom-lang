@@ -4879,6 +4879,10 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 			reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "unknown name " + name, "checker")
 		}
 	}
+	// Unlike len, these names may also be a program's own functions.
+	if name == "cap" || name == "copy" || name == "new" {
+		return ExpressionInfo{ Type: "builtin:" + name, Name: name, Start: start, End: end}
+	}
 	return ExpressionInfo{ Type: "any", Name: name, Start: start, End: end}
 }
 
@@ -5045,7 +5049,20 @@ fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, e
 }
 
 fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] BodyNode, arguments[] ExpressionInfo, start int, end int) -> ExpressionInfo{
-	if callable.Type == "builtin:len" { return ExpressionInfo{ Type: "int", Start: start, End: end}}
+	if callable.Type == "builtin:len" || callable.Type == "builtin:copy" { return ExpressionInfo{ Type: "int", Start: start, End: end}}
+	if callable.Type == "builtin:cap" {
+		if len(arguments) != 1 || ! hasPrefix(arguments[0].Type, "[") && arguments[0].Type != "any" {
+			reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "cap expects a slice or an array", "checker")
+		}
+		return ExpressionInfo{ Type: "int", Start: start, End: end}
+	}
+	if callable.Type == "builtin:new" {
+		if len(arguments) != 1 || ! hasPrefix(arguments[0].Type, "type:") {
+			reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "new expects a type, for example new(i32)", "checker")
+			return ExpressionInfo{ Type: "any", Start: start, End: end}
+		}
+		return ExpressionInfo{ Type: "*" + arguments[0].Type[5:], Start: start, End: end}
+	}
 	if callable.Type == "builtin:typeName" {
 		if len(arguments) != 1 || ! referenceType(arguments[0].Type) {
 			reject(context.Program, context.Function.Path, context.Function.Source, start, end, "AX102", "typeName expects one reference value", "checker")
@@ -6256,7 +6273,7 @@ fn checkScopeBody(program FrontProgram, function FunctionInfo, node BodyNode, sc
 			let edge ScopeEdge = ScopeEdge{ Name: checked.Name, Path: function.Path, Start: checked.Start, End: checked.End}
 			if ! scopeFinding(program, scan, append(path, edge), edge, function.Source, "unknown.native", "unclassifiedBoundary") { return false}
 		}
-		if checked.Name == "make" || checked.Name == "append" {
+		if checked.Name == "make" || checked.Name == "append" || checked.Type == "builtin:new" {
 			let edge ScopeEdge = ScopeEdge{ Name: checked.Name, Path: function.Path, Start: checked.Start, End: checked.End}
 			if ! scopeFinding(program, scan, append(path, edge), edge, function.Source, "memory.allocate", "") { return false}
 		}

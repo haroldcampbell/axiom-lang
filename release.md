@@ -4,6 +4,38 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M55 · Portable bytecode and register VM
+
+- Programs compile to ABF v3, a compact register bytecode, and run on a
+  virtual machine in the runner. The tree walker and its JSON artifact
+  format are gone. A 1,000,000-iteration loop takes 0.02 s (was 7.8 s),
+  building the toolchain 1.1 s (83 s), and a forced-clean release 26 s
+  (4 min 23 s).
+- The runner uses no Foundation or Objective-C. `native.sys` is the only
+  module that calls the operating system, and `docs/porting.md` says what a
+  port to another platform supplies.
+- `int` is a full 64-bit integer. Memory is managed by a tracing collector,
+  which also frees cycles. Calls nest 200,000 deep.
+- Integer literals are written in decimal, `0x`, `0o` or `0b`, with `_`
+  between digits. They take their type from their context, and constant
+  expressions are folded in it.
+- Arrays are values: every store copies one, with the arrays nested in it.
+  An array literal has exactly N elements, and a `let` array or an array
+  parameter cannot be written through.
+- `byte` arithmetic and `byte(n)` stop with `byte overflow` outside 0-255,
+  as `i32` and `i64` do for their ranges.
+- `any` values keep their type: conversions out of `any` are checked.
+- `axiom inspect FILE.axb` prints an artifact's instructions.
+- Canonical JSON orders names by byte and writes numbers exactly. JSON input
+  must follow RFC 8259, with at most 128 levels.
+- Upgrade note: rebuild every `.axb`. This runner loads only format 3.
+- Upgrade note: a leading zero (`0755`) is refused; write `0o755` or `755`.
+  `byte(n)` no longer wraps; write `byte(n & 255)` for the low 8 bits. A
+  function that changes its copy of an array parameter declares
+  `var local = values`.
+- Upgrade note: `~` at the start of a path is no longer expanded, and
+  `raw.JSONInt` and `raw.JSONBool` accept only an integer and a boolean.
+
 ## M54 · Fast release qualification
 
 - `toolchain/qualification.yml` is recipe version 3 (70 lines, was 749). It
