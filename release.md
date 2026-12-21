@@ -4,6 +4,15 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M34 S06 · A try needs catch or finally
+
+- `try { ... }` with no `catch` or `finally` is now
+  `AX101: try requires catch or finally` at the `try`, from both
+  `axiom check` and `axiom build`. It used to pass `check` and then fail
+  `build` with `abf3: unsupported name try`.
+- `try` stays an ordinary name. When a record named `try` is in scope,
+  `try{...}` and `try {...}` are record literals as before.
+
 ## M61 · Library packages and grouped imports
 
 - A library's root module is named after the package: `example.com/auth`
