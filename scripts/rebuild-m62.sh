@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Every product is built as ABF v3 (M55).
+export AXIOM_ABF3=1
+
 mode=distribution
 case "${1:-}" in
   --runner) mode=runner; shift ;;
@@ -30,6 +33,8 @@ test -x "$runner"
 test -f "$compiler"
 test -f "$root/bootstrap/native.backend.ax"
 test -f "$root/bootstrap/native.runner.ax"
+# The rebuilt runners have no standard library beside them.
+export AXIOM_STDLIB="$root/bootstrap/stdlib"
 
 scratch_parent=${TMPDIR:-/tmp}
 scratch=$(mktemp -d "$scratch_parent/axiom-m62-rebuild.XXXXXX")
@@ -52,7 +57,7 @@ printf 'input-runner %s\ninput-compiler %s\n' "$(file_hash "$runner")" "$(file_h
 # predate, so a compiler built from this checkout builds the runner payload.
 "$runner" run "$compiler" -- build -o "$scratch/backend-r0.axb" "$root/bootstrap/native.backend.ax"
 "$runner" run "$compiler" -- build -o "$scratch/compiler-r0.axb" "$root/bootstrap/compiler.ax"
-AXIOM_ABF3=1 "$runner" run "$scratch/compiler-r0.axb" -- build -o "$scratch/runner-r0.axb" "$root/bootstrap/native.runner.ax"
+"$runner" run "$scratch/compiler-r0.axb" -- build -o "$scratch/runner-r0.axb" "$root/bootstrap/native.runner.ax"
 "$runner" run "$scratch/backend-r0.axb" -- build -o "$scratch/r1" "$scratch/runner-r0.axb"
 
 observed=0
@@ -66,7 +71,7 @@ if [ "$mode" = runner ]; then
 fi
 
 "$scratch/r1" run "$compiler" -- build -o "$scratch/backend-r1.axb" "$root/bootstrap/native.backend.ax"
-AXIOM_ABF3=1 "$scratch/r1" run "$scratch/compiler-r0.axb" -- build -o "$scratch/runner-r1.axb" "$root/bootstrap/native.runner.ax"
+"$scratch/r1" run "$scratch/compiler-r0.axb" -- build -o "$scratch/runner-r1.axb" "$root/bootstrap/native.runner.ax"
 cmp "$scratch/backend-r0.axb" "$scratch/backend-r1.axb"
 cmp "$scratch/runner-r0.axb" "$scratch/runner-r1.axb"
 "$scratch/r1" run "$scratch/backend-r1.axb" -- build -o "$scratch/r2" "$scratch/runner-r1.axb"
