@@ -313,32 +313,11 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 	for op := 0; op < opCount; op ++ { e.Fails = append(e.Fails, CanFail(op))}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit frontend.UnitInfo = program.Units[unitIndex]
-		// A package instance runs under its own module spelling
-		// (versioned__p1); its functions look records up by that name.
-		// The plain spelling belongs to the package that isn't separated.
-		let runtime text = frontend.RuntimeModule(program, unit.Path, unit.Module)
-		let separate bool = runtime != unit.Module
 		for index := 0; index < len(unit.Records); index ++ {
 			let record frontend.RecordInfo = unit.Records[index]
-			let position int = len(e.Records)
+			e.RecordKeys[frontend.NominalTypeKey(program, record.Path, record.Module, record.Name)] = len(e.Records)
 			e.Records = append(e.Records, record)
 			e.RecordModules = append(e.RecordModules, unit.Module)
-			let plain, plainTaken = e.RecordKeys[unit.Module + "." + record.Name]
-			if ! separate || ! plainTaken { e.RecordKeys[unit.Module + "." + record.Name] = position}
-			if separate {
-				e.RecordKeys[runtime + "." + record.Name] = position
-				e.RecordKeys[frontend.NominalTypeKey(program, record.Path, record.Module, record.Name)] = position
-			}
-			var last int = 0
-			for at := 0; at < len(unit.Module); at ++ {
-				if unit.Module[at] == '.' { last = at + 1}
-			}
-			let short text = unit.Module[last:] + "." + record.Name
-			let existing, taken = e.RecordKeys[short]
-			if ! taken { e.RecordKeys[short] = position}
-			let bare, seen = e.RecordKeys["#" + record.Name]
-			if ! seen { e.RecordKeys["#" + record.Name] = position
-			} else if bare != position { e.RecordKeys["#" + record.Name] =-2}
 		}
 		for index := 0; index < len(unit.Functions); index ++ {
 			let function frontend.FunctionInfo = unit.Functions[index]
@@ -857,15 +836,15 @@ fn writesReference(op int) -> bool {
 // descriptor text is "scope field,token field|scope|message".
 fn requirePrologue(e Emitter, function frontend.FunctionInfo) -> bool {
 	if len(function.RequiredScopes) == 0 { return true}
-	let scopeField int = fieldSlot(e, "authority.Capability", "Scope")
-	let tokenField int = fieldSlot(e, "authority.Capability", "Token")
-	if scopeField < 0 || tokenField < 0 { return fail(e, function.NameStart, "authorization on " + function.Name)}
 	for index := 0; index < len(function.RequiredScopes); index ++ {
 		var parameter int =-1
 		for candidate := 0; candidate < len(function.Params); candidate ++ {
 			if function.Params[candidate].Name == function.RequiredParameters[index]{ parameter = candidate}
 		}
 		if parameter < 0 { return fail(e, function.NameStart, "authorization on " + function.Name)}
+		let scopeField int = fieldSlot(e, function.Params[parameter].Type, "Scope")
+		let tokenField int = fieldSlot(e, function.Params[parameter].Type, "Token")
+		if scopeField < 0 || tokenField < 0 { return fail(e, function.NameStart, "authorization on " + function.Name)}
 		let scope text = function.RequiredScopes[index]
 		let message text = "authorization denied entering " + function.Name + " requiring scope " + scope
 		emitTarget(e, 94, parameter, textConstant(e, text(scopeField) + "," + text(tokenField) + "|" + scope + "|" + message))
@@ -1150,35 +1129,11 @@ fn slice(e Emitter, node frontend.BodyNode, target int) -> bool {
 	return true
 }
 
-// record returns the record declared for a checked type, or -1.
+// record returns the record declared for a checked type, or -1. The checker
+// writes every record type as frontend.NominalTypeKey does.
 fn record(e Emitter, type text) -> int {
-	if len(type) == 0 { return-1}
-	var segment int = 0
-	for at := 0; at < len(e.Module); at ++ {
-		if e.Module[at] == '.' { segment = at + 1}
-	}
-	var candidates[] text = [] text { type, e.Module + "." + type, e.Module[segment:] + "." + type, "main." + type}
-	// A locked package's type is spelled "package@release:module.Name".
-	for at := len(type) - 1; at >= 0; at -- {
-		if type[at] == ':' {
-			candidates = append(candidates, type[at + 1:])
-			break
-		}
-	}
-	for index := 0; index < len(candidates); index ++ {
-		let position, found = e.RecordKeys[candidates[index]]
-		if found { return position}
-	}
-	// Only a plain, possibly qualified, name may fall back to its last
-	// segment: never a slice, map or function type that mentions a record.
-	var last int = 0
-	for at := 0; at < len(type); at ++ {
-		let character byte = type[at]
-		if character == '.' { last = at + 1
-		} else if ! (character == '_' || character >= '0' && character <= '9' || character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z') { return-1}
-	}
-	let bare, named = e.RecordKeys["#" + type[last:]]
-	if named && bare >= 0 { return bare}
+	let position, found = e.RecordKeys[type]
+	if found { return position}
 	return-1
 }
 
@@ -3355,7 +3310,7 @@ fn isSplice(node frontend.BodyNode) -> bool {
 // quoted builds the std.syntax Node a quote! expression evaluates to: kind, spelling, checked type, span, children and
 // operators.
 fn quoted(e Emitter, node frontend.BodyNode, target int) -> bool {
-	let position int = record(e, "syntax.Node")
+	let position int = record(e, "stdlib.syntax.Node")
 	if position < 0 { return fail(e, node.Token.Start, "quote without std.syntax")}
 	let info frontend.RecordInfo = e.Records[position]
 	let saved int = e.Next
@@ -3544,8 +3499,8 @@ fn HostResults(name text) -> [] text {
 		"ReadText": "text,bool", "TempDir": "text,bool", "TempFile": "text,bool",
 		"FileSHA256": "[]byte,int", "FileMetadata": "int,int,bool,int", "ListTreeBounded": "[]text,int", "TextParseI64": "i64,bool", "RunExecutable": "text,i32",
 		"CheckI64Constant": "text,text", "ArtifactTestCall": "text,text,int",
-		"ForeignInvoke": "ForeignResult", "ForeignResourceCounts": "ResourceStats", "SQLiteResourceCounts": "ResourceStats",
-		"SQLiteStatementQueryText": "PrimitiveQueryResult", "ProcessInvoke": "ProcessResult", "CInvoke": "Result",
+		"ForeignInvoke": "stdlib.host.ForeignResult", "ForeignResourceCounts": "stdlib.host.ResourceStats", "SQLiteResourceCounts": "stdlib.sqlite.ResourceStats",
+		"SQLiteStatementQueryText": "stdlib.sqlite.PrimitiveQueryResult", "ProcessInvoke": "stdlib.python.ProcessResult", "CInvoke": "stdlib.ffi.Result",
 		"ProcessStart": "int,text,int,int,int,[]byte,[]byte,[]int", "ProcessPoll": "int,text,int,int,int,[]byte,[]byte,[]int",
 		"ProcessWait": "int,text,int,int,int,[]byte,[]byte,[]int", "ProcessCancel": "int,text,int,int,int,[]byte,[]byte,[]int"}
 	let joined, found = table[name]
@@ -3604,7 +3559,8 @@ fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] fronten
 	var resultCodes[] int = [] int {}
 	for index := 0; index < len(results); index ++ {
 		var code int = recordArgument(e, results[index])
-		if code > 0 { records = true}
+		if code > 0 { records = true
+		} else if len(results[index]) > 7 && results[index][: 7] == "stdlib." { return 0, 0, fail(e, node.Token.Start, "raw." + name + " without " + results[index])}
 		resultCodes = append(resultCodes, code)
 	}
 	if records {

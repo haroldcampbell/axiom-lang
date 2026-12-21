@@ -225,7 +225,6 @@ type PackagePolicy struct {
 
 type FrontProgram struct {
 	SharedModules map[int] bool
-	RenamedImports bool
 	BuildHints bool
 	DeclarationsReady bool
 	CallSignatures map[text] CallSignature
@@ -255,7 +254,6 @@ type FrontProgram struct {
 	ActiveMacros map[text] bool
 	Expansions[] MacroExpansion
 	References[] DirectReference
-	Fields map[text] text
 	Parents map[text][] int
 	Sources map[text] ModuleSource
 	SourceKnown map[text] bool
@@ -466,7 +464,7 @@ fn newProgram() -> FrontProgram{
 		Constraints: make(map[text] ConstraintInfo), ConstraintNames: make(map[text] bool),
 		Enums: make(map[text] EnumInfo), EnumNames: make(map[text] bool), EnumCount: 0,
 		MacroCount: 0, MacroWork: 0, Expansions: [] MacroExpansion{}, References: [] DirectReference{}, ActiveMacros: make(map[text] bool),
-		Fields: make(map[text] text), Parents: make(map[text][] int),
+		Parents: make(map[text][] int),
 		Sources: make(map[text] ModuleSource), SourceKnown: make(map[text] bool),
 		Directories: make(map[text] DirectoryIndex), DirectoryKnown: make(map[text] bool),
 		PackagePolicies: [] PackagePolicy{},
@@ -2321,10 +2319,8 @@ fn declarationFailure(program FrontProgram, quiet bool) -> int {
 
 fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, quiet bool) -> int {
 	var declarations map[text] bool = make(map[text] bool)
-	let recordPackages map[text] text = make(map[text] text)
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit UnitInfo = program.Units[unitIndex]
-		for index := 0; index < len(unit.Imports); index ++ { if unit.Imports[index].Renamed{ program.RenamedImports = true}}
 		for index := 0; index < len(unit.Aliases); index ++ {
 			let declared AliasInfo = unit.Aliases[index]
 			let key text = NominalTypeKey(program, declared.Path, declared.Module, declared.Name)
@@ -2372,9 +2368,9 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			program.EnumCount ++
 		}
 	}
-	// A local import name is replaced in every declared type, so all records
-	// must be known before the first parameter or field is read.
-	for unitIndex := 0; program.RenamedImports && unitIndex < len(program.Units); unitIndex ++ {
+	// Every declared type is written with its full name (NominalTypeKey), so
+	// all records must be known before the first parameter or field is read.
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let records[] RecordInfo = program.Units[unitIndex].Records
 		for index := 0; index < len(records); index ++ {
 			let key text = NominalTypeKey(program, records[index].Path, records[index].Module, records[index].Name)
@@ -2392,31 +2388,11 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 				return declarationFailure(program, quiet)
 			}
 			declarations[key] = true
-			let policyIndex int = packagePolicyForPath(program, record.Path)
-			if policyIndex >= 0 {
-				// Record values are still told apart by module and name, so two
-				// packages can't both bring the same pair into one program.
-				let package text = program.PackagePolicies[policyIndex].Package
-				let other, shared = recordPackages[record.Module + "." + record.Name]
-				if shared && other != package {
-					reject(program, record.Path, unit.Source, record.NameStart, record.NameEnd, "AX102", other + " and " + package + " both declare " + record.Module + "." + record.Name + "; rename the type or its module in one of them", "resolver")
-					return declarationFailure(program, quiet)
-				}
-				recordPackages[record.Module + "." + record.Name] = package
-			}
-			program.Records[key] = true
-			program.Records[record.Module + "." + record.Name] = true
-			program.Records["." + finalName(record.Module) + "." + record.Name] = true
-			program.RecordDecls[key] = record
 			for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex ++ {
 				let field FieldInfo = record.Fields[fieldIndex]
-				let fieldKey text = record.Name + "." + field.Name
 				field.Type = expandDeclaredType(program, unit, field.Type, [] TypeParameterInfo{}, field.Start, field.End)
 				if program.EnumCount > 0 { field.Type = resolveEnumType(program, unit, field.Type, field.Start, field.End)}
 				record.Fields[fieldIndex].Type = field.Type
-				if program.Fields[fieldKey] == "" {
-					program.Fields[fieldKey] = field.Type
-				}
 			}
 			program.RecordDecls[key] = record
 		}
@@ -2565,8 +2541,9 @@ fn resolveTypeKey(program FrontProgram, unit UnitInfo, name text) -> text {
 			}
 		}
 	}
-	// The checker writes a renamed module's type with the module's own name.
-	if program.RenamedImports && program.RecordDecls[name].Name != "" { return name}
+	// The checker writes a type with its module's own name, which this file
+	// may not import, or may import under another name.
+	if program.RecordDecls[name].Name != "" { return name}
 	return ""
 }
 
@@ -4567,7 +4544,7 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		context.QuoteDepth ++
 		checkExpression(context, node.Operands[0])
 		context.QuoteDepth --
-		return ExpressionInfo{ Type: "syntax.Node", Start: token.Start, End: node.End}
+		return ExpressionInfo{ Type: "stdlib.syntax.Node", Start: token.Start, End: node.End}
 	}
 	if node.Kind == "macro-call" { return checkMacroUse(context, node)}
 	if node.Kind == "literal" {
@@ -4807,8 +4784,8 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 
 fn checkFixedElement(context SemanticContext, node BodyNode, wanted text) {
 	let got ExpressionInfo = checkExpressionAs(context, node, wanted)
-	if fixedWidth(wanted) > 0 && ! checkAssignment(context, wanted, [] BodyNode{ node}, 0, got) {
-		reject(context.Program, context.Function.Path, context.Function.Source, got.Start, got.End, "AX102", "collection element must have type " + wanted, "checker")
+	if ! checkAssignment(context, wanted, [] BodyNode{ node}, 0, got) {
+		reject(context.Program, context.Function.Path, context.Function.Source, got.Start, got.End, "AX102", "collection element must have type " + sourceName(context.Unit, wanted), "checker")
 	}
 }
 
@@ -4838,10 +4815,13 @@ fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] Body
 		}
 		item = checkExpressionAs(context, valueNode, wanted)
 		if name != "" { initialized[name] = true}
-		if(hasPrefix(wanted, "enum:") || hasPrefix(item.Type, "enum:") || fixedWidth(wanted) > 0) &&
-		! checkAssignment(context, wanted, [] BodyNode{ valueNode}, 0, item) {
-			var message text = "enum field type mismatch"
-			if fixedWidth(wanted) > 0 { message = "field must have type " + wanted}
+		if wanted == "" && name != "" {
+			reject(context.Program, context.Function.Path, context.Function.Source, element.Token.Start, element.End, "AX102", sourceName(context.Unit, node.Declared.Canonical) + " has no field " + name, "checker")
+		} else if wanted == "" {
+			reject(context.Program, context.Function.Path, context.Function.Source, item.Start, item.End, "AX102", sourceName(context.Unit, node.Declared.Canonical) + " has only " + raw.Decimal(len(fields)) + " fields", "checker")
+		} else if ! checkAssignment(context, wanted, [] BodyNode{ valueNode}, 0, item) {
+			var message text = "field must have type " + sourceName(context.Unit, wanted)
+			if hasPrefix(wanted, "enum:") || hasPrefix(item.Type, "enum:") { message = "enum field type mismatch"}
 			reject(context.Program, context.Function.Path, context.Function.Source, item.Start, item.End, "AX102", message, "checker")
 		}
 	}
@@ -4854,7 +4834,7 @@ fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] Body
 }
 
 fn checkTypeOperand(context SemanticContext, node BodyNode) {
-	if(context.Program.RenamedImports || len(context.Program.Aliases) + context.Program.EnumCount > 0) && (node.Declared.Kind == "map" || node.Declared.Kind == "slice") {
+	if node.Declared.Kind == "map" || node.Declared.Kind == "slice" {
 		let resolved text = expandDeclaredType(context.Program, context.Unit, node.Declared.Canonical, context.Function.TypeParameters, node.Token.Start, node.End)
 		if resolved != node.Declared.Canonical{
 			node.Declared.Canonical = resolved
@@ -4874,11 +4854,17 @@ fn checkTypeOperand(context SemanticContext, node BodyNode) {
 			if ! packageDeclarationVisible(context.Program, context.Unit.Path, declared.Path, declared.Module + "." + declared.Name) {
 				rejectPackageView(context.Program, context.Unit, declared.Path, declared.Module + "." + declared.Name, node.Token.Start, node.End)
 			}
-			// A local import name means nothing outside this file.
-			if context.Program.RenamedImports{ node.Declared.Canonical = key}
+			// A short or local name means nothing outside this file.
+			node.Declared.Canonical = key
 		}
 		resolveEnumType(context.Program, context.Unit, node.Declared.Canonical, node.Token.Start, node.End)
 	}
+}
+
+// sourceName is a type as this file writes it: without its own module's name.
+fn sourceName(unit UnitInfo, name text) -> text {
+	if prefixName(name) == unit.Module{ return finalName(name)}
+	return name
 }
 
 // refusedMapKey says why a map with keys of type key cannot be made, or "".
@@ -4894,7 +4880,7 @@ fn refusedMapKey(context SemanticContext, key text) -> text {
 	}
 	let declared text = typeKey(context.Program, context.Unit, key)
 	if key == "any" || hasPrefix(key, "*") || (declared != "" && context.Program.Records[declared]) {
-		return "map key must be text, bool, an integer or an enum, not " + key
+		return "map key must be text, bool, an integer or an enum, not " + sourceName(context.Unit, key)
 	}
 	return ""
 }
@@ -5051,7 +5037,7 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 		if ! packageDeclarationVisible(context.Program, context.Unit.Path, declared.Path, declared.Module + "." + declared.Name) {
 			rejectPackageView(context.Program, context.Unit, declared.Path, declared.Module + "." + declared.Name, start, end)
 		}
-		return ExpressionInfo{ Type: "type:" + normalizeType(name), Name: name, Start: start, End: end}
+		return ExpressionInfo{ Type: "type:" + recordKey, Name: name, Start: start, End: end}
 	}
 	var matches[] FunctionInfo = functionMatches(context.Program, context.Unit, name)
 	if len(matches) > 1 {
@@ -5288,11 +5274,9 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] Body
 	if callable.Type == "builtin:append" {
 		if len(arguments) == 0 { return ExpressionInfo{ Type: "any", Start: start, End: end}}
 		let element text = indexedType(arguments[0].Type)
-		if fixedWidth(element) > 0 {
-			for index := 1; index < len(arguments); index ++ {
-				if ! checkAssignment(context, element, nodes, index, arguments[index]) {
-					reject(context.Program, context.Function.Path, context.Function.Source, arguments[index].Start, arguments[index].End, "AX102", "append requires an element of type " + element, "checker")
-				}
+		for index := 1; index < len(arguments) && element != ""; index ++ {
+			if ! checkAssignment(context, element, nodes, index, arguments[index]) {
+				reject(context.Program, context.Function.Path, context.Function.Source, arguments[index].Start, arguments[index].End, "AX102", "append requires an element of type " + sourceName(context.Unit, element), "checker")
 			}
 		}
 		return ExpressionInfo{ Type: arguments[0].Type, Start: start, End: end}
@@ -5748,16 +5732,7 @@ fn expandTypeValue(program FrontProgram, unit UnitInfo, value text, bindings map
 
 fn resultPayloadType(program FrontProgram, unit UnitInfo, value text, start int, end int) -> text {
 	let key text = typeKey(program, unit, value)
-	if key != "" {
-		for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
-			let candidate UnitInfo = program.Units[unitIndex]
-			if candidate.Module == prefixName(key) {
-				for index := 0; index < len(candidate.Records); index ++ {
-					if candidate.Records[index].Name == finalName(key) { return key}
-				}
-			}
-		}
-	}
+	if key != "" && program.Records[key]{ return key}
 	return resolveEnumType(program, unit, value, start, end)
 }
 
@@ -5816,24 +5791,19 @@ fn splitTypeArguments(value text) -> [] text {
 
 fn recordExists(program FrontProgram, unit UnitInfo, name text) -> bool {
 	let key text = typeKey(program, unit, name)
-	if key != "" && program.Records[key]{ return true}
-	if contains(name, ".") { return program.Records["." + finalName(prefixName(name)) + "." + finalName(name)]}
-	return program.Records[unit.Module + "." + name]
+	return key != "" && program.Records[key]
 }
 
+// recordField is the type of a field of a record type, or "".
 fn recordField(program FrontProgram, unit UnitInfo, typeName text, field text) -> text {
-	if program.EnumCount > 0 {
-		var key text = typeName
-		if ! program.Records[key]{ key = typeKey(program, unit, typeName)}
-		if key != "" && program.Records[key]{
-			let record RecordInfo = program.RecordDecls[key]
-			for index := 0; index < len(record.Fields); index ++ {
-				if record.Fields[index].Name == field { return record.Fields[index].Type}
-			}
-			return ""
-		}
+	var key text = typeName
+	if ! program.Records[key]{ key = typeKey(program, unit, typeName)}
+	if key == "" || ! program.Records[key]{ return ""}
+	let record RecordInfo = program.RecordDecls[key]
+	for index := 0; index < len(record.Fields); index ++ {
+		if record.Fields[index].Name == field { return record.Fields[index].Type}
 	}
-	return program.Fields[finalName(typeName) + "." + field]
+	return ""
 }
 
 fn findBinding(context SemanticContext, name text) -> int {
@@ -5897,8 +5867,7 @@ fn assignable(wanted text, got text) -> bool {
 	if got == "interface" { return wanted == "any"}
 	if wanted == "any" || got == "any" { return true}
 	if hasPrefix(wanted, "[]") && hasPrefix(got, "[]") { return assignable(wanted[2:], got[2:])}
-	// An array's element type name resolves like any other (M55-EQ-05):
-	// [2]P is [2]main.P. The lengths must match.
+	// The lengths must match.
 	let wantedLength int = fixedArrayLength(wanted)
 	if wantedLength > 0 || fixedArrayLength(got) > 0 {
 		return wantedLength == fixedArrayLength(got) && assignable(wanted[wantedLength:], got[wantedLength:])
@@ -5917,7 +5886,6 @@ fn assignable(wanted text, got text) -> bool {
 		for index := 0; index < len(wantedResults); index ++ { if ! assignable(wantedResults[index], gotResults[index]) { return false}}
 		return true
 	}
-	if finalName(wanted) == finalName(got) { return true}
 	if wanted == "number" && numeric(got) { return true}
 	if got == "number" && numeric(wanted) { return true}
 	if wanted == "int" && (got == "i32" || got == "byte") { return true}
@@ -5938,7 +5906,7 @@ fn sliceConvertible(wanted text, got text) -> bool {
 	if got == "text" || normalizeType(got) == "text" { return element == "byte"}
 	if ! hasPrefix(got, "[") { return false}
 	let from text = normalizeType(indexedType(got))
-	return from == element || (finalName(from) == finalName(element) && ! primitive(from) && ! primitive(element))
+	return from == element
 }
 
 fn fixedWidth(value text) -> int {

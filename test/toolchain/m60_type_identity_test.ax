@@ -1,0 +1,131 @@
+module m60TypeIdentity
+use std.test
+use std.text
+use fixture_support
+use package_fixture
+
+// M60: a record type is its module and name. Two modules can declare the
+// same record name, and the two types never mix.
+
+fn write(path text, value text) {
+	let folder text = raw.PathDir(path)
+	fixture_support.Require(raw.IsDir(folder) || raw.MkdirAll(folder, 493), "could not create a folder for " + path)
+	fixture_support.WriteText(path, value)
+}
+
+// two writes modules a and b that both declare Item, with different fields.
+fn two() {
+	write("app/axiom.json", "{\n  \"schema\": 1,\n  \"package\": \"example.com/app\",\n  \"release\": \"1.0.0\",\n  \"source\": \"src\",\n  \"dependencies\": {},\n  \"apiViews\": {}\n}\n")
+	write("app/src/a/module.ax", "module a\n\ntype Item struct {\n\tCount i32\n\tName text\n}\n\nfn Make() -> Item { return Item{ Count: 40, Name: \"a\"}}\n\nfn Many() -> [] Item { return [] Item{ Make()}}\n\nfn Fail() { throw Make()}\n")
+	write("app/src/b/module.ax", "module b\n\ntype Item struct {\n\tName text\n\tCount text\n}\n\nfn Make() -> Item { return Item{ Name: \"b\", Count: \"two\"}}\n\nfn Read(item Item) -> text { return item.Name + item.Count}\n\nfn ReadAll(items[] Item) -> text { return items[0].Count}\n\nfn Change(item Item) { item.Count = \"new\"}\n")
+}
+
+fn program(imports text, declarations text, body text) {
+	write("app/src/main.ax", "module main\nuse std.cli\n" + imports + "\n" + declarations + "\nfn main() -> i32 {\n" + body + "\n}\n")
+}
+
+fn prints(expected text) {
+	fixture_support.Run([] text { "build", "-o", "app.axb", "app"}, 0)
+	let ran test.CommandResult = fixture_support.Run([] text { "run", "app.axb"}, 0)
+	raw.Remove("app.axb")
+	fixture_support.Require(ran.Stdout == expected, "expected " + expected + ", got " + ran.Stdout)
+}
+
+fn rejects(message text) {
+	let result test.CommandResult = fixture_support.Run([] text { "build", "-o", "rejected.axb", "app"}, 1)
+	fixture_support.RequireText(result.Stderr, "AX102: " + message)
+	package_fixture.RequireAbsent("rejected.axb")
+}
+
+fn TestM60Case6001MixedRecordsRejected() {
+	two()
+	let imports text = "use a\nuse b\n"
+	program(imports, "", "\tcli.Out(b.Read(a.Make()))\n\treturn 0")
+	rejects("cannot use a.Item as b.Item argument")
+	program(imports, "", "\tcli.Out(b.ReadAll(a.Many()))\n\treturn 0")
+	rejects("cannot use []a.Item as []b.Item argument")
+	program(imports, "", "\tlet item b.Item = a.Make()\n\treturn 0")
+	rejects("cannot use a.Item as b.Item\n")
+	program(imports, "", "\tvar item b.Item = b.Make()\n\titem = a.Make()\n\treturn 0")
+	rejects("assignment type mismatch")
+	program(imports, "fn convert() -> b.Item { return a.Make()}\n", "\treturn 0")
+	rejects("cannot use a.Item as b.Item in return")
+	program(imports, "type Holder struct {\n\tItem b.Item\n}\n", "\tlet holder Holder = Holder{ Item: a.Make()}\n\treturn 0")
+	rejects("field must have type b.Item")
+	program(imports, "", "\tlet items[] b.Item = [] b.Item{ a.Make()}\n\treturn 0")
+	rejects("collection element must have type b.Item")
+	program(imports, "", "\tvar items[] b.Item = [] b.Item{}\n\titems = append(items, a.Make())\n\treturn 0")
+	rejects("append requires an element of type b.Item")
+	program(imports, "", "\tlet items map[text] b.Item = map[text] b.Item{ \"x\": a.Make()}\n\treturn 0")
+	rejects("collection element must have type b.Item")
+	program(imports, "type Item struct {\n\tCount i32\n\tName text\n}\n\nfn read(item Item) -> i32 { return item.Count}\n", "\treturn read(a.Make())")
+	rejects("cannot use a.Item as main.Item argument")
+	program(imports, "fn apply(use_it fn(b.Item) -> text) -> text { return use_it(b.Make())}\n\nfn wrong(item a.Item) -> text { return item.Name}\n", "\tcli.Out(apply(wrong))\n\treturn 0")
+	rejects("cannot use fn(a.Item)->(text) as fn(b.Item)->(text) argument")
+}
+
+fn TestM60Case6002SameNamesSideBySide() {
+	two()
+	program("use a\nuse b\n", "type Item struct {\n\tOwn bool\n\tCount i32\n}\n\nfn own(item Item) -> i32 {\n\tif item.Own { return item.Count}\n\treturn 0\n}\n",
+	"\tlet mine Item = Item{ Own: true, Count: 2}\n\tlet first a.Item = a.Item{ Count: 40, Name: \"a\"}\n\tvar second b.Item = b.Item{ Name: \"b\", Count: \"two\"}\n" +
+	"\tb.Change(second)\n\tlet list[] a.Item = append(a.Many(), first)\n\tlet lookup map[text] b.Item = map[text] b.Item{ \"x\": second}\n" +
+	"\tvar empty b.Item\n\tlet made = new(a.Item)\n\tif typeName(made) != \"pointer\" { return 0}\n\tcli.Out(b.Read(second) + lookup[\"x\"].Name + empty.Count + list[0].Name + \"\\n\")\n\treturn own(mine) + list[1].Count")
+	prints("bnewba\n42\n")
+}
+
+fn TestM60Case6003CatchMatchesOneType() {
+	two()
+	program("use a\nuse b\n", "", "\ttry {\n\t\ttry {\n\t\t\ta.Fail()\n\t\t} catch wrong b.Item {\n\t\t\tcli.Out(\"b\" + wrong.Count)\n\t\t}\n\t} catch right a.Item {\n\t\treturn right.Count\n\t}\n\treturn 0")
+	prints("40\n")
+}
+
+fn TestM60Case6004NamesResolveInTheirOwnFile() {
+	two()
+	// Each import takes the other module's name.
+	program("use a as b\nuse b as a\n", "", "\tlet first b.Item = b.Item{ Count: 40, Name: \"a\"}\n\tlet second a.Item = a.Item{ Name: \"b\", Count: \"two\"}\n" +
+	"\tcli.Out(a.Read(second) + first.Name + b.Make().Name + a.Make().Count + \"\\n\")\n\treturn first.Count + b.Many()[0].Count")
+	prints("btwoaatwo\n80\n")
+	program("use a as b\nuse b as a\n", "", "\tcli.Out(a.Read(b.Make()))\n\treturn 0")
+	rejects("cannot use a.Item as b.Item argument")
+	// Two modules whose last part and record are the same.
+	write("app/src/left/util/module.ax", "module left.util\n\ntype Item struct {\n\tLeft i32\n}\n\nfn Make() -> Item { return Item{ Left: 1}}\n")
+	write("app/src/right/util/module.ax", "module right.util\n\ntype Item struct {\n\tPad text\n\tRight i32\n}\n\nfn Make() -> Item { return Item{ Pad: \"\", Right: 2}}\n\nfn Read(item Item) -> i32 { return item.Right}\n")
+	program("use left.util as l\nuse right.util as r\n", "", "\treturn l.Make().Left + r.Read(r.Make())")
+	prints("3\n")
+	program("use left.util as l\nuse right.util as r\n", "", "\treturn r.Read(l.Make())")
+	rejects("cannot use left.util.Item as right.util.Item argument")
+}
+
+fn TestM60Case6005GenericsKeepTypes() {
+	two()
+	let generic text = "fn First<T>(items[] T) -> T { return items[0]}\n\nfn Same<T>(left T, right T) -> T { return left}\n"
+	program("use a\nuse b\n", generic, "\tlet item a.Item = First<a.Item>(a.Many())\n\treturn item.Count + 2")
+	prints("42\n")
+	program("use a\nuse b\n", generic, "\tlet item b.Item = First<a.Item>(a.Many())\n\treturn 0")
+	rejects("cannot use a.Item as b.Item\n")
+}
+
+// Every value in a literal or an append has the declared type.
+fn TestM60Case6006LiteralValuesChecked() {
+	two()
+	let types text = "type P struct {\n\tName text\n\tSize i32\n}\n"
+	program("", types, "\tlet p P = P{ Name: 5}\n\treturn 0")
+	rejects("field must have type text")
+	program("", types, "\tlet p P = P{ 5, 1}\n\treturn 0")
+	rejects("field must have type text")
+	program("", types, "\tlet p P = P{ Nmae: \"a\"}\n\treturn 0")
+	rejects("P has no field Nmae")
+	program("", types, "\tlet p P = P{ \"a\", 1, 2}\n\treturn 0")
+	rejects("P has only 2 fields")
+	program("", types, "\tlet names[] text = [] text { 5}\n\treturn 0")
+	rejects("collection element must have type text")
+	program("", types, "\tlet names map[text] text = map[text] text { \"a\": true}\n\treturn 0")
+	rejects("collection element must have type text")
+	program("", types, "\tlet names[2] text = [2] text { \"a\", 5}\n\treturn 0")
+	rejects("collection element must have type text")
+	program("", types, "\tvar list[] P = [] P{}\n\tlist = append(list, \"a\")\n\treturn 0")
+	rejects("append requires an element of type P")
+	program("", types + "\ntype Node struct {\n\tValue any\n\tNext Node\n\tVisit fn(i32) -> i32\n}\n\nfn twice(n i32) -> i32 { return n + n}\n",
+	"\tlet node Node = Node{ Value: 5, Next: nil, Visit: twice}\n\tlet mixed[] any = append([] any { 1, \"a\", true}, P{ Name: \"p\"})\n\treturn node.Visit(len(mixed)) + P{ \"a\", 34}.Size")
+	prints("42\n")
+}

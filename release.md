@@ -4,6 +4,19 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M60 · Record type identity
+
+- Two records with the same name in different modules are different types.
+  Passing one where the other is wanted is now
+  `AX102: cannot use a.Item as b.Item argument`. It used to compile, and could
+  crash the program.
+- The compiler checks each value in a record, slice, array or map literal and
+  in `append`. `P{Name: 5}` for a text field used to compile and crash. An
+  unknown field name and too many values are errors too.
+- Two packages can both declare the same record in modules of the same name.
+- Upgrade note: a program with one of these mistakes stops compiling. The error
+  points at the value and names the type it needs.
+
 ## M59 S07 · Export a module
 
 - An API view can export every public declaration of a module with one entry,
