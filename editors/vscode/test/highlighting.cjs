@@ -53,6 +53,15 @@ async function main() {
 
   check("module", "main", "entity.name.namespace.axiom");
   check("use", "std.syntax", "entity.name.namespace.axiom");
+  check("use db", "use", "keyword.other.module.axiom");
+  check("use db", "db.rows", "entity.name.namespace.axiom");
+  check("use db", "as", "keyword.other.module.axiom");
+  check("use db", "store", "entity.name.namespace.axiom");
+  check("use db", "from", "keyword.other.module.axiom");
+  check("use db", "data", "entity.name.namespace.axiom");
+  check("let from", "from", "source.axiom");
+  check("let as", "as", "source.axiom");
+  check("let as", "from", "source.axiom");
   check("/*", "Nested-looking /* delimiters end here", "comment.block.axiom");
   check("/*", "Score", "entity.name.type.axiom");
   check("/*", "42", "constant.numeric.integer.axiom");
@@ -74,7 +83,7 @@ async function main() {
   check("if quote", "len", "support.function.builtin.axiom");
   check("return Twice!", "Twice!", "entity.name.function.macro.axiom");
   check("return Twice!", "|>", "keyword.operator.axiom");
-  console.log("23 highlighting checks passed");
+  console.log("32 highlighting checks passed");
 }
 
 main().catch((error) => {

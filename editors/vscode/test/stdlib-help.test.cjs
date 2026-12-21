@@ -50,7 +50,7 @@ test("signature help counts commas within the current argument list", () => {
 
 test("the module index retains public types and complete function signatures", () => {
   const members = moduleMembers(
-    "module fs\n// fn Hidden() {}\ntype ReadStatus enum { Ok }\n" +
+    "module stdlib.fs\n// fn Hidden() {}\ntype ReadStatus enum { Ok }\n" +
     "fn Open(path text, write bool) -> (int, bool) { let inner = fn() {} }\n" +
     "fn private() {}\nfn WithTemp(callback fn(text, bool) -> bool, values[] byte) -> bool {}\n", "fs");
   assert.deepEqual(members.map((member) => member.name), ["Open", "ReadStatus", "WithTemp"]);
@@ -58,7 +58,7 @@ test("the module index retains public types and complete function signatures", (
   assert.equal(members[1].kind, "enum");
   assert.deepEqual(members[2].parameters.map((parameter) => parameter.label),
     ["callback fn(text, bool) -> bool", "values [] byte"]);
-  assert.deepEqual(moduleMembers("module unrelated\nfn Open() {}", "fs"), []);
+  assert.deepEqual(moduleMembers("module stdlib.unrelated\nfn Open() {}", "fs"), []);
 });
 
 test("lookup reads the selected distribution, refreshes, and handles unavailable sources", async (t) => {
@@ -70,18 +70,18 @@ test("lookup reads the selected distribution, refreshes, and handles unavailable
   const distribution = path.join(root, "unpacked");
   const installedSource = path.join(installed, "lib", "axiom", "src", "stdlib");
   const unpackedSource = path.join(distribution, "src", "stdlib");
-  for (const directory of [bin, installedSource, unpackedSource]) {
+  for (const directory of [bin, path.join(installedSource, "fs"), path.join(unpackedSource, "fs")]) {
     await fs.mkdir(directory, { recursive: true });
   }
   await fs.writeFile(path.join(bin, "axiom"), "never executed", { mode: 0o700 });
   await fs.writeFile(path.join(distribution, "axiom"), "never executed", { mode: 0o700 });
-  const installedFS = path.join(installedSource, "fs.ax");
-  await fs.writeFile(installedFS, "module fs\nfn Open() {}");
-  await fs.writeFile(path.join(unpackedSource, "fs.ax"), "module fs\nfn Other() {}");
+  const installedFS = path.join(installedSource, "fs", "module.ax");
+  await fs.writeFile(installedFS, "module stdlib.fs\nfn Open() {}");
+  await fs.writeFile(path.join(unpackedSource, "fs", "module.ax"), "module stdlib.fs\nfn Other() {}");
   const alias = path.join(root, "current");
   await fs.symlink(installed, alias);
   assert.equal((await lookup("axiom", root, "fs", path.join(alias, "bin")))[0].name, "Open");
-  await fs.writeFile(installedFS, "module fs\nfn Updated() {}");
+  await fs.writeFile(installedFS, "module stdlib.fs\nfn Updated() {}");
   assert.equal((await lookup(path.join(bin, "axiom"), root, "fs"))[0].name, "Updated");
   await fs.unlink(alias);
   await fs.symlink(distribution, alias);

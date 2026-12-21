@@ -89,6 +89,77 @@ async function verifyStandardLibraryHelp(root, config, executable) {
   console.log("P016 standard-library completion and signature help passed");
 }
 
+// M59 case 5922: an undeclared package is found, added and used without
+// leaving the source file.
+async function verifyDependencies(root, manifestPath, previous) {
+  const library = path.join(root, "html-views");
+  fs.mkdirSync(path.join(library, "src", "template"), { recursive: true });
+  fs.writeFileSync(path.join(library, "axiom.json"), JSON.stringify({
+    schema: 1, package: "example.axiom/html_views", release: "1.0.0", source: "src", dependencies: {},
+    apiViews: { "1": ["template.Answer"] }
+  }));
+  const libraryFile = path.join(library, "src", "template", "module.ax");
+  const librarySource = "module template\n\nfn Answer() -> i32 { return 1}\n\nfn Other() -> i32 { return 2}\n";
+  fs.writeFileSync(libraryFile, librarySource);
+
+  const app = path.dirname(manifestPath);
+  const file = path.join(app, "src", "views", "module.ax");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const source = "module views\nuse template from html_views\n\nfn Show() -> i32 { return template.Answer()}\n";
+  fs.writeFileSync(file, "module views\n");
+  const editing = await open(vscode.Uri.file(file));
+  const before = fs.readFileSync(manifestPath, "utf8");
+
+  await replaceBuffer(editing, "module views\nuse template from \n");
+  let items = (await completion(editing, editing.getText().length - 1, " ")).items;
+  let item = items.find((entry) => (entry.label.label || entry.label) === "html_views");
+  assert.ok(item, "a nearby package was not offered after from");
+  assert.equal(item.command.command, "axiom.addDependency");
+  await replaceBuffer(editing, "module views\nuse \n");
+  items = (await completion(editing, editing.getText().length - 1, " ")).items;
+  assert.ok(items.some((entry) => (entry.label.label || entry.label) === "template from html_views"), "exported modules were not offered after use");
+  assert.equal(fs.readFileSync(manifestPath, "utf8"), before, "completion changed axiom.json");
+
+  await replaceBuffer(editing, source);
+  assert.equal(await editing.save(), true);
+  await vscode.commands.executeCommand("axiom.checkSource");
+  const [diagnostic] = vscode.languages.getDiagnostics(editing.uri);
+  assert.match(diagnostic.message, /no dependency "html_views" in axiom\.json/u);
+  assert.equal(diagnostic.message.split("found ../html-views").length, 2, "the hint is repeated");
+  assert.equal(editing.getText(diagnostic.range), "html_views");
+  const actions = await vscode.commands.executeCommand("vscode.executeCodeActionProvider", editing.uri, diagnostic.range);
+  const action = actions.find((entry) => entry.title === "Add html_views to axiom.json");
+  assert.ok(action, "the missing dependency has no quick fix");
+  await vscode.commands.executeCommand(action.command.command, ...action.command.arguments);
+  assert.deepEqual(JSON.parse(fs.readFileSync(manifestPath, "utf8")).dependencies, { html_views: { path: "../html-views" } });
+  await waitFor(() => vscode.languages.getDiagnostics(editing.uri).length === 0, "the error stayed after the quick fix");
+
+  // Formatting and completion work with the dependency in place.
+  await replaceBuffer(editing, source.replace("template from", "template   from"));
+  const edits = await vscode.commands.executeCommand("vscode.executeFormatDocumentProvider", editing.uri, { tabSize: 4, insertSpaces: true });
+  assert.ok(edits?.length > 0, "a file that uses a dependency was not formatted");
+  await replaceBuffer(editing, "module views\nuse template from \n");
+  items = (await completion(editing, editing.getText().length - 1, " ")).items;
+  item = items.find((entry) => (entry.label.label || entry.label) === "html_views");
+  assert.equal(item.command, undefined, "an existing dependency would be added again");
+
+  // An error in the dependency's own source is shown there.
+  await replaceBuffer(editing, source);
+  assert.equal(await editing.save(), true);
+  fs.writeFileSync(libraryFile, librarySource.replace("return 1", "return nope()"));
+  await vscode.commands.executeCommand("axiom.checkSource");
+  assert.equal(vscode.languages.getDiagnostics(vscode.Uri.file(libraryFile)).length, 1, "a dependency's error was dropped");
+  fs.writeFileSync(libraryFile, librarySource);
+  await vscode.commands.executeCommand("axiom.checkSource");
+  assert.equal(vscode.languages.getDiagnostics(vscode.Uri.file(libraryFile)).length, 0);
+
+  await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
+  fs.rmSync(path.dirname(file), { recursive: true });
+  fs.rmSync(library, { recursive: true });
+  await vscode.window.showTextDocument(previous);
+  console.log("M59 dependency completion, quick fix, checking and formatting passed");
+}
+
 async function run() {
   const executable = process.env.AXIOM_PINNED_EXECUTABLE;
   assert.ok(executable && path.isAbsolute(executable), "AXIOM_PINNED_EXECUTABLE must be absolute");
@@ -102,7 +173,8 @@ async function run() {
 
   const formatPath = path.join(packageRoot, "src", "main.ax");
   const concretePath = path.join(directRoot, "concrete.ax");
-  const workspacePath = path.join(packageRoot, "src", "quote.ax");
+  const workspacePath = path.join(packageRoot, "src", "quote", "module.ax");
+  fs.mkdirSync(path.dirname(workspacePath), { recursive: true });
   const saved = "module main\n\nuse quote\n\nfn main() -> i32 {\n    return quote.Quote(40)\n}\n";
   const compact = "module main\nuse quote\nfn main()->i32{return quote.Quote(41)}\n";
   const directSource = "module main\r\n\r\n// 😀\r\nfn main() -> i32 {\r\n\tvar []i32 values = []i32{1}\r\n\treturn 0\r\n}\r\n";
@@ -123,7 +195,7 @@ async function run() {
 
   const extension = vscode.extensions.getExtension("axiom-language.axiom-language");
   assert.ok(extension, "installed extension was not discovered");
-  assert.equal(extension.packageJSON.version, "0.2.2");
+  assert.equal(extension.packageJSON.version, "0.3.0");
   assert.equal(extension.packageJSON.capabilities.untrustedWorkspaces.supported, "limited");
   assert.ok(extension.packageJSON.contributes.grammars.some((item) => item.language === "axiom"));
   const extensionAPI = await extension.activate();
@@ -147,6 +219,8 @@ async function run() {
     assert.equal(completionResult?.items.some((item) => item.label === "Open") ?? false, false);
     await replaceBuffer(document, document.getText().replace("fs.", "fs.Open("));
     assert.equal((await signature(document))?.signatures.length ?? 0, 0);
+    await replaceBuffer(document, "module main\nuse \n");
+    assert.equal((await completion(document, "module main\nuse ".length, " "))?.items.some((item) => item.command) ?? false, false);
     assert.equal(fs.existsSync(control("launches")), false, "Restricted Mode spawned the toolchain");
     noScratch();
     console.log("P016 Restricted Mode acceptance passed");
@@ -267,11 +341,9 @@ async function run() {
 
   const manifestPath = path.join(packageRoot, "axiom.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  const launchLog = fs.readFileSync(control("launches"), "utf8");
-  fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, dependencies: { unsupported: {} } }));
-  await vscode.commands.executeCommand("axiom.checkSource");
-  assert.equal(fs.readFileSync(control("launches"), "utf8"), launchLog, "unsupported graph spawned the toolchain");
+  await verifyDependencies(root, manifestPath, main);
   fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+  const launchLog = fs.readFileSync(control("launches"), "utf8");
 
   await configuration.update("checkOnSave", true, vscode.ConfigurationTarget.Workspace);
   await replaceBuffer(peerDocument, directSource.replace("var []i32 values", "var values []i32"));

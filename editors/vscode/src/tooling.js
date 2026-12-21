@@ -15,15 +15,7 @@ function parseJSONRecords(value) {
   return records;
 }
 
-function diagnosticRecords(stdout, stderr, route) {
-  if (route === "workspace") {
-    const values = parseJSONRecords(stdout);
-    if (values.length !== 1 || !Array.isArray(values[0].diagnostics)) return [];
-    return values[0].diagnostics.map((diagnostic) => ({
-      ...diagnostic,
-      primary: diagnostic.primary || diagnostic.span
-    }));
-  }
+function diagnosticRecords(stderr) {
   return parseJSONRecords(stderr).filter((record) =>
     record && record.schemaVersion === 1 && record.primary && record.code
   );
@@ -48,12 +40,6 @@ function resolveDiagnosticPath(spanPath, routeRoot, sourcePath) {
   return path.isAbsolute(spanPath) ? path.normalize(spanPath) : path.resolve(routeRoot, spanPath);
 }
 
-function isSupportedWorkspaceManifest(manifest) {
-  return manifest && manifest.schema === 1 && manifest.source === "src" &&
-    manifest.dependencies && typeof manifest.dependencies === "object" &&
-    !Array.isArray(manifest.dependencies) && Object.keys(manifest.dependencies).length === 0;
-}
-
 function formatResponseCurrent(cancelled, expectedVersion, currentVersion) {
   return !cancelled && expectedVersion === currentVersion;
 }
@@ -74,7 +60,6 @@ module.exports = {
   sameSnapshot,
   diagnosticRecords,
   formatResponseCurrent,
-  isSupportedWorkspaceManifest,
   parseJSONRecords,
   resolveDiagnosticPath,
   utf8ByteOffsetToUTF16,

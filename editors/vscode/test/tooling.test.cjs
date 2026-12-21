@@ -17,20 +17,8 @@ test("maps UTF-8 byte ranges to VS Code UTF-16 offsets across emoji and CRLF", (
 
 test("parses direct json-v1 diagnostics and preserves hints", () => {
   const record = { schemaVersion: 1, code: "AX101", primary: { path: "a.ax", start: 4, end: 5 }, hints: ["write the name first"] };
-  assert.deepEqual(tooling.diagnosticRecords("", `${JSON.stringify(record)}\n`, "file"), [record]);
-  assert.deepEqual(tooling.diagnosticRecords("", "not json\n", "file"), []);
-});
-
-test("parses workspace inspection diagnostics", () => {
-  const report = { schema: 1, diagnostics: [{ code: "AX102", span: { path: "src/main.ax", start: 1, end: 2 } }] };
-  const [record] = tooling.diagnosticRecords(`${JSON.stringify(report)}\n`, "", "workspace");
-  assert.deepEqual(record.primary, report.diagnostics[0].span);
-});
-
-test("recognizes only the supported dependency-free workspace graph", () => {
-  assert.equal(tooling.isSupportedWorkspaceManifest({ schema: 1, source: "src", dependencies: {} }), true);
-  assert.equal(tooling.isSupportedWorkspaceManifest({ schema: 1, source: "src", dependencies: { dep: {} } }), false);
-  assert.equal(tooling.isSupportedWorkspaceManifest({ schema: 2, source: "src", dependencies: {} }), false);
+  assert.deepEqual(tooling.diagnosticRecords(`${JSON.stringify(record)}\n`), [record]);
+  assert.deepEqual(tooling.diagnosticRecords("not json\n"), []);
 });
 
 test("resolves workspace-relative and direct diagnostic paths", () => {

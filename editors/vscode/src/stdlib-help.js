@@ -187,7 +187,8 @@ function signatureParameters(tokens, start, end, source) {
 
 function moduleMembers(source, module) {
   const { tokens } = tokenize(source);
-  if (tokens[0]?.value !== "module" || tokens[1]?.value !== module) return [];
+  // The library's own files say module stdlib.NAME.
+  if (tokens[0]?.value !== "module" || tokens.slice(1, 4).map(({ value }) => value).join("") !== `stdlib.${module}`) return [];
   const items = [];
   let braces = 0;
   for (let at = 2; at < tokens.length; at++) {

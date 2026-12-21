@@ -117,7 +117,7 @@ fn BuildCommand(args[] text, compileSource CompileSource) -> int {
 	var status int = 0
 	if ! raw.IsDir(input) {
 		status = compileSource(input, output, [] frontend.PackagePolicy{}, scopePolicy, options)
-	} else { status = buildLockedPackageWithOptions(input, "", output, cache, locked || offline, locked, scopePolicy, options, compileSource)}
+	} else { status = buildLockedPackageWithOptions(input, "", "", output, cache, locked || offline, locked, scopePolicy, options, compileSource)}
 	if status == 0 { emitBuildAdvice(options)}
 	return status
 }
@@ -220,7 +220,7 @@ fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolic
 	if ok && len(data.Manifest.Dependencies) != 0 {
 		return common.Operational("watch", "the first release supports dependency-free local packages")
 	}
-	return buildLockedPackageWithOptions(root, "", output, cache, mandatory, false, scopePolicy, options, compileSource)
+	return buildLockedPackageWithOptions(root, "", "", output, cache, mandatory, false, scopePolicy, options, compileSource)
 }
 
 fn watchOwnsOutput(output text, expected text) -> bool {
@@ -523,7 +523,10 @@ fn resolve(root text, repository text, requestedCache text) -> int {
 	return 0
 }
 
-fn buildLockedPackageWithOptions(requestedRoot text, file text, output text, requestedCache text, mandatory bool, reproducible bool, scopePolicy text, options frontend.BuildOptions, compileSource CompileSource) -> int {
+// file is the source to compile: "" for the package's main.ax, or "*" to
+// compile every module, which writes no artifact. The package is read without
+// replaced, a file that file stands in for.
+fn buildLockedPackageWithOptions(requestedRoot text, file text, replaced text, output text, requestedCache text, mandatory bool, reproducible bool, scopePolicy text, options frontend.BuildOptions, compileSource CompileSource) -> int {
 	// The compiler compares cleaned paths, and raw.PathClean standardizes
 	// spellings such as ".", "./pkg" and /private/tmp. Packages compile in
 	// place, so give it one canonical absolute spelling of each root.
@@ -535,6 +538,14 @@ fn buildLockedPackageWithOptions(requestedRoot text, file text, output text, req
 	var message text = ""
 	rootPackage, ok, message = readPackage(root)
 	if ! ok { return reject(message)}
+	if replaced != "" {
+		let sources text = packageSourceRoot(rootPackage)
+		var kept[] text = [] text {}
+		for index := 0; index < len(rootPackage.Files); index ++ {
+			if raw.PathJoin(sources, rootPackage.Files[index]) != canonicalRoot(replaced) { kept = append(kept, rootPackage.Files[index])}
+		}
+		rootPackage.Files = kept
+	}
 	var packages[] PackageData = [] PackageData{}
 	var selections[] LockedRecord = [] LockedRecord{}
 	packages, selections, ok, message = localPackages(rootPackage)
@@ -605,15 +616,31 @@ fn buildLockedPackageWithOptions(requestedRoot text, file text, output text, req
 		policies[index].Edges = missingEdges(packages[index], shown, policies[index].Edges)
 	}
 	let sourceRoot text = packageSourceRoot(rootPackage)
+	options.SourceRoot = sourceRoot
+	if file == "*" { return compileModules(rootPackage, sourceRoot, policies, options, compileSource)}
 	var entry text = file
 	if entry == "" { entry = raw.PathJoin(sourceRoot, "main.ax")}
 	if ! raw.IsRegular(entry) {
 		cli.Err(root + ":1:1: AX104: expected src/main.ax with an executable main declaration\n")
 		return 1
 	}
-	options.SourceRoot = sourceRoot
-	let status int = compileSource(entry, output, policies, scopePolicy, options)
-	return status
+	return compileSource(entry, output, policies, scopePolicy, options)
+}
+
+// compileModules compiles one file of each module, so a library without
+// main.ax and modules that nothing imports are checked too. A file brings
+// the rest of its module with it. The first failure ends the check.
+fn compileModules(data PackageData, sourceRoot text, policies[] frontend.PackagePolicy, options frontend.BuildOptions, compileSource CompileSource) -> int {
+	let seen map[text] bool = make(map[text] bool)
+	for index := 0; index < len(data.Files); index ++ {
+		if ! text.HasSuffix(data.Files[index], ".ax") { continue}
+		let module, valid = common.ModuleForFile(data.Files[index])
+		if seen[module]{ continue}
+		seen[module] = true
+		let status int = compileSource(raw.PathJoin(sourceRoot, data.Files[index]), "", policies, "", options)
+		if status != 0 { return status}
+	}
+	return 0
 }
 
 // localPackages follows path dependencies from the root package. The
@@ -747,12 +774,12 @@ fn ShellWord(value text) -> text {
 // CheckCommand checks a package and its dependencies without an artifact.
 fn CheckCommand(args[] text, compileSource CompileSource) -> int {
 	if len(args) != 1 { return common.Operational("usage", "axiom check INPUT")}
-	return buildLockedPackageWithOptions(args[0], "", "", "", false, false, "", frontend.BuildOptions{ Hints: false}, compileSource)
+	return buildLockedPackageWithOptions(args[0], "*", "", "", "", false, false, "", frontend.BuildOptions{ Hints: false}, compileSource)
 }
 
 // CheckFile checks one source file. A file whose package has dependencies is
 // checked with them, so its from imports resolve as they do in a build.
-fn CheckFile(path text, checkSource fn(text) -> int, compileSource CompileSource) -> int {
+fn CheckFile(path text, replaced text, checkSource fn(text) -> int, compileSource CompileSource) -> int {
 	let file text = canonicalRoot(path)
 	var folder text = raw.PathDir(file)
 	for ! raw.IsRegular(raw.PathJoin(folder, "axiom.json")) {
@@ -770,7 +797,7 @@ fn CheckFile(path text, checkSource fn(text) -> int, compileSource CompileSource
 	let imports[] frontend.ImportInfo = frontend.PackageImports(body)
 	for index := 0; readable && index < len(imports); index ++ { if imports[index].From != "" { depends = true}}
 	if ! depends { return checkSource(path)}
-	return buildLockedPackageWithOptions(folder, file, "", "", false, false, "", frontend.BuildOptions{ Hints: false}, compileSource)
+	return buildLockedPackageWithOptions(folder, file, replaced, "", "", false, false, "", frontend.BuildOptions{ Hints: false}, compileSource)
 }
 
 fn CanonicalRoot(path text) -> text { return canonicalRoot(path)}

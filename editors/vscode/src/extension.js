@@ -7,11 +7,15 @@ const crypto = require("node:crypto");
 const vscode = require("vscode");
 const tooling = require("./tooling");
 const stdlibHelp = require("./stdlib-help");
+const dependencies = require("./dependencies");
 
 const outputLimit = 4 * 1024 * 1024;
 const checks = new Map();
 const publishedScopes = new Map();
 const documentRequests = new WeakMap();
+// Fixes for published diagnostics, by document. VS Code gives a code action
+// provider copies of diagnostics, without fields of ours.
+const missingDependencies = new Map();
 let requestNumber = 0;
 let outputChannel;
 
@@ -88,7 +92,7 @@ async function formatDocument(document, cancellation) {
     const handle = await fsp.open(scratch, "wx", 0o600);
     created = true;
     try { await handle.writeFile(source, "utf8"); } finally { await handle.close(); }
-    const result = await run(executable(document), ["fmt", "--stdout", scratch],
+    const result = await run(executable(document), ["fmt", "--stdout", scratch, "--as", document.uri.fsPath],
       { cwd: workingDirectory(document) }, cancellation);
     if (!tooling.formatResponseCurrent(cancellation.isCancellationRequested, version, document.version)) return [];
     if (result.code !== 0) throw new Error(result.stderr.trim() || `formatter exited ${result.code}`);
@@ -178,13 +182,13 @@ async function findWorkspaceRoute(document) {
     const manifestPath = path.join(current, "axiom.json");
     try {
       const manifest = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
-      if (!tooling.isSupportedWorkspaceManifest(manifest)) {
-        return { kind: "unsupported", root: current, message: "manifested dependency graphs are not supported by this checker route" };
+      if (typeof manifest?.source !== "string") {
+        return { kind: "unsupported", root: current, message: `${manifestPath} has no source folder` };
       }
       const sourceRoot = path.resolve(current, manifest.source);
       const file = path.resolve(document.uri.fsPath);
       if (file === sourceRoot || file.startsWith(`${sourceRoot}${path.sep}`)) {
-        return { kind: "workspace", root: current, sourceRoot };
+        return { kind: "package", root: current, sourceRoot, manifest };
       }
     } catch (error) {
       if (error.code !== "ENOENT") {
@@ -232,8 +236,22 @@ function severity(value) {
   return vscode.DiagnosticSeverity.Error;
 }
 
+// openedPath spells a file as the workspace does. The toolchain reports real
+// paths, and a folder may be open through a symlink.
+async function openedPath(file, root) {
+  const realFile = await fsp.realpath(file);
+  const folders = (vscode.workspace.workspaceFolders || []).map((folder) => folder.uri.fsPath);
+  for (const folder of [root, ...folders]) {
+    const relative = path.relative(await fsp.realpath(folder), realFile);
+    if (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) return path.join(folder, relative);
+  }
+  return file;
+}
+
 async function diagnosticLocation(span, route, fallback, snapshot) {
-  const file = tooling.resolveDiagnosticPath(span.path, route.root, fallback);
+  const file = await openedPath(tooling.resolveDiagnosticPath(span.path, route.root, fallback), route.root);
+  // An error can be in a dependency's folder, which the snapshot leaves out.
+  if (!snapshot.has(file) && route.kind === "package") snapshot.set(file, digest(await fsp.readFile(file)));
   const expected = snapshot.get(file);
   if (!expected) return undefined;
   const bytes = await fsp.readFile(file);
@@ -251,7 +269,8 @@ function locationCurrent(location) {
   return !location.document.isDirty && location.document.version === location.version;
 }
 
-async function renderDiagnostics(records, route, document, snapshot) {
+async function renderDiagnostics(records, route, document, checked) {
+  const snapshot = new Map(checked);
   const grouped = new Map();
   for (const record of records) {
     const span = record.primary || record.span;
@@ -266,9 +285,10 @@ async function renderDiagnostics(records, route, document, snapshot) {
     );
     diagnostic.code = record.code;
     diagnostic.source = "Axiom";
-    if (Array.isArray(record.hints) && record.hints.length) {
-      diagnostic.message += `\n${record.hints.join("\n")}`;
-    }
+    const hints = Array.isArray(record.hints) ? record.hints.filter((hint) => !diagnostic.message.includes(hint)) : [];
+    if (hints.length) diagnostic.message += `\n${hints.join("\n")}`;
+    const missing = route.kind === "package" ? dependencies.missingDependency(record) : undefined;
+    const fix = missing ? { ...missing, root: route.root, range: primary.range } : undefined;
     const relatedLocations = [];
     if (Array.isArray(record.related)) {
       for (const related of record.related) {
@@ -278,7 +298,7 @@ async function renderDiagnostics(records, route, document, snapshot) {
       }
     }
     const values = grouped.get(uri.toString()) || { uri, entries: [] };
-    values.entries.push({ primary, diagnostic, relatedLocations });
+    values.entries.push({ primary, diagnostic, relatedLocations, fix });
     grouped.set(uri.toString(), values);
   }
   return grouped;
@@ -311,10 +331,8 @@ async function checkDocument(document, collection, channel, automatic = false) {
   checks.set(scope, check);
   const current = () => checks.get(scope) === check && !controller.signal.aborted &&
     documentRequests.get(document) === request && !document.isClosed && !document.isDirty && document.version === version;
-  const args = route.kind === "workspace"
-    ? ["inspect", "--workspace", route.root, "--format", "json"]
-    : ["check", document.uri.fsPath];
-  const env = route.kind === "file" ? { ...process.env, AXIOM_DIAGNOSTIC_FORMAT: "json-v1" } : process.env;
+  const args = ["check", route.kind === "package" ? route.root : document.uri.fsPath];
+  const env = { ...process.env, AXIOM_DIAGNOSTIC_FORMAT: "json-v1" };
   try {
     const snapshot = await savedSnapshot(route, document);
     if (!current()) return;
@@ -326,7 +344,7 @@ async function checkDocument(document, collection, channel, automatic = false) {
       }
     });
     if (!current()) return;
-    const records = tooling.diagnosticRecords(result.stdout, result.stderr, route.kind);
+    const records = tooling.diagnosticRecords(result.stderr);
     if (result.code !== 0 && records.length === 0) {
       throw new Error(result.stderr.trim() || result.stdout.trim() || `toolchain exited ${result.code}`);
     }
@@ -338,6 +356,7 @@ async function checkDocument(document, collection, channel, automatic = false) {
       if (publishedScopes.get(key) === scope) {
         collection.delete(uri);
         publishedScopes.delete(key);
+        missingDependencies.delete(key);
       }
     });
     for (const [key, { uri, entries }] of grouped) {
@@ -352,6 +371,7 @@ async function checkDocument(document, collection, channel, automatic = false) {
       if (diagnostics.length) {
         collection.set(uri, diagnostics);
         publishedScopes.set(key, scope);
+        missingDependencies.set(key, entries.flatMap(({ fix }) => fix ? [fix] : []));
       }
     }
   } catch (error) {
@@ -365,12 +385,98 @@ async function checkDocument(document, collection, channel, automatic = false) {
   }
 }
 
+// addDependency records one package in axiom.json. The command line tool owns
+// the edit, so the editor and the terminal write the same entry.
+async function addDependency(root, key, target, document, recheck) {
+  if (!trusted("package editing", "file")) return false;
+  const manifestPath = path.join(root, "axiom.json");
+  if (vscode.workspace.textDocuments.some((item) => item.isDirty && item.uri.fsPath === manifestPath)) {
+    void vscode.window.showWarningMessage(`Save ${manifestPath}, then add ${key} again.`);
+    return false;
+  }
+  try {
+    const options = { cwd: root };
+    const found = await run(executable(document), ["pkg", "find", root, "--json"], options);
+    const views = dependencies.packageList(found.stdout).find((item) => item.path === target)?.views || [];
+    const args = ["pkg", "add", key, target, "--workspace", root];
+    if (views.length > 1) {
+      const view = await vscode.window.showQuickPick(views, { title: `API view of ${key}` });
+      if (!view) return false;
+      args.push("--api", view);
+    }
+    const result = await run(executable(document), args, options);
+    if (result.code !== 0) throw new Error(result.stderr.trim() || `toolchain exited ${result.code}`);
+    vscode.window.setStatusBarMessage(`Axiom: added ${key} to axiom.json`, 5000);
+    await recheck(document);
+    return true;
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Axiom could not add ${key}: ${error.message}`);
+    return false;
+  }
+}
+
+function registerDependencies(context, recheck) {
+  const selector = { language: "axiom", scheme: "file" };
+  context.subscriptions.push(vscode.commands.registerCommand("axiom.addDependency",
+    (root, key, target, document) => addDependency(root, key, target, document, recheck)));
+
+  context.subscriptions.push(vscode.languages.registerCompletionItemProvider(selector, {
+    async provideCompletionItems(document, position, cancellation) {
+      if (!tooling.toolingAllowed(vscode.workspace.isTrusted, document.uri.scheme)) return undefined;
+      const before = document.lineAt(position.line).text.slice(0, position.character);
+      const current = dependencies.importContext(before);
+      if (!current) return undefined;
+      const route = await findWorkspaceRoute(document);
+      if (route.kind !== "package" || cancellation.isCancellationRequested) return undefined;
+      let packages = [];
+      try {
+        const result = await run(executable(document), ["pkg", "find", route.root, "--json"], { cwd: route.root }, cancellation);
+        packages = dependencies.packageList(result.stdout);
+      } catch { /* The package's own dependency keys are still useful. */ }
+      if (cancellation.isCancellationRequested) return undefined;
+      const range = new vscode.Range(position.translate(0, -current.prefix.length), position);
+      return dependencies.importChoices(current, packages, route.manifest).map((choice, index) => {
+        const item = new vscode.CompletionItem({ label: choice.label, description: choice.detail }, vscode.CompletionItemKind.Module);
+        item.insertText = choice.label;
+        item.range = range;
+        item.sortText = String(index).padStart(5, "0");
+        if (choice.add) {
+          item.detail = "Adds the package to axiom.json";
+          item.command = {
+            command: "axiom.addDependency",
+            title: "Add to axiom.json",
+            arguments: [route.root, choice.add.key, choice.add.path, document]
+          };
+        }
+        return item;
+      });
+    }
+  }, " "));
+
+  context.subscriptions.push(vscode.languages.registerCodeActionsProvider(selector, {
+    provideCodeActions(document, range) {
+      return (missingDependencies.get(document.uri.toString()) || [])
+        .filter((fix) => fix.range.intersection(range))
+        .flatMap(({ dependency, candidates, root }) => candidates.map((target) => {
+          const title = `Add ${dependency} to axiom.json` + (candidates.length > 1 ? ` from ${target}` : "");
+          const action = new vscode.CodeAction(title, vscode.CodeActionKind.QuickFix);
+          action.isPreferred = candidates.length === 1;
+          action.command = { command: "axiom.addDependency", title, arguments: [root, dependency, target, document] };
+          return action;
+        }));
+    }
+  }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }));
+}
+
 function activate(context) {
   const diagnostics = vscode.languages.createDiagnosticCollection("axiom");
   const channel = vscode.window.createOutputChannel("Axiom");
   outputChannel = channel;
   context.subscriptions.push(diagnostics, channel);
   registerStandardLibraryHelp(context);
+  registerDependencies(context, async (document) => {
+    if (!document.isDirty) await checkDocument(document, diagnostics, channel, true);
+  });
   context.subscriptions.push(vscode.languages.registerDocumentFormattingEditProvider(
     "axiom",
     {
@@ -390,6 +496,7 @@ function activate(context) {
   function clear(document) {
     diagnostics.delete(document.uri);
     publishedScopes.delete(document.uri.toString());
+    missingDependencies.delete(document.uri.toString());
   }
   context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(({ document }) => {
     if (document.languageId === "axiom" && document.isDirty) clear(document);
@@ -407,6 +514,7 @@ function deactivate() {
   for (const item of checks.values()) item.controller?.abort();
   checks.clear();
   publishedScopes.clear();
+  missingDependencies.clear();
   outputChannel = undefined;
 }
 
