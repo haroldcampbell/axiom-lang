@@ -4117,12 +4117,12 @@ fn vmAllocate(bytes int) -> int { return sys.Allocate(bytes + 8)}
 
 // vmFree frees a block from vmAllocate.
 fn vmFree(block int) { sys.Free(block)}
-fn vmGet(base int, index int) -> int { return native.LoadU64(native.PointerAdd(base, index * 8))}
-fn vmSet(base int, index int, value int) { native.StoreU64(native.PointerAdd(base, index * 8), value)}
-fn vmWord(base int, index int) -> int { return native.LoadWord(native.PointerAdd(base, index * 8))}
-fn vmSetWord(base int, index int, word int) { native.StoreWord(native.PointerAdd(base, index * 8), word)}
-fn vmPointer(base int, index int) -> int { return native.Untag(native.LoadU64(native.PointerAdd(base, index * 8)))}
-fn vmSetPointer(base int, index int, pointer int) { native.StoreU64(native.PointerAdd(base, index * 8), native.Tag(pointer))}
+fn vmGet(base int, index int) -> int { return native.Tag(native.LoadSlot(base, index))}
+fn vmSet(base int, index int, value int) { native.StoreSlot(base, index, native.Untag(value))}
+fn vmWord(base int, index int) -> int { return native.LoadSlot(base, index)}
+fn vmSetWord(base int, index int, word int) { native.StoreSlot(base, index, word)}
+fn vmPointer(base int, index int) -> int { return native.LoadSlot(base, index)}
+fn vmSetPointer(base int, index int, pointer int) { native.StoreSlot(base, index, pointer)}
 fn vmU32(at int) -> int { return native.LoadU16(at) + native.LoadU16(native.PointerAdd(at, 2)) * 65536}
 fn vmFail(vm int, message text) -> int {
 	vmSetPointer(vm, 10, textOf(message))
@@ -4182,8 +4182,14 @@ fn vmHeapInit(vm int) {
 	vmSet(vm, 58, 4096)
 	let mode int = sys.Getenv("AXIOM_VM_GC")
 	if mode != native.Null() {
-		if sys.SameString(mode, "stress") { vmSet(vm, 43, 1)}
-		if sys.SameString(mode, "off") { vmSet(vm, 43, 2)}
+		if sys.SameString(mode, "stress") {
+			vmSet(vm, 43, 1)
+			vmSet(vm, 40, 0)
+		}
+		if sys.SameString(mode, "off") {
+			vmSet(vm, 43, 2)
+			vmSet(vm, 40, 1 << 60)
+		}
 	}
 	let report int = sys.Getenv("AXIOM_VM_HEAP")
 	if report != native.Null() {
@@ -4295,6 +4301,19 @@ fn vmFreePages(heap int, first int, count int) {
 	vmSet(heap, 5, count2 + 1)
 }
 
+// vmCountObject adds an allocation to AXIOM_VM_HEAP's report: kind 0 is a
+// buffer, which is not an object.
+fn vmCountObject(vm int, kind int, bytes int) {
+	if kind != 0 {
+		vmSet(vm, 38, vmGet(vm, 38) + 1)
+		vmSet(vm, 52, vmGet(vm, 52) + 1)
+	}
+	vmSet(vm, 53, vmGet(vm, 53) + bytes)
+	let stats int = vmPointer(vm, 54)
+	vmSet(stats, kind, vmGet(stats, kind) + 1)
+	vmSet(stats, kind + 6, vmGet(stats, kind + 6) + bytes)
+}
+
 // vmObject allocates a zeroed VM object of kind with bytes of payload: a
 // slot of its size class, or pages of its own when it is larger than 2048
 // bytes. Without an active heap (runner set-up) it is never freed.
@@ -4330,11 +4349,7 @@ fn vmObject(kind int, bytes int) -> int {
 			for more := 1; more < count; more ++ { vmSet(table, page + more, 1)}
 			block = vmPageAddress(heap, page)
 		}
-		vmSet(vm, 38, vmGet(vm, 38) + 1)
-		vmSet(vm, 52, vmGet(vm, 52) + 1)
-		let stats int = vmPointer(vm, 54)
-		vmSet(stats, kind, vmGet(stats, kind) + 1)
-		vmSet(stats, kind + 6, vmGet(stats, kind + 6) + bytes + 16)
+		if vmGet(vm, 59) != 0 { vmCountObject(vm, kind, bytes + 16)}
 		vmHeapCharge(vm, bytes + 16)
 	}
 	vmSet(block, 0, kind)
@@ -4346,21 +4361,16 @@ fn vmObject(kind int, bytes int) -> int {
 fn vmBuffer(bytes int) -> int {
 	let vm int = vmHeap()
 	if vm != native.Null() {
-		let stats int = vmPointer(vm, 54)
-		vmSet(stats, 0, vmGet(stats, 0) + 1)
-		vmSet(stats, 6, vmGet(stats, 6) + bytes)
+		if vmGet(vm, 59) != 0 { vmCountObject(vm, 0, bytes)}
 		vmHeapCharge(vm, bytes)
 	}
 	return vmAllocate(bytes)
 }
 
 fn vmHeapCharge(vm int, bytes int) {
-	vmSet(vm, 53, vmGet(vm, 53) + bytes)
-	vmSet(vm, 39, vmGet(vm, 39) + bytes)
-	if vmGet(vm, 43) == 1 { vmSet(vm, 51, 1)
-	} else if vmGet(vm, 43) == 0 {
-		if vmGet(vm, 39) >= vmGet(vm, 40) { vmSet(vm, 51, 1)}
-	}
+	let since int = vmGet(vm, 39) + bytes
+	vmSet(vm, 39, since)
+	if since >= vmGet(vm, 40) { vmSet(vm, 51, 1)}
 }
 
 // vmHeapHas reports whether word is the address of a live object in the
@@ -4576,11 +4586,25 @@ fn vmMarkSegment(vm int, base int, pc int, depth int, calls int) {
 	}
 }
 
+// vmClear zeroes a whole number of slots; a short run is not worth a call
+// to memset.
+fn vmClear(at int, bytes int) {
+	if bytes > 128 { sys.Clear(at, bytes)
+	} else {
+		let end int = native.PointerAdd(at, bytes)
+		var slot int = at
+		for native.RawLess(slot, end) {
+			native.StoreWord(slot, native.Null())
+			slot = native.PointerAdd(slot, 8)
+		}
+	}
+}
+
 // vmClearFrame zeroes a frame's slots after its parameters (and a
 // closure's captures) as the function is entered, so a slot its reference
 // map names never holds a word an earlier call left there.
 fn vmClearFrame(frame int, params int, slots int) {
-	if slots > params { sys.Clear(native.PointerAdd(frame, params * 8), (slots - params) * 8)}
+	if slots > params { vmClear(native.PointerAdd(frame, params * 8), (slots - params) * 8)}
 }
 
 // vmMarkFrame marks the slots of the frame at base, whose function holds
@@ -4639,7 +4663,7 @@ fn vmCollect(vm int, base int, pc int, depth int) {
 	// (at least 8 MB): the heap peaks near 1.75 times its live data.
 	var threshold int = vmGet(vm, 45) * 3 / 4
 	if threshold < vmMinimumThreshold() { threshold = vmMinimumThreshold()}
-	vmSet(vm, 40, threshold)
+	if vmGet(vm, 43) == 0 { vmSet(vm, 40, threshold)}
 	vmSet(vm, 39, 0)
 	vmSet(vm, 51, 0)
 	vmSet(vm, 41, vmGet(vm, 41) + 1)
@@ -4709,7 +4733,7 @@ fn vmSweep(vm int, release bool) {
 						if ! release {
 							if size > 65536 { vmFreePages(heap, page, step)
 							} else {
-								sys.Clear(block, size)
+								vmClear(block, size)
 								native.StoreWord(native.PointerAdd(block, 8), native.LoadWord(list))
 								native.StoreWord(list, block)
 							}
@@ -5812,8 +5836,8 @@ fn vmRequire(vm int, capability int, descriptor int) -> bool {
 
 // vmLateOp runs DEREF (89), DEADLINE (90), CATCHCHK (91), CLEANUP (92),
 // CLEANED (93), REQUIRE (94), PROTECT (95, a marker only a scope trace
-// reads), MOVE (96) and DROP (97) outside vmExecuteLoop, whose frame is close to the native
-// backend's cap. It returns the next pc, -1 when the
+// reads), MOVE (96) and DROP (97) outside vmExecuteLoop, because they are
+// cold. It returns the next pc, -1 when the
 // active deadline expired and the marker is raised, or -2 when the run
 // fails.
 // vmNativeOp stops the run at an instruction above the fused branches.
@@ -6139,8 +6163,7 @@ fn vmTraceLeave(vm int, base int, success bool) {
 // vmNarrowOp runs the checked i32 operations (38-42, 44, and the shifts
 // SHL32 and SHR32, 112-113), the bitwise ones (33-37), ACLONE (114) and
 // the checked byte operations (115-119); false after a failure. They are
-// cold, so they live here to leave vmExecuteLoop frame room for the fused
-// branches.
+// cold, so they live outside vmExecuteLoop.
 fn vmNarrowOp(vm int, base int, op int, a int, b int, c int) -> bool {
 	if op >= 115 {
 		// byte arithmetic leaves 0-255 only by overflowing (M55-EQ-06).
@@ -6224,14 +6247,20 @@ fn vmNarrowOp(vm int, base int, op int, a int, b int, c int) -> bool {
 	return true
 }
 
-// vmExecuteLoop is the dispatch loop: nested range tests on the opcode, hot
-// instructions inline. native.backend.ax gives every function a fixed
-// native frame and refuses one whose locals exceed 7,900 bytes ("frame
-// exceeds native stack allocation"); this function is close to that cap,
-// so a new or rarely used instruction goes in a helper (vmWide, vmLateOp,
-// vmHostNamed) that the loop calls, not inline here. Nesting depth was a
-// second limit while the runner's main stack was 8 MB; at 256 MB a
-// 200-arm else-if chain builds (TestM55DeepElseIfChain).
+// vmTraced says whether the loop goes on in a mode other than 1: 0 ends it
+// and 2, AXIOM_VM_TRACE, prints the instruction at pc first.
+fn vmTraced(mode int, code int, pc int) -> bool {
+	if mode == 0 { return false}
+	vmTrace(pc, native.Field(vmWord(code, pc), 0))
+	return true
+}
+
+// vmExecuteLoop is the dispatch loop. The native backend turns the chain
+// of constant tests on the opcode into a jump table and copies the fetch
+// and the table jump to the end of each instruction's arm, so an arm that
+// ends in continue goes straight to the next one. Hot instructions are
+// inline; a cold one goes in a helper (vmWide, vmLateOp, vmHostNamed), so
+// that the registers the backend pins stay with the hot values.
 fn vmExecuteLoop(vm int) -> int {
 	let code int = vmPointer(vm, 0)
 	let functions int = vmPointer(vm, 1)
@@ -6243,61 +6272,69 @@ fn vmExecuteLoop(vm int) -> int {
 	var base int = vmPointer(vm, 5)
 	var pc int = vmU32(native.PointerAdd(native.PointerAdd(functions, vmGet(vm, 9) * 16), 4))
 	var depth int = 0
-	var running bool = true
+	// The loop runs while mode is not 0; 2 also traces each instruction.
+	var mode int = 1
 	var status int = 0
 	let handlers int = vmAllocate(callCapacity * 32)
 	var handlerCount int = 0
 	var raised int = native.Null()
-	let tracing bool = sys.Getenv("AXIOM_VM_TRACE") != native.Null()
-	for running {
-		let at int = native.PointerAdd(code, pc * 8)
-		let op int = native.LoadU16(at)
-		let a int = native.LoadU16(native.PointerAdd(at, 2))
-		let b int = native.LoadU16(native.PointerAdd(at, 4))
-		let c int = native.LoadU16(native.PointerAdd(at, 6))
-		if tracing { vmTrace(pc, op)}
+	if sys.Getenv("AXIOM_VM_TRACE") != native.Null() { mode = 2}
+	for mode == 1 || vmTraced(mode, code, pc) {
+		let word int = vmWord(code, pc)
+		let op int = native.Field(word, 0)
+		let a int = native.Field(word, 1)
+		let b int = native.Field(word, 2)
+		let c int = native.Field(word, 3)
 		pc = pc + 1
 		if op < 16 {
 			if op < 8 {
-				if op == 3 { vmSetWord(base, a, vmWord(base, b))
-				} else if op == 4 { vmSetWord(base, a, native.RawAdd(vmWord(base, b), vmWord(base, c)))
+				if op == 3 {
+					vmSetWord(base, a, vmWord(base, b))
+					continue
+				} else if op == 4 {
+					vmSetWord(base, a, native.RawAdd(vmWord(base, b), vmWord(base, c)))
+					continue
 				} else if op == 1 {
-					var value int = b + c * 65536
-					if c >= 32768 {
-						var wrap int = 65536
-						wrap = wrap * 65536
-						value = value - wrap
-					}
-					vmSet(base, a, value)
-				} else if op == 5 { vmSetWord(base, a, native.RawSub(vmWord(base, b), vmWord(base, c)))
-				} else if op == 6 { vmSetWord(base, a, native.RawMul(vmWord(base, b), vmWord(base, c)))
+					vmSetWord(base, a, native.RawBits(word, 32, 32))
+					continue
+				} else if op == 5 {
+					vmSetWord(base, a, native.RawSub(vmWord(base, b), vmWord(base, c)))
+					continue
+				} else if op == 6 {
+					vmSetWord(base, a, native.RawMul(vmWord(base, b), vmWord(base, c)))
+					continue
 				} else if op == 7 {
 					let divisor int = vmWord(base, c)
-					if native.RawEqual(divisor, native.Null()) { vmFail(vm, "division by zero"); status = 2; running = false
+					if native.RawEqual(divisor, native.Null()) { vmFail(vm, "division by zero"); status = 2; mode = 0
 					} else { vmSetWord(base, a, native.RawDiv(vmWord(base, b), divisor))}
-				} else if op == 2 { vmSetWord(base, a, native.LoadWord(native.PointerAdd(ints, (b + c * 65536) * 8)))
-				} else { running = false}
+				} else if op == 2 {
+					vmSetWord(base, a, vmWord(ints, b + c * 65536))
+					continue
+				} else { mode = 0}
 			} else {
 				if op == 15 {
-					pc = b + c * 65536
-					if a != 0 {
-						if vmPointer(vm, 23) != native.Null() {
-							if ! vmCheckpoint(vm) { raised = vmPointer(vm, 30)}
-						}
-					}
+					pc = native.Tag(native.RawBits(word, 32, 32))
+					if a == 0 { continue}
+					if vmPointer(vm, 23) == native.Null() { continue}
+					if ! vmCheckpoint(vm) { raised = vmPointer(vm, 30)}
 				} else if op == 12 {
 					if native.RawLess(vmWord(base, b), vmWord(base, c)) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+					continue
 				} else if op == 10 {
 					if native.RawEqual(vmWord(base, b), vmWord(base, c)) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+					continue
 				} else if op == 13 {
 					if native.RawLess(vmWord(base, c), vmWord(base, b)) { vmSet(base, a, 0)} else { vmSet(base, a, 1)}
+					continue
 				} else if op == 11 {
 					if native.RawEqual(vmWord(base, b), vmWord(base, c)) { vmSet(base, a, 0)} else { vmSet(base, a, 1)}
+					continue
 				} else if op == 14 {
 					if native.RawEqual(vmWord(base, b), native.Null()) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+					continue
 				} else if op == 8 {
 					let divisor int = vmWord(base, c)
-					if native.RawEqual(divisor, native.Null()) { vmFail(vm, "division by zero"); status = 2; running = false
+					if native.RawEqual(divisor, native.Null()) { vmFail(vm, "division by zero"); status = 2; mode = 0
 					} else {
 						let dividend int = vmWord(base, b)
 						vmSetWord(base, a, native.RawSub(dividend, native.RawMul(native.RawDiv(dividend, divisor), divisor)))
@@ -6305,48 +6342,61 @@ fn vmExecuteLoop(vm int) -> int {
 				} else { vmSetWord(base, a, native.RawSub(native.Null(), vmWord(base, b)))}
 			}
 		} else if op >= 98 {
-			// Fused compare-and-branch (G1), inline because it is hot:
-			// 98-101 compare registers a and b, 102-107 register a with the
-			// signed immediate in b; c is a signed offset from the next
-			// instruction.
-			var right int = native.Null()
-			var relation int = op - 98
-			if relation < 4 { right = vmWord(base, b)
-			} else {
-				relation = relation - 4
-				if b >= 32768 { right = native.Untag(b - 65536)} else { right = native.Untag(b)}
-			}
-			let left int = vmWord(base, a)
-			var step int = c
-			if c >= 32768 { step = c - 65536}
-			if relation == 0 {
-				if native.RawEqual(left, right) { pc = pc + step}
-			} else if relation == 1 {
-				if ! native.RawEqual(left, right) { pc = pc + step}
-			} else if relation == 2 {
-				if native.RawLess(left, right) { pc = pc + step}
-			} else if relation == 3 {
-				if ! native.RawLess(right, left) { pc = pc + step}
-			} else if relation == 4 {
-				if native.RawLess(right, left) { pc = pc + step}
-			} else if relation == 5 {
-				if ! native.RawLess(left, right) { pc = pc + step}
+			// Fused compare-and-branch (G1): 98-101 compare registers a and b,
+			// 102-107 register a with the signed immediate in b; c is a signed
+			// offset from the next instruction.
+			if op == 103 {
+				if ! native.RawEqual(vmWord(base, a), native.RawBits(word, 32, 16)) { pc = pc + native.SignedField(word, 3)}
+				continue
+			} else if op == 102 {
+				if native.RawEqual(vmWord(base, a), native.RawBits(word, 32, 16)) { pc = pc + native.SignedField(word, 3)}
+				continue
+			} else if op == 98 {
+				if native.RawEqual(vmWord(base, a), vmWord(base, b)) { pc = pc + native.SignedField(word, 3)}
+				continue
+			} else if op == 99 {
+				if ! native.RawEqual(vmWord(base, a), vmWord(base, b)) { pc = pc + native.SignedField(word, 3)}
+				continue
+			} else if op == 100 {
+				if native.RawLess(vmWord(base, a), vmWord(base, b)) { pc = pc + native.SignedField(word, 3)}
+				continue
+			} else if op == 101 {
+				if ! native.RawLess(vmWord(base, b), vmWord(base, a)) { pc = pc + native.SignedField(word, 3)}
+				continue
+			} else if op == 104 {
+				if native.RawLess(vmWord(base, a), native.RawBits(word, 32, 16)) { pc = pc + native.SignedField(word, 3)}
+				continue
+			} else if op == 105 {
+				if ! native.RawLess(native.RawBits(word, 32, 16), vmWord(base, a)) { pc = pc + native.SignedField(word, 3)}
+				continue
+			} else if op == 106 {
+				if native.RawLess(native.RawBits(word, 32, 16), vmWord(base, a)) { pc = pc + native.SignedField(word, 3)}
+				continue
+			} else if op == 107 {
+				if ! native.RawLess(vmWord(base, a), native.RawBits(word, 32, 16)) { pc = pc + native.SignedField(word, 3)}
+				continue
 			} else if op > 111 {
-				if ! vmNarrowOp(vm, base, op, a, b, c) { status = 2; running = false}
+				if ! vmNarrowOp(vm, base, native.Field(word, 0), a, b, c) { status = 2; mode = 0}
 			} else if op > 108 {
-				if ! vmAnyOp(vm, base, op, a, b, c) { status = 2; running = false}
-			} else { vmNativeOp(vm, op, a); status = 2; running = false}
+				if ! vmAnyOp(vm, base, native.Field(word, 0), a, b, c) { status = 2; mode = 0}
+			} else { vmNativeOp(vm, native.Field(word, 0), a); status = 2; mode = 0}
+		} else if op == 97 {
+			// A drop hint only counts for AXIOM_VM_HEAP's report.
+			if vmGet(vm, 59) != 0 { vmDropHint(vm, vmWord(base, a))}
+			continue
 		} else if op < 24 {
 			if op == 17 {
-				if vmGet(base, a) == 0 { pc = b + c * 65536}
+				if native.RawEqual(vmWord(base, a), native.Null()) { pc = native.Tag(native.RawBits(word, 32, 32))}
+				continue
 			} else if op == 16 {
-				if vmGet(base, a) != 0 { pc = b + c * 65536}
+				if ! native.RawEqual(vmWord(base, a), native.Null()) { pc = native.Tag(native.RawBits(word, 32, 32))}
+				continue
 			} else if op == 18 {
 				let record int = native.PointerAdd(functions, a * 16)
 				let callee int = native.PointerAdd(base, b * 8)
 				let frame int = native.LoadU16(native.PointerAdd(record, 12))
-				if depth >= callCapacity { vmFail(vm, "call depth exceeded"); status = 2; running = false
-				} else if native.RawLess(stackEnd, native.PointerAdd(callee, frame * 8)) { vmFail(vm, "stack overflow"); status = 2; running = false
+				if depth >= callCapacity { vmFail(vm, "call depth exceeded"); status = 2; mode = 0
+				} else if native.RawLess(stackEnd, native.PointerAdd(callee, frame * 8)) { vmFail(vm, "stack overflow"); status = 2; mode = 0
 				} else {
 					var thunk int = 0
 					if vmPointer(vm, 23) != native.Null() {
@@ -6377,7 +6427,7 @@ fn vmExecuteLoop(vm int) -> int {
 						leaving = false
 					} else if outcome == 2 {
 						status = 2
-						running = false
+						mode = 0
 						leaving = false
 					} else { raised = vmPointer(vm, 31)}
 				}
@@ -6387,7 +6437,7 @@ fn vmExecuteLoop(vm int) -> int {
 					if depth == 0 {
 						vmSet(vm, 11, b)
 						if b > 0 { vmSet(vm, 12, vmGet(base, 0))}
-						running = false
+						mode = 0
 					} else {
 						depth = depth - 1
 						let saved int = native.PointerAdd(calls, depth * 32)
@@ -6395,70 +6445,96 @@ fn vmExecuteLoop(vm int) -> int {
 						base = vmPointer(saved, 1)
 					}
 				}
-			} else if op == 20 { vmSet(base, a, native.LoadU64(native.PointerAdd(texts, (b + c * 65536) * 8)))
-			} else if op == 21 { vmSet(base, a, vmLength(vmPointer(base, b)))
+			} else if op == 20 {
+				vmSetWord(base, a, vmWord(texts, b + c * 65536))
+				continue
+			} else if op == 21 {
+				vmSet(base, a, vmLength(vmPointer(base, b)))
+				continue
 			} else if op == 22 {
 				let value int = vmPointer(base, b)
 				let position int = vmGet(base, c)
-				if position < 0 { vmIndexFailure(vm); status = 2; running = false
-				} else if position >= vmLength(value) { vmRangeFailure(vm, "text", position, vmLength(value)); status = 2; running = false
-				} else { vmSet(base, a, native.LoadU8(native.PointerAdd(value, 8 + position)))}
+				let length int = vmLength(value)
+				if position >= 0 && position < length {
+					vmSet(base, a, native.LoadU8(native.PointerAdd(native.PointerAdd(value, position), 8)))
+					continue
+				}
+				if position < 0 { vmIndexFailure(vm)} else { vmRangeFailure(vm, "text", position, length)}
+				status = 2
+				mode = 0
 			} else { vmSetPointer(base, a, vmConcat(vmPointer(base, b), vmPointer(base, c)))}
 		} else if op < 32 {
 			if op == 28 {
 				let array int = vmPointer(base, b)
 				let position int = vmGet(base, c)
-				if array == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
-				} else if position < 0 { vmIndexFailure(vm); status = 2; running = false
-				} else if position >= vmGet(array, 0) { vmArrayRangeFailure(vm, array, position); status = 2; running = false
-				} else if vmGet(array, 2) == 8 { vmSetWord(base, a, vmWord(vmPointer(array, 3), position))
-				} else { vmSetWord(base, a, vmElementWord(array, position))}
+				if array == native.Null() { vmFail(vm, "value is not indexable"); status = 2; mode = 0
+				} else if position < 0 { vmIndexFailure(vm); status = 2; mode = 0
+				} else if position >= vmGet(array, 0) { vmArrayRangeFailure(vm, array, position); status = 2; mode = 0
+				} else {
+					let size int = vmGet(array, 2)
+					if size == 8 { vmSetWord(base, a, vmWord(vmPointer(array, 3), position))
+					} else if size == 1 { vmSet(base, a, native.LoadU8(native.PointerAdd(vmPointer(array, 3), position)))
+					} else { vmSetWord(base, a, vmElementWord(array, position))}
+					continue
+				}
 			} else if op == 29 {
 				let array int = vmPointer(base, a)
 				let position int = vmGet(base, b)
-				if array == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
-				} else if position < 0 { vmIndexFailure(vm); status = 2; running = false
-				} else if position >= vmGet(array, 0) { vmIndexFailure(vm); status = 2; running = false
-				} else if vmGet(array, 2) == 8 { vmSetWord(vmPointer(array, 3), position, vmWord(base, c))
-				} else { vmSetElementWord(array, position, vmWord(base, c))}
-			} else if op == 27 { vmSet(base, a, vmLength(vmPointer(base, b)))
+				if array == native.Null() { vmFail(vm, "value is not indexable"); status = 2; mode = 0
+				} else if position < 0 { vmIndexFailure(vm); status = 2; mode = 0
+				} else if position >= vmGet(array, 0) { vmIndexFailure(vm); status = 2; mode = 0
+				} else {
+					if vmGet(array, 2) == 8 { vmSetWord(vmPointer(array, 3), position, vmWord(base, c))
+					} else { vmSetElementWord(array, position, vmWord(base, c))}
+					continue
+				}
+			} else if op == 27 {
+				vmSet(base, a, vmLength(vmPointer(base, b)))
+				continue
 			} else if op == 24 { vmSetPointer(base, a, vmWideText(vmWord(base, b)))
-			} else if op == 25 { vmSet(base, a, vmTextEqual(vmPointer(base, b), vmPointer(base, c)))
+			} else if op == 25 {
+				vmSet(base, a, vmTextEqual(vmPointer(base, b), vmPointer(base, c)))
+				continue
 			} else if op == 26 {
-				if ! vmMake(vm, base, a, b, c) { status = 2; running = false}
+				if ! vmMake(vm, base, a, b, c) { status = 2; mode = 0}
 			} else if op == 30 {
-				if ! vmHostCall(vm, a, native.PointerAdd(base, b * 8)) { status = 2; running = false}
+				if ! vmHostCall(vm, a, native.PointerAdd(base, b * 8)) { status = 2; mode = 0}
 			} else {
 				// byte(n) is checked (M55-EQ-06): write byte(n & 255) to
 				// keep the low 8 bits.
 				let value int = vmGet(base, b)
-				if value < 0 || value > 255 { vmFail(vm, "byte overflow"); status = 2; running = false
+				if value < 0 || value > 255 { vmFail(vm, "byte overflow"); status = 2; mode = 0
 				} else { vmSet(base, a, value)}
 			}
 		} else if op < 45 {
 			if op == 32 {
-				var step int = c
-				if c >= 32768 { step = c - 65536}
-				vmSetWord(base, a, native.RawAdd(vmWord(base, b), native.Untag(step)))
+				vmSetWord(base, a, native.RawAdd(vmWord(base, b), native.RawBits(word, 48, 16)))
+				continue
 			} else if op == 43 {
 				// ADDI32 also checks int-to-i32 conversions (step 0), so it
 				// reads the whole 64-bit word.
-				var step int = c
-				if c >= 32768 { step = c - 65536}
-				let value int = native.RawAdd(vmWord(base, b), native.Untag(step))
-				if vmWideFits(value, 32) { vmSetWord(base, a, value)} else { vmFail(vm, "i32 overflow"); status = 2; running = false}
-			} else if ! vmNarrowOp(vm, base, op, a, b, c) { status = 2; running = false}
+				let value int = native.RawAdd(vmWord(base, b), native.RawBits(word, 48, 16))
+				if vmWideFits(value, 32) { vmSetWord(base, a, value)} else { vmFail(vm, "i32 overflow"); status = 2; mode = 0}
+			} else if ! vmNarrowOp(vm, base, native.Field(word, 0), a, b, c) { status = 2; mode = 0}
 		} else if op < 54 {
 			if op == 47 {
 				let array int = vmPointer(base, a)
-				if array == native.Null() { vmFail(vm, "append expects a slice"); status = 2; running = false
-				} else { vmAppendWord(array, vmWord(base, b))}
+				if array == native.Null() { vmFail(vm, "append expects a slice"); status = 2; mode = 0
+				} else {
+					let length int = vmGet(array, 0)
+					if length < vmGet(array, 1) && vmGet(array, 2) == 8 {
+						vmSetWord(vmPointer(array, 3), length, vmWord(base, b))
+						vmSet(array, 0, length + 1)
+						continue
+					}
+					vmAppendWord(array, vmWord(base, b))
+				}
 			} else if op == 45 {
 				let result int = vmSlice(vm, vmPointer(base, b), vmGet(base, c), vmGet(base, c + 1), true)
-				if result == native.Null() { status = 2; running = false} else { vmSetPointer(base, a, result)}
+				if result == native.Null() { status = 2; mode = 0} else { vmSetPointer(base, a, result)}
 			} else if op == 46 {
 				let result int = vmSlice(vm, vmPointer(base, b), vmGet(base, c), vmGet(base, c + 1), false)
-				if result == native.Null() { status = 2; running = false} else { vmSetPointer(base, a, result)}
+				if result == native.Null() { status = 2; mode = 0} else { vmSetPointer(base, a, result)}
 			} else if op == 48 {
 				let bytes int = vmPointer(base, b)
 				vmSetPointer(base, a, vmTextFrom(vmPointer(bytes, 3), vmLength(bytes)))
@@ -6471,10 +6547,14 @@ fn vmExecuteLoop(vm int) -> int {
 				let record int = vmPointer(base, b)
 				if record == native.Null() { vmSet(base, a, 0)
 				} else { vmSetWord(base, a, vmWord(record, c + 1))}
+				continue
 			} else if op == 52 {
 				let record int = vmPointer(base, a)
-				if record == native.Null() { vmFail(vm, "unknown field"); status = 2; running = false
-				} else { vmSetWord(record, b + 1, vmWord(base, c))}
+				if record == native.Null() { vmFail(vm, "unknown field"); status = 2; mode = 0
+				} else {
+					vmSetWord(record, b + 1, vmWord(base, c))
+					continue
+				}
 			} else if op == 50 {
 				let record int = vmObject(4, b * 8 + 8)
 				vmSet(record, 0, c)
@@ -6484,20 +6564,20 @@ fn vmExecuteLoop(vm int) -> int {
 				vmSetPointer(vm, 46, base)
 				vmSet(vm, 47, pc)
 				vmSet(vm, 48, depth)
-				if vmPointer(vm, 23) != native.Null() { vmFail(vm, "host call is unavailable inside a cooperative deadline"); status = 2; running = false
-				} else if ! vmHostNamed(vm, vmPointer(vmPointer(vm, 34), a), native.PointerAdd(base, b * 8)) { status = 2; running = false}
-			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
+				if vmPointer(vm, 23) != native.Null() { vmFail(vm, "host call is unavailable inside a cooperative deadline"); status = 2; mode = 0
+				} else if ! vmHostNamed(vm, vmPointer(vmPointer(vm, 34), a), native.PointerAdd(base, b * 8)) { status = 2; mode = 0}
+			} else { vmFail(vm, "unsupported instruction"); status = 2; mode = 0}
 		} else {
 			if op == 56 {
 				let table int = vmPointer(base, b)
-				if table == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
+				if table == native.Null() { vmFail(vm, "value is not indexable"); status = 2; mode = 0
 				} else {
 					let found int = vmMapFind(table, vmWord(base, c))
 					if found >= 0 { vmSetWord(base, a, vmWord(vmMapEntry(table, found), 2))} else { vmSet(base, a, 0)}
 				}
 			} else if op == 57 {
 				let table int = vmPointer(base, b)
-				if table == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
+				if table == native.Null() { vmFail(vm, "value is not indexable"); status = 2; mode = 0
 				} else {
 					let found int = vmMapFind(table, vmWord(base, c))
 					if found >= 0 {
@@ -6510,7 +6590,7 @@ fn vmExecuteLoop(vm int) -> int {
 				}
 			} else if op == 58 {
 				let table int = vmPointer(base, a)
-				if table == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
+				if table == native.Null() { vmFail(vm, "value is not indexable"); status = 2; mode = 0
 				} else { vmMapSet(table, vmWord(base, b), vmWord(base, c))}
 			} else if op == 55 { vmSetPointer(base, a, vmNewMap(b))
 			} else if op == 59 {
@@ -6525,13 +6605,13 @@ fn vmExecuteLoop(vm int) -> int {
 					if op == 64 { vmSetPointer(base, a, vmClosure(functions, b, native.PointerAdd(base, c * 8)))
 					} else {
 						let object int = vmPointer(base, a)
-						if object == native.Null() { vmFail(vm, "value is not callable"); status = 2; running = false
+						if object == native.Null() { vmFail(vm, "value is not callable"); status = 2; mode = 0
 						} else {
 							let record int = native.PointerAdd(functions, vmGet(object, 0) * 16)
 							let callee int = native.PointerAdd(base, b * 8)
 							let frame int = native.LoadU16(native.PointerAdd(record, 12))
-							if depth >= callCapacity { vmFail(vm, "call depth exceeded"); status = 2; running = false
-							} else if native.RawLess(stackEnd, native.PointerAdd(callee, frame * 8)) { vmFail(vm, "stack overflow"); status = 2; running = false
+							if depth >= callCapacity { vmFail(vm, "call depth exceeded"); status = 2; mode = 0
+							} else if native.RawLess(stackEnd, native.PointerAdd(callee, frame * 8)) { vmFail(vm, "stack overflow"); status = 2; mode = 0
 							} else {
 								let index int = vmGet(object, 0)
 								var thunk int = 0
@@ -6556,7 +6636,7 @@ fn vmExecuteLoop(vm int) -> int {
 						}
 					}
 				} else if op == 66 {
-					if handlerCount >= callCapacity { vmFail(vm, "exception handler depth exceeded"); status = 2; running = false
+					if handlerCount >= callCapacity { vmFail(vm, "exception handler depth exceeded"); status = 2; mode = 0
 					} else {
 						vmPushHandler(native.PointerAdd(handlers, handlerCount * 32), b + c * 65536, depth, base, a)
 						handlerCount = handlerCount + 1
@@ -6566,17 +6646,17 @@ fn vmExecuteLoop(vm int) -> int {
 					raised = vmNewException(vmWord(base, a), vmGet(base, b), vmGet(base, c))
 				} else if op == 69 {
 					raised = vmPointer(base, a)
-					if raised == native.Null() { vmFail(vm, "no active exception to rethrow"); status = 2; running = false}
+					if raised == native.Null() { vmFail(vm, "no active exception to rethrow"); status = 2; mode = 0}
 				} else if op < 89 {
-					if ! vmWide(vm, op, base, a, b, c) { status = 2; running = false}
+					if ! vmWide(vm, native.Field(word, 0), base, a, b, c) { status = 2; mode = 0}
 				} else {
-					let next int = vmLateOp(vm, base, depth, op, a, b, c, pc)
+					let next int = vmLateOp(vm, base, depth, native.Field(word, 0), a, b, c, pc)
 					if next >= 0 { pc = next
 					} else if next == - 1 { raised = vmPointer(vm, 30)
-					} else { status = 2; running = false}
+					} else { status = 2; mode = 0}
 				}
 			} else if op == 63 { vmSet(base, a, vmCopy(vmPointer(base, b), vmPointer(base, c)))
-			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
+			} else { vmFail(vm, "unsupported instruction"); status = 2; mode = 0}
 		}
 		if raised != native.Null() {
 			if vmUnwind(vm, raised, handlers, handlerCount, depth, pc, base) == 1 {
@@ -6587,7 +6667,7 @@ fn vmExecuteLoop(vm int) -> int {
 				if vmGet(vm, 42) > depth + 1 { vmSet(vm, 42, 0)}
 			} else {
 				status = 2
-				running = false
+				mode = 0
 			}
 			raised = native.Null()
 		}

@@ -27,5 +27,10 @@ axiom build -o "$P/baseline.axb" testdata/m55/go-no-go/baseline.ax
 "$P/vm" "$P/lexer.bin" "$P/bundle.bin" 1 1          # tokens, checksum
 axiom run "$P/baseline.axb" -- real 1 "$P/files.txt"  # same tokens and checksum
 "$P/vm" "$P/lexer.bin" "$P/bundle.bin" 20 0         # time 20 passes
-axiom run "$P/baseline.axb" -- corelex 1 "$P/files.txt"
+axiom run "$P/baseline.axb" -- corelex 20 "$P/files.txt"   # the same 20 passes
 ```
+
+M55-PERF-02 compares the last two commands: the same algorithm, emitted and
+hand-written, each on a VM built by the same native backend. `reallex` does
+more work a token (a record, its text and the number-spelling checks), so it
+is reported beside them, not compared.

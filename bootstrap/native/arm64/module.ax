@@ -21,6 +21,7 @@ fn AddRegister(rd int, rn int, rm int) -> int { return register3(2332033024, rd,
 fn AddScaled8(rd int, rn int, rm int) -> int { return register3(2332036096, rd, rn, rm)} // 8b000c00
 fn SubRegister(rd int, rn int, rm int) -> int { return register3(3405774848, rd, rn, rm)} // cb000000
 fn AddImmediate(rd int, rn int, value int) -> int { return immediate12(2432696320, rd, rn, value)} // 91000000
+fn AddImmediatePages(rd int, rn int, pages int) -> int { return immediate12(2436890624, rd, rn, pages)} // 91400000
 fn SubImmediate(rd int, rn int, value int) -> int { return immediate12(3506438144, rd, rn, value)} // d1000000
 fn SubImmediatePages(rd int, rn int, pages int) -> int { return immediate12(3510632448, rd, rn, pages)} // d1400000
 fn And(rd int, rn int, rm int) -> int { return register3(2315255808, rd, rn, rm)} // 8a000000
@@ -30,7 +31,38 @@ fn Mul(rd int, rn int, rm int) -> int { return register3(2600500224, rd, rn, rm)
 fn SignedDiv(rd int, rn int, rm int) -> int { return register3(2596277248, rd, rn, rm)} // 9ac00c00
 fn ShiftLeft(rd int, rn int, rm int) -> int { return register3(2596282368, rd, rn, rm)} // 9ac02000
 fn ShiftRightSigned(rd int, rn int, rm int) -> int { return register3(2596284416, rd, rn, rm)} // 9ac02800
-fn ShiftRightOne(rd int, rn int) -> int { return register3(2470509568, rd, rn, 1)} // 9340fc00 plus immr
+// ExtractBits puts bits first to first + count - 1 of rn in the low bits
+// of rd (UBFX). InsertBits puts the low count bits of rn at bit first and
+// clears the others (UBFIZ).
+fn ExtractBits(rd int, rn int, first int, count int) -> int {
+	if first < 0 || count < 1 || first + count > 64 { return-1}
+	return register3(3544186880 | first << 16 | (first + count - 1) << 10, rd, rn, 0) // d3400000
+}
+
+fn InsertBits(rd int, rn int, first int, count int) -> int {
+	if first < 1 || count < 1 || first + count > 64 { return-1}
+	return register3(3544186880 | (64 - first) << 16 | (count - 1) << 10, rd, rn, 0) // d3400000
+}
+
+fn ExtractSignedBits(rd int, rn int, first int, count int) -> int {
+	if first < 0 || count < 1 || first + count > 64 { return-1}
+	return register3(2470445056 | first << 16 | (first + count - 1) << 10, rd, rn, 0) // 93400000 (SBFX)
+}
+
+fn OrOne(rd int, rn int) -> int { return register3(2990538752, rd, rn, 0)} // b2400000, ORR with #1
+fn AddScaled4(rd int, rn int, rm int) -> int { return register3(2332035072, rd, rn, rm)} // 8b000800, rm lsl #2
+fn AddHalved(rd int, rn int, rm int) -> int { return register3(2340422656, rd, rn, rm)} // 8b800400, rm asr #1
+
+fn ShiftRightBy(rd int, rn int, bits int) -> int {
+	if bits < 0 || bits > 63 { return-1}
+	return register3(2470509568 | bits << 16, rd, rn, 0) // 9340fc00 plus immr, signed
+}
+
+fn ShiftLeftBy(rd int, rn int, bits int) -> int {
+	if bits < 1 || bits > 63 { return-1}
+	return register3(3544186880 | (64 - bits) << 16 | (63 - bits) << 10, rd, rn, 0) // d3400000
+}
+
 fn Move(rd int, rm int) -> int { return register3(2852126720, rd, 31, rm)} // ORR with XZR
 fn MoveLow(rd int, value int) -> int { return wideImmediate(3531603968, rd, value)} // d2800000
 fn MoveHigh(rd int, value int) -> int { return wideImmediate(4070572032, rd, value)} // f2a00000
@@ -52,6 +84,15 @@ fn Store64(rt int, rn int) -> int { return immediate12(4177526784, rt, rn, 0)} /
 fn LoadSignedWord(rt int, rn int) -> int { return immediate12(3112173568, rt, rn, 0)} // b9800000 (LDRSW)
 fn StoreWord32(rt int, rn int) -> int { return immediate12(3103784960, rt, rn, 0)} // b9000000
 fn LoadIndexed64(rt int, rn int, rm int) -> int { return register3(4167071744, rt, rn, rm)} // f8607800
+fn LoadIndexedSigned32(rt int, rn int, rm int) -> int { return register3(3097524224, rt, rn, rm)} // b8a07800, rm lsl #2
+
+fn unscaled(opcode int, rt int, rn int, byteOffset int) -> int {
+	if(rt | rn) >> 5 != 0 || byteOffset < - 256 || byteOffset > 255 { return-1}
+	return opcode | (byteOffset & 511) << 12 | rn << 5 | rt
+}
+
+fn LoadUnscaled64(rt int, rn int, byteOffset int) -> int { return unscaled(4164943872, rt, rn, byteOffset)} // f8400000
+fn StoreUnscaled64(rt int, rn int, byteOffset int) -> int { return unscaled(4160749568, rt, rn, byteOffset)} // f8000000
 
 fn Store64Offset(rt int, rn int, byteOffset int) -> int {
 	if byteOffset & 7 != 0 { return-1}
@@ -72,6 +113,12 @@ fn Load64(rt int, rn int, byteOffset int) -> int {
 fn AddressPage(rd int, pages int) -> int {
 	if rd < 0 || rd >= 31 || pages < - 1048576 || pages > 1048575 { return-1}
 	return 2415919104 | (pages & 3) << 29 | (pages >> 2 & 524287) << 5 | rd // 90000000
+}
+
+// AddressHere is the address of the instruction itself (ADR with offset 0).
+fn AddressHere(rd int) -> int {
+	if rd < 0 || rd >= 31 { return-1}
+	return 268435456 | rd // 10000000
 }
 
 // Stack pair forms use SP and 16 bytes of writeback to maintain alignment.
@@ -112,6 +159,7 @@ fn ConditionalBranch(byteDelta int, condition int) -> int {
 
 fn Eq() -> int { return 0}
 fn Ne() -> int { return 1}
+fn Hi() -> int { return 8}
 fn Ge() -> int { return 10}
 fn Lt() -> int { return 11}
 fn Gt() -> int { return 12}

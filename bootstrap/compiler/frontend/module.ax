@@ -1821,16 +1821,24 @@ fn skipBlock(cursor Cursor) -> int {
 	return end
 }
 
+// lexByteClasses says what a byte starts: 0 a symbol, 1 white space, 2 a
+// comment or a symbol, 3 an interpolated literal or a symbol, 4 a quoted
+// literal, 5 a word and 6 a number. 5 and 6 also continue a word or number.
 fn lexByteClasses() -> [] byte {
 	let classes[] byte = make([] byte, 256)
 	classes[' '] = 1
 	classes['\t'] = 1
 	classes['\n'] = 1
 	classes['\r'] = 1
-	classes['_'] = 2
-	for value := int('A'); value <= int('Z'); value ++ { classes[value] = 2}
-	for value := int('a'); value <= int('z'); value ++ { classes[value] = 2}
-	for value := int('0'); value <= int('9'); value ++ { classes[value] = 3}
+	classes['/'] = 2
+	classes['$'] = 3
+	classes['"'] = 4
+	classes['\''] = 4
+	classes['`'] = 4
+	classes['_'] = 5
+	for value := int('A'); value <= int('Z'); value ++ { classes[value] = 5}
+	for value := int('a'); value <= int('z'); value ++ { classes[value] = 5}
+	for value := int('0'); value <= int('9'); value ++ { classes[value] = 6}
 	return classes
 }
 
@@ -1958,39 +1966,49 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 	var nextLimitProbe int = 0
 	var openings[] int = [] int {}
 	var depth int = 0
+	// One-byte symbols recur, so each is made once.
+	let singles[] text = make([] text, 256)
+	let precedences[] int = make([] int, 256)
+	let limit int = 262144
 	for pos < length {
 		let currentByte byte = source[pos]
 		let byteClass byte = classes[currentByte]
 		if byteClass == 1 {
 			pos ++
-		} else if currentByte == '/' && pos + 1 < length && source[pos + 1] == '/' {
+			continue
+		}
+		if byteClass == 2 && pos + 1 < length && source[pos + 1] == '/' {
 			pos += 2
 			for pos < length && source[pos] != '\n' { pos ++}
-		} else if currentByte == '/' && pos + 1 < length && source[pos + 1] == '*' {
+			continue
+		}
+		if byteClass == 2 && pos + 1 < length && source[pos + 1] == '*' {
 			let start int = pos
 			pos += 2
 			for pos + 1 < length && !(source[pos] == '*' && source[pos + 1] == '/') { pos ++}
 			if pos + 1 >= length { return tokens, false, start, length, "unterminated block comment"}
 			pos += 2
-		} else if byteClass == 2 {
+			continue
+		}
+		if byteClass == 5 {
 			let start int = pos
 			pos ++
-			for pos < length && classes[source[pos]] >= 2 { pos ++}
+			for pos < length && classes[source[pos]] >= 5 { pos ++}
 			let word text = source[start: pos]
-			if word == "eof" && depth > 0 {
+			if pos - start == 3 && depth > 0 && word == "eof" {
 				var nearest int = depth - 1
 				if nearest > 255 { nearest = 255}
 				tokens[openings[nearest]].BodyDepth = 257
 			}
 			tokens = append(tokens, FrontToken{ Kind: word, Class: "identifier", Value: word, Start: start, End: pos})
-		} else if byteClass == 3 {
+		} else if byteClass == 6 {
 			let start int = pos
 			pos ++
-			for pos < length && classes[source[pos]] >= 2 { pos ++}
+			for pos < length && classes[source[pos]] >= 5 { pos ++}
 			let problem text = integerSpellingProblem(source[start: pos])
 			if len(problem) > 0 { return tokens, false, start, pos, problem}
 			tokens = append(tokens, FrontToken{ Kind: "number", Class: "number", Value: source[start: pos], Start: start, End: pos})
-		} else if currentByte == '$' && pos + 1 < length && source[pos + 1] == '"' {
+		} else if byteClass == 3 && pos + 1 < length && source[pos + 1] == '"' {
 			let start int = pos
 			var ok bool = false
 			var failureStart int = 0
@@ -1999,7 +2017,7 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 			pos, ok, failureStart, failureEnd, message = scanInterpolation(source, start, 1)
 			if ! ok { return tokens, false, failureStart, failureEnd, message}
 			tokens = append(tokens, FrontToken{ Kind: "interpolated", Class: "interpolated", Value: source[start: pos], Start: start, End: pos})
-		} else if currentByte == '"' || currentByte == '\'' || currentByte == '`' {
+		} else if byteClass == 4 {
 			let start int = pos
 			let quoteByte byte = currentByte
 			pos ++
@@ -2022,11 +2040,19 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 			}
 			let start int = pos
 			pos ++
-			if pos < length && joinsSymbol(currentByte, source[pos]) {
+			var symbol text = singles[currentByte]
+			var precedence int = precedences[currentByte]
+			if pos < length && classes[source[pos]] == 0 && joinsSymbol(currentByte, source[pos]) {
 				pos ++
+				symbol = source[start: pos]
+				precedence = lexPrecedence(currentByte, symbol)
+			} else if len(symbol) == 0 {
+				symbol = source[start: pos]
+				singles[currentByte] = symbol
+				precedence = lexPrecedence(currentByte, symbol)
+				precedences[currentByte] = precedence
 			}
-			let symbol text = source[start: pos]
-			let token FrontToken = FrontToken{ Kind: symbol, Class: "symbol", Value: symbol, Start: start, End: pos, Precedence: lexPrecedence(currentByte, symbol)}
+			let token FrontToken = FrontToken{ Kind: symbol, Class: "symbol", Value: symbol, Start: start, End: pos, Precedence: precedence}
 			if currentByte == '{' {
 				if depth < 256 {
 					if depth == len(openings) { openings = append(openings, len(tokens))
@@ -2047,7 +2073,7 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 			}
 			tokens = append(tokens, token)
 		}
-		if len(tokens) > 262144 { return tokens, false,-1, pos, "token limit exceeds 262144"}
+		if len(tokens) > limit { return tokens, false,-1, pos, "token limit exceeds 262144"}
 	}
 	tokens = append(tokens, FrontToken{ Kind: "eof", Value: "eof", Start: length, End: length})
 	return tokens, true, 0, 0, ""

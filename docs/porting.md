@@ -150,17 +150,20 @@ register numbers and immediate values and returns the 32-bit instruction
 word, or -1 when an operand does not fit the form. The backend then refuses
 the program.
 
-- **Arithmetic and logic:** `AddRegister`, `AddScaled8`, `AddImmediate`,
-  `SubRegister`, `SubImmediate`, `SubImmediatePages`, `Mul`, `SignedDiv`,
-  `And`, `Or`, `Xor`, `ShiftLeft`, `ShiftRightSigned`, `ShiftRightOne`
+- **Arithmetic and logic:** `AddRegister`, `AddScaled4`, `AddScaled8`,
+  `AddHalved`, `AddImmediate`, `AddImmediatePages`, `SubRegister`,
+  `SubImmediate`, `SubImmediatePages`, `Mul`, `SignedDiv`, `And`, `Or`,
+  `OrOne`, `Xor`, `ShiftLeft`, `ShiftLeftBy`, `ShiftRightSigned`,
+  `ShiftRightBy`
+- **Bit fields:** `ExtractBits`, `ExtractSignedBits`, `InsertBits`
 - **Moves and constants:** `Move`, `MoveLow`, `MoveHigh`, `MoveNot`,
-  `MoveKeep`, `AddressPage`
+  `MoveKeep`, `AddressPage`, `AddressHere`
 - **Comparison:** `Compare`, `CompareImmediate`, `CompareImmediate32`,
-  `SetCondition`, and the conditions `Eq`, `Ne`, `Ge`, `Lt`, `Gt`, `Le`
-- **Loads:** `Load64`, `LoadIndexed64`, `LoadSignedWord`, `LoadHalfword`,
-  `LoadByte`
-- **Stores:** `Store64`, `Store64Offset`, `StoreWord32`, `StoreHalfword`,
-  `StoreByte`, `PushPair`, `PopPair`
+  `SetCondition`, and the conditions `Eq`, `Ne`, `Ge`, `Lt`, `Gt`, `Le`, `Hi`
+- **Loads:** `Load64`, `LoadUnscaled64`, `LoadIndexed64`,
+  `LoadIndexedSigned32`, `LoadSignedWord`, `LoadHalfword`, `LoadByte`
+- **Stores:** `Store64`, `Store64Offset`, `StoreUnscaled64`, `StoreWord32`,
+  `StoreHalfword`, `StoreByte`, `PushPair`, `PopPair`
 - **Control flow:** `Branch`, `ConditionalBranch`, `CallRegister`,
   `BranchRegister`, `Return`
 
@@ -185,9 +188,10 @@ code.
 
 ## Assumptions outside the three modules
 
-- The backend assigns AArch64 registers itself: arguments and results use
-  `x0`-`x15`, call targets `x16`, and the runner's state `x19`-`x21`. A
-  processor with fewer registers needs changes in
+- The backend assigns AArch64 registers itself: arguments, results and
+  short-lived values use `x0`-`x15`, call targets and intermediate results
+  `x16` and `x17`, the runner's state `x19`-`x21`, and a function's most used
+  values `x22`-`x28`. A processor with fewer registers needs changes in
   `bootstrap/native.backend.ax`.
 - C calls pass at most six integer or pointer arguments in registers, and
   never variable arguments.
