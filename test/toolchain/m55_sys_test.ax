@@ -1,0 +1,50 @@
+module m55Sys
+use std.test
+use fixture_support
+
+// M55 S04: host functions on the runner's own values, without Foundation.
+
+fn build(name text) { fixture_support.Run([] text { "build", "-o", name + ".axb", name + ".ax"}, 0)}
+
+fn onVM(name text, environment[] text, arguments[] text) -> test.CommandResult{
+	var runArguments[] text = [] text { "run", name + ".axb", "--"}
+	for index := 0; index < len(arguments); index ++ { runArguments = append(runArguments, arguments[index])}
+	return test.RunAxiomWith(test.Command{ Args: runArguments, Environment: environment})
+}
+
+fn expect(run test.CommandResult, stdout text) {
+	fixture_support.Require(run.ExitStatus == 0, "exit " + raw.Decimal(run.ExitStatus) + ": " + run.Stderr)
+	fixture_support.Require(run.Stdout == stdout, "stdout differs\nexpected: " + stdout + "\nactual: " + run.Stdout)
+}
+
+// Canonical JSON orders names by their bytes, spells a number exactly and
+// refuses what RFC 8259 refuses.
+fn TestM55SYS03CanonicalJSON() {
+	fixture_support.Stage("m55/sys/json.ax", "json.ax")
+	fixture_support.Stage("m55/sys/json.stdout", "json.stdout")
+	build("json")
+	expect(onVM("json", [] text {}, [] text {}), fixture_support.ReadFixtureText("json.stdout"))
+}
+
+// std.ffi reports a refused call as an outcome. The record it returns
+// holds a handle, which the emitter could not describe before S04.
+fn TestM55SYS01ForeignCallOutcomes() {
+	fixture_support.Stage("m19/fixture.ax", "fixture.ax")
+	build("fixture")
+	// Denied: no capability, then no policy; InvalidBinding: no such signature.
+	expect(onVM("fixture", [] text { "AXIOM_CAPABILITIES", "AXIOM_FFI_POLICY"}, [] text { "scalar"}), "status 2\n")
+	let granted[] text = [] text { "AXIOM_CAPABILITIES=ffi.c", "AXIOM_FFI_POLICY"}
+	expect(onVM("fixture", granted, [] text { "scalar"}), "status 2\n")
+	expect(onVM("fixture", granted, [] text { "unsupported"}), "status 0\n")
+	expect(onVM("fixture", granted, [] text { "range"}), "status 5\n")
+}
+
+// Removing a tree unlocks the read-only directories in it, such as a
+// sealed cache entry.
+fn TestM55SYS05RemovesReadOnlyDirectories() {
+	fixture_support.Require(raw.MkdirAll("tree/sealed/inner"), "could not make the tree")
+	fixture_support.Require(raw.AtomicWrite("tree/sealed/file", [] byte("x")), "could not write the file")
+	fixture_support.Require(raw.TestSetWorkspaceMode("tree/sealed", 320), "could not seal the directory")
+	fixture_support.Require(raw.RemoveAll("tree"), "could not remove the tree")
+	fixture_support.Require(!raw.Exists("tree"), "the tree remains")
+}

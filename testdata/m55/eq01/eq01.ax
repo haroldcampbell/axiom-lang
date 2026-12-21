@@ -347,13 +347,15 @@ fn replaceAll(value text, old text, replacement text) -> text {
 fn normalize(value text, engine Engine, out text) -> text {
 	var result text = replaceAll(value, engine.Install, "<install>")
 	result = replaceAll(result, out, "<out>")
-	result = replaceAll(result, "-" + engine.Name + "-", "-<engine>-")
+	// Both names, on both sides: help text also says "--candidate-sha256".
+	result = replaceAll(result, "-baseline-", "-<engine>-")
+	result = replaceAll(result, "-candidate-", "-<engine>-")
 	result = mask(result, "axiom-case-")
 	result = mask(result, "axiom-test-")
 	// Values that differ from run to run.
 	let volatile[] text = [] text { "elapsed=", "peak=", "gc-ms ", "pause-ms ", "mark-ms ", "max-rss-mb "}
 	for index := 0; index < len(volatile); index ++ { result = mask(result, volatile[index])}
-	result = maskUUIDs(result)
+	result = maskTokens(result)
 	// Digests of the artifact itself, which differ between compilers, and values derived from them.
 	let format[] text = [] text { "artifactFingerprint\\\":\\\"", "artifactFingerprint\":\"", "\\\"seed\\\":\\\"", "\"seed\":\"", "seed ", "build sha256:"}
 	for index := 0; index < len(format); index ++ { result = mask(result, format[index])}
@@ -364,22 +366,33 @@ fn isHex(value byte) -> bool {
 	return text.IsASCIIDigit(value) || (value >= 'A' && value <= 'F') || (value >= 'a' && value <= 'f')
 }
 
-// maskUUIDs replaces each 8-4-4-4-12 hexadecimal token, such as a capability token, with "<uuid>".
-fn maskUUIDs(value text) -> text {
+// tokenLength is the length of the random token at index, or 0: 32
+// hexadecimal digits, or a UUID (8-4-4-4-12), which runners before M55 S04
+// used.
+fn tokenLength(value text, index int) -> int {
+	if index > 0 && isHex(value[index - 1]) { return 0}
+	var at int = index
+	var digits int = 0
+	for at < len(value) && digits < 33 && (isHex(value[at]) || (value[at] == '-' && digits >= 8)) {
+		if value[at] != '-' { digits ++}
+		at ++
+	}
+	if digits == 32 && (at == index + 32 || at == index + 36) { return at - index}
+	return 0
+}
+
+// maskTokens replaces each random token, such as a capability token, with
+// "<token>".
+fn maskTokens(value text) -> text {
 	var result text = ""
 	var start int = 0
 	var index int = 0
-	for index + 36 <= len(value) {
-		var hit bool = index == 0 || ! isHex(value[index - 1])
-		for offset := 0; offset < 36 && hit; offset ++ {
-			let c byte = value[index + offset]
-			if offset == 8 || offset == 13 || offset == 18 || offset == 23 { hit = c == '-'
-			} else { hit = isHex(c)}
-		}
-		if hit && index + 36 < len(value) && isHex(value[index + 36]) { hit = false}
-		if hit {
-			result += value[start: index] + "<uuid>"
-			index += 36
+	for index + 32 <= len(value) {
+		var length int = 0
+		if isHex(value[index]) { length = tokenLength(value, index)}
+		if length > 0 {
+			result += value[start: index] + "<token>"
+			index += length
 			start = index
 		} else {
 			index ++

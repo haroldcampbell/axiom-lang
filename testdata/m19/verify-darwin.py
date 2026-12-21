@@ -74,7 +74,7 @@ def verify_fixture(runner, fixtures, work, environment, legacy_runner):
     write_policy(policy, "fixture", library, "1.0.0", bindings)
     artifact = work / "fixture.axb"
     run([runner, "build", "-o", artifact, fixtures / "fixture.ax"])
-    assert artifact.read_bytes()[8:12] == b"\x02\x00\x02\x00"
+    assert artifact.read_bytes()[8:12] == b"\x03\x00\x0b\x00"
     marker = work / "loaded"
     environment = {**environment, "AXIOM_FFI_LOAD_MARKER": str(marker)}
 

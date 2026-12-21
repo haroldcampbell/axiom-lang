@@ -1,0 +1,73 @@
+module m55Sys
+use std.test
+
+// Cases 5511 and 5512 (M55-SYS). This suite's fixture root is the checkout.
+
+fn read(path text) -> text {
+	test.Assert(test.StageFixture(path, path))
+	let source, ok = raw.ReadText(path, 1048576)
+	if ! ok { raw.TestFail("could not read " + path)}
+	return source
+}
+
+fn refuse(source text, name text, terms[] text) {
+	for index := 0; index < len(terms); index ++ {
+		if raw.TextContains(source, terms[index]) { raw.TestFail(name + " contains " + terms[index])}
+	}
+}
+
+fn frameworks() -> [] text { return[] text { "objc_", "NSString", "NSData", "NSDictionary", "NSArray", "NSFileManager", "NSJSON", "Foundation.framework"}}
+
+// Only native.sys calls the system, and it uses C functions only.
+fn TestM55SYS01OnlySysCallsTheSystem() {
+	let runner text = read("bootstrap/native.runner.ax")
+	refuse(runner, "the runner", [] text { "native.Call", "native.Symbol", "native.OpenLibrary"})
+	refuse(runner, "the runner", frameworks())
+	let system text = read("bootstrap/native/sys/module.ax")
+	refuse(system, "native.sys", frameworks())
+	test.Assert(raw.TextContains(system, "native.Call3"))
+}
+
+// The lowered runner names no framework or Objective-C function either.
+fn TestM55SYS02RunnerImage() {
+	test.Assert(test.StageFixture("bootstrap/native.backend.ax", "bootstrap/native.backend.ax"))
+	test.Assert(test.StageFixture("bootstrap/native.runner.ax", "bootstrap/native.runner.ax"))
+	test.Assert(test.StageFixture("bootstrap/native", "bootstrap/native"))
+	run([] text { "build", "-o", "backend.axb", "bootstrap/native.backend.ax"})
+	run([] text { "build", "-o", "runner.axb", "bootstrap/native.runner.ax"})
+	run([] text { "run", "backend.axb", "--", "build", "-o", "axiom", "runner.axb"})
+	let image, ok = raw.ReadBytes("axiom", 16777216)
+	test.Assert(ok)
+	test.Assert(raw.TextContains(text(image), "libSystem"))
+	refuse(text(image), "the runner's image", frameworks())
+}
+
+fn run(args[] text) {
+	let result test.CommandResult = test.RunAxiom(args)
+	if result.ExitStatus != 0 { raw.TestFail("axiom " + args[0] + " failed: " + result.Stderr)}
+}
+
+// docs/porting.md names every function a port supplies.
+fn TestM55SYS04PortingGuide() {
+	let guide text = read("docs/porting.md")
+	let modules[] text = [] text { "sys", "arm64", "macho"}
+	for index := 0; index < len(modules); index ++ {
+		let source text = read("bootstrap/native/" + modules[index] + "/module.ax")
+		var start int = 0
+		for at := 0; at < len(source); at ++ {
+			if source[at] != '\n' { continue}
+			let name text = exported(source[start: at])
+			if name != "" && ! raw.TextContains(guide, "`" + name + "`") && ! raw.TextContains(guide, "`" + name + "(") {
+				raw.TestFail("docs/porting.md misses native." + modules[index] + "." + name)
+			}
+			start = at + 1
+		}
+	}
+}
+
+fn exported(line text) -> text {
+	if len(line) < 5 || line[: 3] != "fn " || line[3] < 'A' || line[3] > 'Z' { return ""}
+	var end int = 3
+	for end < len(line) && line[end] != '(' { end ++}
+	return line[3: end]
+}
