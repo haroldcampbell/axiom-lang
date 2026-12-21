@@ -3,11 +3,13 @@ use stdlib.collections
 // axiom:driver
 use compiler
 use compiler.contracts
+use compiler.frontend
 use stdlib.cli
 use tooling.init
 use tooling.format
 use tooling.testing
 use tooling.package
+use tooling.dependencies
 use tooling.manifest
 use tooling.api
 use tooling.semantic
@@ -40,7 +42,7 @@ fn command(args[] text) -> int {
 		return 0
 	}
 	if args[0] == "init" { return init.Command(args[1:])}
-	if args[0] == "fmt" { return format.Command(args[1:], compiler.Check)}
+	if args[0] == "fmt" { return format.Command(args[1:], checkFile)}
 	if args[0] == "test" { return testing.Command(args[1:], compiler.BuildTest)}
 	if args[0] == "verify" {
 		if len(args) > 1 && args[1] == "syntax" { return syntaxcoverage.Command(args[2:])}
@@ -51,6 +53,7 @@ fn command(args[] text) -> int {
 	if args[0] == "pipeline" { return pipeline.Command(args[1:])}
 	if args[0] == "pkg" {
 		if len(args) > 1 && args[1] == "manifest" { return manifest.Command(args[2:])}
+		if len(args) > 1 && (args[1] == "add" || args[1] == "find" || args[1] == "fix") { return dependencies.Command(args[1:])}
 		return package.ResolveCommand(args[1:])
 	}
 	if args[0] == "api" { return api.Command(args[1:])}
@@ -58,16 +61,24 @@ fn command(args[] text) -> int {
 	if args[0] == "semantic" { return semantic.Command(args[1:])}
 	if args[0] == "cost" { return contracts.CostCommand(args[1:])}
 	if args[0] == "run" { return runCommand(args[1:])}
+	if args[0] == "check" { return package.CheckCommand(args[1:], checkPackage)}
 	if args[0] == "build" { return package.BuildCommand(args[1:], compiler.BuildWithOptions)}
 	cli.Err("axiom: unknown command " + args[0] + "\nTry 'axiom --help'.\n")
 	return 2
+}
+
+fn checkFile(path text) -> int { return package.CheckFile(path, compiler.Check, checkPackage)}
+
+// checkPackage has the shape of a build that writes no artifact.
+fn checkPackage(path text, output text, policies[] frontend.PackagePolicy, policy text, options frontend.BuildOptions) -> int {
+	return compiler.CheckPackage(path, policies)
 }
 
 fn topHelp(output bool) {
 	let value text = "Usage: axiom COMMAND [ARGS...]\n\nCommands:\n" +
 	"  init       create a package\n" +
 	"  build      check and build a source file or package\n" +
-	"  check      check a source file without publishing\n" +
+	"  check      check a source file or package without publishing\n" +
 	"  run        run a portable artifact\n" +
 	"  test       discover and run tests\n" +
 	"  fmt        format Axiom source\n" +
@@ -75,7 +86,7 @@ fn topHelp(output bool) {
 	"  semantic   compare semantic snapshots\n" +
 	"  cost       inspect checked work bounds\n" +
 	"  api        check a package API view\n" +
-	"  pkg        resolve packages or inspect manifests\n" +
+	"  pkg        add, resolve or inspect package dependencies\n" +
 	"  verify     verify an installed release\n" +
 	"  qualify    plan and run incremental release qualification\n" +
 	"  pipeline   plan and run a local YAML recipe\n\nRun 'axiom COMMAND --help' for command usage or 'axiom --version' for build identity.\n"
@@ -95,7 +106,7 @@ fn validHelpRoute(route[] text) -> bool {
 	if len(route) == 1 { return true}
 	let child text = route[1]
 	if route[0] == "pkg" {
-		if child == "resolve" { return len(route) == 2}
+		if child == "resolve" || child == "add" || child == "find" || child == "fix" { return len(route) == 2}
 		return child == "manifest" && manifest.HelpRoute(route[2:])
 	}
 	if route[0] == "semantic" {

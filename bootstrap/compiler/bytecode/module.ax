@@ -315,16 +315,20 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		let unit frontend.UnitInfo = program.Units[unitIndex]
 		// A package instance runs under its own module spelling
 		// (versioned__p1); its functions look records up by that name.
-		var runtime text = ""
-		for index := 0; index < len(unit.Functions) && runtime == ""; index ++ { runtime = unit.Functions[index].RuntimeModule}
+		// The plain spelling belongs to the package that isn't separated.
+		let runtime text = frontend.RuntimeModule(program, unit.Path, unit.Module)
+		let separate bool = runtime != unit.Module
 		for index := 0; index < len(unit.Records); index ++ {
 			let record frontend.RecordInfo = unit.Records[index]
 			let position int = len(e.Records)
 			e.Records = append(e.Records, record)
 			e.RecordModules = append(e.RecordModules, unit.Module)
-			e.RecordKeys[unit.Module + "." + record.Name] = position
-			if runtime != "" && runtime != unit.Module{ e.RecordKeys[runtime + "." + record.Name] = position}
-			if record.Module != "" { e.RecordKeys[record.Module + "." + record.Name] = position}
+			let plain, plainTaken = e.RecordKeys[unit.Module + "." + record.Name]
+			if ! separate || ! plainTaken { e.RecordKeys[unit.Module + "." + record.Name] = position}
+			if separate {
+				e.RecordKeys[runtime + "." + record.Name] = position
+				e.RecordKeys[frontend.NominalTypeKey(program, record.Path, record.Module, record.Name)] = position
+			}
 			var last int = 0
 			for at := 0; at < len(unit.Module); at ++ {
 				if unit.Module[at] == '.' { last = at + 1}
@@ -345,7 +349,8 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 			e.All = append(e.All, function)
 			e.AllModules = append(e.AllModules, module)
 			e.Keys[module + "." + function.Name] = position
-			if unit.Module != module { e.Keys[unit.Module + "." + function.Name] = position}
+			let plain, plainTaken = e.Keys[unit.Module + "." + function.Name]
+			if unit.Module != module && ! plainTaken { e.Keys[unit.Module + "." + function.Name] = position}
 		}
 	}
 	// Each macro use became an expansion: a function of the macro's module

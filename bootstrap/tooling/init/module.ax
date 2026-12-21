@@ -2,6 +2,7 @@ module tooling.init
 use stdlib.cli
 use stdlib.text
 use tooling.common
+use tooling.package
 
 fn Command(args[] text) -> int {
 	var packageName text = ""
@@ -22,9 +23,13 @@ fn Command(args[] text) -> int {
 			return usage()
 		}
 	}
-	if packageName == "" || root == "" || ! validPackage(packageName) || ! validRelease(release) {
-		return usage()
+	if root == "" || ! validRelease(release) { return usage()}
+	if packageName == "" {
+		cli.Err("init: choose a package name, for example:\n  axiom init --package example.com/" + folderName(root) + " " + package.ShellWord(root) + "\n")
+		return 2
 	}
+	let problem text = common.PackageProblem(packageName)
+	if problem != "" { return common.Operational("init", problem)}
 	let manifestPath text = raw.PathJoin(root, "axiom.json")
 	let sourceDirectory text = raw.PathJoin(root, "src")
 	let sourcePath text = raw.PathJoin(sourceDirectory, "main.ax")
@@ -84,19 +89,17 @@ fn validRelease(value text) -> bool {
 	return dots == 2 && digits > 0
 }
 
-fn validPackage(value text) -> bool {
-	var slash int = 0
-	var segment int = 0
-	for index := 0; index < len(value); index ++ {
-		let current byte = value[index]
-		if current == '/' {
-			if segment == 0 || slash != 0 { return false}
-			slash ++
-			segment = 0
-		} else if text.IsASCIILower(current) || text.IsASCIIDigit(current) || current == '-' || current == '.' {
-			if segment == 0 && (current == '-' || current == '.') { return false}
-			segment ++
-		} else { return false}
+// folderName turns a folder's name into a package name.
+fn folderName(root text) -> text {
+	let clean text = package.CanonicalRoot(root)
+	let folder text = clean[text.LastIndexByte(clean, '/') + 1:]
+	var name text = ""
+	for index := 0; index < len(folder); index ++ {
+		let current byte = folder[index]
+		if text.IsASCIIUpper(current) { name += text([] byte { current + 32})
+		} else if text.IsASCIILower(current) || text.IsASCIIDigit(current) { name += folder[index: index + 1]
+		} else { name += "_"}
 	}
-	return slash == 1 && segment > 0 && value[len(value) - 1] != '-' && value[len(value) - 1] != '.'
+	if name == "" || ! text.IsASCIILower(name[0]) { return "app"}
+	return name
 }

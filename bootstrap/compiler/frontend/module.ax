@@ -21,6 +21,10 @@ type ImportInfo struct {
 	End int
 	Path text
 	PackageModule text
+	Renamed bool
+	From text
+	FromStart int
+	FromEnd int
 }
 
 type ParameterInfo struct {
@@ -202,6 +206,10 @@ type PackageEdge struct {
 	Alias text
 	TargetRoot text
 	TargetPackage text
+	// A key without a target is missing from axiom.json. Hint and Candidates
+	// say what the package tool found for it.
+	Hint text
+	Candidates[] text
 }
 
 type PackagePolicy struct {
@@ -216,6 +224,8 @@ type PackagePolicy struct {
 }
 
 type FrontProgram struct {
+	SharedModules map[int] bool
+	RenamedImports bool
 	BuildHints bool
 	DeclarationsReady bool
 	CallSignatures map[text] CallSignature
@@ -673,7 +683,7 @@ fn validatePackageLayouts(program FrontProgram) -> bool {
 fn moduleForDirectory(directory text) -> text {
 	var module text = ""
 	for index := 0; index < len(directory); index ++ {
-		if directory[index] == '/' { module += "."} else { module += directory[index: index + 1]}
+		if directory[index] == '/' { module += "."} else if directory[index] == '-' { module += "_"} else { module += directory[index: index + 1]}
 	}
 	return module
 }
@@ -794,20 +804,17 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 	var aliases map[text] bool = make(map[text] bool)
 	for cursor.Token.Value == "use" {
 		advance(cursor)
-		let importStart int = cursor.Token.Start
-		let dependency text = qualified(cursor)
-		let importEnd int = previousEnd(cursor)
+		let imported ImportInfo = parseImport(cursor)
 		if cursor.Failed{
 			rejectCursor(program, clean, source, cursor, "parser")
 			return false
 		}
-		let alias text = finalName(dependency)
-		if aliases[alias]{
-			reject(program, clean, source, importStart, importEnd, "AX103", "invalid or duplicate import", "resolver")
+		if aliases[imported.Alias]{
+			reject(program, clean, source, imported.Start, imported.End, "AX103", "invalid or duplicate import", "resolver")
 			return false
 		}
-		aliases[alias] = true
-		imports = append(imports, ImportInfo{ Name: dependency, Alias: alias, Start: importStart, End: importEnd})
+		aliases[imported.Alias] = true
+		imports = append(imports, imported)
 	}
 	var functions[] FunctionInfo = [] FunctionInfo{}
 	var records[] RecordInfo = [] RecordInfo{}
@@ -908,6 +915,53 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 	return true
 }
 
+// parseImport reads MODULE [as NAME] [from KEY]. The words as and from are
+// ordinary identifiers everywhere else.
+fn parseImport(cursor Cursor) -> ImportInfo{
+	let start int = cursor.Token.Start
+	let name text = qualified(cursor)
+	let imported ImportInfo = ImportInfo{ Name: name, Alias: finalName(name), Start: start, End: previousEnd(cursor)}
+	if ! cursor.Failed && cursor.Token.Value == "as" {
+		advance(cursor)
+		imported.Alias = importWord(cursor, "expected a local name after as")
+		imported.Renamed = true
+	}
+	if ! cursor.Failed && cursor.Token.Value == "from" {
+		advance(cursor)
+		imported.FromStart = cursor.Token.Start
+		imported.From = importWord(cursor, "expected a dependency name from axiom.json after from")
+		imported.FromEnd = previousEnd(cursor)
+	}
+	return imported
+}
+
+fn importWord(cursor Cursor, message text) -> text {
+	if cursor.Token.Class != "identifier" {
+		fail(cursor, cursor.Token.Start, cursor.Token.End, message)
+		return ""
+	}
+	let value text = cursor.Token.Value
+	advance(cursor)
+	return value
+}
+
+// PackageImports lists the imports in a source header. It returns the
+// imports read so far when the header is not valid.
+fn PackageImports(source text) -> [] ImportInfo{
+	var imports[] ImportInfo = [] ImportInfo{}
+	let tokens, valid, start, end, message = lex(source)
+	if ! valid { return imports}
+	let cursor Cursor = newCursor(tokens, 0, 0, 0)
+	if ! expect(cursor, "module") { return imports}
+	let module text = qualified(cursor)
+	for ! cursor.Failed && cursor.Token.Value == "use" {
+		advance(cursor)
+		let imported ImportInfo = parseImport(cursor)
+		if ! cursor.Failed{ imports = append(imports, imported)}
+	}
+	return imports
+}
+
 fn loadImports(program FrontProgram, unitIndex int) -> bool {
 	let unit UnitInfo = program.Units[unitIndex]
 	let clean text = unit.Path
@@ -921,7 +975,15 @@ fn loadImports(program FrontProgram, unitIndex int) -> bool {
 		var dependencyStatus int = 0
 		var start int = 0
 		if program.Profile{ start = raw.MonotonicMillis()}
-		if hasPrefix(dependency, "std.") {
+		if imports[importIndex].From != "" {
+			let target int = dependencyPolicy(program, unit, imports[importIndex], owner)
+			if target < 0 { return false}
+			dependencyPath, dependencySource, dependencyStatus = resolvePackageFrom(program, program.PackagePolicies[target], "", dependency)
+			if dependencyStatus == 1 {
+				rejectMissingModule(program, unit, imports[importIndex], program.PackagePolicies[target])
+				return false
+			}
+		} else if hasPrefix(dependency, "std.") {
 			if owner >= 0 && program.PackagePolicies[owner].LocalStandard && dependency != "std.enums" {
 				dependencyPath, dependencySource, dependencyStatus = resolvePackageFrom(program, program.PackagePolicies[owner],
 				raw.PathDir(clean), "stdlib." + dependency[4:])
@@ -939,6 +1001,16 @@ fn loadImports(program FrontProgram, unitIndex int) -> bool {
 			return false
 		}
 		if dependencyStatus != 0 {
+			let written text = dependencyImport(program, imports[importIndex], owner)
+			if written != "" {
+				let key text = firstName(dependency)
+				if ! program.Failed{
+					program.FailureDetail = diagnostics.Detail{ Kind: "resolver.dependency-import", Hint: "write: " + written}
+				}
+				reject(program, clean, source, imports[importIndex].Start, imports[importIndex].End, "AX104", "\"" + key +
+				"\" is a dependency in axiom.json; write: " + written, "resolver")
+				return false
+			}
 			reject(program, clean, source, imports[importIndex].Start, imports[importIndex].End, "AX104", "missing or invalid module " + dependency, "resolver")
 			return false
 		}
@@ -959,12 +1031,6 @@ fn loadImports(program FrontProgram, unitIndex int) -> bool {
 
 fn resolve(program FrontProgram, input text, dependency text) -> (text, text, int) {
 	let directory text = raw.PathDir(input)
-	let external text = dependencyRoot(program, input, dependency)
-	if external != "" {
-		let requested text = dependencyModule(program, input, dependency)
-		let target int = packagePolicyForPath(program, external)
-		return resolvePackageFrom(program, program.PackagePolicies[target], external, requested)
-	}
 	let owner int = packagePolicyForPath(program, input)
 	if owner >= 0 { return resolvePackageFrom(program, program.PackagePolicies[owner], directory, dependency)}
 	return resolveFrom(program, program.DirectRoot, dependency)
@@ -975,9 +1041,8 @@ fn resolvePackageFrom(program FrontProgram, policy PackagePolicy, directory text
 	var first text = ""
 	for index := 0; index < len(policy.Files); index ++ {
 		let member text = policy.Files[index]
-		if ! hasSuffix(member, ".ax") { continue}
+		if ! hasSuffix(member, ".ax") || ! fileInModule(member, dependency) { continue}
 		let candidate text = raw.PathJoin(policy.SourceRoot, member)
-		if raw.PathDir(candidate) != expectedDir { continue}
 		let body ModuleSource = readModule(program, candidate)
 		if body.Status != 0 { return candidate, "", 2}
 		let module text = packageModuleHeader(body.Text)
@@ -985,6 +1050,25 @@ fn resolvePackageFrom(program FrontProgram, policy PackagePolicy, directory text
 	}
 	if first != "" { return first, program.Sources[first].Text, 0}
 	return raw.PathJoin(expectedDir, dependency + ".ax"), "", 1
+}
+
+// fileInModule reports whether a source file, named relative to the source
+// root, is directly in the folder that owns module. A hyphen in a folder
+// name is an underscore in the module name.
+fn fileInModule(member text, module text) -> bool {
+	if len(member) <= len(module) || member[len(module)] != '/' { return false}
+	for index := 0; index < len(module); index ++ {
+		var expected byte = module[index]
+		if member[index] == '/' {
+			if expected != '.' { return false}
+		} else if member[index] == '-' {
+			if expected != '_' { return false}
+		} else if member[index] != expected { return false}
+	}
+	for index := len(module) + 1; index < len(member); index ++ {
+		if member[index] == '/' { return false}
+	}
+	return true
 }
 
 fn packageNamespaceDirectory(root text, module text) -> text {
@@ -1016,30 +1100,93 @@ fn resolveFrom(program FrontProgram, directory text, dependency text) -> (text, 
 	return raw.PathJoin(expectedDir, "module.ax"), "", 1
 }
 
-fn dependencyRoot(program FrontProgram, input text, dependency text) -> text {
-	let policyIndex int = packagePolicyForPath(program, input)
-	if policyIndex < 0 { return ""}
-	let alias text = firstName(dependency)
-	let policy PackagePolicy = program.PackagePolicies[policyIndex]
-	for index := 0; index < len(policy.Edges); index ++ {
-		if policy.Edges[index].Alias == alias { return policy.Edges[index].TargetRoot}
+// dependencyPolicy finds the package that an import's from word names, or
+// rejects the import and returns -1.
+fn dependencyPolicy(program FrontProgram, unit UnitInfo, imported ImportInfo, owner int) -> int {
+	if owner < 0 {
+		reject(program, unit.Path, unit.Source, imported.FromStart, imported.FromEnd, "AX104", "from names a dependency in axiom.json, and this file is not being built as part of a package; use the package folder instead, as in: axiom check FOLDER", "resolver")
+		return-1
 	}
-	return ""
+	let edges[] PackageEdge = program.PackagePolicies[owner].Edges
+	var hint text = ""
+	var candidates text = ""
+	for index := 0; index < len(edges); index ++ {
+		if edges[index].Alias != imported.From{ continue}
+		if edges[index].TargetRoot != "" { return packagePolicyForPath(program, edges[index].TargetRoot)}
+		hint = edges[index].Hint
+		for item := 0; item < len(edges[index].Candidates); item ++ {
+			if item > 0 { candidates += ","}
+			candidates += raw.JSONQuote(edges[index].Candidates[item])
+		}
+	}
+	var message text = "no dependency \"" + imported.From + "\" in axiom.json"
+	if hint != "" { message += "; " + hint}
+	if ! program.Failed{
+		program.FailureDetail = diagnostics.Detail{ Kind: "resolver.missing-dependency", Hint: hint,
+			ScopeJSON: "{\"dependency\":" + raw.JSONQuote(imported.From) + ",\"candidates\":[" + candidates + "]}"}
+	}
+	reject(program, unit.Path, unit.Source, imported.FromStart, imported.FromEnd, "AX104", message, "resolver")
+	return-1
 }
 
-fn dependencyModule(program FrontProgram, input text, dependency text) -> text {
-	let policyIndex int = packagePolicyForPath(program, input)
-	if policyIndex < 0 { return dependency}
-	let alias text = firstName(dependency)
-	let policy PackagePolicy = program.PackagePolicies[policyIndex]
-	for index := 0; index < len(policy.Edges); index ++ {
-		let edge PackageEdge = policy.Edges[index]
-		if edge.Alias != alias { continue}
-		var name text = packageBase(edge.TargetPackage)
-		if len(dependency) > len(alias) { name += dependency[len(alias):]}
-		return name
+fn rejectMissingModule(program FrontProgram, unit UnitInfo, imported ImportInfo, policy PackagePolicy) {
+	let modules[] text = importableModules(policy)
+	var message text = policy.Package + " has no module " + imported.Name
+	if len(modules) == 0 { message += " and exports no modules"}
+	for index := 0; index < len(modules); index ++ {
+		if index == 0 { message += "; it exports: "} else { message += ", "}
+		message += modules[index]
 	}
-	return dependency
+	reject(program, unit.Path, unit.Source, imported.Start, imported.End, "AX104", message, "resolver")
+}
+
+// importableModules lists the modules in a package's selected view, or all
+// of its modules when no view limits them.
+fn importableModules(policy PackagePolicy) -> [] text {
+	var modules[] text = [] text {}
+	let seen map[text] bool = make(map[text] bool)
+	if policy.API != "" {
+		for index := 0; index < len(policy.Exports); index ++ {
+			let module text = prefixName(policy.Exports[index])
+			if ! seen[module]{ modules = append(modules, module)}
+			seen[module] = true
+		}
+		return modules
+	}
+	for index := 0; index < len(policy.Files); index ++ {
+		let directory text = raw.PathDir(policy.Files[index])
+		if ! hasSuffix(policy.Files[index], ".ax") || directory == "" || directory == "." { continue}
+		let module text = moduleForDirectory(directory)
+		if ! seen[module]{ modules = append(modules, module)}
+		seen[module] = true
+	}
+	return modules
+}
+
+// dependencyImport writes the from form of an import whose first word is a
+// dependency, or returns "" when it is not one.
+fn dependencyImport(program FrontProgram, imported ImportInfo, owner int) -> text {
+	if owner < 0 || imported.From != "" { return ""}
+	let key text = firstName(imported.Name)
+	let edges[] PackageEdge = program.PackagePolicies[owner].Edges
+	for index := 0; index < len(edges); index ++ {
+		let edge PackageEdge = edges[index]
+		if edge.Alias != key || edge.TargetRoot == "" { continue}
+		let target int = packagePolicyForPath(program, edge.TargetRoot)
+		if target < 0 { return ""}
+		var module text = packageBase(edge.TargetPackage) + imported.Name[len(key):]
+		let modules[] text = importableModules(program.PackagePolicies[target])
+		var known bool = false
+		for item := 0; item < len(modules); item ++ { if modules[item] == module { known = true}}
+		if ! known {
+			if len(modules) == 0 { return ""}
+			module = modules[0]
+		}
+		var written text = "use " + module
+		if finalName(module) != imported.Alias{ written += " as " + imported.Alias}
+		return written + " from " + key
+	}
+	return ""
 }
 
 fn firstName(name text) -> text {
@@ -1051,15 +1198,8 @@ fn firstName(name text) -> text {
 
 fn packageBase(name text) -> text {
 	var start int = 0
-	for index := 0; index < len(name); index ++ {
-		if name[index] == '/' { start = index + 1}
-	}
-	var base text = ""
-	if start < len(name) && digit(name[start]) { base = "_"}
-	for index := start; index < len(name); index ++ {
-		if name[index] == '-' { base += "_"} else { base += name[index: index + 1]}
-	}
-	return base
+	for index := 0; index < len(name); index ++ { if name[index] == '/' { start = index + 1}}
+	return name[start:]
 }
 
 fn packagePolicyForPath(program FrontProgram, path text) -> int {
@@ -2116,14 +2256,41 @@ fn checkDeclarations(program FrontProgram, requireEntry bool, testing bool) -> i
 	return checkDeclarationsWith(program, requireEntry, testing, false)
 }
 
-fn duplicatePackageRelease(program FrontProgram, policyIndex int) -> bool {
-	if policyIndex < 0 || policyIndex >= len(program.PackagePolicies) { return false}
-	let packageName text = program.PackagePolicies[policyIndex].Package
-	var count int = 0
-	for index := 0; index < len(program.PackagePolicies); index ++ {
-		if program.PackagePolicies[index].Package == packageName { count ++}
+// separatePackage reports whether a dependency's declarations need keys of
+// their own: another package in the build is the same package at another
+// release, or has a module with the same name. The root package, at index
+// 0, keeps plain keys.
+fn separatePackage(program FrontProgram, policyIndex int) -> bool {
+	if policyIndex <= 0 || policyIndex >= len(program.PackagePolicies) { return false}
+	if program.SharedModules == nil { program.SharedModules = sharedModules(program.PackagePolicies)}
+	return program.SharedModules[policyIndex]
+}
+
+// RuntimeModule is the module name a file's functions run under.
+fn RuntimeModule(program FrontProgram, path text, module text) -> text {
+	let index int = packagePolicyForPath(program, path)
+	if separatePackage(program, index) { return module + "__p" + raw.Decimal(index)}
+	return module
+}
+
+fn sharedModules(policies[] PackagePolicy) -> map[int] bool {
+	let shared map[int] bool = make(map[int] bool)
+	let owners map[text] int = make(map[text] int)
+	for index := 0; index < len(policies); index ++ {
+		let identity text = "package:" + policies[index].Package
+		let previous, known = owners[identity]
+		if known { shared[previous] = true; shared[index] = true}
+		owners[identity] = index
+		for item := 0; item < len(policies[index].Files); item ++ {
+			let directory text = raw.PathDir(policies[index].Files[item])
+			if ! hasSuffix(policies[index].Files[item], ".ax") || directory == "" || directory == "." { continue}
+			let module text = moduleForDirectory(directory)
+			let owner, found = owners[module]
+			if found && owner != index { shared[owner] = true; shared[index] = true}
+			owners[module] = index
+		}
 	}
-	return count > 1
+	return shared
 }
 
 fn declarationFailure(program FrontProgram, quiet bool) -> int {
@@ -2133,11 +2300,13 @@ fn declarationFailure(program FrontProgram, quiet bool) -> int {
 
 fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, quiet bool) -> int {
 	var declarations map[text] bool = make(map[text] bool)
+	let recordPackages map[text] text = make(map[text] text)
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit UnitInfo = program.Units[unitIndex]
+		for index := 0; index < len(unit.Imports); index ++ { if unit.Imports[index].Renamed{ program.RenamedImports = true}}
 		for index := 0; index < len(unit.Aliases); index ++ {
 			let declared AliasInfo = unit.Aliases[index]
-			let key text = nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
+			let key text = NominalTypeKey(program, declared.Path, declared.Module, declared.Name)
 			if declarations[key]{
 				reject(program, declared.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
 				return declarationFailure(program, quiet)
@@ -2148,7 +2317,7 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 		}
 		for index := 0; index < len(unit.Constraints); index ++ {
 			let declared ConstraintInfo = unit.Constraints[index]
-			let key text = nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
+			let key text = NominalTypeKey(program, declared.Path, declared.Module, declared.Name)
 			if declarations[key]{
 				reject(program, declared.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
 				return declarationFailure(program, quiet)
@@ -2170,7 +2339,7 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 		let unit UnitInfo = program.Units[unitIndex]
 		for index := 0; index < len(unit.Enums); index ++ {
 			let declared EnumInfo = unit.Enums[index]
-			let nominal text = nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
+			let nominal text = NominalTypeKey(program, declared.Path, declared.Module, declared.Name)
 			let key text = "enum:" + nominal
 			if program.EnumNames[key] || declarations[nominal]{
 				reject(program, unit.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", "duplicate declaration " + declared.Name, "resolver")
@@ -2182,16 +2351,38 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			program.EnumCount ++
 		}
 	}
+	// A local import name is replaced in every declared type, so all records
+	// must be known before the first parameter or field is read.
+	for unitIndex := 0; program.RenamedImports && unitIndex < len(program.Units); unitIndex ++ {
+		let records[] RecordInfo = program.Units[unitIndex].Records
+		for index := 0; index < len(records); index ++ {
+			let key text = NominalTypeKey(program, records[index].Path, records[index].Module, records[index].Name)
+			program.Records[key] = true
+			program.RecordDecls[key] = records[index]
+		}
+	}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit UnitInfo = program.Units[unitIndex]
 		for recordIndex := 0; recordIndex < len(unit.Records); recordIndex ++ {
 			let record RecordInfo = unit.Records[recordIndex]
-			let key text = nominalTypeKey(program, record.Path, record.Module, record.Name)
+			let key text = NominalTypeKey(program, record.Path, record.Module, record.Name)
 			if declarations[key]{
 				reject(program, record.Path, unit.Source, record.NameStart, record.NameEnd, "AX102", "duplicate declaration " + record.Name, "resolver")
 				return declarationFailure(program, quiet)
 			}
 			declarations[key] = true
+			let policyIndex int = packagePolicyForPath(program, record.Path)
+			if policyIndex >= 0 {
+				// Record values are still told apart by module and name, so two
+				// packages can't both bring the same pair into one program.
+				let package text = program.PackagePolicies[policyIndex].Package
+				let other, shared = recordPackages[record.Module + "." + record.Name]
+				if shared && other != package {
+					reject(program, record.Path, unit.Source, record.NameStart, record.NameEnd, "AX102", other + " and " + package + " both declare " + record.Module + "." + record.Name + "; rename the type or its module in one of them", "resolver")
+					return declarationFailure(program, quiet)
+				}
+				recordPackages[record.Module + "." + record.Name] = package
+			}
 			program.Records[key] = true
 			program.Records[record.Module + "." + record.Name] = true
 			program.Records["." + finalName(record.Module) + "." + record.Name] = true
@@ -2212,11 +2403,8 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			let function FunctionInfo = unit.Functions[functionIndex]
 			let policyIndex int = packagePolicyForPath(program, function.Path)
 			var key text = function.Module + "." + function.Name
-			function.RuntimeModule = function.Module
-			if policyIndex > 0 && duplicatePackageRelease(program, policyIndex) {
-				key = raw.Decimal(policyIndex) + "\x00" + key
-				function.RuntimeModule = function.Module + "__p" + raw.Decimal(policyIndex)
-			}
+			function.RuntimeModule = RuntimeModule(program, function.Path, function.Module)
+			if separatePackage(program, policyIndex) { key = raw.Decimal(policyIndex) + "\x00" + key}
 			if function.Macro && (len(function.Results) != 1 || function.Name == "main") {
 				reject(program, function.Path, function.Source, function.NameStart, function.NameEnd, "AX102", "a macro requires one result and a name other than main", "checker")
 				return declarationFailure(program, quiet)
@@ -2302,9 +2490,11 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 	return 0
 }
 
-fn nominalTypeKey(program FrontProgram, path text, module text, name text) -> text {
+// NominalTypeKey is the one spelling of a declared type's name in this build:
+// module.Name, or package@release:module.Name for a separated package.
+fn NominalTypeKey(program FrontProgram, path text, module text, name text) -> text {
 	let index int = packagePolicyForPath(program, path)
-	if duplicatePackageRelease(program, index) { return exceptionPackageKey(program, path, module + "." + name)}
+	if separatePackage(program, index) { return exceptionPackageKey(program, path, module + "." + name)}
 	return module + "." + name
 }
 
@@ -2340,20 +2530,22 @@ fn typeKey(program FrontProgram, unit UnitInfo, name text) -> text {
 fn resolveTypeKey(program FrontProgram, unit UnitInfo, name text) -> text {
 	if contains(name, "@") { return name}
 	let dot int = lastDot(name)
-	if dot < 0 { return nominalTypeKey(program, unit.Path, unit.Module, name)}
+	if dot < 0 { return NominalTypeKey(program, unit.Path, unit.Module, name)}
 	let prefix text = name[: dot]
 	let member text = name[dot + 1:]
-	if prefix == unit.Module{ return nominalTypeKey(program, unit.Path, unit.Module, member)}
+	if prefix == unit.Module{ return NominalTypeKey(program, unit.Path, unit.Module, member)}
 	for index := 0; index < len(unit.Imports); index ++ {
 		let imported ImportInfo = unit.Imports[index]
-		if prefix == imported.Alias || prefix == imported.Name{
+		if importNamed(imported, prefix) {
 			let target int = program.UnitByPath[imported.Path] - 1
 			if target >= 0 {
 				let resolved UnitInfo = program.Units[target]
-				return nominalTypeKey(program, resolved.Path, resolved.Module, member)
+				return NominalTypeKey(program, resolved.Path, resolved.Module, member)
 			}
 		}
 	}
+	// The checker writes a renamed module's type with the module's own name.
+	if program.RenamedImports && program.RecordDecls[name].Name != "" { return name}
 	return ""
 }
 
@@ -2364,23 +2556,23 @@ fn enumByIdentity(program FrontProgram, key text) -> EnumInfo{
 
 fn constraintLookup(program FrontProgram, unit UnitInfo, name text) -> ConstraintInfo{
 	if ! contains(name, ".") {
-		let local text = nominalTypeKey(program, unit.Path, unit.Module, name)
+		let local text = NominalTypeKey(program, unit.Path, unit.Module, name)
 		if program.ConstraintNames[local]{ return program.Constraints[local]}
 		return ConstraintInfo{}
 	}
 	let prefix text = prefixName(name)
 	let member text = finalName(name)
 	if prefix == unit.Module{
-		let local text = nominalTypeKey(program, unit.Path, unit.Module, member)
+		let local text = NominalTypeKey(program, unit.Path, unit.Module, member)
 		if program.ConstraintNames[local]{ return program.Constraints[local]}
 	}
 	for index := 0; index < len(unit.Imports); index ++ {
 		let imported ImportInfo = unit.Imports[index]
-		if prefix == imported.Alias || prefix == imported.Name{
+		if importNamed(imported, prefix) {
 			let target int = program.UnitByPath[imported.Path] - 1
 			if target >= 0 {
 				let resolved UnitInfo = program.Units[target]
-				let key text = nominalTypeKey(program, resolved.Path, resolved.Module, member)
+				let key text = NominalTypeKey(program, resolved.Path, resolved.Module, member)
 				if program.ConstraintNames[key]{ return program.Constraints[key]}
 			}
 		}
@@ -2421,7 +2613,7 @@ fn constraintMembers(program FrontProgram, unit UnitInfo, spelling text, visitin
 		}
 		let declared ConstraintInfo = constraintLookup(program, unit, arm)
 		if declared.Name != "" {
-			let key text = nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
+			let key text = NominalTypeKey(program, declared.Path, declared.Module, declared.Name)
 			if visiting[key]{
 				reject(program, unit.Path, unit.Source, start, end, "AX102", "constraint cycle through " + declared.Name, "resolver")
 				return result
@@ -2465,7 +2657,7 @@ fn resolveEnumType(program FrontProgram, unit UnitInfo, name text, start int, en
 	if ! packageDeclarationVisible(program, unit.Path, declared.Path, declared.Module + "." + declared.Name) {
 		rejectPackageView(program, unit, declared.Path, declared.Module + "." + declared.Name, start, end)
 	}
-	return "enum:" + nominalTypeKey(program, declared.Path, declared.Module, declared.Name)
+	return "enum:" + NominalTypeKey(program, declared.Path, declared.Module, declared.Name)
 }
 
 fn rejectCursor(program FrontProgram, path text, source text, cursor Cursor, stage text) {
@@ -3216,7 +3408,7 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode{
 			node = readSubscript(parser, token, node)
 		} else if token.Value == "{" && (node.Kind == "name" || node.Kind == "select") {
 			let name text = qualifiedBodyName(node)
-			if name == "" || ! recordExists(parser.Program, parser.Unit.Module, name) { break}
+			if name == "" || ! recordExists(parser.Program, parser.Unit, name) { break}
 			let first FrontToken = firstNameToken(node)
 			let declared TypeSyntax = TypeSyntax{ Kind: "named", Spelling: name, Canonical: normalizeType(name)}
 			node = readComposite(parser, first, node.End, declared)
@@ -4600,7 +4792,8 @@ fn checkFixedElement(context SemanticContext, node BodyNode, wanted text) {
 }
 
 fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] BodyNode) {
-	let key text = typeKey(context.Program, context.Unit, node.Declared.Canonical)
+	var key text = node.Declared.Canonical
+	if ! context.Program.Records[key]{ key = typeKey(context.Program, context.Unit, key)}
 	var fields[] FieldInfo = [] FieldInfo{}
 	if key != "" && context.Program.Records[key]{ fields = context.Program.RecordDecls[key].Fields}
 	let initialized map[text] bool = make(map[text] bool)
@@ -4640,7 +4833,7 @@ fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] Body
 }
 
 fn checkTypeOperand(context SemanticContext, node BodyNode) {
-	if len(context.Program.Aliases) + context.Program.EnumCount > 0 && (node.Declared.Kind == "map" || node.Declared.Kind == "slice") {
+	if(context.Program.RenamedImports || len(context.Program.Aliases) + context.Program.EnumCount > 0) && (node.Declared.Kind == "map" || node.Declared.Kind == "slice") {
 		let resolved text = expandDeclaredType(context.Program, context.Unit, node.Declared.Canonical, context.Function.TypeParameters, node.Token.Start, node.End)
 		if resolved != node.Declared.Canonical{
 			node.Declared.Canonical = resolved
@@ -4660,6 +4853,8 @@ fn checkTypeOperand(context SemanticContext, node BodyNode) {
 			if ! packageDeclarationVisible(context.Program, context.Unit.Path, declared.Path, declared.Module + "." + declared.Name) {
 				rejectPackageView(context.Program, context.Unit, declared.Path, declared.Module + "." + declared.Name, node.Token.Start, node.End)
 			}
+			// A local import name means nothing outside this file.
+			if context.Program.RenamedImports{ node.Declared.Canonical = key}
 		}
 		resolveEnumType(context.Program, context.Unit, node.Declared.Canonical, node.Token.Start, node.End)
 	}
@@ -5187,8 +5382,15 @@ fn availableCallQualifier(program FrontProgram, unit UnitInfo, prefix text) -> b
 	return false
 }
 
+// importNamed reports whether prefix is a name the import binds. After as,
+// only the local name refers to the module.
+fn importNamed(imported ImportInfo, prefix text) -> bool {
+	return prefix == imported.Alias || ! imported.Renamed && prefix == imported.Name
+}
+
 fn resolvesImportQualifier(program FrontProgram, imported ImportInfo, prefix text) -> bool {
-	if prefix == imported.Name || prefix == imported.Alias{ return true}
+	if importNamed(imported, prefix) { return true}
+	if imported.Renamed{ return false}
 	let target int = program.UnitByPath[imported.Path] - 1
 	return target >= 0 && program.Units[target].Module == prefix
 }
@@ -5369,7 +5571,7 @@ fn sameFunctionNamespace(program FrontProgram, unit UnitInfo, function FunctionI
 }
 
 fn matchesImportPrefix(imported ImportInfo, prefix text) -> bool {
-	return prefix == imported.Alias || prefix == imported.Name || hasSuffix(prefix, "." + imported.Alias)
+	return importNamed(imported, prefix) || hasSuffix(prefix, "." + imported.Alias)
 }
 
 fn functionCandidateVisible(program FrontProgram, unit UnitInfo, function FunctionInfo, local bool, qualifiedName bool, prefix text) -> bool {
@@ -5531,11 +5733,11 @@ fn resultPayloadType(program FrontProgram, unit UnitInfo, value text, start int,
 
 fn visibleAlias(program FrontProgram, unit UnitInfo, name text) -> AliasInfo{
 	if ! contains(name, ".") {
-		let localKey text = nominalTypeKey(program, unit.Path, unit.Module, name)
+		let localKey text = NominalTypeKey(program, unit.Path, unit.Module, name)
 		if program.AliasNames[localKey]{ return program.Aliases[localKey]}
 		for index := 0; index < len(unit.Imports); index ++ {
 			let imported UnitInfo = unitForPath(program, unit.Imports[index].Path)
-			let candidateKey text = nominalTypeKey(program, imported.Path, imported.Module, name)
+			let candidateKey text = NominalTypeKey(program, imported.Path, imported.Module, name)
 			if program.AliasNames[candidateKey]{ return program.Aliases[candidateKey]}
 		}
 		return AliasInfo{ Name: ""}
@@ -5543,7 +5745,7 @@ fn visibleAlias(program FrontProgram, unit UnitInfo, name text) -> AliasInfo{
 	let prefix text = prefixName(name)
 	let leaf text = finalName(name)
 	if prefix == unit.Module{
-		let localKey text = nominalTypeKey(program, unit.Path, unit.Module, leaf)
+		let localKey text = NominalTypeKey(program, unit.Path, unit.Module, leaf)
 		if program.AliasNames[localKey]{ return program.Aliases[localKey]}
 		return AliasInfo{ Name: ""}
 	}
@@ -5551,7 +5753,7 @@ fn visibleAlias(program FrontProgram, unit UnitInfo, name text) -> AliasInfo{
 		let imported ImportInfo = unit.Imports[index]
 		if matchesImportPrefix(imported, prefix) {
 			let importedUnit UnitInfo = unitForPath(program, imported.Path)
-			let importedKey text = nominalTypeKey(program, importedUnit.Path, importedUnit.Module, leaf)
+			let importedKey text = NominalTypeKey(program, importedUnit.Path, importedUnit.Module, leaf)
 			if program.AliasNames[importedKey]{ return program.Aliases[importedKey]}
 			return AliasInfo{ Name: ""}
 		}
@@ -5582,9 +5784,11 @@ fn splitTypeArguments(value text) -> [] text {
 	return splitTypes(value)
 }
 
-fn recordExists(program FrontProgram, module text, name text) -> bool {
+fn recordExists(program FrontProgram, unit UnitInfo, name text) -> bool {
+	let key text = typeKey(program, unit, name)
+	if key != "" && program.Records[key]{ return true}
 	if contains(name, ".") { return program.Records["." + finalName(prefixName(name)) + "." + finalName(name)]}
-	return program.Records[module + "." + name]
+	return program.Records[unit.Module + "." + name]
 }
 
 fn recordField(program FrontProgram, unit UnitInfo, typeName text, field text) -> text {

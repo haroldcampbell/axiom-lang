@@ -8,12 +8,14 @@ use compiler.diagnostics
 use compiler.frontend
 use tooling.common
 use tooling.json
+use tooling.nearby
 
 type Dependency struct {
 	Alias text
 	Package text
 	Release text
 	API text
+	Path text
 }
 
 type View struct {
@@ -37,6 +39,8 @@ type PackageData struct {
 	Manifest Manifest
 	Digest text
 	Files[] text
+	// Keys named by from in the package's source.
+	Uses[] text
 }
 
 type SnapshotRecord struct {
@@ -113,7 +117,7 @@ fn BuildCommand(args[] text, compileSource CompileSource) -> int {
 	var status int = 0
 	if ! raw.IsDir(input) {
 		status = compileSource(input, output, [] frontend.PackagePolicy{}, scopePolicy, options)
-	} else { status = buildLockedPackageWithOptions(input, output, cache, locked || offline, scopePolicy, options, compileSource)}
+	} else { status = buildLockedPackageWithOptions(input, "", output, cache, locked || offline, locked, scopePolicy, options, compileSource)}
 	if status == 0 { emitBuildAdvice(options)}
 	return status
 }
@@ -216,7 +220,7 @@ fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolic
 	if ok && len(data.Manifest.Dependencies) != 0 {
 		return common.Operational("watch", "the first release supports dependency-free local packages")
 	}
-	return buildLockedPackageWithOptions(root, output, cache, mandatory, scopePolicy, options, compileSource)
+	return buildLockedPackageWithOptions(root, "", output, cache, mandatory, false, scopePolicy, options, compileSource)
 }
 
 fn watchOwnsOutput(output text, expected text) -> bool {
@@ -443,18 +447,30 @@ fn resolve(root text, repository text, requestedCache text) -> int {
 		snapshot, ok = parseSnapshot(snapshotSource)
 		if ! ok { return reject("invalid repository snapshot")}
 	}
-	var packages[] PackageData = [] PackageData{ rootPackage}
+	rootPackage.Root = canonicalRoot(root)
+	var packages[] PackageData = [] PackageData{}
+	var selections[] LockedRecord = [] LockedRecord{}
+	packages, selections, ok, message = localPackages(rootPackage)
+	if ! ok { return reject(message)}
+	let locals int = len(packages)
 	var records[] LockedRecord = [] LockedRecord{}
 	var pending[] Pending = [] Pending{}
-	for dependencyIndex := 0; dependencyIndex < len(rootPackage.Manifest.Dependencies); dependencyIndex ++ {
-		let dependency Dependency = rootPackage.Manifest.Dependencies[dependencyIndex]
-		pending = append(pending, Pending{ Dependency: dependency, Via: rootPackage.Manifest.Package + " -> " + dependency.Alias})
+	for packageIndex := 0; packageIndex < locals; packageIndex ++ {
+		let owner Manifest = packages[packageIndex].Manifest
+		for dependencyIndex := 0; dependencyIndex < len(owner.Dependencies); dependencyIndex ++ {
+			let dependency Dependency = owner.Dependencies[dependencyIndex]
+			if dependency.Path == "" { pending = append(pending, Pending{ Dependency: dependency, Via: owner.Package + " -> " + dependency.Alias})}
+		}
 	}
 	for pendingIndex := 0; pendingIndex < len(pending); pendingIndex ++ {
 		let item Pending = pending[pendingIndex]
 		let dependency Dependency = item.Dependency
 		if dependency.Package == rootPackage.Manifest.Package{
 			return reject(dependencyLabel(dependency, item.Via) + ": dependency refers to root package")
+		}
+		let folder int = packageDataIndex(packages[: locals], dependency.Package, dependency.Release)
+		if folder >= 0 {
+			return reject(dependencyLabel(dependency, item.Via) + ": the same package is also a path dependency at " + packages[folder].Root)
 		}
 		let existing int = lockedRecordIndex(records, dependency.Package, dependency.Release)
 		if existing >= 0 {
@@ -482,6 +498,8 @@ fn resolve(root text, repository text, requestedCache text) -> int {
 		if ! hasView(dependencyPackage.Manifest, dependency.API) {
 			return reject(dependencyLabel(dependency, item.Via) + ": unavailable API view " + dependency.API)
 		}
+		let pathKey text = firstPath(dependencyPackage.Manifest)
+		if pathKey != "" { return reject(dependencyLabel(dependency, item.Via) + ": a released package can't have the path dependency " + pathKey)}
 		records = append(records, LockedRecord{ Package: dependency.Package, Release: dependency.Release, Digest: dependencyPackage.Digest, API: dependency.API})
 		packages = append(packages, dependencyPackage)
 		for childIndex := 0; childIndex < len(dependencyPackage.Manifest.Dependencies); childIndex ++ {
@@ -491,7 +509,7 @@ fn resolve(root text, repository text, requestedCache text) -> int {
 	}
 	records = sortLockedRecords(records)
 	if cache == "" { cache = raw.PathJoin(raw.PathJoin(root, ".axiom"), "cache")}
-	for packageIndex := 1; packageIndex < len(packages); packageIndex ++ {
+	for packageIndex := locals; packageIndex < len(packages); packageIndex ++ {
 		if ! seedPackage(cache, packages[packageIndex]) { return reject("could not seed package cache")}
 	}
 	var canonicalSnapshot text = ""
@@ -505,7 +523,7 @@ fn resolve(root text, repository text, requestedCache text) -> int {
 	return 0
 }
 
-fn buildLockedPackageWithOptions(requestedRoot text, output text, requestedCache text, mandatory bool, scopePolicy text, options frontend.BuildOptions, compileSource CompileSource) -> int {
+fn buildLockedPackageWithOptions(requestedRoot text, file text, output text, requestedCache text, mandatory bool, reproducible bool, scopePolicy text, options frontend.BuildOptions, compileSource CompileSource) -> int {
 	// The compiler compares cleaned paths, and raw.PathClean standardizes
 	// spellings such as ".", "./pkg" and /private/tmp. Packages compile in
 	// place, so give it one canonical absolute spelling of each root.
@@ -517,6 +535,22 @@ fn buildLockedPackageWithOptions(requestedRoot text, output text, requestedCache
 	var message text = ""
 	rootPackage, ok, message = readPackage(root)
 	if ! ok { return reject(message)}
+	var packages[] PackageData = [] PackageData{}
+	var selections[] LockedRecord = [] LockedRecord{}
+	packages, selections, ok, message = localPackages(rootPackage)
+	if ! ok { return reject(message)}
+	let locals int = len(packages)
+	if reproducible && locals > 1 {
+		for index := 0; index < locals; index ++ {
+			let key text = firstPath(packages[index].Manifest)
+			if key != "" { return reject("--locked can't build " + packages[index].Manifest.Package + ": dependency " + key + " is a path, so its source can change")}
+		}
+	}
+	var released bool = false
+	for index := 0; index < locals; index ++ {
+		let requests[] Dependency = packages[index].Manifest.Dependencies
+		for item := 0; item < len(requests); item ++ { if requests[item].Path == "" { released = true}}
+	}
 	var records[] LockedRecord = [] LockedRecord{}
 	let lockPath text = raw.PathJoin(root, "axiom.lock")
 	if raw.IsRegular(lockPath) {
@@ -526,11 +560,10 @@ fn buildLockedPackageWithOptions(requestedRoot text, output text, requestedCache
 		var fingerprint text = ""
 		records, fingerprint, ok = parseLock(lockSource)
 		if ! ok || fingerprint != rootPackage.Manifest.Fingerprint{ return reject("stale or invalid lockfile")}
-	} else if mandatory || len(rootPackage.Manifest.Dependencies) > 0 {
-		return reject(lockPath + ": unavailable")
+	} else if mandatory || released {
+		return reject(lockPath + ": unavailable; create it with axiom pkg resolve")
 	}
 	if cache == "" { cache = raw.PathJoin(raw.PathJoin(root, ".axiom"), "cache")}
-	var packages[] PackageData = [] PackageData{ rootPackage}
 	for recordIndex := 0; recordIndex < len(records); recordIndex ++ {
 		let record LockedRecord = records[recordIndex]
 		let payload text = raw.PathJoin(raw.PathJoin(cache, "sha256"), record.Digest)
@@ -544,21 +577,36 @@ fn buildLockedPackageWithOptions(requestedRoot text, output text, requestedCache
 			return reject("payload manifest does not match " + record.Package + "@" + record.Release)
 		}
 		if ! hasView(candidate.Manifest, record.API) { return reject("unavailable API view " + record.API)}
+		let folder int = packageDataIndex(packages[: locals], record.Package, record.Release)
+		if folder >= 0 {
+			return reject(record.Package + "@" + record.Release + " is both a locked release and a path dependency at " + packages[folder].Root)
+		}
 		packages = append(packages, candidate)
 	}
-	for dependencyIndex := 0; dependencyIndex < len(rootPackage.Manifest.Dependencies); dependencyIndex ++ {
-		let dependency Dependency = rootPackage.Manifest.Dependencies[dependencyIndex]
-		let recordIndex int = lockedRecordIndex(records, dependency.Package, dependency.Release)
-		if recordIndex < 0 || records[recordIndex].API != dependency.API{
-			return reject("stale or invalid lockfile")
+	for packageIndex := 0; packageIndex < locals; packageIndex ++ {
+		let requests[] Dependency = packages[packageIndex].Manifest.Dependencies
+		for dependencyIndex := 0; dependencyIndex < len(requests); dependencyIndex ++ {
+			let dependency Dependency = requests[dependencyIndex]
+			if dependency.Path != "" { continue}
+			let recordIndex int = lockedRecordIndex(records, dependency.Package, dependency.Release)
+			if recordIndex < 0 || records[recordIndex].API != dependency.API{
+				return reject("stale or invalid lockfile")
+			}
 		}
 	}
+	for index := 0; index < len(selections); index ++ { records = append(records, selections[index])}
 	// Compile every package where it already lives. The root package and each
 	// locked payload were listed and validated by readPackage, so diagnostics
 	// name the files the user can open rather than a temporary copy.
 	let policies[] frontend.PackagePolicy = packagePolicies(packages, records)
+	for index := 0; index < locals; index ++ {
+		var shown text = displayRoot(packages[index].Root)
+		if index == 0 { shown = displayRoot(requestedRoot)}
+		policies[index].Edges = missingEdges(packages[index], shown, policies[index].Edges)
+	}
 	let sourceRoot text = packageSourceRoot(rootPackage)
-	let entry text = raw.PathJoin(sourceRoot, "main.ax")
+	var entry text = file
+	if entry == "" { entry = raw.PathJoin(sourceRoot, "main.ax")}
 	if ! raw.IsRegular(entry) {
 		cli.Err(root + ":1:1: AX104: expected src/main.ax with an executable main declaration\n")
 		return 1
@@ -567,6 +615,165 @@ fn buildLockedPackageWithOptions(requestedRoot text, output text, requestedCache
 	let status int = compileSource(entry, output, policies, scopePolicy, options)
 	return status
 }
+
+// localPackages follows path dependencies from the root package. The
+// selections name the API view that each one is used through; a library
+// without views has an empty one, which exposes its public declarations.
+fn localPackages(rootPackage PackageData) -> ([] PackageData, [] LockedRecord, bool, text) {
+	var packages[] PackageData = [] PackageData{ rootPackage}
+	var selections[] LockedRecord = [] LockedRecord{}
+	for packageIndex := 0; packageIndex < len(packages); packageIndex ++ {
+		let owner PackageData = packages[packageIndex]
+		for index := 0; index < len(owner.Manifest.Dependencies); index ++ {
+			let request Dependency = owner.Manifest.Dependencies[index]
+			if request.Path == "" { continue}
+			let label text = "dependency " + request.Alias + " of " + owner.Manifest.Package
+			var target text = request.Path
+			if ! raw.IsAbs(target) { target = raw.PathJoin(owner.Root, target)}
+			let folder text = canonicalRoot(target)
+			if ! raw.IsRegular(raw.PathJoin(folder, "axiom.json")) { return packages, selections, false, label + ": no package at " + request.Path}
+			if folder == rootPackage.Root{ return packages, selections, false, label + ": the path is the package being built"}
+			var found int =-1
+			for item := 1; item < len(packages); item ++ { if packages[item].Root == folder { found = item}}
+			if found < 0 {
+				let loaded, ok, message = readPackage(folder)
+				if ! ok { return packages, selections, false, label + ": " + message}
+				let twin int = packageDataIndex(packages, loaded.Manifest.Package, loaded.Manifest.Release)
+				if twin >= 0 {
+					return packages, selections, false, label + ": " + loaded.Manifest.Package + "@" + loaded.Manifest.Release +
+					" is in two folders: " + packages[twin].Root + " and " + folder
+				}
+				found = len(packages)
+				packages = append(packages, loaded)
+			}
+			let library Manifest = packages[found].Manifest
+			let view, message = SelectedView(library, request.API)
+			if message != "" { return packages, selections, false, label + ": " + message}
+			owner.Manifest.Dependencies[index].Package = library.Package
+			owner.Manifest.Dependencies[index].Release = library.Release
+			owner.Manifest.Dependencies[index].API = view
+			let selected int = lockedRecordIndex(selections, library.Package, library.Release)
+			if selected < 0 {
+				selections = append(selections, LockedRecord{ Package: library.Package, Release: library.Release, API: view})
+			} else if selections[selected].API != view {
+				return packages, selections, false, label + ": " + library.Package + " is already used through API view " + selections[selected].API
+			}
+		}
+	}
+	return packages, selections, true, ""
+}
+
+fn SelectedView(library Manifest, requested text) -> (text, text) {
+	if requested != "" {
+		if hasView(library, requested) { return requested, ""}
+		return "", library.Package + " has no API view " + requested
+	}
+	if len(library.Views) == 0 { return "", ""}
+	if len(library.Views) == 1 { return library.Views[0].Name, ""}
+	return "", library.Package + " has API views " + common.Join(ViewNames(library), ", ") + "; add \"api\" to choose one"
+}
+
+// firstPath is the key of a manifest's first path dependency, or "".
+fn firstPath(manifest Manifest) -> text {
+	for index := 0; index < len(manifest.Dependencies); index ++ {
+		if manifest.Dependencies[index].Path != "" { return manifest.Dependencies[index].Alias}
+	}
+	return ""
+}
+
+// Missing lists the dependency keys that a package's source uses and its
+// manifest does not have.
+fn Missing(data PackageData) -> [] text {
+	var missing[] text = [] text {}
+	for index := 0; index < len(data.Uses); index ++ {
+		var known bool = false
+		for item := 0; item < len(data.Manifest.Dependencies); item ++ {
+			if data.Manifest.Dependencies[item].Alias == data.Uses[index]{ known = true}
+		}
+		if ! known { missing = append(missing, data.Uses[index])}
+	}
+	return missing
+}
+
+// missingEdges adds an edge without a target for each missing dependency,
+// so the compiler can report what the nearby search found.
+fn missingEdges(data PackageData, shown text, edges[] frontend.PackageEdge) -> [] frontend.PackageEdge{
+	let missing[] text = Missing(data)
+	if len(missing) == 0 { return edges}
+	let matches, stopped = nearby.Search(data.Root)
+	var result[] frontend.PackageEdge = edges
+	for index := 0; index < len(missing); index ++ {
+		let named[] nearby.Match = nearby.Named(matches, missing[index])
+		var candidates[] text = [] text {}
+		for item := 0; item < len(named); item ++ { candidates = append(candidates, named[item].Path)}
+		var hint text = ""
+		if len(named) == 1 { hint = "found " + named[0].Path + "; run: axiom pkg fix" + shown
+		} else if len(named) > 1 { hint = "found " + raw.Decimal(len(named)) + " packages with that name; to list them, run: axiom pkg fix" + shown
+		} else {
+			hint = "no package with that name is nearby; run: axiom pkg add " + missing[index] + " PATH"
+			if stopped != "" { hint = stopped + "; run: axiom pkg add " + missing[index] + " PATH"}
+			if shown != "" { hint += " --workspace" + shown}
+		}
+		result = append(result, frontend.PackageEdge{ Alias: missing[index], Hint: hint, Candidates: candidates})
+	}
+	return result
+}
+
+// displayRoot is a command argument that names root from the current
+// folder: a space and the path, or "" for the current folder itself.
+fn displayRoot(root text) -> text {
+	let relative, related = raw.PathRelative(canonicalRoot("."), canonicalRoot(root))
+	if related && (relative == "." || relative == "") { return ""}
+	var shown text = root
+	if related && raw.IsAbs(root) { shown = relative}
+	return " " + ShellWord(shown)
+}
+
+// ShellWord quotes a value that a shell would otherwise split or expand.
+fn ShellWord(value text) -> text {
+	var plain bool = value != ""
+	for index := 0; index < len(value); index ++ {
+		let current byte = value[index]
+		if ! common.IsLetter(current) && ! text.IsASCIIDigit(current) && current != '/' && current != '.' && current != '-' { plain = false}
+	}
+	if plain { return value}
+	var result text = "'"
+	for index := 0; index < len(value); index ++ {
+		if value[index] == '\'' { result += "'\\''"} else { result += value[index: index + 1]}
+	}
+	return result + "'"
+}
+
+// CheckCommand checks a package and its dependencies without an artifact.
+fn CheckCommand(args[] text, compileSource CompileSource) -> int {
+	if len(args) != 1 { return common.Operational("usage", "axiom check INPUT")}
+	return buildLockedPackageWithOptions(args[0], "", "", "", false, false, "", frontend.BuildOptions{ Hints: false}, compileSource)
+}
+
+// CheckFile checks one source file. A file whose package has dependencies is
+// checked with them, so its from imports resolve as they do in a build.
+fn CheckFile(path text, checkSource fn(text) -> int, compileSource CompileSource) -> int {
+	let file text = canonicalRoot(path)
+	var folder text = raw.PathDir(file)
+	for ! raw.IsRegular(raw.PathJoin(folder, "axiom.json")) {
+		let parent text = raw.PathDir(folder)
+		if parent == folder { return checkSource(path)}
+		folder = parent
+	}
+	let source, ok = raw.ReadText(raw.PathJoin(folder, "axiom.json"), 1048576)
+	let manifest, valid, message = ParseManifest(source)
+	if ! ok || ! valid { return checkSource(path)}
+	let relative, related = raw.PathRelative(raw.PathJoin(folder, manifest.Source), file)
+	if ! related || text.HasPrefix(relative, "..") { return checkSource(path)}
+	var depends bool = len(manifest.Dependencies) > 0
+	let body, readable = raw.ReadText(file, 1048576)
+	let imports[] frontend.ImportInfo = frontend.PackageImports(body)
+	for index := 0; readable && index < len(imports); index ++ { if imports[index].From != "" { depends = true}}
+	if ! depends { return checkSource(path)}
+	return buildLockedPackageWithOptions(folder, file, "", "", false, false, "", frontend.BuildOptions{ Hints: false}, compileSource)
+}
+
+fn CanonicalRoot(path text) -> text { return canonicalRoot(path)}
 
 fn canonicalRoot(path text) -> text {
 	let resolved, status = fs.ResolvePath(path)
@@ -623,11 +830,13 @@ fn readPackage(root text) -> (PackageData, bool, text) {
 	var manifest Manifest = Manifest{}
 	var message text = ""
 	manifest, ok, message = ParseManifest(source)
-	if ! ok { return PackageData{}, false, message}
+	if ! ok { return PackageData{}, false, manifestPath + ": " + message}
 	let sourceRoot text = raw.PathJoin(root, manifest.Source)
 	var files[] text = [] text {}
 	files, ok = raw.ListTree(sourceRoot)
 	if ! ok { return PackageData{}, false, "symlink or unreadable source rejected: " + sourceRoot}
+	var uses[] text = [] text {}
+	let directories map[text] text = make(map[text] text)
 	var digestInput text = "AXIOM-PACKAGE-1\n"
 	digestInput += "axiom.json\x00" + text.FormatInt(len(source)) + "\n" + source
 	for index := 0; index < len(files); index ++ {
@@ -636,7 +845,7 @@ fn readPackage(root text) -> (PackageData, bool, text) {
 		body, ok = raw.ReadText(raw.PathJoin(sourceRoot, files[index]), 1048576)
 		if ! ok { return PackageData{}, false, path + ": unavailable"}
 		if text.HasSuffix(files[index], ".ax") {
-			let expected, valid = packageModuleForFile(files[index])
+			let expected, valid = common.ModuleForFile(files[index])
 			if ! valid { return PackageData{}, false, path + ": invalid module directory segment"}
 			let declared text = frontend.PackageModuleHeader(body)
 			if declared != expected {
@@ -645,28 +854,31 @@ fn readPackage(root text) -> (PackageData, bool, text) {
 				return PackageData{}, false, path + ": module layout mismatch: declared " + shown + "; expected " + expected +
 				"; expected directory " + packageDirectoryForModule(manifest.Source, declared)
 			}
+			let directory text = raw.PathDir(path)
+			if directories[expected] == "" { directories[expected] = directory}
+			if directories[expected] != directory {
+				return PackageData{}, false, "module " + expected + " has two folders: " + directories[expected] + " and " + directory
+			}
+			if text.Contains(body, " from ") {
+				let imports[] frontend.ImportInfo = frontend.PackageImports(body)
+				for item := 0; item < len(imports); item ++ {
+					let key text = imports[item].From
+					if key != "" && ! collections.ContainsText(uses, key) { uses = append(uses, key)}
+				}
+			}
 		}
 		digestInput += path + "\x00" + text.FormatInt(len(body)) + "\n" + body
 	}
-	return PackageData{ Root: root, Manifest: manifest, Digest: common.DigestText(digestInput), Files: files}, true, ""
-}
-
-fn packageModuleForFile(file text) -> (text, bool) {
-	let slash int = text.LastIndexByte(file, '/')
-	if slash < 0 { return "main", true}
-	let directory text = file[: slash]
-	var module text = ""
-	var start int = 0
-	for index := 0; index <= len(directory); index ++ {
-		if index == len(directory) || directory[index] == '/' {
-			let segment text = directory[start: index]
-			if ! common.Identifier(segment) { return "", false}
-			if module != "" { module += "."}
-			module += segment
-			start = index + 1
+	for viewIndex := 0; viewIndex < len(manifest.Views); viewIndex ++ {
+		let view View = manifest.Views[viewIndex]
+		for index := 0; index < len(view.Exports); index ++ {
+			let module text = view.Exports[index][: text.LastIndexByte(view.Exports[index], '.')]
+			if directories[module] == "" {
+				return PackageData{}, false, manifestPath + ": API view " + view.Name + " exports " + view.Exports[index] + ", but the package has no module " + module
+			}
 		}
 	}
-	return module, true
+	return PackageData{ Root: root, Manifest: manifest, Digest: common.DigestText(digestInput), Files: files, Uses: uses}, true, ""
 }
 
 fn packageDirectoryForModule(sourceRoot text, module text) -> text {
@@ -696,7 +908,9 @@ fn ParseManifest(source text) -> (Manifest, bool, text) {
 	var packageName text = ""
 	rawValue, present = json.Field(fields, "package")
 	if present { packageName, ok = json.String(rawValue)}
-	if ! present || ! ok || ! validPackageID(packageName) { return Manifest{}, false, "invalid manifest package identity"}
+	if ! present || ! ok { return Manifest{}, false, "invalid manifest package identity"}
+	let problem text = common.PackageProblem(packageName)
+	if problem != "" { return Manifest{}, false, problem}
 	var release text = ""
 	rawValue, present = json.Field(fields, "release")
 	if present { release, ok = json.String(rawValue)}
@@ -723,16 +937,34 @@ fn ParseManifest(source text) -> (Manifest, bool, text) {
 		requestFields, ok = json.Object(requestRaw)
 		if ! ok { return Manifest{}, false, "invalid dependency " + alias}
 		for fieldIndex := 0; fieldIndex + 1 < len(requestFields); fieldIndex += 2 {
-			if requestFields[fieldIndex] != "package" && requestFields[fieldIndex] != "release" && requestFields[fieldIndex] != "api" && ! text.HasPrefix(requestFields[fieldIndex], "x-") {
+			if requestFields[fieldIndex] != "package" && requestFields[fieldIndex] != "release" && requestFields[fieldIndex] != "api" && requestFields[fieldIndex] != "path" && ! text.HasPrefix(requestFields[fieldIndex], "x-") {
 				return Manifest{}, false, "unknown dependency field " + requestFields[fieldIndex] + " in " + alias
 			}
 		}
 		var dependencyPackage text = ""
 		var dependencyRelease text = ""
 		var dependencyAPI text = ""
+		requestRaw, present = json.Field(requestFields, "path")
+		if present {
+			var dependencyPath text = ""
+			dependencyPath, ok = json.String(requestRaw)
+			if ! ok || dependencyPath == "" || text.Contains(dependencyPath, "\x00") { return Manifest{}, false, "invalid path for dependency " + alias}
+			let packageRaw, hasPackage = json.Field(requestFields, "package")
+			let releaseRaw, hasRelease = json.Field(requestFields, "release")
+			if hasPackage || hasRelease { return Manifest{}, false, "dependency " + alias + " has both a path and a released package; keep one"}
+			requestRaw, present = json.Field(requestFields, "api")
+			if present {
+				dependencyAPI, ok = json.String(requestRaw)
+				if ! ok || ! validView(dependencyAPI) { return Manifest{}, false, "invalid API view for dependency " + alias}
+			}
+			dependencies = append(dependencies, Dependency{ Alias: alias, API: dependencyAPI, Path: dependencyPath})
+			continue
+		}
 		requestRaw, present = json.Field(requestFields, "package")
 		if present { dependencyPackage, ok = json.String(requestRaw)}
-		if ! present || ! ok || ! validPackageID(dependencyPackage) { return Manifest{}, false, "invalid package identity for dependency " + alias}
+		if ! present || ! ok { return Manifest{}, false, "invalid package identity for dependency " + alias}
+		let dependencyProblem text = common.PackageProblem(dependencyPackage)
+		if dependencyProblem != "" { return Manifest{}, false, "dependency " + alias + ": " + dependencyProblem}
 		requestRaw, present = json.Field(requestFields, "release")
 		if present { dependencyRelease, ok = json.String(requestRaw)}
 		if ! present || ! ok || ! validRelease(dependencyRelease) { return Manifest{}, false, "invalid release for dependency " + alias}
@@ -906,6 +1138,7 @@ fn renderLock(root Manifest, records[] LockedRecord, packages[] PackageData, sna
 		let packageData PackageData = packages[packageIndex]
 		for dependencyIndex := 0; dependencyIndex < len(packageData.Manifest.Dependencies); dependencyIndex ++ {
 			let dependency Dependency = packageData.Manifest.Dependencies[dependencyIndex]
+			if dependency.Path != "" { continue}
 			edges = append(edges, packageData.Manifest.Package + "\x00" + dependency.Alias + "\x00" + dependency.Package)
 		}
 	}
@@ -1006,13 +1239,7 @@ fn dependencyLabel(dependency Dependency, via text) -> text {
 }
 
 fn validPackageID(value text) -> bool {
-	if value == "" || text.Index(value, "/") <= 0 || value[0] == '.' || value[0] == '-' || value[len(value) - 1] == '.' || value[len(value) - 1] == '-' || value[len(value) - 1] == '/' { return false}
-	for index := 0; index < len(value); index ++ {
-		let current byte = value[index]
-		if ! text.IsASCIILower(current) && ! text.IsASCIIDigit(current) && current != '.' && current != '-' && current != '/' { return false}
-		if index > 0 && (current == '.' || current == '-' || current == '/') && (value[index - 1] == '.' || value[index - 1] == '-' || value[index - 1] == '/') { return false}
-	}
-	return true
+	return common.PackageProblem(value) == ""
 }
 
 fn validRelease(value text) -> bool {
