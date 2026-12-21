@@ -3,12 +3,11 @@ use compiler.frontend
 use compiler.intrinsics
 
 // ABF v3 emitter (M55 S01). It lowers checked function bodies to register
-// bytecode for the M55 VM in native.runner.ax. While M55 is in progress it
-// is reached only with AXIOM_ABF3=1 and covers the instruction groups built
-// so far; any other construct is refused with its location.
+// bytecode for the M55 VM in native.runner.ax. A construct it does not
+// cover is refused with its location.
 //
-// Payload (little-endian), framed by the runner's 52-byte AXIOMABF header
-// as version 3:
+// Payload (little-endian), framed by a 52-byte AXIOMABF header as
+// version 3:
 //   "ABF3", u32 generation, u32 host set, u32 entry, u32 section count
 //   section table: u32 id, u32 offset, u32 bytes, u32 count per section;
 //   the sections follow in id order, back to back (offsets from "ABF3"):
@@ -67,10 +66,10 @@ use compiler.intrinsics
 //   69 RAISE a (raise the exception in a again)
 //   70 SECOND primary, secondary (note a cleanup exception, M34)
 // i64 values are raw 64-bit slot words like int (M55 S03); these
-// instructions check overflow as on the walker:
+// instructions check overflow:
 //   71 WK a, text[k] (a literal's spelling)
 //   72 WADD a, b, c  73 WSUB  74 WMUL  75 WDIV  76 WMOD  77 WAND  78 WOR
-//   79 WXOR  80 WSHL  81 WSHR (c is an integer count), checked as on the walker
+//   79 WXOR  80 WSHL  81 WSHR (c is an integer count), checked
 //   82 WEQ a, b, c  83 WLT  84 WLE   85 WFROM a, int b (a move)
 //   86 WTO a, b, width (63 for int, which every i64 fits on the VM; 32
 //      for i32, checked)
@@ -78,8 +77,7 @@ use compiler.intrinsics
 //   89 DEREF a, b (a = field 0 of the cell in b; nil fails "cannot
 //      dereference value"). A variable whose address is taken lives in a
 //      one-field cell; &x is the cell.
-// M23 deadlines follow the walker's callFunction, checkpoint for
-// checkpoint, so the test clock (AXIOM_TEST_DEADLINE_STEP) sees the same
+// M23 deadlines read the clock only at fixed checkpoints, so the test clock (AXIOM_TEST_DEADLINE_STEP) sees the same
 // reads. An expired deadline unwinds as a marker exception that catch arms
 // skip and cleanups hold, up to the frame that owns it, whose handler then
 // runs in place of the call:
@@ -117,8 +115,8 @@ use compiler.intrinsics
 // Native-subset intrinsics (I1):
 //  108 NATIVE entry, base, argc (a native.* intrinsic named by a host-call
 //      table entry whose argument codes are 0; arguments from base, result in base).
-//      The native backend lowers it to AArch64; the VM fails it as the
-//      walker does ("unknown host function native.Name").
+//      The native backend lowers it to AArch64; the VM fails it with
+//      "unknown host function native.Name".
 // Dynamic any (M55 S05 B1). A value entering any is boxed as a record of
 // its type name and the value, as for interface (intoAs); nil is no box.
 // In a native-subset program any is a raw machine word and is not boxed.
@@ -130,7 +128,7 @@ use compiler.intrinsics
 //  111 UNBOX a, b, c (a = the value of box b, for the type named by the
 //      text in register c; integer types convert with a range check, nil
 //      gives a reference type's zero, any other type fails)
-// i32 shifts (M55 S05 B3), checked as on the walker: a count outside 0-31
+// i32 shifts (M55 S05 B3) are checked: a count outside 0-31
 // fails "fixed-width shift count out of range"; a left shift that leaves
 // the i32 range fails "i32 overflow". c holds the count, of any integer
 // type. & | ^ on i32 use AND, OR and XOR: two i32 words give an i32 word.
@@ -154,16 +152,14 @@ use compiler.intrinsics
 // unknown). Constrained arithmetic branches on it.
 // HOSTN runs any other raw host function through the runner's host
 // dispatch; its result count is the host function's.
-// The *32 forms are i32 operations checked as on the tree walker ("i32
-// overflow"). A zero object address is the empty text. Arrays are shared
-// references: APPEND grows the array in place, and slicing copies, as on
-// the tree walker.
+// The *32 forms are i32 operations checked ("i32 overflow"). A zero object
+// address is the empty text. Slices are shared references: APPEND grows the
+// array in place, and slicing copies.
 //
 // Host functions: 1 CLIOut, 2 CLIErr, 3 CLIArgs, 4 ReadBoundedFile,
 // 5 TextValidUTF8.
-// int arithmetic wraps at 64 bits on the VM, whose slots are untagged (M55
-// S03); the tree walker wraps at 63. Integers wider than 32 bits load from
-// the int table.
+// int arithmetic wraps at 64 bits (M55 S03). Integers wider than 32 bits
+// load from the int table.
 //
 // The bytes depend only on the program (M55-ABF-03): every table is filled
 // in first-reference order while functions are emitted in reference order
@@ -394,7 +390,6 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		if ! found { return "", false, "abf3: missing entry " + entryModule + "." + entryName}
 		reference(e, entry)
 	}
-	if raw.Getenv("AXIOM_ABF3_REPORT") != "" { return survey(e)}
 	for next := 0; next < len(e.Order); next ++ {
 		emitFunction(e, e.Order[next])
 		if e.Failed{ return "", false, e.Message}
@@ -433,47 +428,6 @@ fn DriverEntry() -> int {
 	var value int = 65536
 	value = value * 65536
 	return value - 1
-}
-
-// survey emits every function and reports the first unsupported construct
-// of each, grouped by kind. It is a development aid while M55 grows the
-// instruction groups.
-fn survey(e Emitter) -> (text, bool, text) {
-	for index := 0; index < len(e.All); index ++ { reference(e, index)}
-	var kinds map[text] int = make(map[text] int)
-	var order[] text = [] text {}
-	var failed int = 0
-	for next := 0; next < len(e.Order); next ++ {
-		emitFunction(e, e.Order[next])
-		if e.Failed{
-			failed ++
-			var kind text = e.Message
-			let marker int = textIndex(kind, "unsupported ")
-			if marker >= 0 { kind = kind[marker + 12:]}
-			var cut int = len(kind)
-			for at := 0; at < len(kind); at ++ {
-				if cut == len(kind) && (kind[at] == ' ' || kind[at] == '[') && at > 0 && kind[at - 1] != ' ' {
-					let rest text = kind[at:]
-					if len(rest) > 4 && (rest[: 4] == " on " || rest[: 4] == " of ") { cut = at}
-					if kind[at] == '[' { cut = at}
-				}
-			}
-			kind = kind[: cut]
-			if len(kind) > 60 { kind = kind[: 60]}
-			let count, seen = kinds[kind]
-			if ! seen { order = append(order, kind + "\t" + e.Message)}
-			kinds[kind] = count + 1
-			e.Failed = false
-			e.Message = ""
-		}
-	}
-	var report text = "abf3 survey: " + text(len(e.Order)) + " functions, " + text(failed) + " unsupported\n"
-	for index := 0; index < len(order); index ++ {
-		let tab int = textIndex(order[index], "\t")
-		let kind text = order[index][: tab]
-		report = report + text(kinds[kind]) + "\t" + kind + "\t(first: " + order[index][tab + 1:] + ")\n"
-	}
-	return "", false, report
 }
 
 fn textIndex(value text, wanted text) -> int {
@@ -704,9 +658,7 @@ fn emitFunction(e Emitter, position int) {
 	e.Max = 0
 	e.Starts = append(e.Starts, here(e))
 	// A protected function (M20) starts with PROTECT, which only a scope
-	// trace reads: it changes how the walker reclaims memory, which the VM
-	// does not do yet. M25 entry checks come next, then DEADLINE, in the
-	// walker's order; CALL looks past PROTECT and REQUIRE for DEADLINE.
+	// trace reads. M25 entry checks come next, then DEADLINE; CALL looks past PROTECT and REQUIRE for DEADLINE.
 	let protected bool = function.Protected
 	if protected { emit(e, 95, 0, 0, 0)}
 	requirePrologue(e, function)
@@ -857,8 +809,7 @@ fn writesReference(op int) -> bool {
 }
 
 // requirePrologue emits a REQUIRE for each @requires (M25), in order. Its
-// descriptor text is "scope field,token field|scope|message", the message
-// being the walker's.
+// descriptor text is "scope field,token field|scope|message".
 fn requirePrologue(e Emitter, function frontend.FunctionInfo) -> bool {
 	if len(function.RequiredScopes) == 0 { return true}
 	let scopeField int = fieldSlot(e, "authority.Capability", "Scope")
@@ -872,7 +823,7 @@ fn requirePrologue(e Emitter, function frontend.FunctionInfo) -> bool {
 		if parameter < 0 { return fail(e, function.NameStart, "authorization on " + function.Name)}
 		let scope text = function.RequiredScopes[index]
 		let message text = "authorization denied entering " + function.Name + " requiring scope " + scope
-		emitTarget(e, 94, parameter, textConstant(e, digits(scopeField) + "," + digits(tokenField) + "|" + scope + "|" + message))
+		emitTarget(e, 94, parameter, textConstant(e, text(scopeField) + "," + text(tokenField) + "|" + scope + "|" + message))
 	}
 	return true
 }
@@ -1185,16 +1136,6 @@ fn record(e Emitter, type text) -> int {
 	return-1
 }
 
-// digits writes a non-negative int in decimal. text(int) on a local
-// misbehaves on the tree walker, which also hosts this emitter.
-fn digits(value int) -> text {
-	let at int = value % 10
-	let all text = "0123456789"
-	let digit text = all[at: at + 1]
-	if value < 10 { return digit}
-	return digits(value / 10) + digit
-}
-
 // typeReference is a record's entry in the types section, plus one; NEWREC
 // takes it as its type (0 is an untyped record: a cell, box or result).
 fn typeReference(e Emitter, position int) -> int {
@@ -1264,7 +1205,7 @@ fn recordComposite(e Emitter, node frontend.BodyNode, position int, target int) 
 }
 
 fn mapComposite(e Emitter, node frontend.BodyNode, target int) -> bool {
-	let key int = mapKey(node.Checked.Type)
+	let key int = mapKey(e, node.Checked.Type)
 	if key == 0 { return fail(e, node.Token.Start, "map key in " + node.Checked.Type)}
 	if textIndex(compactType(node.Checked.Type), "interface") >= 0 { return fail(e, node.Token.Start, "interface elements in " + node.Checked.Type)}
 	let table int = temp(e)
@@ -1434,7 +1375,7 @@ fn typeKind(type text) -> text {
 	let compact text = compactType(type)
 	if compact == "int" || compact == "bool" || compact == "byte" { return compact}
 	// A fixed-size array is an array of its length; only its declaration
-	// differs from a slice (it copies, as on the walker).
+	// differs from a slice (it copies).
 	if isFixedArray(compact) {
 		if compact[textIndex(compact, "]") + 1:] == "byte" { return "bytes"}
 		return "words"
@@ -1514,8 +1455,7 @@ fn unwindTrys(e Emitter, depth int) -> bool {
 	return true
 }
 
-// cleanupBlock runs a finally block as the walker's beginCleanup and
-// endCleanup do (M23, M34): under a handler, with any expired deadline held
+// cleanupBlock runs a finally block (M23, M34): under a handler, with any expired deadline held
 // while it runs. pending holds the exception in flight, the expiry marker
 // or nil; afterwards it holds what to raise next, or nil.
 fn cleanupBlock(e Emitter, cleanup frontend.BodyNode, pending int) -> bool {
@@ -1726,7 +1666,7 @@ fn loop(e Emitter, node frontend.BodyNode) -> bool {
 		hasPost = post.Kind != "missing"
 		body = node.Operands[3]
 	}
-	// Each iteration starts with a deadline checkpoint, as on the walker:
+	// Each iteration starts with a deadline checkpoint:
 	// JMP with a = 1 reads the clock while a deadline is active.
 	emitTarget(e, 15, 1, here(e) + 1)
 	let top int = here(e)
@@ -2316,7 +2256,7 @@ fn dynamicStep(e Emitter, start int, operator text, left int, leftType text, lef
 	return kind, true
 }
 
-// dynamicTypeName is what the walker's typeName reports for a value of a
+// dynamicTypeName is what typeName reports for a value of a
 // concrete reference type, or "" for any other type.
 fn dynamicTypeName(e Emitter, type text) -> text {
 	if isFixedArray(type) { return "array"}
@@ -2333,7 +2273,7 @@ fn dynamicTypeName(e Emitter, type text) -> text {
 }
 
 // convertInteger converts an integer value to width 64 (i64), 63 (int) or
-// 32 (i32), checked as on the walker. A value typed any is taken to hold an
+// 32 (i32), checked. A value typed any is taken to hold an
 // i64 when an i64 is wanted, as values typed any only reach i64 that way.
 fn convertInteger(e Emitter, start int, width int, source text, value int, target int) -> bool {
 	if width == 64 {
@@ -2584,9 +2524,7 @@ fn smallConstant(node frontend.BodyNode) -> (int, bool) {
 	return value, value >= - 32767 && value <= 32767
 }
 
-// plainNode reports a node that intoNode lowers by its kind alone. The
-// tests are written as intoNode's are: on the tree walker an unset field
-// reads as null, and the emitted bytes must not depend on the engine.
+// plainNode reports a node that intoNode lowers by its kind alone.
 fn plainNode(node frontend.BodyNode) -> bool {
 	if len(node.WideLiteral) > 0 || len(node.ResultBranch) > 0 || len(node.CompareBacking.Name) > 0 { return false}
 	if node.IntegerConversion{ return false}
@@ -2744,7 +2682,7 @@ fn compareBranch(e Emitter, node frontend.BodyNode, when bool) -> (int, bool, bo
 	return emit(e, 98 + relation, left, right, 0), true, true
 }
 
-// textOf converts a value appended to text, as the walker describes it.
+// textOf converts a value appended to text.
 fn textOf(e Emitter, kind text, value int) -> int {
 	if kind == "text" || kind == "any" { return value}
 	let result int = temp(e)
@@ -2926,7 +2864,7 @@ fn unary(e Emitter, node frontend.BodyNode, target int) -> bool {
 		return true
 	}
 	if operator == "*" {
-		// DEREF reads the variable's cell; nil fails as on the walker.
+		// DEREF reads the variable's cell; nil fails.
 		emit(e, 89, target, value, 0)
 		span(e, node.Token.Start)
 		return true
@@ -2962,7 +2900,7 @@ fn copyLookup(e Emitter, node frontend.BodyNode, target int) {
 
 // mapKey is the key kind of a map type: 1 for integer-like keys, 2 for
 // text, 0 for keys the VM does not support yet.
-fn mapKey(type text) -> int {
+fn mapKey(e Emitter, type text) -> int {
 	var compact text = ""
 	for index := 0; index < len(type); index ++ {
 		if type[index] != ' ' { compact = compact + type[index: index + 1]}
@@ -2981,7 +2919,7 @@ fn mapKey(type text) -> int {
 	let key text = typeKind(compact[4: end])
 	if key == "text" { return 2}
 	if key == "i64" { return 3}
-	if key == "int" || key == "i32" || key == "byte" || key == "bool" { return 1}
+	if key == "int" || key == "i32" || key == "byte" || key == "bool" || isEnum(e, compact[4: end]) { return 1}
 	return 0
 }
 
@@ -3028,7 +2966,7 @@ fn index(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if kind == "text" { op = 22}
 	if kind == "bytes" || kind == "words" { op = 28}
 	if len(kind) > 0 && kind[0] == '*' {
-		// A pointer is not indexable: fail at run time as the walker does.
+		// A pointer is not indexable: fail at run time.
 		let pointer, ok = operand(e, node.Operands[0])
 		if ! ok { return false}
 		let position, indexed = operand(e, node.Operands[1])
@@ -3132,7 +3070,7 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		return 0, true, true
 	}
 	if name == "make" && len(arguments) == 1 && typeKind(node.Checked.Type) == "map" {
-		let key int = mapKey(node.Checked.Type)
+		let key int = mapKey(e, node.Checked.Type)
 		if key == 0 { return 0, true, fail(e, node.Token.Start, "map key in " + node.Checked.Type)}
 		emit(e, 55, target, key, 0)
 		return 0, true, true
@@ -3192,21 +3130,12 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		}
 		return 0, true, fail(e, node.Token.Start, name + " conversion from " + arguments[0].Checked.Type)
 	}
-	// i32(x) that the checker did not mark as a conversion needs no check
-	// when x is a literal it validated or already an i32. (A compiler run on
-	// the walker leaves the mark off literal conversions.)
-	if name == "i32" && len(arguments) == 1 && ! node.IntegerConversion{
-		let argument frontend.BodyNode = arguments[0]
-		var literal bool = argument.Kind == "literal"
-		if argument.Kind == "unary" && argument.Token.Value == "-" && len(argument.Operands) == 1 { literal = argument.Operands[0].Kind == "literal"}
-		if literal || typeKind(known(e, argument)) == "i32" { return 0, true, into(e, argument, target)}
-	}
 	return 0, false, false
 }
 
 // enumHelper emits enums.Value, enums.TryParse or enums.IsDefined as a
-// compare chain over the variants, as the walker lowering does. Enum values
-// are variant tags; backings are i32 or text. Returns the result registers.
+// compare chain over the variants. Enum values are variant tags; backings
+// are i32 or text. Returns the result registers.
 fn enumHelper(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 	let helper text = node.EnumHelper
 	let declared frontend.EnumInfo = node.HelperEnum
@@ -3276,8 +3205,7 @@ fn isSplice(node frontend.BodyNode) -> bool {
 	return len(node.StaticName) > 7 && node.StaticName[: 7] == "$splice"
 }
 
-// quoted builds the std.syntax Node a quote! expression evaluates to, as the
-// walker lowering does: kind, spelling, checked type, span, children and
+// quoted builds the std.syntax Node a quote! expression evaluates to: kind, spelling, checked type, span, children and
 // operators.
 fn quoted(e Emitter, node frontend.BodyNode, target int) -> bool {
 	let position int = record(e, "syntax.Node")
@@ -3404,9 +3332,8 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 
 // nativeCall lowers a native.* intrinsic (compiler/intrinsics) to NATIVE
 // (108), which names a host-call table entry "native.Name" whose argument
-// codes are 0 (an untyped machine word). Only the native backend gives it meaning; on the VM it fails as
-// the walker's host dispatch does ("unknown host function native.Name"),
-// since native-subset programs are built for `linker.axb -- build`.
+// codes are 0 (an untyped machine word). Only the native backend gives it meaning; on the VM it
+// fails with "unknown host function native.Name", since native-subset programs are built for `linker.axb -- build`.
 // Its one result, if any, is in base.
 fn nativeCall(e Emitter, node frontend.BodyNode, name text, arguments[] frontend.BodyNode) -> (int, int, bool) {
 	if ! intrinsics.KnownCall("native." + name) { return 0, 0, fail(e, node.Token.Start, "native." + name)}
@@ -3451,7 +3378,7 @@ fn HostResults(name text) -> [] text {
 		"Hex": "text", "JSONQuote": "text", "PathBase": "text", "PathClean": "text", "PathDir": "text",
 		"PathJoin": "text", "PathKind": "text", "ProcessMetricsJSON": "text", "TextLower": "text",
 		"TextTrim": "text", "TextUpper": "text",
-		"ArtifactInvoke": "int", "ArtifactPublishJSON": "int", "ArtifactPublishManagedJSON": "int",
+		"ArtifactInvoke": "int", "ArtifactPublishManagedJSON": "int",
 		"ArtifactRun": "int", "ArtifactRunConfigured": "int", "HTTPTransport": "int",
 		"MonotonicMillis": "int", "Mode": "int", "TextByteLen": "int",
 		"AtomicWrite": "bool", "Exists": "bool", "FSClose": "bool", "IOWrite": "bool", "IsAbs": "bool",
@@ -3546,8 +3473,8 @@ fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] fronten
 // with these argument codes (then record result codes). Call sites with
 // the same name and codes share an entry.
 fn hostEntry(e Emitter, name text, arguments int, codes[] int) -> int {
-	var key text = name + "|" + digits(arguments)
-	for index := 0; index < len(codes); index ++ { key = key + "," + digits(codes[index])}
+	var key text = name + "|" + text(arguments)
+	for index := 0; index < len(codes); index ++ { key = key + "," + text(codes[index])}
 	let known, found = e.HostIndex[key]
 	if found { return known}
 	let index int = len(e.Hosts)
@@ -3557,7 +3484,7 @@ fn hostEntry(e Emitter, name text, arguments int, codes[] int) -> int {
 }
 
 // recordArgument describes a record passed to a raw host function: 256 plus
-// the index of a "Type|Field:code,..." text the VM uses to build the walker
+// the index of a "Type|Field:code,..." text the VM uses to build the host
 // record. It returns 0 when a field has no host type code.
 fn recordArgument(e Emitter, type text) -> int {
 	let position int = record(e, type)
@@ -3668,13 +3595,7 @@ fn trimSpaces(value text) -> text {
 }
 
 fn isEnum(e Emitter, type text) -> bool {
-	if typeKind(type) == "int" && len(type) > 5 && type[: 5] == "enum:" { return true}
-	let candidates[] text = [] text { type, e.Module + "." + type}
-	for index := 0; index < len(candidates); index ++ {
-		let info, found = e.Program.Enums[candidates[index]]
-		if found { return true}
-	}
-	return false
+	return len(type) > 5 && type[: 5] == "enum:" || frontend.NamesEnum(e.Program, e.All[e.Current].Path, type)
 }
 
 // hasDefer reports whether a function body defers a call, outside any
@@ -3723,7 +3644,7 @@ fn deferStatement(e Emitter, node frontend.BodyNode) -> bool {
 // one that throws does not stop the rest (M34). pending holds the exception
 // in flight, or is -1 on a normal exit; a deferred call's exception becomes
 // the pending one or a secondary of it, and is raised after the last call.
-// Each call is a cleanup (CLEANUP, CLEANED), as on the walker.
+// Each call is a cleanup (CLEANUP, CLEANED).
 fn runDefers(e Emitter, pending int) {
 	if e.Defers >= 0 {
 		let saved int = e.Next
@@ -4114,11 +4035,11 @@ fn putText(bytes[] byte, value text) -> [] byte {
 // listing, or false and the reason.
 fn Inspect(bytes[] byte) -> (text, bool, text) {
 	if len(bytes) < 52 + 20 || text(bytes[: 8]) != "AXIOMABF" || u16(bytes, 8) != 3 || text(bytes[52: 56]) != "ABF3" {
-		return "", false, "not an ABF v3 artifact (axiom inspect disassembles artifacts built with AXIOM_ABF3=1)"
+		return "", false, "not an ABF v3 artifact; rebuild it with this axiom"
 	}
 	let p[] byte = bytes[52:]
 	let generation int = u32(p, 4)
-	if generation != Generation() { return "", false, "artifact from compiler generation " + digits(generation) + "; this axiom reads generation " + digits(Generation())}
+	if generation != Generation() { return "", false, "artifact from compiler generation " + text(generation) + "; this axiom reads generation " + text(Generation())}
 	let count int = u32(p, 16)
 	if count != len(Sections()) || len(p) < 20 + 16 * count { return "", false, "invalid ABF v3 section table"}
 	var offsets[] int = [] int {}
@@ -4158,13 +4079,13 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 	if counts[8] != functions { return "", false, "invalid ABF v3 names"}
 	var names[] text = [] text {}
 	for index := 0; index < functions; index ++ { names = append(names, textAt(texts, u32(p, offsets[8] + index * 4)))}
-	var out[] byte = add([] byte {}, "ABF v3 generation " + digits(generation) + ", host set " + digits(u32(p, 8)) + ", entry ")
+	var out[] byte = add([] byte {}, "ABF v3 generation " + text(generation) + ", host set " + text(u32(p, 8)) + ", entry ")
 	let entry int = u32(p, 12)
 	if entry == DriverEntry() { out = add(out, "by name (driver or tests)")
 	} else if entry < functions { out = add(out, names[entry])
 	} else { return "", false, "invalid ABF v3 entry"}
 	out = add(out, "\nsections:")
-	for index := 0; index < count; index ++ { out = add(out, " " + Sections()[index] + " " + digits(counts[index]))}
+	for index := 0; index < count; index ++ { out = add(out, " " + Sections()[index] + " " + text(counts[index]))}
 	out = add(out, "\n")
 	// types
 	var types[] text = [] text {}
@@ -4175,7 +4096,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		let name text = textAt(texts, u32(p, at))
 		let fields int = u32(p, at + 4)
 		if at + 8 + fields * 4 > offsets[2] + sizes[2]{ return "", false, "truncated ABF v3 types"}
-		var line text = "  " + digits(index + 1) + " " + name + " {"
+		var line text = "  " + text(index + 1) + " " + name + " {"
 		for field := 0; field < fields; field ++ {
 			if field > 0 { line = line + ", "}
 			line = line + textAt(texts, u32(p, at + 8 + field * 4))
@@ -4195,7 +4116,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		let results int = u16(p, at + 6)
 		let codes int = arguments + results
 		if at + 8 + (codes + codes % 2) * 2 > offsets[5] + sizes[5]{ return "", false, "truncated ABF v3 host-call table"}
-		var line text = "  " + digits(index) + " " + name + "("
+		var line text = "  " + text(index) + " " + name + "("
 		for code := 0; code < codes; code ++ {
 			if code == arguments { line = line + ") -> ("
 			} else if code > 0 { line = line + ", "}
@@ -4214,7 +4135,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		if file < len(files) { path = files[file]}
 		let pc int = u32(p, row)
 		let seen, found = spans[pc]
-		if ! found { spans[pc] = path + ":" + digits(u32(p, row + 8)) + ":" + digits(u32(p, row + 12))}
+		if ! found { spans[pc] = path + ":" + text(u32(p, row + 8)) + ":" + text(u32(p, row + 12))}
 	}
 	// functions and code
 	var starts map[int] int = make(map[int] int)
@@ -4229,17 +4150,17 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		let function, begins = starts[pc]
 		if begins {
 			let record int = offsets[3] + (function - 1) * 16
-			out = add(out, "\nfunction " + digits(function - 1) + " " + names[function - 1] + " params " + digits(u16(p, record + 8)) +
-			" results " + digits(u16(p, record + 10)) + " frame " + digits(u16(p, record + 12)))
-			if u16(p, record + 14) > 0 { out = add(out, " captures " + digits(u16(p, record + 14)))}
+			out = add(out, "\nfunction " + text(function - 1) + " " + names[function - 1] + " params " + text(u16(p, record + 8)) +
+			" results " + text(u16(p, record + 10)) + " frame " + text(u16(p, record + 12)))
+			if u16(p, record + 14) > 0 { out = add(out, " captures " + text(u16(p, record + 14)))}
 			out = add(out, "\n  refs " + referenceSlots(p, offsets[9], counts[9], u32(p, record), u16(p, record + 12)) + "\n")
 			current = pc
 		}
 		let word int = offsets[4] + pc * 8
 		let op int = u16(p, word)
-		var name text = "?" + digits(op)
+		var name text = "?" + text(op)
 		if op < len(opNames) { name = opNames[op]}
-		var line text = padLeft(digits(pc - current), 6) + "  " + pad(name, 9) + operands(op, u16(p, word + 2), u16(p, word + 4), u16(p, word + 6), pc, current, texts, p, offsets[1], counts[1], names, types, hosts)
+		var line text = padLeft(text(pc - current), 6) + "  " + pad(name, 9) + operands(op, u16(p, word + 2), u16(p, word + 4), u16(p, word + 6), pc, current, texts, p, offsets[1], counts[1], names, types, hosts)
 		let where, spanned = spans[pc]
 		if spanned { line = pad(line, 56) + "  " + where}
 		out = add(out, line + "\n")
@@ -4261,8 +4182,8 @@ fn referenceSlots(p[] byte, offset int, count int, first int, frame int) -> text
 			var end int = slot
 			for end + 1 < frame && first + (end + 1) / 32 < count && (u32(p, offset + (first + (end + 1) / 32) * 4) >>((end + 1) % 32)) & 1 == 1 { end ++}
 			if out != "" { out = out + " "}
-			out = out + "r" + digits(slot)
-			if end > slot { out = out + "-r" + digits(end)}
+			out = out + "r" + text(slot)
+			if end > slot { out = out + "-r" + text(end)}
 			slot = end + 1
 		}
 	}
@@ -4281,76 +4202,76 @@ fn operands(op int, a int, b int, c int, pc int, start int, texts[] text, p[] by
 	if op >= 98 && op <= 107 {
 		var offset int = c
 		if c >= 32768 { offset = c - 65536}
-		var right text = "r" + digits(b)
+		var right text = "r" + text(b)
 		if op >= 102 { right = signed16(b)}
-		return "r" + digits(a) + ", " + right + ", -> " + signed(pc + 1 + offset - start)
+		return "r" + text(a) + ", " + right + ", -> " + signed(pc + 1 + offset - start)
 	}
-	if op == 1 { return "r" + digits(a) + ", " + signed(immediate)}
+	if op == 1 { return "r" + text(a) + ", " + signed(immediate)}
 	if op == 2 {
-		if b + c * 65536 >= intCount { return "r" + digits(a) + ", int ?"}
+		if b + c * 65536 >= intCount { return "r" + text(a) + ", int ?"}
 		let low int = u32(p, ints + wide * 8)
 		let high int = u32(p, ints + wide * 8 + 4)
 		// Table entries are 63-bit ints, sign-extended to 64 bits.
 		var value int = low + (high % 1073741824) * 4294967296
 		if high >= 2147483648 { value = value - 2305843009213693952 - 2305843009213693952}
-		return "r" + digits(a) + ", " + signed(value)
+		return "r" + text(a) + ", " + signed(value)
 	}
 	if op == 15 {
 		if a == 1 { return "-> " + signed(target) + " (loop)"}
 		return "-> " + signed(target)
 	}
-	if op == 16 || op == 17 || op == 66 || op == 91 { return "r" + digits(a) + ", -> " + signed(target)}
-	if op == 18 { return functionName(names, a) + ", base r" + digits(b) + ", args " + digits(c)}
-	if op == 19 { return "r" + digits(a) + ", count " + digits(b)}
-	if op == 20 || op == 71 { return "r" + digits(a) + ", " + quote(textAt(texts, wide))}
-	if op == 26 { return "r" + digits(a) + ", length r" + digits(b) + ", element " + digits(c)}
-	if op == 30 { return hostName(a) + ", base r" + digits(b) + ", args " + digits(c)}
-	if op == 32 || op == 43 { return "r" + digits(a) + ", r" + digits(b) + ", " + signed16(c)}
-	if op == 45 || op == 46 { return "r" + digits(a) + ", r" + digits(b) + "[r" + digits(c) + ":r" + digits(c + 1) + "]"}
+	if op == 16 || op == 17 || op == 66 || op == 91 { return "r" + text(a) + ", -> " + signed(target)}
+	if op == 18 { return functionName(names, a) + ", base r" + text(b) + ", args " + text(c)}
+	if op == 19 { return "r" + text(a) + ", count " + text(b)}
+	if op == 20 || op == 71 { return "r" + text(a) + ", " + quote(textAt(texts, wide))}
+	if op == 26 { return "r" + text(a) + ", length r" + text(b) + ", element " + text(c)}
+	if op == 30 { return hostName(a) + ", base r" + text(b) + ", args " + text(c)}
+	if op == 32 || op == 43 { return "r" + text(a) + ", r" + text(b) + ", " + signed16(c)}
+	if op == 45 || op == 46 { return "r" + text(a) + ", r" + text(b) + "[r" + text(c) + ":r" + text(c + 1) + "]"}
 	if op == 50 {
 		var type text = "untyped"
 		if c > 0 && c <= len(types) { type = types[c - 1]}
-		return "r" + digits(a) + ", fields " + digits(b) + ", " + type
+		return "r" + text(a) + ", fields " + text(b) + ", " + type
 	}
-	if op == 51 { return "r" + digits(a) + ", r" + digits(b) + ", field " + digits(c)}
-	if op == 52 { return "r" + digits(a) + ", field " + digits(b) + ", r" + digits(c)}
+	if op == 51 { return "r" + text(a) + ", r" + text(b) + ", field " + text(c)}
+	if op == 52 { return "r" + text(a) + ", field " + text(b) + ", r" + text(c)}
 	if op == 53 || op == 108 {
 		var host text = "?"
 		if a < len(hosts) { host = hosts[a]}
-		if op == 108 { return "host " + digits(a) + " " + host + ", base r" + digits(b) + ", args " + digits(c)}
-		return "host " + digits(a) + " " + host + ", base r" + digits(b)
+		if op == 108 { return "host " + text(a) + " " + host + ", base r" + text(b) + ", args " + text(c)}
+		return "host " + text(a) + " " + host + ", base r" + text(b)
 	}
 	if op == 55 {
-		if b == 2 { return "r" + digits(a) + ", text keys"}
-		return "r" + digits(a) + ", integer keys"
+		if b == 2 { return "r" + text(a) + ", text keys"}
+		return "r" + text(a) + ", integer keys"
 	}
-	if op == 64 { return "r" + digits(a) + ", " + functionName(names, b) + ", captures r" + digits(c)}
-	if op == 65 { return "r" + digits(a) + ", base r" + digits(b) + ", args " + digits(c)}
-	if op == 86 { return "r" + digits(a) + ", r" + digits(b) + ", width " + digits(c)}
+	if op == 64 { return "r" + text(a) + ", " + functionName(names, b) + ", captures r" + text(c)}
+	if op == 65 { return "r" + text(a) + ", base r" + text(b) + ", args " + text(c)}
+	if op == 86 { return "r" + text(a) + ", r" + text(b) + ", width " + text(c)}
 	if op == 90 {
 		var handler text = "no handler"
 		if a > 0 { handler = "handler " + functionName(names, a - 1)}
-		return digits(wide) + " ms, " + handler
+		return text(wide) + " ms, " + handler
 	}
-	if op == 94 { return "r" + digits(a) + ", " + quote(textAt(texts, wide))}
-	if op == 69 || op == 92 || op == 97 { return "r" + digits(a)}
-	if op == 93 { return "r" + digits(a) + ", r" + digits(wide)}
+	if op == 94 { return "r" + text(a) + ", " + quote(textAt(texts, wide))}
+	if op == 69 || op == 92 || op == 97 { return "r" + text(a)}
+	if op == 93 { return "r" + text(a) + ", r" + text(wide)}
 	if op == 3 || op == 9 || op == 14 || op == 21 || op == 24 || op == 27 || op == 31 || op == 44 || op == 47 || op == 48 || op == 49 ||
 	op == 59 || op == 60 || op == 61 || op == 70 || op == 85 || op == 87 || op == 88 || op == 89 || op == 96 || op == 110 {
-		return "r" + digits(a) + ", r" + digits(b)
+		return "r" + text(a) + ", r" + text(b)
 	}
-	return "r" + digits(a) + ", r" + digits(b) + ", r" + digits(c)
+	return "r" + text(a) + ", r" + text(b) + ", r" + text(c)
 }
 
 fn functionName(names[] text, index int) -> text {
 	if index < len(names) { return names[index]}
-	return "function " + digits(index) + "?"
+	return "function " + text(index) + "?"
 }
 
 fn hostName(id int) -> text {
 	let known[] text = [] text { "?", "raw.CLIOut", "raw.CLIErr", "raw.CLIArgs", "raw.ReadBoundedFile", "raw.TextValidUTF8"}
 	if id < len(known) { return known[id]}
-	return "host " + digits(id) + "?"
+	return "host " + text(id) + "?"
 }
 
 // hostCode names a host type code; 256 + k is the descriptor in text k.
@@ -4358,12 +4279,12 @@ fn hostCode(texts[] text, code int) -> text {
 	let known[] text = [] text { "?", "int", "bool", "text", "[]byte", "[]text", "[]int", "[]bool", "i64"}
 	if code < len(known) { return known[code]}
 	if code >= 256 { return quote(textAt(texts, code - 256))}
-	return "code " + digits(code)
+	return "code " + text(code)
 }
 
 fn textAt(texts[] text, index int) -> text {
 	if index < len(texts) { return texts[index]}
-	return "<text " + digits(index) + "?>"
+	return "<text " + text(index) + "?>"
 }
 
 // quote writes a text constant with escapes, cut at 60 bytes.
@@ -4387,13 +4308,13 @@ fn quote(value text) -> text {
 }
 
 fn signed(value int) -> text {
-	if value < 0 { return "-" + digits(0 - value)}
-	return digits(value)
+	if value < 0 { return "-" + text(0 - value)}
+	return text(value)
 }
 
 fn signed16(value int) -> text {
 	if value >= 32768 { return signed(value - 65536)}
-	return digits(value)
+	return text(value)
 }
 
 // add appends value's bytes: a listing grows by appending, not by
