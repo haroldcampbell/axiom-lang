@@ -140,6 +140,12 @@ use compiler.intrinsics
 //  114 ACLONE a, b, depth (a = a new array with b's length, element size
 //      and elements; at depth > 1 each element is an array, cloned to
 //      depth - 1; nil stays nil). b is read before a is written.
+// byte arithmetic is checked (M55 S05 C6, EQ-06): a result outside 0-255
+// fails "byte overflow", and a shift count outside 0-7 fails
+// "fixed-width shift count out of range". / % & | ^ on byte use the int
+// instructions, whose results stay in range.
+//  115 ADDB a, b, c   116 SUBB a, b, c   117 MULB a, b, c
+//  118 SHLB a, b, c   119 SHRB a, b, c
 // Result values are records: field 0 success, field 1 payload. A generic
 // function gets one hidden parameter per constrained type parameter, after
 // its own: the integer width it is called with (63 int, 32 i32, 64 i64, 0
@@ -181,7 +187,8 @@ fn OpNames() -> [] text {
 		"WK", "WADD", "WSUB", "WMUL", "WDIV", "WMOD", "WAND", "WOR", "WXOR", "WSHL", "WSHR", "WEQ",
 		"WLT", "WLE", "WFROM", "WTO", "WTOA", "WNEG", "DEREF", "DEADLINE", "CATCHCHK", "CLEANUP",
 		"CLEANED", "REQUIRE", "PROTECT", "MOVE", "DROP", "JEQ", "JNE", "JLT", "JLE", "JEQI", "JNEI", "JLTI", "JLEI",
-		"JGTI", "JGEI", "NATIVE", "AEQ", "ATOA", "UNBOX", "SHL32", "SHR32", "ACLONE"}
+		"JGTI", "JGEI", "NATIVE", "AEQ", "ATOA", "UNBOX", "SHL32", "SHR32", "ACLONE",
+		"ADDB", "SUBB", "MULB", "SHLB", "SHRB"}
 }
 
 // CanFail reports an instruction that can stop the run with a failure or
@@ -194,7 +201,7 @@ fn CanFail(op int) -> bool {
 	if op >= 38 && op <= 47 { return true}
 	if op == 52 || op == 53 || op == 56 || op == 57 || op == 58 || op == 65 || op == 66 || op == 68 { return true}
 	if op >= 71 && op <= 76 || op == 80 || op == 81 || op == 86 || op == 88 { return true}
-	return op == 89 || op == 94 || op == 108 || op == 110 || op == 111 || op == 112 || op == 113
+	return op == 89 || op == 94 || op == 108 || op == 110 || op == 111 || op == 112 || op == 113 || op >= 115 && op <= 119
 }
 fn HostSet() -> int { return 1}
 
@@ -839,7 +846,7 @@ fn writesReference(op int) -> bool {
 	// Scalar results in a.
 	if op == 1 || op == 2 || (op >= 4 && op <= 14) || op == 21 || op == 22 || op == 25 || op == 27 { return false}
 	if op >= 31 && op <= 44 { return false}
-	if op == 60 || op == 62 || op == 63 || (op >= 71 && op <= 86) || op == 88 || op == 112 || op == 113 { return false}
+	if op == 60 || op == 62 || op == 63 || (op >= 71 && op <= 86) || op == 88 || op == 112 || op == 113 || op >= 115 && op <= 119 { return false}
 	// a is not a written register.
 	if op == 0 || op == 15 || op == 16 || op == 17 || op == 18 || op == 19 || op == 29 || op == 30 { return false}
 	if op == 47 || op == 52 || op == 53 || op == 58 || op == 59 || op == 65 || op == 67 || op == 68 { return false}
@@ -1923,6 +1930,16 @@ fn incdec(e Emitter, node frontend.BodyNode) -> bool {
 		}
 		return store(e, target, current)
 	}
+	if kind == "byte" {
+		// ADDB checks the range (M55-EQ-06).
+		let current int = temp(e)
+		if ! into(e, target, current) { return false}
+		let one int = temp(e)
+		loadInteger(e, one, step)
+		emit(e, 115, current, current, one)
+		span(e, node.Token.Start)
+		return store(e, target, current)
+	}
 	if kind != "int" && kind != "i32" {
 		return fail(e, node.Token.Start, node.Token.Value + " on " + target.Checked.Type)
 	}
@@ -2841,6 +2858,19 @@ fn arithmetic(e Emitter, start int, operator text, kind text, destination int, l
 			return arithmetic(e, start, operator, "int", destination, left, right)
 		}
 		return fail(e, start, "i32 operator " + operator)
+	}
+	if kind == "byte" {
+		var op int = 0
+		if operator == "+" { op = 115}
+		if operator == "-" { op = 116}
+		if operator == "*" { op = 117}
+		if operator == "<<" { op = 118}
+		if operator == ">>" { op = 119}
+		if op > 0 {
+			emit(e, op, destination, left, right)
+			span(e, start)
+			return true
+		}
 	}
 	if kind != "int" && kind != "byte" && kind != "bool" {
 		if operator != "==" && operator != "!=" { return fail(e, start, "operator " + operator + " on " + kind)}

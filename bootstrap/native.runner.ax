@@ -9118,10 +9118,33 @@ fn vmTraceLeave(vm int, base int, success bool) {
 }
 
 // vmNarrowOp runs the checked i32 operations (38-42, 44, and the shifts
-// SHL32 and SHR32, 112-113), the bitwise ones (33-37) and ACLONE (114);
-// false after a failure. They are cold, so they live here to leave
-// vmExecuteLoop frame room for the fused branches.
+// SHL32 and SHR32, 112-113), the bitwise ones (33-37), ACLONE (114) and
+// the checked byte operations (115-119); false after a failure. They are
+// cold, so they live here to leave vmExecuteLoop frame room for the fused
+// branches.
 fn vmNarrowOp(vm int, base int, op int, a int, b int, c int) -> bool {
+	if op >= 115 {
+		// byte arithmetic leaves 0-255 only by overflowing (M55-EQ-06).
+		// Operands are bytes, so no int result wraps first.
+		let left int = vmGet(base, b)
+		let right int = vmGet(base, c)
+		var value int = 0
+		if op >= 118 {
+			if right < 0 || right >= 8 {
+				vmFail(vm, "fixed-width shift count out of range")
+				return false
+			}
+			if op == 119 { value = left >> right} else { value = left << right}
+		} else if op == 115 { value = left + right
+		} else if op == 116 { value = left - right
+		} else { value = left * right}
+		if value >= 0 && value <= 255 {
+			vmSet(base, a, value)
+			return true
+		}
+		vmFail(vm, "byte overflow")
+		return false
+	}
 	if op == 114 {
 		vmSetPointer(base, a, vmClone(vmPointer(base, b), c))
 		return true

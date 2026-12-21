@@ -233,3 +233,23 @@ fn checkArrayWrite(name text, source text, line int) {
 	fixture_support.Require(checked.Stderr == name + ":" + raw.Decimal(line) + ":2: AX102: cannot assign through a let array or an array parameter\n",
 	name + ": check stderr: " + checked.Stderr)
 }
+
+// byte arithmetic traps on overflow (M55-EQ-06), as i32 and i64 do; the
+// walker wraps (an approved difference). Unary - on byte is refused.
+fn TestM55EQ06ByteOverflow() {
+	fixture_support.Stage("m55/eq", "eq")
+	expect(onVM("eq/byte_overflow.ax", "byte_overflow", [] text {}), fixture_support.ReadFixtureText("eq/byte_overflow.stdout"), "", 0)
+	let failed text = fixture_support.ReadFixtureText("eq/byte_overflow_failure.stdout")
+	let modes[] text = [] text { "add", "subtract", "multiply", "increment", "decrement", "shift", "any"}
+	for index := 0; index < len(modes); index ++ {
+		expect(test.RunAxiom([] text { "run", "byte_overflow.abf3.axb", "--", modes[index]}), failed, "runtime: byte overflow\n", 2)
+	}
+	expect(test.RunAxiom([] text { "run", "byte_overflow.abf3.axb", "--", "count"}), failed, "runtime: fixed-width shift count out of range\n", 2)
+}
+
+fn TestM55EQ06ByteNegation() {
+	fixture_support.WriteText("negate.ax", "module main\n\nfn main() -> i32 {\n\tlet a byte = byte(1)\n\tlet b byte = - a\n\treturn i32(int(b))\n}\n")
+	let checked test.CommandResult = test.RunAxiom([] text { "check", "negate.ax"})
+	fixture_support.Require(checked.ExitStatus == 1, "check exit " + raw.Decimal(checked.ExitStatus))
+	fixture_support.Require(checked.Stderr == "negate.ax:5:15: AX102: operator - requires a signed integer, not byte\n", "check stderr: " + checked.Stderr)
+}
