@@ -1,0 +1,149 @@
+module tooling.nearby
+use stdlib.text
+use tooling.common
+use tooling.json
+
+// Entries examined before a search gives up.
+fn entryLimit() -> int { return 200000}
+
+type Match struct {
+	Root text
+	Path text
+	Package text
+	Name text
+	Views[] text
+	Modules[] text
+}
+
+type Walk struct {
+	Seen int
+	Roots[] text
+}
+
+// Search lists the packages near packageRoot, sorted by path. It covers the
+// repository that contains the package, or the package's parent folder when
+// there is no repository. The message is empty unless the search stopped.
+fn Search(packageRoot text) -> ([] Match, text) {
+	let root text = physical(packageRoot)
+	let start text = searchRoot(root)
+	let walk Walk = Walk{ Seen: 0, Roots: [] text {}}
+	visit(walk, start)
+	var message text = ""
+	if walk.Seen >= entryLimit() {
+		message = "stopped searching " + start + " after " + raw.Decimal(entryLimit()) + " entries"
+	}
+	var matches[] Match = [] Match{}
+	let roots[] text = raw.SortText(walk.Roots)
+	for index := 0; index < len(roots); index ++ {
+		if roots[index] == root { continue}
+		let found, ok = describe(root, roots[index])
+		if ok { matches = append(matches, found)}
+	}
+	return matches, message
+}
+
+// Named keeps the packages whose name is key.
+fn Named(matches[] Match, key text) -> [] Match{
+	var named[] Match = [] Match{}
+	for index := 0; index < len(matches); index ++ {
+		if matches[index].Name == key { named = append(named, matches[index])}
+	}
+	return named
+}
+
+// Relative writes target relative to packageRoot, as axiom.json stores it.
+fn Relative(packageRoot text, target text) -> text {
+	let relative, related = raw.PathRelative(physical(packageRoot), physical(target))
+	if ! related { return target}
+	return relative
+}
+
+// Name is the last part of a package identity. A name that still has a
+// hyphen matches too, so the command that uses it can explain the fix.
+fn Name(identity text) -> text {
+	return common.Underscored(identity[text.LastIndexByte(identity, '/') + 1:])
+}
+
+fn searchRoot(root text) -> text {
+	var current text = root
+	for depth := 0; depth < 64; depth ++ {
+		if raw.PathKind(raw.PathJoin(current, ".git")) != "missing" { return current}
+		let parent text = raw.PathDir(current)
+		if parent == current || parent == "" { break}
+		current = parent
+	}
+	return raw.PathDir(root)
+}
+
+fn visit(walk Walk, directory text) {
+	let names, listed = [] text { directory}, false
+	for index := 0; listed && index < len(names) && walk.Seen < entryLimit(); index ++ {
+		walk.Seen = walk.Seen + 1
+		let name text = names[index]
+		if name == "" || name[0] == '.' || name == "build" || name == "node_modules" { continue}
+		let path text = raw.PathJoin(directory, name)
+		if name == "axiom.json" {
+			if raw.PathKind(path) == "file" { walk.Roots = append(walk.Roots, directory)}
+			continue
+		}
+		if raw.PathKind(path) == "directory" { visit(walk, path)}
+	}
+}
+
+fn describe(from text, root text) -> (Match, bool) {
+	let source, read = raw.ReadText(raw.PathJoin(root, "axiom.json"), 1048576)
+	if ! read { return Match{}, false}
+	let fields, object = json.Object(source)
+	if ! object { return Match{}, false}
+	let encoded, present = json.Field(fields, "package")
+	if ! present { return Match{}, false}
+	let identity, named = json.String(encoded)
+	if ! named { return Match{}, false}
+	var views[] text = [] text {}
+	var modules[] text = [] text {}
+	let seen map[text] bool = make(map[text] bool)
+	let viewSource, hasViews = json.Field(fields, "apiViews")
+	if hasViews {
+		let viewFields, valid = json.Object(viewSource)
+		if valid {
+			for index := 0; index + 1 < len(viewFields); index += 2 {
+				views = append(views, viewFields[index])
+				let exports, listed = json.StringArray(viewFields[index + 1])
+				if ! listed { continue}
+				for item := 0; item < len(exports); item ++ {
+					let dot int = text.LastIndexByte(exports[item], '.')
+					if dot <= 0 { continue}
+					let module text = exports[item][: dot]
+					if ! seen[module]{ modules = append(modules, module)}
+					seen[module] = true
+				}
+			}
+		}
+	}
+	if len(views) == 0 { modules = sourceModules(root)}
+	return Match{ Root: root, Path: Relative(from, root), Package: identity, Name: Name(identity),
+		Views: raw.SortText(views), Modules: raw.SortText(modules)}, true
+}
+
+// sourceModules lists a package's modules when it declares no view.
+fn sourceModules(root text) -> [] text {
+	let source text = raw.PathJoin(root, "src")
+	var modules[] text = [] text {}
+	let seen map[text] bool = make(map[text] bool)
+	let files[] text = raw.ListFiles(source, ".ax")
+	for index := 0; index < len(files); index ++ {
+		let relative, related = raw.PathRelative(source, files[index])
+		if ! related { continue}
+		let module, valid = common.ModuleForFile(relative)
+		if ! valid || module == "main" || seen[module]{ continue}
+		seen[module] = true
+		modules = append(modules, module)
+	}
+	return modules
+}
+
+fn physical(path text) -> text {
+	let resolved, status = raw.PhysicalPath(path)
+	if status != 0 { return raw.PathClean(path)}
+	return raw.PathClean(resolved)
+}

@@ -1,0 +1,247 @@
+module tooling.dependencies
+use stdlib.cli
+use stdlib.collections
+use stdlib.text
+use tooling.common
+use tooling.json
+use tooling.manifest
+use tooling.nearby
+use tooling.package
+
+fn Command(args[] text) -> int {
+	if args[0] == "fix" { return fix(args[1:])}
+	if args[0] == "add" { return add(args[1:])}
+	return find(args[1:])
+}
+
+// fix adds each missing dependency that has exactly one nearby match.
+fn fix(args[] text) -> int {
+	var root text = "."
+	if len(args) > 1 || len(args) == 1 && (args[0] == "" || args[0][0] == '-') { return usage("axiom pkg fix [ROOT]")}
+	if len(args) == 1 { root = args[0]}
+	let data, ok, message = package.Read(root)
+	if ! ok { return reject(message)}
+	var status int = 0
+	let missing[] text = package.Missing(data)
+	if len(missing) > 0 {
+		let matches, stopped = nearby.Search(root)
+		if stopped != "" { cli.Err(stopped + "\n")}
+		for index := 0; index < len(missing); index ++ {
+			if ! fixOne(root, missing[index], nearby.Named(matches, missing[index])) { status = 1}
+		}
+	}
+	var unused int = 0
+	for index := 0; index < len(data.Manifest.Dependencies); index ++ {
+		let key text = data.Manifest.Dependencies[index].Alias
+		if collections.ContainsText(data.Uses, key) { continue}
+		unused ++
+		cli.Out("unused " + key + "; to remove it, run: axiom pkg manifest dependency remove " + key + workspace(root) + "\n")
+	}
+	if len(missing) == 0 && unused == 0 { cli.Out("nothing to fix\n")}
+	return status
+}
+
+fn fixOne(root text, key text, named[] nearby.Match) -> bool {
+	if len(named) == 0 {
+		cli.Err("no package named " + key + " is nearby; run: axiom pkg add " + key + " PATH" + workspace(root) + "\n")
+		return false
+	}
+	if len(named) == 1 && len(named[0].Views) < 2 { return insert(root, key, named[0].Path, "") == 0}
+	cli.Err("choose one for " + key + ":\n")
+	for index := 0; index < len(named); index ++ {
+		let command text = "  axiom pkg add " + key + " " + package.ShellWord(shownPath(named[index].Root))
+		if len(named[index].Views) < 2 { cli.Err(command + workspace(root) + "\n")
+		} else {
+			for item := 0; item < len(named[index].Views); item ++ {
+				cli.Err(command + " --api " + named[index].Views[item] + workspace(root) + "\n")
+			}
+		}
+	}
+	return false
+}
+
+fn add(args[] text) -> int {
+	var words[] text = [] text {}
+	var api text = ""
+	var root text = "."
+	for index := 0; index < len(args); index ++ {
+		if(args[index] == "--api" || args[index] == "--workspace") && index + 1 < len(args) {
+			if args[index] == "--api" { api = args[index + 1]} else { root = args[index + 1]}
+			index ++
+		} else if args[index] != "" && args[index][0] != '-' { words = append(words, args[index])
+		} else { return usage("axiom pkg add KEY PATH [--api VIEW] [--workspace ROOT]")}
+	}
+	if len(words) != 2 { return usage("axiom pkg add KEY PATH [--api VIEW] [--workspace ROOT]")}
+	if ! common.Identifier(words[0]) { return reject("invalid dependency name " + words[0] + "; use letters, digits and _")}
+	// PATH is relative to the current folder, like any command argument.
+	if ! raw.IsRegular(raw.PathJoin(words[1], "axiom.json")) { return reject("no package at " + words[1])}
+	return insert(root, words[0], nearby.Relative(root, words[1]), api)
+}
+
+// insert checks the library, then adds one entry and leaves every other
+// byte of axiom.json as it was.
+fn insert(root text, key text, path text, api text) -> int {
+	let owner, ownerOK, ownerMessage = package.Read(root)
+	if ! ownerOK { return reject(ownerMessage)}
+	for index := 0; index < len(owner.Manifest.Dependencies); index ++ {
+		if owner.Manifest.Dependencies[index].Alias == key { return reject("dependency " + key + " already exists")}
+	}
+	var target text = path
+	if ! raw.IsAbs(target) { target = raw.PathJoin(package.CanonicalRoot(root), path)}
+	if ! raw.IsRegular(raw.PathJoin(target, "axiom.json")) { return reject("no package at " + path)}
+	let library, ok, message = package.Read(target)
+	if ! ok { return reject(message)}
+	let view, viewMessage = package.SelectedView(library.Manifest, api)
+	if viewMessage != "" { return reject(viewMessage)}
+	let manifestPath text = raw.PathJoin(root, "axiom.json")
+	let before, read = raw.ReadText(manifestPath, 1048576)
+	if ! read { return common.Operational("manifest", "cannot read " + manifestPath)}
+	var entry text = json.Quote(key) + ": { \"path\": " + json.Quote(path)
+	if api != "" { entry += ", \"api\": " + json.Quote(api)}
+	entry += " }"
+	let after, inserted = withDependency(before, entry)
+	if ! inserted { return reject(manifestPath + ": could not find the dependencies object")}
+	let checked, valid, problem = package.ParseManifest(after)
+	if ! valid { return reject(manifestPath + ": " + problem)}
+	let status int = manifest.Publish(manifestPath, before, after)
+	if status != 0 { return status}
+	cli.Out("added " + key + " -> " + path + "\n")
+	if raw.Exists(raw.PathJoin(root, "axiom.lock")) { cli.Out("axiom.lock is now out of date; update it with axiom pkg resolve\n")}
+	return 0
+}
+
+// withDependency inserts entry at the end of the top-level dependencies
+// object, following the indentation of the existing file.
+fn withDependency(source text, entry text) -> (text, bool) {
+	let open int = dependenciesObject(source)
+	if open < 0 { return source, false}
+	var close int = open + 1
+	var last int = open
+	var depth int = 1
+	for close < len(source) {
+		let current byte = source[close]
+		if current == '"' {
+			close = stringEnd(source, close)
+			last = close - 1
+			continue
+		}
+		if current == '{' || current == '[' { depth ++}
+		if current == '}' || current == ']' { depth --}
+		if depth == 0 { break}
+		if ! text.IsASCIISpace(current) { last = close}
+		close ++
+	}
+	if close >= len(source) { return source, false}
+	let outer text = lineIndent(source, open)
+	var unit text = outer
+	if unit == "" { unit = "  "}
+	var separator text = ","
+	if last == open { separator = ""}
+	return source[: last + 1] + separator + "\n" + outer + unit + entry + "\n" + outer + source[close:], true
+}
+
+// dependenciesObject is the offset of the object's opening brace.
+fn dependenciesObject(source text) -> int {
+	var depth int = 0
+	var index int = 0
+	for index < len(source) {
+		let current byte = source[index]
+		if current == '"' {
+			let end int = stringEnd(source, index)
+			var next int = end
+			for next < len(source) && text.IsASCIISpace(source[next]) { next ++}
+			if depth == 1 && source[index: end] == "\"dependencies\"" && next < len(source) && source[next] == ':' {
+				next ++
+				for next < len(source) && text.IsASCIISpace(source[next]) { next ++}
+				if next < len(source) && source[next] == '{' { return next}
+				return-1
+			}
+			index = end
+			continue
+		}
+		if current == '{' || current == '[' { depth ++}
+		if current == '}' || current == ']' { depth --}
+		index ++
+	}
+	return-1
+}
+
+fn stringEnd(source text, start int) -> int {
+	var index int = start + 1
+	for index < len(source) && source[index] != '"' {
+		if source[index] == '\\' { index ++}
+		index ++
+	}
+	return index + 1
+}
+
+fn lineIndent(source text, at int) -> text {
+	var start int = at
+	for start > 0 && source[start - 1] != '\n' { start --}
+	var end int = start
+	for end < len(source) && (source[end] == ' ' || source[end] == '\t') { end ++}
+	return source[start: end]
+}
+
+fn find(args[] text) -> int {
+	var root text = ""
+	var encoded bool = false
+	for index := 0; index < len(args); index ++ {
+		if args[index] == "--json" { encoded = true
+		} else if root == "" && args[index] != "" && args[index][0] != '-' { root = args[index]
+		} else { return usage("axiom pkg find [ROOT] [--json]")}
+	}
+	if root == "" { root = "."}
+	let data, ok, message = package.Read(root)
+	if ! ok { return reject(message)}
+	let matches, stopped = nearby.Search(root)
+	if stopped != "" { cli.Err(stopped + "\n")}
+	var items[] text = [] text {}
+	for index := 0; index < len(matches); index ++ {
+		let item nearby.Match = matches[index]
+		let key text = dependencyKey(root, data, item)
+		if encoded {
+			items = append(items, "{\"name\":" + json.Quote(item.Name) + ",\"path\":" + json.Quote(item.Path) + ",\"package\":" + json.Quote(item.Package) +
+			",\"views\":" + json.RenderStringArray(item.Views) + ",\"modules\":" + json.RenderStringArray(item.Modules) + ",\"dependency\":" + json.Quote(key) + "}")
+			continue
+		}
+		var line text = item.Name + "  " + item.Path + "  " + common.Join(item.Modules, ", ")
+		if key != "" { line += "  (dependency " + key + ")"}
+		cli.Out(line + "\n")
+	}
+	if encoded { cli.Out("{\"schema\":1,\"packages\":[" + common.Join(items, ",") + "]}\n")
+	} else if len(matches) == 0 { cli.Out("no packages nearby\n")}
+	return 0
+}
+
+// dependencyKey is the key that already refers to a nearby package, or "".
+fn dependencyKey(root text, data package.PackageData, item nearby.Match) -> text {
+	for index := 0; index < len(data.Manifest.Dependencies); index ++ {
+		let request package.Dependency = data.Manifest.Dependencies[index]
+		if request.Path == "" {
+			if request.Package == item.Package{ return request.Alias}
+			continue
+		}
+		var target text = request.Path
+		if ! raw.IsAbs(target) { target = raw.PathJoin(package.CanonicalRoot(root), target)}
+		if package.CanonicalRoot(target) == item.Root{ return request.Alias}
+	}
+	return ""
+}
+
+fn shownPath(target text) -> text { return nearby.Relative(".", target)}
+
+fn workspace(root text) -> text {
+	if package.CanonicalRoot(root) == package.CanonicalRoot(".") { return ""}
+	return " --workspace " + package.ShellWord(root)
+}
+
+fn reject(message text) -> int {
+	cli.Err(message + "\n")
+	return 1
+}
+
+fn usage(synopsis text) -> int {
+	cli.Err("usage: " + synopsis + "\nTry 'axiom pkg --help'.\n")
+	return 2
+}

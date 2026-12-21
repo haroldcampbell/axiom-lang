@@ -315,16 +315,20 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		let unit frontend.UnitInfo = program.Units[unitIndex]
 		// A package instance runs under its own module spelling
 		// (versioned__p1); its functions look records up by that name.
-		var runtime text = ""
-		for index := 0; index < len(unit.Functions) && runtime == ""; index ++ { runtime = unit.Functions[index].RuntimeModule}
+		// The plain spelling belongs to the package that isn't separated.
+		let runtime text = frontend.RuntimeModule(program, unit.Path, unit.Module)
+		let separate bool = runtime != unit.Module
 		for index := 0; index < len(unit.Records); index ++ {
 			let record frontend.RecordInfo = unit.Records[index]
 			let position int = len(e.Records)
 			e.Records = append(e.Records, record)
 			e.RecordModules = append(e.RecordModules, unit.Module)
-			e.RecordKeys[unit.Module + "." + record.Name] = position
-			if runtime != "" && runtime != unit.Module{ e.RecordKeys[runtime + "." + record.Name] = position}
-			if record.Module != "" { e.RecordKeys[record.Module + "." + record.Name] = position}
+			let plain, plainTaken = e.RecordKeys[unit.Module + "." + record.Name]
+			if ! separate || ! plainTaken { e.RecordKeys[unit.Module + "." + record.Name] = position}
+			if separate {
+				e.RecordKeys[runtime + "." + record.Name] = position
+				e.RecordKeys[frontend.NominalTypeKey(program, record.Path, record.Module, record.Name)] = position
+			}
 			var last int = 0
 			for at := 0; at < len(unit.Module); at ++ {
 				if unit.Module[at] == '.' { last = at + 1}
@@ -345,7 +349,8 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 			e.All = append(e.All, function)
 			e.AllModules = append(e.AllModules, module)
 			e.Keys[module + "." + function.Name] = position
-			if unit.Module != module { e.Keys[unit.Module + "." + function.Name] = position}
+			let plain, plainTaken = e.Keys[unit.Module + "." + function.Name]
+			if unit.Module != module && ! plainTaken { e.Keys[unit.Module + "." + function.Name] = position}
 		}
 	}
 	// Each macro use became an expansion: a function of the macro's module
@@ -1102,7 +1107,8 @@ fn zero(e Emitter, node frontend.BodyNode, declared text, target int) -> bool {
 	}
 	// A fixed array holds N zero elements (M55-EQ-05).
 	if arrayDepth(declared) > 0 { return zeroArray(e, node, declared, target)}
-	if kind == "bytes" || kind == "words" || kind == "map" || len(kind) > 0 && kind[0] == '*' || record(e, declared) >= 0 || kind == "any" || isInterface(declared) {
+	if kind == "bytes" || kind == "words" || kind == "map" || len(kind) > 0 && kind[0] == '*' || record(e, declared) >= 0 || kind == "any" || isInterface(declared) ||
+	len(kind) > 2 && kind[: 3] == "fn(" {
 		emitTarget(e, 1, target, 0)
 		return true
 	}
@@ -1249,7 +1255,6 @@ fn recordComposite(e Emitter, node frontend.BodyNode, position int, target int) 
 fn mapComposite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	let key int = mapKey(e, node.Checked.Type)
 	if key == 0 { return fail(e, node.Token.Start, "map key in " + node.Checked.Type)}
-	if textIndex(compactType(node.Checked.Type), "interface") >= 0 { return fail(e, node.Token.Start, "interface elements in " + node.Checked.Type)}
 	let table int = temp(e)
 	emit(e, 55, table, key, 0)
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
@@ -1276,7 +1281,6 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if position >= 0 { return recordComposite(e, node, position, target)}
 	let kind text = typeKind(node.Checked.Type)
 	if kind != "bytes" && kind != "words" || len(node.EnumDefaults) > 0 { return fail(e, node.Token.Start, "composite " + node.Checked.Type + " in " + e.Module)}
-	if textIndex(compactType(node.Checked.Type), "interface") >= 0 { return fail(e, node.Token.Start, "interface elements in " + node.Checked.Type)}
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
 	let element text = anyElements(e, node.Checked.Type)
 	let array int = temp(e)
@@ -2246,15 +2250,16 @@ fn anyTypeName(e Emitter, type text) -> text {
 	return dynamicTypeName(e, type)
 }
 
-// anyElements is the element type of a container whose elements are any,
-// or "" (B1). It checks the spelling's end before splitting it.
+// anyElements is the element type of a container whose elements are any or
+// interface, which are stored boxed, or "" (B1). It checks the spelling's end before splitting it.
 fn anyElements(e Emitter, container text) -> text {
 	if e.RawAny{ return ""}
 	var end int = len(container)
 	for end > 0 && container[end - 1] == ' ' { end --}
-	if end < 3 || container[end - 3: end] != "any" { return ""}
+	// Most containers end in neither any nor interface; test that cheaply.
+	if end < 3 || container[end - 3: end] != "any" && container[end - 1] != 'e' && container[end - 1] != '}' { return ""}
 	let element text = elementType(container)
-	if anyText(element) { return element}
+	if anyText(element) || isInterface(element) { return element}
 	return ""
 }
 
@@ -2958,6 +2963,7 @@ fn unary(e Emitter, node frontend.BodyNode, target int) -> bool {
 		emit(e, 3, target, lookup(e, node.Operands[0].Token.Value), 0)
 		return true
 	}
+	if operator == "+" { return into(e, node.Operands[0], target)}
 	let value, ok = operand(e, node.Operands[0])
 	if ! ok { return false}
 	if operator == "-" && typeKind(node.Checked.Type) == "int" && len(node.Checked.IntegerParameter) == 0 {
@@ -3163,6 +3169,25 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		emitTarget(e, 20, target, textConstant(e, static))
 		return 0, true, true
 	}
+	if callee.Checked.Type == "builtin:new" {
+		// A one-field cell that holds the type's zero value, as for &x.
+		let saved int = e.Next
+		let cell int = temp(e)
+		let value int = temp(e)
+		if ! zero(e, node, node.Checked.Type[1:], value) { return 0, true, false}
+		emit(e, 50, cell, 1, 0)
+		emit(e, 52, cell, 0, value)
+		emit(e, 3, target, cell, 0)
+		e.Next = saved
+		return 0, true, true
+	}
+	if callee.Checked.Type == "builtin:cap" {
+		// A slice's capacity is its length: append grows it in place.
+		let value, ok = operand(e, arguments[0])
+		if ! ok { return 0, true, false}
+		emit(e, 27, target, value, 0)
+		return 0, true, true
+	}
 	if name == "len" && len(arguments) == 1 {
 		let kind text = typeKind(known(e, arguments[0]))
 		let value, ok = operand(e, arguments[0])
@@ -3175,7 +3200,6 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 	if name == "append" && len(arguments) >= 2 {
 		let kind text = typeKind(arguments[0].Checked.Type)
 		if kind != "bytes" && kind != "words" || node.Token.Value == "..." { return 0, true, fail(e, node.Token.Start, "append to " + arguments[0].Checked.Type)}
-		if textIndex(compactType(arguments[0].Checked.Type), "interface") >= 0 { return 0, true, fail(e, node.Token.Start, "append to " + arguments[0].Checked.Type)}
 		let array, ok = operand(e, arguments[0])
 		if ! ok { return 0, true, false}
 		let element text = anyElements(e, arguments[0].Checked.Type)
@@ -3212,12 +3236,17 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		span(e, node.Token.Start)
 		return 0, true, true
 	}
-	if name == "make" && len(arguments) == 2 {
+	if name == "make" && (len(arguments) == 2 || len(arguments) == 3) {
 		let kind text = typeKind(node.Checked.Type)
 		if kind != "bytes" && kind != "words" { return 0, true, fail(e, node.Token.Start, "make of " + node.Checked.Type)}
 		let size int = elementSize(node.Checked.Type)
 		let length, ok = operand(e, arguments[1])
 		if ! ok { return 0, true, false}
+		if len(arguments) == 3 {
+			// The capacity is a hint; only its effects are kept.
+			let _, hinted = operand(e, arguments[2])
+			if ! hinted { return 0, true, false}
+		}
 		emit(e, 26, target, length, size)
 		span(e, node.Token.Start)
 		return 0, true, true

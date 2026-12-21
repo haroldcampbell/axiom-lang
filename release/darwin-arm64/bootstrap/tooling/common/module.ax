@@ -28,3 +28,59 @@ fn Identifier(value text) -> bool {
 fn DigestText(value text) -> text {
 	return raw.Hex(raw.SHA256([] byte(value)))
 }
+
+// ModuleForFile names the module that owns a source file, given relative to
+// the source root. A hyphen in a folder name is an underscore in the module.
+fn ModuleForFile(file text) -> (text, bool) {
+	let slash int = text.LastIndexByte(file, '/')
+	if slash < 0 { return "main", true}
+	let directory text = file[: slash]
+	var module text = ""
+	var start int = 0
+	for index := 0; index <= len(directory); index ++ {
+		if index == len(directory) || directory[index] == '/' {
+			let segment text = Underscored(directory[start: index])
+			if ! Identifier(segment) { return "", false}
+			if module != "" { module += "."}
+			module += segment
+			start = index + 1
+		}
+	}
+	return module, true
+}
+
+fn Underscored(value text) -> text {
+	var result text = ""
+	for index := 0; index < len(value); index ++ {
+		if value[index] == '-' { result += "_"} else { result += value[index: index + 1]}
+	}
+	return result
+}
+
+// PackageProblem explains why a package identity is not valid, or returns "".
+// The publisher follows DNS rules. The name follows module naming.
+fn PackageProblem(value text) -> text {
+	let slash int = text.LastIndexByte(value, '/')
+	if slash <= 0 || slash + 1 == len(value) { return "invalid package identity " + value + "; expected publisher/name"}
+	let publisher text = value[: slash]
+	let name text = value[slash + 1:]
+	var separated bool = true
+	for index := 0; index < len(publisher); index ++ {
+		let current byte = publisher[index]
+		let separator bool = current == '.' || current == '-' || current == '/'
+		if separator && separated || ! separator && ! text.IsASCIILower(current) && ! text.IsASCIIDigit(current) {
+			return "invalid package identity " + value + "; the publisher uses lowercase letters, digits, dots and hyphens"
+		}
+		separated = separator
+	}
+	if separated { return "invalid package identity " + value + "; the publisher uses lowercase letters, digits, dots and hyphens"}
+	var valid bool = text.IsASCIILower(name[0])
+	var hyphen bool = false
+	for index := 0; index < len(name); index ++ {
+		if name[index] == '-' { hyphen = true
+		} else if ! text.IsASCIILower(name[index]) && ! text.IsASCIIDigit(name[index]) && name[index] != '_' { valid = false}
+	}
+	if ! valid { return "invalid package identity " + value + "; the name starts with a lowercase letter and uses lowercase letters, digits and _"}
+	if hyphen { return "invalid package identity " + value + "; write " + publisher + "/" + Underscored(name)}
+	return ""
+}
