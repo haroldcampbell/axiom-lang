@@ -296,6 +296,33 @@ fn TestM59Case5916FixAddsOneEntry() {
 	fixture_support.RequireText(command([] text { "pkg", "fix", "app"}, 0).Stdout, "unused html_views; to remove it, run: axiom pkg manifest dependency remove html_views --workspace app")
 }
 
+fn TestM59Case5925FixCorrectsPackageNames() {
+	let released text = "\n    \"old\": { \"package\": \"my-team.dev/html-views\", \"release\": \"1.0.0\", \"api\": \"1\", \"x-package\": \"a/b-c\" }\n  "
+	let corrected text = "\n    \"old\": { \"package\": \"my-team.dev/html_views\", \"release\": \"1.0.0\", \"api\": \"1\", \"x-package\": \"a/b-c\" }\n  "
+	write("app/axiom.json", manifest("test-app", released, ""))
+	write("app/src/main.ax", "module main\n\nfn main() -> i32 { return 0 }\n")
+	rejects("app", "write example.com/test_app, or run: axiom pkg fix app")
+	let result test.CommandResult = command([] text { "pkg", "fix", "app"}, 0)
+	fixture_support.RequireText(result.Stdout, "renamed example.com/test-app -> example.com/test_app\nrenamed my-team.dev/html-views -> my-team.dev/html_views\nunused old;")
+	same("app/axiom.json", manifest("test_app", corrected, ""))
+	// One run corrects a name and adds what is missing.
+	library("views", "html_views", view(), "42")
+	write("app/axiom.json", manifest("test-app", "", ""))
+	write("app/src/main.ax", "module main\nuse template from html_views\n\nfn main() -> i32 { return template.Answer() }\n")
+	command([] text { "pkg", "fix", "app"}, 0)
+	prints("app", "app.axb", "42")
+	fixture_support.Require(command([] text { "pkg", "fix", "app"}, 0).Stdout == "nothing to fix\n", "a second fix changed something")
+	// Another package is not edited; the message says how to fix it.
+	library("views", "html-views", view(), "42")
+	write("app/axiom.json", manifest("app", "", ""))
+	fixture_support.RequireText(command([] text { "pkg", "fix", "app"}, 1).Stderr, "views/axiom.json: invalid package identity example.com/html-views; write example.com/html_views, or run: axiom pkg fix")
+	fixture_support.RequireText(fixture_support.ReadFixtureText("views/axiom.json"), "example.com/html-views")
+	// A name that _ does not repair stays.
+	write("app/axiom.json", manifest("1-app", "", ""))
+	fixture_support.RequireText(command([] text { "pkg", "fix", "app"}, 1).Stderr, "the name starts with a lowercase letter")
+	same("app/axiom.json", manifest("1-app", "", ""))
+}
+
 fn TestM59Case5917FixListsChoices() {
 	library("one", "html_views", view(), "42")
 	library("two", "html_views", view() + ", \"2\": [\"template.Other\"]", "42")

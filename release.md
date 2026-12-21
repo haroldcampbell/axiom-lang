@@ -4,6 +4,13 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M59 S06 · Correct package names
+
+- `axiom pkg fix` writes `_` for `-` in the package names in `axiom.json`, for
+  the package itself and for the released packages it requests. It prints each
+  change and leaves every other byte alone. Other commands that reject such a
+  name now say to run it.
+
 ## M59 · Source dependencies and explicit imports
 
 - `use MODULE from KEY` imports a module of the dependency KEY in

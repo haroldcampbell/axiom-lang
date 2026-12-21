@@ -14,11 +14,14 @@ fn Command(args[] text) -> int {
 	return find(args[1:])
 }
 
-// fix adds each missing dependency that has exactly one nearby match.
+// fix corrects package names in axiom.json, then adds each missing
+// dependency that has exactly one nearby match.
 fn fix(args[] text) -> int {
 	var root text = "."
 	if len(args) > 1 || len(args) == 1 && (args[0] == "" || args[0][0] == '-') { return usage("axiom pkg fix [ROOT]")}
 	if len(args) == 1 { root = args[0]}
+	let renamed, failed = fixNames(root)
+	if failed != 0 { return failed}
 	let data, ok, message = package.Read(root)
 	if ! ok { return reject(message)}
 	var status int = 0
@@ -37,8 +40,77 @@ fn fix(args[] text) -> int {
 		unused ++
 		cli.Out("unused " + key + "; to remove it, run: axiom pkg manifest dependency remove " + key + workspace(root) + "\n")
 	}
-	if len(missing) == 0 && unused == 0 { cli.Out("nothing to fix\n")}
+	if ! renamed && len(missing) == 0 && unused == 0 { cli.Out("nothing to fix\n")}
 	return status
+}
+
+// fixNames writes _ for - in the name part of the package's own identity and
+// of the packages it requests. Every other byte stays as it was.
+fn fixNames(root text) -> (bool, int) {
+	let path text = raw.PathJoin(root, "axiom.json")
+	let before, read = raw.ReadText(path, 1048576)
+	if ! read { return false, 0}
+	let after, changes = withPackageNames(before)
+	if len(changes) == 0 { return false, 0}
+	let status int = manifest.Publish(path, before, after)
+	if status != 0 { return false, status}
+	for index := 0; index < len(changes); index ++ { cli.Out("renamed " + changes[index] + "\n")}
+	noteLock(root)
+	return true, 0
+}
+
+// withPackageNames corrects the top-level "package" and the "package" of each
+// entry in "dependencies", and describes each change.
+fn withPackageNames(source text) -> (text, [] text) {
+	var result text = ""
+	var changes[] text = [] text {}
+	var copied int = 0
+	var depth int = 0
+	var section text = ""
+	var index int = 0
+	for index < len(source) {
+		let current byte = source[index]
+		if current == '{' || current == '[' { depth ++}
+		if current == '}' || current == ']' { depth --}
+		if current != '"' {
+			index ++
+			continue
+		}
+		let end int = stringEnd(source, index)
+		if end > len(source) { break}
+		let value int = valueStart(source, end)
+		let key text = source[index: end]
+		index = end
+		if value < 0 { continue}
+		if depth == 1 { section = key}
+		if key != "\"package\"" || value >= len(source) || source[value] != '"' { continue}
+		if depth != 1 && (depth != 3 || section != "\"dependencies\"") { continue}
+		index = stringEnd(source, value)
+		if index > len(source) { break}
+		let identity, valid = json.String(source[value: index])
+		if ! valid { continue}
+		let corrected text = common.CorrectedPackage(identity)
+		if corrected == "" { continue}
+		result += source[copied: value] + json.Quote(corrected)
+		copied = index
+		changes = append(changes, identity + " -> " + corrected)
+	}
+	return result + source[copied:], changes
+}
+
+// valueStart is where the value of the key that ends at end starts, or -1
+// when the string is not a key.
+fn valueStart(source text, end int) -> int {
+	var next int = end
+	for next < len(source) && text.IsASCIISpace(source[next]) { next ++}
+	if next >= len(source) || source[next] != ':' { return-1}
+	next ++
+	for next < len(source) && text.IsASCIISpace(source[next]) { next ++}
+	return next
+}
+
+fn noteLock(root text) {
+	if raw.Exists(raw.PathJoin(root, "axiom.lock")) { cli.Out("axiom.lock is now out of date; update it with axiom pkg resolve\n")}
 }
 
 fn fixOne(root text, key text, named[] nearby.Match) -> bool {
@@ -106,7 +178,7 @@ fn insert(root text, key text, path text, api text) -> int {
 	let status int = manifest.Publish(manifestPath, before, after)
 	if status != 0 { return status}
 	cli.Out("added " + key + " -> " + path + "\n")
-	if raw.Exists(raw.PathJoin(root, "axiom.lock")) { cli.Out("axiom.lock is now out of date; update it with axiom pkg resolve\n")}
+	noteLock(root)
 	return 0
 }
 
@@ -148,11 +220,8 @@ fn dependenciesObject(source text) -> int {
 		let current byte = source[index]
 		if current == '"' {
 			let end int = stringEnd(source, index)
-			var next int = end
-			for next < len(source) && text.IsASCIISpace(source[next]) { next ++}
-			if depth == 1 && source[index: end] == "\"dependencies\"" && next < len(source) && source[next] == ':' {
-				next ++
-				for next < len(source) && text.IsASCIISpace(source[next]) { next ++}
+			let next int = valueStart(source, end)
+			if depth == 1 && source[index: end] == "\"dependencies\"" && next >= 0 {
 				if next < len(source) && source[next] == '{' { return next}
 				return-1
 			}
