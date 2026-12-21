@@ -2,15 +2,13 @@ module m55Eq
 use std.test
 use fixture_support
 
-// M55-EQ-01: VM regression cases for the approved walker differences in
-// testdata/m55/eq01/approved.tsv. The walker gets no fixes (EQ-03 deletes
-// it), so each case checks the VM against checked-in expected output.
+// M55 S05: language behavior the VM defines, where the tree walker that
+// EQ-03 retired was wrong or lacked it. Each case checks a run against
+// checked-in expected output.
 
 fn onVM(source text, name text, arguments[] text) -> test.CommandResult{
-	let built test.CommandResult = test.RunAxiomWith(test.Command{
-		Args: [] text { "build", "-o", name + ".abf3.axb", source}, Environment: [] text { "AXIOM_ABF3=1"}})
-	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + source + " failed: " + built.Stderr)
-	var runArguments[] text = [] text { "run", name + ".abf3.axb", "--"}
+	fixture_support.Run([] text { "build", "-o", name + ".axb", source}, 0)
+	var runArguments[] text = [] text { "run", name + ".axb", "--"}
 	for index := 0; index < len(arguments); index ++ { runArguments = append(runArguments, arguments[index])}
 	return test.RunAxiom(runArguments)
 }
@@ -21,16 +19,14 @@ fn expect(run test.CommandResult, stdout text, stderr text, status i32) {
 	fixture_support.Require(run.Stderr == stderr, "stderr differs\nexpected: " + stderr + "\nVM: " + run.Stderr)
 }
 
-// Omitted struct-literal fields hold zero values (walker: <nil>, and a
-// nested text unequal to ""). Inspection's checked-body fingerprints and
+// Omitted struct-literal fields hold zero values. Inspection's checked-body fingerprints and
 // the cost report's bounds depend on it.
 fn TestM55EQ01ZeroValues() {
 	fixture_support.Stage("m55/eq", "eq")
 	expect(onVM("eq/zero_values.ax", "zero_values", [] text {}), fixture_support.ReadFixtureText("eq/zero_values.stdout"), "", 0)
 }
 
-// A driver without an entry for the command says so (walker: "unsupported
-// Axiom program").
+// A driver without an entry for the command says so.
 fn TestM55EQ01DriverWithoutEntry() {
 	fixture_support.Stage("m18/bootstrap-pair-driver.ax", "driver.ax")
 	expect(onVM("driver.ax", "driver", [] text { "build-pair", "first source", "first output"}),
@@ -38,8 +34,6 @@ fn TestM55EQ01DriverWithoutEntry() {
 }
 
 // any is dynamic (S05 B1): a value entering any is boxed with its type.
-// The walker prints a bool inside any as 0 or 1, compares it equal to 1,
-// and does not check conversions out of any.
 fn expectAny(name text, stderr text, status i32) {
 	fixture_support.Stage("m55/eq", "eq")
 	expect(onVM("eq/" + name + ".ax", name, [] text {}), fixture_support.ReadFixtureText("eq/" + name + ".stdout"), stderr, status)
@@ -63,7 +57,7 @@ fn TestM55EQ01AnyReference() { expectAny("any_reference", "", 0)}
 fn TestM55EQ01AnyConditions() { expectAny("any_conditions", "", 0)}
 
 // The checker refuses an operator other than == and != on two any values,
-// so check and build agree on every engine.
+// so check and build agree.
 fn TestM55EQ01AnyTwoOperands() {
 	fixture_support.Stage("m55/eq", "eq")
 	let checked test.CommandResult = test.RunAxiom([] text { "check", "eq/any_two_operands.ax"})
@@ -73,8 +67,7 @@ fn TestM55EQ01AnyTwoOperands() {
 }
 
 // Arrays are values (S05 B2): []E(array) copies the elements into a new
-// slice. The walker returns a slice that shares the array's storage and
-// cannot append to it.
+// slice.
 fn TestM55EQ01ArrayToSlice() {
 	fixture_support.Stage("m55/eq", "eq")
 	expect(onVM("eq/array_to_slice.ax", "array_to_slice", [] text {}), fixture_support.ReadFixtureText("eq/array_to_slice.stdout"), "", 0)
@@ -91,28 +84,21 @@ fn TestM55EQ01ArrayConversionTypes() {
 }
 
 // The emitter lowers & | ^ << >> on i32 and a literal shifted by an int
-// count (S05 B3); the shifts are checked as on the walker.
+// count (S05 B3); the shifts are checked.
 fn TestM55EQ01I32BitOperators() {
 	fixture_support.Stage("m55/eq", "eq")
 	expect(onVM("eq/bits_i32.ax", "bits_i32", [] text {}), fixture_support.ReadFixtureText("eq/bits_i32.stdout"), "", 0)
 	let failed text = fixture_support.ReadFixtureText("eq/bits_i32_failure.stdout")
-	expect(test.RunAxiom([] text { "run", "bits_i32.abf3.axb", "--", "count"}), failed, "runtime: fixed-width shift count out of range\n", 2)
-	expect(test.RunAxiom([] text { "run", "bits_i32.abf3.axb", "--", "negative"}), failed, "runtime: fixed-width shift count out of range\n", 2)
-	expect(test.RunAxiom([] text { "run", "bits_i32.abf3.axb", "--", "overflow"}), failed, "runtime: i32 overflow\n", 2)
+	expect(test.RunAxiom([] text { "run", "bits_i32.axb", "--", "count"}), failed, "runtime: fixed-width shift count out of range\n", 2)
+	expect(test.RunAxiom([] text { "run", "bits_i32.axb", "--", "negative"}), failed, "runtime: fixed-width shift count out of range\n", 2)
+	expect(test.RunAxiom([] text { "run", "bits_i32.axb", "--", "overflow"}), failed, "runtime: i32 overflow\n", 2)
 }
 
 // int is 64 bits on the VM (S05 B4): the checker accepts 64-bit int
-// literals and a constant shift count of 63. The walker wraps at 63 bits,
-// and on the walker install the compiler that emits ABF v3 runs on the
-// walker too, so it parses such literals into 63-bit ints: there the case
-// checks only that build, check and run accept them.
+// literals and a constant shift count of 63.
 fn TestM55EQ01IntLiterals64() {
 	fixture_support.Stage("m55/eq", "eq")
-	let run test.CommandResult = onVM("eq/int_literals_64.ax", "int_literals_64", [] text {})
-	var top int = 4611686018427387903
-	top = top + 1
-	if top > 0 { expect(run, fixture_support.ReadFixtureText("eq/int_literals_64.stdout"), "", 0)
-	} else { fixture_support.Require(run.ExitStatus == 0, "walker-built run: " + run.Stderr)}
+	expect(onVM("eq/int_literals_64.ax", "int_literals_64", [] text {}), fixture_support.ReadFixtureText("eq/int_literals_64.stdout"), "", 0)
 	let checked test.CommandResult = test.RunAxiom([] text { "check", "eq/int_literals_64.ax"})
 	fixture_support.Require(checked.ExitStatus == 0, "check: " + checked.Stderr)
 }
@@ -126,8 +112,7 @@ fn TestM55EQ01EnumBindingBacking() {
 
 // Integer literals (S05 C1, M55-EQ-04): the front end reads each literal
 // once and records its value in decimal, so the emitter parses no
-// spellings and range checks compare values. The walker-format artifact
-// carries the value too, so both engines print the same.
+// spellings and range checks compare values.
 fn TestM55EQ04IntLiteralBases() {
 	fixture_support.Stage("m55/eq", "eq")
 	expect(onVM("eq/int_literals_bases.ax", "int_literals_bases", [] text {}), fixture_support.ReadFixtureText("eq/int_literals_bases.stdout"), "", 0)
@@ -185,7 +170,7 @@ fn TestM55EQ05ArrayElementNames() {
 }
 
 // An array literal has exactly N elements (Rust's rule), and array and
-// slice literals take no keys, so check and build agree on every engine.
+// slice literals take no keys, so check and build agree.
 fn TestM55EQ05ArrayLiteralDiagnostics() {
 	let cases[] text = [] text {
 		"[2] i32 = [2] i32 { 1, 2, 3, 4}", "18: AX102: array literal [2]i32 needs exactly 2 elements, found 4",
@@ -200,8 +185,7 @@ fn TestM55EQ05ArrayLiteralDiagnostics() {
 
 // Arrays are values (S05 C5, M55-EQ-05): storing an array from a binding,
 // field or element copies it with every array nested in it, and a zero
-// [N]T holds N zero elements. The walker shares arrays and its zero array
-// is empty (approved differences).
+// [N]T holds N zero elements.
 fn TestM55EQ05ArrayValues() {
 	fixture_support.Stage("m55/eq", "eq")
 	expect(onVM("eq/array_values.ax", "array_values", [] text {}), fixture_support.ReadFixtureText("eq/array_values.stdout"), "", 0)
@@ -215,7 +199,7 @@ fn TestM55EQ05ZeroArrays() {
 }
 
 // A let array and an array parameter are read-only, at every depth and
-// for every kind of assignment, so check and build agree on every engine.
+// for every kind of assignment, so check and build agree.
 fn TestM55EQ05ReadOnlyArrays() {
 	let statements[] text = [] text { "a[0] = 7", "a[1] += 1", "a[1]++", "g[1][0] = 9"}
 	for index := 0; index < len(statements); index ++ {
@@ -234,18 +218,17 @@ fn checkArrayWrite(name text, source text, line int) {
 	name + ": check stderr: " + checked.Stderr)
 }
 
-// byte arithmetic traps on overflow (M55-EQ-06), as i32 and i64 do; the
-// walker wraps (an approved difference). So does byte(n) for an n outside
-// 0-255 (C7). Unary - on byte and byte(300) are refused.
+// byte arithmetic traps on overflow (M55-EQ-06), as i32 and i64 do. So
+// does byte(n) for an n outside 0-255 (C7). Unary - on byte and byte(300) are refused.
 fn TestM55EQ06ByteOverflow() {
 	fixture_support.Stage("m55/eq", "eq")
 	expect(onVM("eq/byte_overflow.ax", "byte_overflow", [] text {}), fixture_support.ReadFixtureText("eq/byte_overflow.stdout"), "", 0)
 	let failed text = fixture_support.ReadFixtureText("eq/byte_overflow_failure.stdout")
 	let modes[] text = [] text { "add", "subtract", "multiply", "increment", "decrement", "shift", "any", "convert", "negative"}
 	for index := 0; index < len(modes); index ++ {
-		expect(test.RunAxiom([] text { "run", "byte_overflow.abf3.axb", "--", modes[index]}), failed, "runtime: byte overflow\n", 2)
+		expect(test.RunAxiom([] text { "run", "byte_overflow.axb", "--", modes[index]}), failed, "runtime: byte overflow\n", 2)
 	}
-	expect(test.RunAxiom([] text { "run", "byte_overflow.abf3.axb", "--", "count"}), failed, "runtime: fixed-width shift count out of range\n", 2)
+	expect(test.RunAxiom([] text { "run", "byte_overflow.axb", "--", "count"}), failed, "runtime: fixed-width shift count out of range\n", 2)
 }
 
 fn TestM55EQ06ByteNegation() {
@@ -274,4 +257,63 @@ fn TestM55EQ02ReleaseVerifierStarts() {
 	let started test.CommandResult = test.RunAxiomWith(test.Command{
 		Args: [] text { "verify", "release", "--evidence", "evidence"}, Environment: [] text { "AXIOM_CAPABILITIES=process.exec"}})
 	expect(started, "", "verify: qualification recipe must be a regular file inside the checkout\n", 1)
+}
+
+// EQ-03: the walker compared map keys as dynamic values. The VM's maps
+// compare text, integers, bool and enums; check refuses every other key, so
+// a program that checks also builds.
+fn TestM55EQ03MapKeys() {
+	fixture_support.Stage("m55/eq", "eq")
+	expect(onVM("eq/map_enum_keys.ax", "map_enum_keys", [] text {}), fixture_support.ReadFixtureText("eq/map_enum_keys.stdout"), "", 0)
+	refusedKey("any", "", "any", "map key must be text, bool, an integer or an enum, not any")
+	refusedKey("record", "", "Point", "map key must be text, bool, an integer or an enum, not Point")
+	refusedKey("parameter", "<K>", "K", "map key cannot be the type parameter K; take the map as a parameter")
+}
+
+fn refusedKey(name text, parameters text, key text, message text) {
+	fixture_support.WriteText(name + ".ax", "module main\n\ntype Point struct {\n\tX int\n}\n\nfn size" + parameters +
+	"() -> int {\n\tlet m map[" + key + "] int = make(map[" + key + "] int)\n\treturn len(m)\n}\n\nfn main() -> i32 { return 0}\n")
+	let checked test.CommandResult = test.RunAxiom([] text { "check", name + ".ax"})
+	fixture_support.Require(checked.ExitStatus == 1, name + ": check exit " + raw.Decimal(checked.ExitStatus))
+	fixture_support.RequireText(checked.Stderr, "AX102: " + message)
+}
+
+// A program run by the toolchain with a manifest reports its failure, as a
+// direct run does (the VM dropped the message until EQ-03).
+fn TestM55EQ03ManifestRunFailure() {
+	fixture_support.Stage("m55/eq", "eq")
+	let direct test.CommandResult = onVM("eq/any_range.ax", "any_range", [] text {})
+	fixture_support.WriteText("axiom.json", "{\"schema\":1,\"package\":\"example.axiom/run\",\"release\":\"1.0.0\",\"source\":\"src\",\"dependencies\":{},\"apiViews\":{}}\n")
+	let configured test.CommandResult = test.RunAxiom([] text { "run", "--manifest", "axiom.json", "any_range.axb"})
+	fixture_support.Require(configured.ExitStatus == 2 && configured.Stderr == direct.Stderr, "failure: " + configured.Stderr)
+	var damaged[] byte = fixture_support.ReadBytes("any_range.axb")
+	damaged[8] = 2
+	test.Assert(raw.AtomicWrite("format2.axb", damaged))
+	let refused test.CommandResult = test.RunAxiom([] text { "run", "--manifest", "axiom.json", "format2.axb"})
+	fixture_support.Require(refused.ExitStatus == 2, "format 2 ran")
+	fixture_support.RequireText(refused.Stderr, "artifact: unsupported Axiom binary version 2")
+}
+
+// Case 5517: every route that writes an artifact writes ABF v3: a build to
+// a named output, a managed build, a cache miss and a cache hit. No
+// environment variable selects another format.
+fn TestM55EQ03ArtifactFormat() {
+	fixture_support.Stage("m55/eq", "eq")
+	let source text = "eq/zero_values.ax"
+	requireFormat3([] text { "build", "-o", "named.axb", source}, [] text {}, "named.axb")
+	requireFormat3([] text { "build", source}, [] text {}, "build/zero_values.axb")
+	requireFormat3([] text { "build", "-o", "miss.axb", source}, [] text { "AXIOM_COMPILER_CACHE=cache"}, "miss.axb")
+	requireFormat3([] text { "build", "-o", "hit.axb", source}, [] text { "AXIOM_COMPILER_CACHE=cache"}, "hit.axb")
+	requireFormat3([] text { "build", "-o", "switched.axb", source}, [] text { "AXIOM_ABF3=0"}, "switched.axb")
+	fixture_support.EqualFiles("named.axb", "hit.axb")
+	fixture_support.EqualFiles("named.axb", "switched.axb")
+}
+
+fn requireFormat3(arguments[] text, environment[] text, path text) {
+	let built test.CommandResult = test.RunAxiomWith(test.Command{ Args: arguments, Environment: environment})
+	fixture_support.Require(built.ExitStatus == 0, path + ": build failed: " + built.Stderr)
+	let bytes[] byte = fixture_support.ReadBytes(path)
+	// The AXIOMABF header names format 3 (a u16); the payload starts "ABF3".
+	fixture_support.Require(len(bytes) > 56 && text(bytes[: 8]) == "AXIOMABF" && bytes[8] == 3 && bytes[9] == 0 &&
+	text(bytes[52: 56]) == "ABF3", path + " is not an ABF v3 artifact")
 }

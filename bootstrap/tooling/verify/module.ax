@@ -673,12 +673,13 @@ fn recordLegacyEquivalenceInputs(probe NativeProbe) -> bool {
 	let runner, hasRunner = digest(probe.Runner)
 	let compiler, hasCompiler = digest(probe.Compiler)
 	let report, hasReport = digest(probe.Report.Root + "/legacy-equivalence.tsv")
-	// The installed compiler-controls test emits the checked-integers report.
+	// The installed compiler-controls test emits the report; the reference
+	// names the corpus, and the accepted ABF v3 table the report's digest.
 	if ! hasReference || ! hasExpected || ! hasCorpus || ! hasRunner || ! hasCompiler || ! hasReport ||
 	! raw.TextContains(reference, "revision=21487c1102476acdb93eeb49e881cf757daca2f6\n") ||
 	! raw.TextContains(reference, "corpus_sha256=" + corpus + "\n") ||
-	! raw.TextContains(reference, "checked_integers_report_sha256=" + report + "\n") {
-		return failure("legacy checked-integer report or corpus differs from its accepted reference")
+	! raw.TextContains("\n" + expected, "\nreport|" + report + "\n") {
+		return failure("legacy equivalence report or corpus differs from its accepted reference")
 	}
 	return record(probe.Report, "legacy-reference.txt", reference) &&
 	record(probe.Report, "legacy-accepted-artifacts.tsv", expected) &&
@@ -701,7 +702,7 @@ fn forbiddenToolEnvironment(axiom text, clean text, scratch text, evidence Evide
 	if ! job(evidence, "build-sentinel-backend", axiom,
 	[] text { "build", "-o", backend, raw.PathJoin(clean, backendSource)}, env, 120000, evidence.MemoryFloor) ||
 	! job(evidence, "build-sentinel", axiom,
-	[] text { "build", "-o", artifact, verificationInput(evidence, clean, "forbiddenTool")}, nativeEnvironment(env), 30000, 0) ||
+	[] text { "build", "-o", artifact, verificationInput(evidence, clean, "forbiddenTool")}, env, 30000, 0) ||
 	! job(evidence, "emit-sentinel", axiom,
 	[] text { "run", backend, "--", "build", "-o", sentinel, artifact}, env, 30000, 0) {
 		return env, false
@@ -744,15 +745,9 @@ fn copyEnvironment(environment[] text) -> [] text {
 	return copy
 }
 
-// Native probe programs are built as ABF v3, the only input the native
-// backend lowers (M55 I3); S05 makes it the default.
-fn nativeEnvironment(environment[] text) -> [] text {
-	return append(copyEnvironment(environment), "AXIOM_ABF3=1")
-}
-
 fn compileProbe(probe NativeProbe, label text, source text, destination text) -> bool {
 	return job(probe.Report, "compile-" + label, probe.Runner,
-	[] text { "run", probe.Compiler, "--", "build", "-o", destination, source}, nativeEnvironment(probe.SubjectEnv), 30000, 0)
+	[] text { "run", probe.Compiler, "--", "build", "-o", destination, source}, probe.SubjectEnv, 30000, 0)
 }
 
 fn compilerTokenLimitJob(probe NativeProbe) -> (ReleaseJob, bool) {
@@ -1019,7 +1014,7 @@ fn verifyNativeRejections(probe NativeProbe) -> bool {
 	// happens when the probe is built.
 	if ! jobExpected(probe.Report, "compile-unsupported", probe.Runner,
 	[] text { "run", probe.Compiler, "--", "build", "-o", stem + "unsupported.axb", probeInput(probe, "unsupported")},
-	nativeEnvironment(probe.SubjectEnv), 30000, 0, 2) ||
+	probe.SubjectEnv, 30000, 0, 2) ||
 	! evidenceContains(probe.Report, "compile-unsupported.stderr", "abf3: unsupported name go") ||
 	! jobExpected(probe.Report, "compile-unresolved", probe.Runner,
 	[] text { "run", probe.Compiler, "--", "build", "-o", stem + "unresolved-source.axb", probeInput(probe, "unresolved")},

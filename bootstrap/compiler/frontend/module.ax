@@ -2295,6 +2295,13 @@ fn enumLookup(program FrontProgram, unit UnitInfo, name text) -> EnumInfo{
 	return enumByIdentity(program, "enum:" + typeKey(program, unit, name))
 }
 
+// NamesEnum reports whether a type name written in the source at path is an
+// enum's.
+fn NamesEnum(program FrontProgram, path text, name text) -> bool {
+	let unit int = program.UnitByPath[path] - 1
+	return unit >= 0 && enumLookup(program, program.Units[unit], name).Name != ""
+}
+
 fn typeKey(program FrontProgram, unit UnitInfo, name text) -> text {
 	if unit.TypeKeys == nil { unit.TypeKeys = make(map[text] text)}
 	let cached, found = unit.TypeKeys[name]
@@ -4197,7 +4204,7 @@ fn checkIntegerLiteral(context SemanticContext, node BodyNode, wanted text) -> b
 	let spelling text = signedDecimal(node)
 	if spelling == "" { return false}
 	let negative bool = spelling[0] == '-'
-	// int is 64 bits on the VM (M55 S03, S05 B4); the walker keeps 63.
+	// int is 64 bits (M55 S03, S05 B4).
 	var limit text = "9223372036854775807"
 	var width text = "int"
 	if negative { limit = "9223372036854775808"}
@@ -4607,15 +4614,18 @@ fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] Body
 }
 
 fn checkTypeOperand(context SemanticContext, node BodyNode) {
-	if len(context.Program.Aliases) > 0 && (node.Declared.Kind == "map" || node.Declared.Kind == "slice") {
+	if len(context.Program.Aliases) + context.Program.EnumCount > 0 && (node.Declared.Kind == "map" || node.Declared.Kind == "slice") {
 		let resolved text = expandDeclaredType(context.Program, context.Unit, node.Declared.Canonical, context.Function.TypeParameters, node.Token.Start, node.End)
 		if resolved != node.Declared.Canonical{
 			node.Declared.Canonical = resolved
 			resolveFixedTypeMembers(context, node.Declared, node.Token.Start, node.End)
 		}
 	}
-	if node.Declared.Kind == "map" && ! comparable(mapKey(node.Declared.Canonical)) {
-		reject(context.Program, context.Function.Path, context.Function.Source, node.Token.Start, node.End, "AX102", "map key must be comparable", "checker")
+	if node.Declared.Kind == "map" {
+		let refused text = refusedMapKey(context, mapKey(node.Declared.Canonical))
+		if refused != "" {
+			reject(context.Program, context.Function.Path, context.Function.Source, node.Token.Start, node.End, "AX102", refused, "checker")
+		}
 	}
 	if node.Declared.Kind == "named" {
 		let key text = typeKey(context.Program, context.Unit, node.Declared.Canonical)
@@ -4627,6 +4637,24 @@ fn checkTypeOperand(context SemanticContext, node BodyNode) {
 		}
 		resolveEnumType(context.Program, context.Unit, node.Declared.Canonical, node.Token.Start, node.End)
 	}
+}
+
+// refusedMapKey says why a map with keys of type key cannot be made, or "".
+// Keys are compared by value: text, bool, integers and enums. A generic
+// function's code is shared, so it does not know how to compare keys of its
+// own type parameter; it can use a map that its caller made.
+fn refusedMapKey(context SemanticContext, key text) -> text {
+	if ! comparable(key) { return "map key must be comparable"}
+	for index := 0; index < len(context.Function.TypeParameters); index ++ {
+		if context.Function.TypeParameters[index].Name == key {
+			return "map key cannot be the type parameter " + key + "; take the map as a parameter"
+		}
+	}
+	let declared text = typeKey(context.Program, context.Unit, key)
+	if key == "any" || hasPrefix(key, "*") || (declared != "" && context.Program.Records[declared]) {
+		return "map key must be text, bool, an integer or an enum, not " + key
+	}
+	return ""
 }
 
 fn resolveFixedTypeMembers(context SemanticContext, syntax TypeSyntax, start int, end int) {
@@ -5417,7 +5445,7 @@ fn expandTypeValue(program FrontProgram, unit UnitInfo, value text, bindings map
 		if len(arguments) > 0 { reject(program, unit.Path, unit.Source, start, end, "AX102", "unknown generic type " + base, "checker")}
 		let record text = typeKey(program, unit, value)
 		if record != "" && program.Records[record]{ return record}
-		return value
+		return resolveEnumType(program, unit, value, start, end)
 	}
 	if ! alias.Public && alias.Module != unit.Module{
 		reject(program, unit.Path, unit.Source, start, end, "AX102", "inaccessible type alias " + base, "checker")

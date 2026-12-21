@@ -21,12 +21,11 @@ fn overwrite(path text, fixture text) {
 	require(raw.AtomicWrite(path, [] byte(read(fixture))), "could not replace " + path)
 }
 
-// M50's fragment cache reuses lowered walker fragments; an ABF v3 build
-// bypasses it, so these builds stay in the walker format even when the
-// suite runs with AXIOM_ABF3=1 (M55 A3). S05 decides ABF v3 reuse before
-// EQ-03 deletes the walker format.
+// Since M55 EQ-03 a build has one cache entry, the whole program's artifact,
+// and a check has one entry a unit. So a build reuses every unit or none,
+// and only a check shows which units an edit affects.
 fn command(args[] text, environment[] text, expected i32) -> test.CommandResult{
-	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: args, Environment: append(environment, "AXIOM_ABF3")})
+	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: args, Environment: environment})
 	require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
 	args[0] + ": expected exit " + raw.Decimal(expected) + ", observed " + raw.Decimal(result.ExitStatus) + "\n" + result.Stderr)
 	return result
@@ -61,6 +60,7 @@ fn buildPair(label text, expectedOutput text) {
 	let cached test.CommandResult = command([] text { "run", label + "-cached.axb"}, [] text {}, 0)
 	let clean test.CommandResult = command([] text { "run", label + "-clean.axb"}, [] text {}, 0)
 	require(cached.Stdout == expectedOutput && cached.Stdout == clean.Stdout, label + ": execution output differs")
+	command([] text { "check", "source/main.ax"}, cacheEnvironment(label + "-check.jsonl"), 0)
 }
 
 fn rejectPair(label text, output text) -> text {
@@ -95,13 +95,16 @@ fn TestM50EquivalenceOracle() {
 	test.Assert(test.StageFixture("m50/incremental", "variants"))
 	buildPair("base", "42\n")
 	buildPair("noop", "42\n")
+	let noopTrace text = read("noop-cached.jsonl")
+	require(count(noopTrace, "\"cache\":\"hit\"") == 5 && raw.TextContains(noopTrace, "\"body_parses\":0") &&
+	raw.TextContains(noopTrace, "\"lowered\":0"), "an unchanged program was compiled again\n" + noopTrace)
 	overwrite("source/leaf/module.ax", "variants/private-body.ax")
 	buildPair("private", "44\n")
-	let privateTrace text = read("private-cached.jsonl")
+	let privateTrace text = read("private-check.jsonl")
 	require(count(privateTrace, "\"cache\":\"hit\"") == 4 && count(privateTrace, "\"cache\":\"miss\"") == 1,
 	"private edit did not retain four verified unit hits\n" + privateTrace)
-	require(raw.TextContains(privateTrace, "\"body_parses\":2") && raw.TextContains(privateTrace, "\"lowered\":1"),
-	"private edit did not avoid cached body parsing and lowering")
+	require(raw.TextContains(privateTrace, "\"checked\":1,"), "private edit did not avoid checking unchanged units\n" + privateTrace)
+	require(count(read("private-cached.jsonl"), "\"cache\":\"miss\"") == 5, "private edit left the program's artifact in use")
 	overwrite("source/leaf/module.ax", "variants/exported-signature.ax")
 	let first text = rejectPair("signature-left", "private-cached.axb")
 	require(raw.TextContains(first, "source/left/module.ax"), "first affected consumer changed")
@@ -135,7 +138,7 @@ fn TestM50CacheIntegrityAndOptions() {
 	test.Assert(test.StageFixture("m50/incremental/base", "source"))
 	command([] text { "build", "-o", "prime.axb", "source/main.ax"}, cacheEnvironment("prime.jsonl"), 0)
 	let entries, listed = raw.ListTree("cache")
-	require(listed && len(entries) == 5, "expected one immutable entry per unit")
+	require(listed && len(entries) == 1, "expected one immutable entry for the program")
 	require(raw.AtomicWrite("cache/" + entries[0], [] byte("truncated\n")), "could not corrupt cache entry")
 	command([] text { "build", "-o", "recovered.axb", "source/main.ax"}, cacheEnvironment("recovered.jsonl"), 0)
 	command([] text { "build", "-o", "recovered-clean.axb", "source/main.ax"}, cleanEnvironment("recovered-clean.jsonl"), 0)
@@ -148,7 +151,8 @@ fn TestM50CacheIntegrityAndOptions() {
 	for index := 0; index < 260; index ++ {
 		require(raw.AtomicWrite("cache/junk-" + raw.Decimal(index), [] byte("not an entry\n")), "could not stage eviction fixture")
 	}
-	command([] text { "build", "-o", "evicted.axb", "source/main.ax"}, cacheEnvironment("evicted.jsonl"), 0)
+	// Storing entries applies the bound.
+	command([] text { "check", "source/main.ax"}, cacheEnvironment("evicted.jsonl"), 0)
 	let bounded, boundedOK = raw.ListTree("cache")
 	require(boundedOK && len(bounded) <= 256, "compiler cache exceeded its entry bound")
 }
@@ -167,15 +171,15 @@ fn TestM50FeatureFallbackAndDriverLinking() {
 	"whole-program recheck changed artifact bytes")
 	let cleanupTrace text = read("cleanup-hit.jsonl")
 	require(raw.TextContains(cleanupTrace, "\"cache\":\"hit\"") && raw.TextContains(cleanupTrace, "\"lowered\":0,"),
-	"exception graph did not recheck bodies while reusing its verified lowered fragment")
+	"exception graph did not reuse its verified artifact")
 
 	test.Assert(test.StageFixture("m18/bootstrap-pair-driver.ax", "driver.ax"))
 	command([] text { "build", "-o", "driver-first.axb", "driver.ax"}, cacheEnvironment("driver-first.jsonl"), 0)
 	command([] text { "build", "-o", "driver-hit.axb", "driver.ax"}, cacheEnvironment("driver-hit.jsonl"), 0)
 	command([] text { "build", "-o", "driver-clean.axb", "driver.ax"}, cleanEnvironment("driver-clean.jsonl"), 0)
 	require(digest("driver-hit.axb") == digest("driver-clean.axb") && digest("driver-first.axb") == digest("driver-clean.axb"),
-	"driver fragment linking changed artifact bytes")
-	require(raw.TextContains(read("driver-hit.jsonl"), "\"cache\":\"hit\""), "driver root did not reuse its fragment")
+	"driver reuse changed artifact bytes")
+	require(raw.TextContains(read("driver-hit.jsonl"), "\"cache\":\"hit\""), "driver root did not reuse its artifact")
 }
 
 fn TestM50PackageRouteReuse() {
@@ -185,14 +189,13 @@ fn TestM50PackageRouteReuse() {
 	command([] text { "build", "-o", "package-clean.axb", "package"}, installedCleanEnvironment("package-clean.jsonl"), 0)
 	require(digest("package-hit.axb") == digest("package-clean.axb") && digest("package-first.axb") == digest("package-clean.axb"),
 	"policy-aware package reuse changed artifact bytes")
-	require(raw.TextContains(read("package-hit.jsonl"), "\"cache\":\"hit\""), "package route did not reuse checked fragments")
+	require(raw.TextContains(read("package-hit.jsonl"), "\"cache\":\"hit\""), "package route did not reuse its artifact")
 	let ran test.CommandResult = command([] text { "run", "package-hit.axb"}, [] text {}, 0)
 	require(ran.Stdout == "42\n", "package route changed runtime output")
 }
 
 fn withCache(directory text, trace text) -> [] text {
-	// Fragment reuse is a walker-format feature; pinned until S05 decides v3 reuse (M55 A3).
-	return[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_BUNDLE", "AXIOM_ABF3", "AXIOM_COMPILER_CACHE=" + directory, "AXIOM_COMPILER_TRACE=" + trace}
+	return[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_BUNDLE", "AXIOM_COMPILER_CACHE=" + directory, "AXIOM_COMPILER_TRACE=" + trace}
 }
 
 fn withoutCache(trace text) -> [] text {
@@ -329,7 +332,7 @@ fn TestM50ConcurrentReadOnlyAndFormat() {
 	command([] text { "build", "-o", "after-race.axb", "source/main.ax"}, withCache("cache", "after-race.jsonl"), 0)
 	require(count(read("after-race.jsonl"), "\"cache\":\"hit\"") == 5, "concurrent publication left an unusable entry")
 	let entries, listed = raw.ListTree("cache")
-	require(listed && len(entries) == 5, "expected five published entries after the race")
+	require(listed && len(entries) == 1, "expected one published entry after the race")
 	require(raw.AtomicWrite("cache/" + entries[0], [] byte("{\"schema\":1}\n")), "could not stage a superseded entry")
 	command([] text { "build", "-o", "format.axb", "source/main.ax"}, withCache("cache", "format.jsonl"), 0)
 	require(digest("format.axb") == digest("clean.axb"), "superseded entry changed output")
@@ -356,7 +359,7 @@ fn TestM50ConcurrentReadOnlyAndFormat() {
 }
 
 // 5008: a callee body edit that breaks its own complexity contract is
-// rejected identically while its unchanged caller is reused.
+// rejected identically, and its repair returns to the first artifact.
 fn TestM50BodyChangeRechecksContract() {
 	test.Assert(test.StageFixture("m50/contracts/base", "contracts"))
 	test.Assert(test.StageFixture("m50/contracts/work-loop.ax", "work-loop.ax"))
@@ -381,14 +384,14 @@ fn TestM50BundleFallbackReasons() {
 	command([] text { "build", "-o", "clean.axb", "source/main.ax"}, withoutCache("clean.jsonl"), 0)
 	command([] text { "build", "-o", "prime.axb", "source/main.ax"}, withCache("seed", "prime.jsonl"), 0)
 	let entries, listed = raw.ListTree("seed")
-	require(listed && len(entries) == 5, "expected five seed entries")
+	require(listed && len(entries) == 1, "expected one seed entry")
 	require(raw.Mkdir("absent") && raw.Mkdir("invalid") && raw.Mkdir("valid"), "could not create bundle directories")
-	for index := 0; index < len(entries); index ++ {
-		require(raw.AtomicWrite("invalid/" + entries[index], [] byte("not an entry\n")), "could not stage invalid bundle")
-		require(raw.AtomicWrite("valid/" + entries[index], [] byte(read("seed/" + entries[index]))), "could not stage valid bundle")
-	}
+	let seed, seedRead = raw.ReadBytes("seed/" + entries[0], 1048576)
+	require(seedRead, "could not read the seed entry")
+	require(raw.AtomicWrite("invalid/" + entries[0], [] byte("not an entry\n")), "could not stage invalid bundle")
+	require(raw.AtomicWrite("valid/" + entries[0], seed), "could not stage valid bundle")
 	let names[] text = [] text { "absent", "invalid", "valid"}
-	let reasons[] text = [] text { "bundle-absent", "bundle-invalid", "precomputed-stdlib"}
+	let reasons[] text = [] text { "bundle-absent", "bundle-invalid", "precomputed"}
 	for index := 0; index < len(names); index ++ {
 		let name text = names[index]
 		command([] text { "build", "-o", name + ".axb", "source/main.ax"},

@@ -2,91 +2,84 @@ module m55VM
 use std.test
 use fixture_support
 
-// M55 builds the bytecode emitter and the register VM one instruction group
-// at a time. Each group fixture in testdata/m55/vm runs on the tree walker
-// and, built with AXIOM_ABF3=1, on the VM: stdout, stderr and the exit
-// status must match.
-fn sameOnVM(name text, expected i32) {
-	sameOnVMWith(name, [] text {}, expected)
-}
+// M55 built the bytecode emitter and the register VM one instruction group
+// at a time, against the tree walker that EQ-03 retired. Each file in
+// testdata/m55/golden is the walker's recorded exit status, stdout and
+// stderr (axiom-lang 482a8ca); a VM run must reproduce it exactly.
+fn sameOnVM(name text) { sameOnVMWith(name, name, [] text {})}
 
-fn sameOnVMWith(name text, arguments[] text, expected i32) {
-	sameOnVMIn(name, arguments, [] text {}, expected)
-}
+fn sameOnVMWith(golden text, name text, arguments[] text) { sameOnVMIn(golden, name, arguments, [] text {})}
 
-fn sameOnVMIn(name text, arguments[] text, environment[] text, expected i32) {
+fn sameOnVMIn(golden text, name text, arguments[] text, environment[] text) {
 	fixture_support.Stage("m55/vm", "vm")
-	sameSourceOnVM("vm/" + name + ".ax", name, arguments, environment, expected)
+	sameSourceOnVM(golden, "vm/" + name + ".ax", arguments, environment)
 }
 
-// sameSourceOnVM builds an already staged source both ways and compares
-// the runs.
-fn sameSourceOnVM(source text, name text, arguments[] text, environment[] text, expected i32) {
-	fixture_support.Run([] text { "build", "-o", name + ".walk.axb", source}, 0)
-	let built test.CommandResult = test.RunAxiomWith(test.Command{
-		Args: [] text { "build", "-o", name + ".abf3.axb", source}, Environment: [] text { "AXIOM_ABF3=1"}})
-	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + name + " failed: " + built.Stderr)
-	var walkerArguments[] text = [] text { "run", name + ".walk.axb", "--"}
-	var machineArguments[] text = [] text { "run", name + ".abf3.axb", "--"}
-	for index := 0; index < len(arguments); index ++ {
-		walkerArguments = append(walkerArguments, arguments[index])
-		machineArguments = append(machineArguments, arguments[index])
-	}
-	let walker test.CommandResult = test.RunAxiomWith(test.Command{ Args: walkerArguments, Environment: environment})
-	let machine test.CommandResult = test.RunAxiomWith(test.Command{ Args: machineArguments, Environment: environment})
-	fixture_support.Require(walker.ExitStatus == expected, name + ": walker exit " + raw.Decimal(walker.ExitStatus) + ": " + walker.Stderr)
-	fixture_support.Require(machine.ExitStatus == walker.ExitStatus, name + ": VM exit " + raw.Decimal(machine.ExitStatus) +
-	", walker exit " + raw.Decimal(walker.ExitStatus) + "\nVM stderr: " + machine.Stderr)
-	fixture_support.Require(machine.Stdout == walker.Stdout, name + ": stdout differs\nwalker: " + walker.Stdout + "\nVM: " + machine.Stdout)
-	fixture_support.Require(machine.Stderr == walker.Stderr, name + ": stderr differs\nwalker: " + walker.Stderr + "\nVM: " + machine.Stderr)
+// sameSourceOnVM builds an already staged source and compares its run with
+// the golden file.
+fn sameSourceOnVM(golden text, source text, arguments[] text, environment[] text) {
+	let artifact text = golden + ".axb"
+	fixture_support.Run([] text { "build", "-o", artifact, source}, 0)
+	var command[] text = [] text { "run", artifact, "--"}
+	for index := 0; index < len(arguments); index ++ { command = append(command, arguments[index])}
+	matchesGolden(golden, test.RunAxiomWith(test.Command{ Args: command, Environment: environment}))
 }
 
-fn TestM55Group1Lexer() { sameOnVM("g1_lexer", 0)}
-fn TestM55Group1Basics() { sameOnVM("g1_basics", 0)}
-fn TestM55Group1IndexError() { sameOnVM("g1_index_error", 2)}
-fn TestM55Group1DivideError() { sameOnVM("g1_divide_error", 2)}
+fn goldenText(golden text) -> text {
+	fixture_support.Stage("m55/golden/" + golden + ".txt", golden + ".golden")
+	return fixture_support.ReadFixtureText(golden + ".golden")
+}
+
+fn matchesGolden(golden text, run test.CommandResult) {
+	let expected text = goldenText(golden)
+	let actual text = "exit " + raw.Decimal(run.ExitStatus) + "\n--- stdout\n" + run.Stdout + "\n--- stderr\n" + run.Stderr + "\n"
+	fixture_support.Require(actual == expected, golden + ": the run differs\nexpected: " + expected + "\nVM: " + actual)
+}
+
+fn TestM55Group1Lexer() { sameOnVM("g1_lexer")}
+fn TestM55Group1Basics() { sameOnVM("g1_basics")}
+fn TestM55Group1IndexError() { sameOnVM("g1_index_error")}
+fn TestM55Group1DivideError() { sameOnVM("g1_divide_error")}
 
 fn TestM55Group2Files() {
 	fixture_support.WriteText("list.txt", "vm/g1_lexer.ax\nvm/g1_basics.ax\nvm/g2_records.ax\n")
-	sameOnVMWith("g2_files", [] text { "core", "2", "list.txt"}, 0)
+	sameOnVMWith("g2_files", "g2_files", [] text { "core", "2", "list.txt"})
 }
 
 fn TestM55Group2MissingFile() {
 	fixture_support.WriteText("list.txt", "vm/g1_lexer.ax\nvm/missing.ax\n")
-	sameOnVMWith("g2_files", [] text { "core", "1", "list.txt"}, 0)
+	sameOnVMWith("g2_files_missing", "g2_files", [] text { "core", "1", "list.txt"})
 }
 
-fn TestM55Group2Records() { sameOnVM("g2_records", 0)}
+fn TestM55Group2Records() { sameOnVM("g2_records")}
 
-fn TestM55Group3Maps() { sameOnVM("g3_maps", 0)}
+fn TestM55Group3Maps() { sameOnVM("g3_maps")}
 
-fn TestM55Group4Compiler() { sameOnVM("g4_compiler", 0)}
+fn TestM55Group4Compiler() { sameOnVM("g4_compiler")}
 
-// A driver has no main: the runner enters it by name on both engines.
-fn TestM55Group4DriverCheck() { sameOnVMWith("g4_driver", [] text { "check", "a.ax"}, 3)}
-fn TestM55Group4DriverCommand() { sameOnVMWith("g4_driver", [] text {}, 4)}
+// A driver has no main: the runner enters it by name.
+fn TestM55Group4DriverCheck() { sameOnVMWith("g4_driver_check", "g4_driver", [] text { "check", "a.ax"})}
+fn TestM55Group4DriverCommand() { sameOnVMWith("g4_driver_command", "g4_driver", [] text {})}
 
-fn TestM55Group5Closures() { sameOnVM("g5_closures", 0)}
-fn TestM55Group5Defer() { sameOnVM("g5_defer", 0)}
-fn TestM55Group5I32Overflow() { sameOnVM("g5_i32_overflow", 2)}
+fn TestM55Group5Closures() { sameOnVM("g5_closures")}
+fn TestM55Group5Defer() { sameOnVM("g5_defer")}
+fn TestM55Group5I32Overflow() { sameOnVM("g5_i32_overflow")}
 
 // Group 6: try/catch/finally, throw and rethrow, cleanup exceptions as
-// secondaries, and the uncaught report (M34), as on the tree walker.
-fn TestM55Group6Exceptions() { sameOnVM("g6_exceptions", 2)}
-fn TestM55Group6Uncaught() { sameOnVM("g6_uncaught", 2)}
-fn TestM55Group6CleanupEdges() { sameOnVM("g6_cleanup_edges", 2)}
-fn TestM55Group6Truncated() { sameOnVM("g6_truncated", 2)}
+// secondaries, and the uncaught report (M34).
+fn TestM55Group6Exceptions() { sameOnVM("g6_exceptions")}
+fn TestM55Group6Uncaught() { sameOnVM("g6_uncaught")}
+fn TestM55Group6CleanupEdges() { sameOnVM("g6_cleanup_edges")}
+fn TestM55Group6Truncated() { sameOnVM("g6_truncated")}
 
 // Group 6b: Result values, match and propagation; i64 as checked 64-bit
 // cells; generic functions with hidden integer widths.
-fn TestM55Group6Results() { sameOnVM("g6_results", 0)}
-fn TestM55Group6I64() { sameOnVM("g6_i64", 2)}
-fn TestM55Group6Generics() { sameOnVM("g6_generics", 2)}
+fn TestM55Group6Results() { sameOnVM("g6_results")}
+fn TestM55Group6I64() { sameOnVM("g6_i64")}
+fn TestM55Group6Generics() { sameOnVM("g6_generics")}
 
 fn buildV3(name text, output text) {
-	let built test.CommandResult = test.RunAxiomWith(test.Command{
-		Args: [] text { "build", "-o", output, "vm/" + name + ".ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
-	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + name + " failed: " + built.Stderr)
+	fixture_support.Run([] text { "build", "-o", output, "vm/" + name + ".ax"}, 0)
 }
 
 // Case 5501: the same source gives byte-identical ABF v3, and a flipped
@@ -146,14 +139,14 @@ fn resealed(bytes[] byte) -> [] byte {
 }
 
 // Constructs that the whole suites first exercised on the VM (A1, B1).
-fn TestM55SuiteFixes() { sameOnVM("a1_suite_fixes", 0)}
+fn TestM55SuiteFixes() { sameOnVM("a1_suite_fixes")}
 
 // G1: conditions lower to jumps and fused compare-and-branch instructions,
 // x + k to ADDI; every relation, in each operand position and under !, &&,
-// || and flat chains, gives the walker's results, and i32 += k stays
+// || and flat chains, gives the recorded results, and i32 += k stays
 // checked.
 fn TestM55FusedBranches() {
-	sameOnVM("g1_branches", 2)
+	sameOnVM("g1_branches")
 	let listing text = inspected("g1_branches")
 	let forms[] text = [] text { "JEQ ", "JNE ", "JLT ", "JLE ", "JEQI ", "JNEI ", "JLTI ", "JLEI ", "JGTI ", "JGEI ", "ADDI ", "ADDI32 "}
 	for index := 0; index < len(forms); index ++ { fixture_support.RequireText(listing, forms[index])}
@@ -161,21 +154,21 @@ fn TestM55FusedBranches() {
 
 // Case 5504 (F4): the runner regressions in testdata/m17/runner assign
 // into a byte slice that a raw host call returned.
-fn TestM55RawResultIndexAssignment() { sameOnVM("f4_raw_results", 0)}
+fn TestM55RawResultIndexAssignment() { sameOnVM("f4_raw_results")}
 
 // byte(i32), enum helpers, macros and quote, interface values, [N]T (B3-B6).
-fn TestM55Constructs() { sameOnVM("b_constructs", 0)}
+fn TestM55Constructs() { sameOnVM("b_constructs")}
 
 // A pointer refers to its variable; nil dereference and indexing a pointer
-// fail as on the walker (B7).
-fn TestM55Pointers() { sameOnVM("b7_pointers", 0)}
-fn TestM55NilPointer() { sameOnVM("b7_nil_pointer", 2)}
-fn TestM55PointerIndex() { sameOnVM("b7_pointer_index", 2)}
+// fail (B7).
+fn TestM55Pointers() { sameOnVM("b7_pointers")}
+fn TestM55NilPointer() { sameOnVM("b7_nil_pointer")}
+fn TestM55PointerIndex() { sameOnVM("b7_pointer_index")}
 
 // Host functions call VM closures back, including one whose exception is
 // caught and translated inside it (B2, M55-VM-03, M34 3407).
 fn TestM55HostCallbacks() {
-	sameOnVMIn("b2_callbacks", [] text {}, [] text { "AXIOM_CAPABILITIES=process.exec"}, 0)
+	sameOnVMIn("b2_callbacks", "b2_callbacks", [] text {}, [] text { "AXIOM_CAPABILITIES=process.exec"})
 }
 
 // VM calls keep their frames off the native stack (C1, M55-VM-02): a call
@@ -188,96 +181,72 @@ fn TestM55DeepCallsOffNativeStack() {
 }
 
 // Case 5505 (F5, M55-VM-02): the M43 task, channel and actor programs,
-// with cancellation, supervision and deadlines, match the walker on the VM.
+// with cancellation, supervision and deadlines, match the golden results.
 fn TestM55Case5505TasksOnVM() {
 	let names[] text = [] text { "main", "worker_pool", "supervisor", "task_lifetime", "channel_transfer"}
 	for index := 0; index < len(names); index ++ {
 		fixture_support.Stage("m43-concurrency/" + names[index] + ".ax", names[index] + ".ax")
-		sameSourceOnVM(names[index] + ".ax", names[index], [] text {}, [] text {}, 0)
+		sameSourceOnVM("m43_" + names[index], names[index] + ".ax", [] text {}, [] text {})
 	}
 	fixture_support.Stage("m43-concurrency/process_boundary.ax", "process_boundary.ax")
-	sameSourceOnVM("process_boundary.ax", "process_boundary", [] text { raw.TestFixtureRoot(".")},
-	[] text { "AXIOM_CAPABILITIES=process.exec"}, 0)
+	sameSourceOnVM("m43_process_boundary", "process_boundary.ax", [] text { raw.TestFixtureRoot(".")},
+	[] text { "AXIOM_CAPABILITIES=process.exec"})
 }
 
 // Case 5506 (F6): every M34 cleanup-order program that builds, and the
-// M8.1 pipeline, give the walker's stdout, stderr and status on the VM.
+// M8.1 pipeline, give the recorded stdout, stderr and status.
 // The other M34 fixtures are build-time rejections.
 fn TestM55Case5506CleanupAndClosures() {
 	let names[] text = [] text { "3401-callback-relay", "3401-enum-identity", "3402-legacy-names", "3402-trap",
 		"3403-loop-cleanup", "3403-partial-acquisition", "3404-cleanup-failure", "3404-metadata-limit", "3405-escaping",
 		"3407-boundary-translate", "3409-deferred-exit", "3409-failed-registration", "3410-cleanup-primary"}
-	let failing[] text = [] text { "3402-trap", "3404-cleanup-failure", "3404-metadata-limit", "3405-escaping"}
 	for index := 0; index < len(names); index ++ {
-		var expected i32 = 0
-		for f := 0; f < len(failing); f ++ {
-			if failing[f] == names[index]{ expected = 2}
-		}
 		fixture_support.Stage("m34/" + names[index] + ".ax", names[index] + ".ax")
-		sameSourceOnVM(names[index] + ".ax", names[index], [] text {}, [] text {}, expected)
+		sameSourceOnVM(names[index], names[index] + ".ax", [] text {}, [] text {})
 	}
 	fixture_support.Stage("m81/pipeline.ax", "pipeline.ax")
-	sameSourceOnVM("pipeline.ax", "pipeline", [] text {}, [] text {}, 0)
+	sameSourceOnVM("m81_pipeline", "pipeline.ax", [] text {}, [] text {})
 }
 
 // M8.1's collection tests (callback order, short-circuiting, stable
 // sorting, grouping) report the same results on the VM.
 fn TestM55Case5506CollectionTests() {
 	fixture_support.Stage("regression", "regression")
-	let args[] text = [] text { "test", "--file", "collections_test.ax", "regression"}
-	let walker test.CommandResult = test.RunAxiomWith(test.Command{ Args: args})
-	let machine test.CommandResult = test.RunAxiomWith(test.Command{ Args: args, Environment: [] text { "AXIOM_ABF3=1"}})
-	fixture_support.Require(walker.ExitStatus == 0 && machine.ExitStatus == 0, "collection tests: walker " + raw.Decimal(walker.ExitStatus) +
-	", VM " + raw.Decimal(machine.ExitStatus) + "\n" + machine.Stdout + machine.Stderr)
-	fixture_support.Require(machine.Stdout == walker.Stdout, "test results differ\nwalker: " + walker.Stdout + "\nVM: " + machine.Stdout)
-	fixture_support.Require(!raw.TextContains(machine.Stderr, "runs on the walker"), "test file fell back to the walker\n" + machine.Stderr)
+	matchesGolden("test_collections", test.RunAxiom([] text { "test", "--file", "collections_test.ax", "regression"}))
 }
 
 // M25 entry checks (D1, case 5507): a granted capability enters, a forged
-// one fails with the walker's diagnostic and status, and without a grant
-// the request is refused.
+// one fails with its diagnostic and status, and without a grant the request
+// is refused.
 fn TestM55RequiresGranted() {
-	sameOnVMIn("d1_requires", [] text {}, [] text { "AXIOM_CAPABILITIES=reports.read"}, 2)
+	sameOnVMIn("d1_requires", "d1_requires", [] text {}, [] text { "AXIOM_CAPABILITIES=reports.read"})
 }
-fn TestM55RequiresNotGranted() { sameOnVMIn("d1_requires", [] text {}, [] text {}, 0)}
+fn TestM55RequiresNotGranted() { sameOnVMWith("d1_requires_not_granted", "d1_requires", [] text {})}
 
 // M23 deadlines (C2): a handler replaces the expired call, catch arms are
 // skipped, finally blocks and defers run once, and an expiry without a
 // handler fails with DeadlineExceeded and its secondary exceptions.
-fn TestM55Deadlines() { sameOnVM("c_deadlines", 0)}
-fn TestM55DeadlineFailure() { sameOnVM("c_deadline_failure", 2)}
+fn TestM55Deadlines() { sameOnVM("c_deadlines")}
+fn TestM55DeadlineFailure() { sameOnVM("c_deadline_failure")}
 
-// Under the test clock (1 ms per read) the VM reads the clock where the
-// walker does, so the M23 and M34 expiry boundaries match exactly.
+// Under the test clock (1 ms per read) the VM reads the clock at fixed
+// points, so the M23 and M34 expiry boundaries are exact.
 fn TestM55DeadlineTestClock() {
 	fixture_support.Stage("m55/deadlines", "deadlines")
-	let walker test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "test", "deadlines"},
-		Environment: [] text { "AXIOM_TEST_DEADLINE_STEP=1"}})
-	let machine test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "test", "deadlines"},
-		Environment: [] text { "AXIOM_TEST_DEADLINE_STEP=1", "AXIOM_ABF3=1"}})
-	fixture_support.Require(walker.ExitStatus == 0 && machine.ExitStatus == 0, "deadline tests: walker " + raw.Decimal(walker.ExitStatus) +
-	", VM " + raw.Decimal(machine.ExitStatus) + "\n" + machine.Stdout + machine.Stderr)
-	fixture_support.Require(machine.Stdout == walker.Stdout, "test results differ\nwalker: " + walker.Stdout + "\nVM: " + machine.Stdout)
-	fixture_support.Require(!raw.TextContains(machine.Stderr, "runs on the walker"), "test file fell back to the walker\n" + machine.Stderr)
+	matchesGolden("test_deadlines", test.RunAxiomWith(test.Command{ Args: [] text { "test", "deadlines"},
+		Environment: [] text { "AXIOM_TEST_DEADLINE_STEP=1"}}))
 }
 
-// With AXIOM_ABF3=1, axiom test builds each test file as an ABF v3
-// artifact and runs its test functions on the VM; results match the walker.
+// axiom test builds each test file as an artifact and runs its test
+// functions on the VM.
 fn TestM55TestArtifactsOnVM() {
 	fixture_support.Stage("m55/tests", "tests")
-	let walker test.CommandResult = test.RunAxiom([] text { "test", "tests"})
-	let machine test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "test", "tests"}, Environment: [] text { "AXIOM_ABF3=1"}})
-	fixture_support.Require(walker.ExitStatus == 1 && machine.ExitStatus == 1, "test exit: walker " + raw.Decimal(walker.ExitStatus) +
-	", VM " + raw.Decimal(machine.ExitStatus) + "\n" + machine.Stderr)
-	fixture_support.Require(machine.Stdout == walker.Stdout, "test results differ\nwalker: " + walker.Stdout + "\nVM: " + machine.Stdout)
-	fixture_support.RequireText(machine.Stderr, "assertion failed: expected true, got false")
-	fixture_support.RequireText(machine.Stderr, "uncaught exception sample.Stop at sample_test.ax:")
-	fixture_support.Require(!raw.TextContains(machine.Stderr, "runs on the walker"), "test file fell back to the walker\n" + machine.Stderr)
+	matchesGolden("test_artifacts", test.RunAxiom([] text { "test", "tests"}))
 }
 
 // The installed toolchain checks, formats, builds and runs a 200-arm
 // else-if chain (next-session item N2). With the 8 MB default main stack
-// the walker-hosted compiler crashed on about 35 arms; the runner's Mach-O
+// an earlier compiler crashed on about 35 arms; the runner's Mach-O
 // header now asks for 256 MB.
 fn TestM55DeepElseIfChain() {
 	fixture_support.Stage("m55/nesting/chain200.ax", "chain200.ax")
@@ -311,51 +280,35 @@ fn traceShape(name text) -> text {
 	return shape
 }
 
-// The VM writes the walker's M27 scope trace, including a root left by an
+// The VM writes the M27 scope trace, including a root left by an
 // exception that a caller catches (checklist D1).
 fn TestM55ScopeTrace() {
 	fixture_support.Stage("m55/vm", "vm")
-	fixture_support.Run([] text { "build", "-o", "trace.walk.axb", "vm/d1_trace.ax"}, 0)
-	let built test.CommandResult = test.RunAxiomWith(test.Command{
-		Args: [] text { "build", "-o", "trace.abf3.axb", "vm/d1_trace.ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
-	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of d1_trace failed: " + built.Stderr)
-	let config text = "{\"roots\":[\"main.Root\"],\"scopes\":[],\"maxEvents\":64,\"output\":\""
-	fixture_support.WriteText("walk.json", config + "walk.trace\"}")
-	fixture_support.WriteText("vm.json", config + "vm.trace\"}")
-	let walker test.CommandResult = test.RunAxiomWith(test.Command{
-		Args: [] text { "run", "trace.walk.axb"}, Environment: [] text { "AXIOM_SCOPE_TRACE_CONFIG=walk.json"}})
+	buildV3("d1_trace", "trace.axb")
+	fixture_support.WriteText("trace.json", "{\"roots\":[\"main.Root\"],\"scopes\":[],\"maxEvents\":64,\"output\":\"vm.trace\"}")
 	let machine test.CommandResult = test.RunAxiomWith(test.Command{
-		Args: [] text { "run", "trace.abf3.axb"}, Environment: [] text { "AXIOM_SCOPE_TRACE_CONFIG=vm.json"}})
-	fixture_support.Require(walker.ExitStatus == 0 && walker.Stdout == "15\n", "walker: " + walker.Stdout + walker.Stderr)
-	fixture_support.Require(machine.ExitStatus == 0 && machine.Stdout == walker.Stdout, "VM: " + machine.Stdout + machine.Stderr)
-	let expected text = traceShape("walk.trace")
+		Args: [] text { "run", "trace.axb"}, Environment: [] text { "AXIOM_SCOPE_TRACE_CONFIG=trace.json"}})
+	fixture_support.Require(machine.ExitStatus == 0 && machine.Stdout == "15\n", "VM: " + machine.Stdout + machine.Stderr)
+	let expected text = goldenText("d1_trace")
 	fixture_support.RequireText(expected, "outcome=\"error\"")
 	let actual text = traceShape("vm.trace")
-	fixture_support.Require(actual == expected, "trace differs\nwalker:\n" + expected + "VM:\n" + actual)
+	fixture_support.Require(actual == expected, "trace differs\nexpected:\n" + expected + "VM:\n" + actual)
 }
 
-// axiom test reports failures with the walker's text on the VM: the call
-// chain, detailed messages and line (checklist D3). With g6_uncaught and
+// axiom test reports each failure's call chain, detailed message and line
+// (checklist D3). With g6_uncaught and
 // c_deadline_failure, which compare exception locations, this is case
-// 5502's location part: the VM prints the walker's locations (D4).
+// 5502's location part: the golden files hold the locations (D4).
 fn TestM55FailureText() {
 	fixture_support.Stage("m55/failures", "failures")
-	let walker test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "test", "failures"},
-		Environment: [] text { "AXIOM_CAPABILITIES=process.exec"}})
-	let machine test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "test", "failures"},
-		Environment: [] text { "AXIOM_CAPABILITIES=process.exec", "AXIOM_ABF3=1"}})
-	fixture_support.RequireText(walker.Stderr, "TestChain: helper: check: Assert: assertion failed")
-	fixture_support.RequireText(walker.Stdout, "16 tests, 15 failures")
-	fixture_support.Require(machine.ExitStatus == walker.ExitStatus, "exit: walker " + raw.Decimal(walker.ExitStatus) + ", VM " +
-	raw.Decimal(machine.ExitStatus))
-	fixture_support.Require(machine.Stdout == walker.Stdout, "test results differ\nwalker: " + walker.Stdout + "\nVM: " + machine.Stdout)
-	fixture_support.Require(machine.Stderr == walker.Stderr, "failure text differs\nwalker: " + walker.Stderr + "\nVM: " + machine.Stderr)
+	matchesGolden("test_failures", test.RunAxiomWith(test.Command{ Args: [] text { "test", "failures"},
+		Environment: [] text { "AXIOM_CAPABILITIES=process.exec"}}))
 }
 
 // M55-ABF-04: drop and move hints change no behaviour; the listing shows
 // a DROP at a nested block's end and a MOVE for the channel send.
 fn TestM55OwnershipHints() {
-	sameOnVM("e3_hints", 0)
+	sameOnVM("e3_hints")
 	let listing text = inspected("e3_hints")
 	fixture_support.RequireText(listing, "DROP")
 	fixture_support.RequireText(listing, "MOVE")
@@ -379,19 +332,16 @@ fn TestM55Inspect() {
 	fixture_support.RequireText(listings["g1_divide_error"], "DIV")
 	fixture_support.RequireText(listings["g1_divide_error"], "g1_divide_error.ax:4:")
 	fixture_support.RequireText(listings["b2_callbacks"], "hosts\n")
-	// An empty AXIOM_ABF3 builds the walker format even when the suite runs
-	// with AXIOM_ABF3=1.
-	let walker test.CommandResult = test.RunAxiomWith(test.Command{
-		Args: [] text { "build", "-o", "walker.axb", "vm/g1_basics.ax"}, Environment: [] text { "AXIOM_ABF3="}})
-	fixture_support.Require(walker.ExitStatus == 0, "walker build failed: " + walker.Stderr)
-	let refused test.CommandResult = fixture_support.Run([] text { "inspect", "walker.axb"}, 2)
-	fixture_support.RequireText(refused.Stderr, "not an ABF v3 artifact")
+	// A header that names another format version is refused by inspect and run.
+	let bytes[] byte = fixture_support.ReadBytes("g1_lexer.inspect.axb")
+	bytes[8] = 2
+	fixture_support.WriteText("format2.axb", text(bytes))
+	fixture_support.RequireText(fixture_support.Run([] text { "inspect", "format2.axb"}, 2).Stderr, "not an ABF v3 artifact")
+	fixture_support.RequireText(fixture_support.Run([] text { "run", "format2.axb"}, 2).Stderr, "unsupported Axiom binary version 2")
 }
 
 fn inspected(name text) -> text {
-	let built test.CommandResult = test.RunAxiomWith(test.Command{
-		Args: [] text { "build", "-o", name + ".inspect.axb", "vm/" + name + ".ax"}, Environment: [] text { "AXIOM_ABF3=1"}})
-	fixture_support.Require(built.ExitStatus == 0, "ABF v3 build of " + name + " failed: " + built.Stderr)
+	buildV3(name, name + ".inspect.axb")
 	let listing test.CommandResult = fixture_support.Run([] text { "inspect", name + ".inspect.axb"}, 0)
 	return listing.Stdout
 }
@@ -438,5 +388,5 @@ fn endsWithSpan(line text) -> bool {
 }
 
 // I1: a native.* intrinsic builds as ABF v3 (NATIVE). Run with axiom run,
-// the VM refuses it at the call exactly as the walker does.
-fn TestM55NativeIntrinsicOnVM() { sameOnVM("i1_native", 2)}
+// the VM refuses it at the call.
+fn TestM55NativeIntrinsicOnVM() { sameOnVM("i1_native")}

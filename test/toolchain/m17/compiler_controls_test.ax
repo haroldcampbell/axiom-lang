@@ -263,9 +263,9 @@ fn reportCell(value text) -> text {
 
 fn acceptedArtifactRows() -> text {
 	stageLegacyFixture("m61/622-equivalence/accepted-positive.tsv", "accepted.tsv")
-	stageLegacyFixture("m61/622-equivalence/accepted-checked-integers.tsv", "checked.tsv")
+	stageLegacyFixture("m55/a3/accepted-abf3.tsv", "accepted-abf3.tsv")
 	let accepted text = legacyText("accepted.tsv")
-	let checked text = "\n" + legacyText("checked.tsv")
+	let digests text = "\n" + legacyText("accepted-abf3.tsv")
 	var rows text = ""
 	var start int = 0
 	for start < len(accepted) {
@@ -282,23 +282,10 @@ fn acceptedArtifactRows() -> text {
 		let out text = run([] text { "run", artifact}, [] text {}, 0).Stdout
 		require(out == "42\n", "historical runtime result changed for " + name)
 		let hash text = fingerprint(artifact)
-		var comparison text = "byte exact"
-		let header, readable = raw.ReadBytes(artifact, 1048576)
-		require(readable && len(header) > 8, "could not read " + artifact)
-		if header[8] == 3 {
-			// An ABF v3 build is checked against its own accepted table (M55 A3).
-			stageLegacyFixture("m55/a3/accepted-abf3.tsv", "accepted-abf3-" + name + ".tsv")
-			require(raw.TextContains("\n" + legacyText("accepted-abf3-" + name + ".tsv"), "\n" + name + "|" + hash + "\n"),
-			"ABF v3 artifact changed for " + name + ": " + hash)
-			comparison = "ABF v3"
-		} else if raw.TextContains(checked, "\n" + name + "|") {
-			require(raw.TextContains(checked, "\n" + name + "|" + hash + "\n"), "checked integer artifact changed for " + name)
-			comparison = "ABF 2 checked integers"
-		} else {
-			require(hash == fields[1], "historical artifact changed for " + name)
-		}
+		// Digests in testdata/m61 pin the retired walker format (M55 EQ-03).
+		require(raw.TextContains(digests, "\n" + name + "|" + hash + "\n"), "accepted artifact changed for " + name + ": " + hash)
 		rows += name + "\taccept/accept\tnone\tsuccess\tnone\tnone\t42\tnone\t0/0\taccepted-reference-hash,candidate.axb\t" +
-		hash + "\t" + comparison + "\n"
+		hash + "\tABF v3\n"
 		start = end + 1
 	}
 	return rows
@@ -337,7 +324,6 @@ fn TestM61BHistoricalDiagnostics() {
 	stageCorpus("root-b/615")
 	stageLegacyFixture("m61/615-diagnostics/matrix.txt", "matrix.txt")
 	stageLegacyFixture("m61/622-equivalence/approved-differences.txt", "approved.txt")
-	stageLegacyFixture("m61/622-equivalence/reference.txt", "reference.txt")
 	let matrix text = legacyText("matrix.txt")
 	let approved text = "\n" + legacyText("approved.txt") + "\n"
 	var report text = "case\taccept_or_reject\trejecting_stage\tstatus_class\tnormalized_text_diagnostic\tnormalized_json_diagnostic" +
@@ -371,14 +357,7 @@ fn TestM61BHistoricalDiagnostics() {
 		require(raw.IsAbs(evidence) && raw.WriteExclusive(evidence, [] byte(report), 384),
 		"could not retain the normalized equivalence report")
 	}
-	if raw.TextContains(report, "\tABF v3\n") {
-		// The report of an ABF v3 run has its own accepted hash (M55 A3).
-		stageLegacyFixture("m55/a3/accepted-abf3.tsv", "accepted-abf3-report.tsv")
-		require(raw.TextContains("\n" + legacyText("accepted-abf3-report.tsv"), "\nreport|" + hash + "\n"),
-		"ABF v3 equivalence report changed: " + hash)
-	} else {
-		contains(legacyText("reference.txt"), "\nchecked_integers_report_sha256=" + hash + "\n")
-	}
+	require(raw.TextContains("\n" + legacyText("accepted-abf3.tsv"), "\nreport|" + hash + "\n"), "equivalence report changed: " + hash)
 }
 
 fn splitRow(row text) -> [] text {

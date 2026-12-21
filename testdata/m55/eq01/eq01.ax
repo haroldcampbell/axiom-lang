@@ -8,9 +8,11 @@ use std.process
 use std.text
 
 // M55-EQ-01 differential job. Runs the regression, runner, native-ABI,
-// example and product suites on the walker and on the VM, and compares
-// every test result and every command a test runs: arguments, stdout,
-// stderr, exit status and outcome. See README.md.
+// example and product suites with two installs, and compares every test
+// result and every command a test runs: arguments, stdout, stderr, exit
+// status and outcome. approved.tsv lists the differences that are allowed.
+// M55 compared the tree walker with the VM; M57 compares the VM with native
+// code (case 5706).
 
 type Suite struct {
 	Name text
@@ -24,7 +26,6 @@ type Suite struct {
 type Engine struct {
 	Name text
 	Install text
-	Switch text
 }
 
 type Job struct {
@@ -65,7 +66,7 @@ fn suites() -> [] Suite{
 }
 
 fn usage() -> i32 {
-	cli.Err("usage: eq01 run WALKER_INSTALL VM_INSTALL OUT [LANES [SUITE...]]\n       eq01 compare WALKER_INSTALL VM_INSTALL OUT [SUITE...]\n")
+	cli.Err("usage: eq01 run BASELINE_INSTALL CANDIDATE_INSTALL OUT [LANES [SUITE...]]\n       eq01 compare BASELINE_INSTALL CANDIDATE_INSTALL OUT [SUITE...]\n")
 	return 2
 }
 
@@ -73,8 +74,8 @@ fn main() -> i32 {
 	let args[] text = cli.Args()
 	if len(args) < 4 { return usage()}
 	let engines[] Engine = [] Engine{
-		Engine{ Name: "walker", Install: args[1], Switch: ""},
-		Engine{ Name: "vm", Install: args[2], Switch: "AXIOM_ABF3=1"},
+		Engine{ Name: "baseline", Install: args[1]},
+		Engine{ Name: "candidate", Install: args[2]},
 	}
 	let out text = args[3]
 	var lanes int = 8
@@ -124,7 +125,6 @@ fn environment(job Job) -> [] text {
 		"HOME=" + raw.Getenv("HOME"), "TMPDIR=" + raw.Getenv("TMPDIR"),
 		"AXIOM_TEST_DEADLINE_STEP=1", "AXIOM_EQ_TRACE=" + job.Base + ".trace",
 	}
-	if job.Engine.Switch != "" { env = append(env, job.Engine.Switch)}
 	if job.Suite.Legacy{
 		env = append(env, "AXIOM_M17_COMPILER_ARTIFACT=" + job.Engine.Install + "/lib/axiom/compiler.axb")
 		env = append(env, "AXIOM_M17_EQUIVALENCE_REPORT=" + job.Base + ".legacy.tsv")
@@ -152,7 +152,6 @@ fn request(job Job) -> process.Request{
 }
 
 fn jobs(selected[] Suite, engines[] Engine, out text) -> [] Job{
-	// Walker jobs first: they take several times longer.
 	var list[] Job = [] Job{}
 	for engine := 0; engine < len(engines); engine ++ {
 		for index := 0; index < len(selected); index ++ {
@@ -355,7 +354,7 @@ fn normalize(value text, engine Engine, out text) -> text {
 	let volatile[] text = [] text { "elapsed=", "peak=", "gc-ms ", "pause-ms ", "mark-ms ", "max-rss-mb "}
 	for index := 0; index < len(volatile); index ++ { result = mask(result, volatile[index])}
 	result = maskUUIDs(result)
-	// Digests of the artifact itself, which differ by format, and values derived from them.
+	// Digests of the artifact itself, which differ between compilers, and values derived from them.
 	let format[] text = [] text { "artifactFingerprint\\\":\\\"", "artifactFingerprint\":\"", "\\\"seed\\\":\\\"", "\"seed\":\"", "seed ", "build sha256:"}
 	for index := 0; index < len(format); index ++ { result = mask(result, format[index])}
 	return result
@@ -469,7 +468,7 @@ fn compareRecords(tally Tally, label text, approved[] text, suite text, key text
 		if left.Values[index] != right.Values[index]{
 			let at int = firstDifference(left.Values[index], right.Values[index])
 			note(tally, isApproved(approved, suite, key) || isApproved(approved, suite, key + " " + left.Fields[index]), label + " " + left.Fields[index] + " at byte " + raw.Decimal(at) +
-			"\n  walker: " + excerpt(left.Values[index], at) + "\n  vm:     " + excerpt(right.Values[index], at) + "\n")
+			"\n  baseline:  " + excerpt(left.Values[index], at) + "\n  candidate: " + excerpt(right.Values[index], at) + "\n")
 			same = false
 		}
 	}
@@ -570,7 +569,7 @@ fn compareGroups(tally Tally, suite Suite, kind text, approved[] text, left Grou
 		let key text = left.Order[index]
 		let ok bool = isApproved(approved, suite.Name, key)
 		if ! right.Seen[key]{
-			note(tally, ok, kind + " " + key + ": only on the walker\n")
+			note(tally, ok, kind + " " + key + ": only in the baseline\n")
 			continue
 		}
 		let a[] Record = left.Records[key]
@@ -587,12 +586,12 @@ fn compareGroups(tally Tally, suite Suite, kind text, approved[] text, left Grou
 				nextB = pairs[p + 1]
 			}
 			for i < nextA {
-				note(tally, ok || isApproved(approved, suite.Name, key + " " + a[i].Fields[0]), kind + " " + key + " #" + raw.Decimal(i + 1) + ": only on the walker: " + a[i].Values[0] + "\n")
+				note(tally, ok || isApproved(approved, suite.Name, key + " " + a[i].Fields[0]), kind + " " + key + " #" + raw.Decimal(i + 1) + ": only in the baseline: " + a[i].Values[0] + "\n")
 				same = false
 				i ++
 			}
 			for j < nextB {
-				note(tally, ok || isApproved(approved, suite.Name, key + " " + b[j].Fields[0]), kind + " " + key + " vm #" + raw.Decimal(j + 1) + ": only on the vm: " + b[j].Values[0] + "\n")
+				note(tally, ok || isApproved(approved, suite.Name, key + " " + b[j].Fields[0]), kind + " " + key + " candidate #" + raw.Decimal(j + 1) + ": only in the candidate: " + b[j].Values[0] + "\n")
 				same = false
 				j ++
 			}
@@ -608,31 +607,31 @@ fn compareGroups(tally Tally, suite Suite, kind text, approved[] text, left Grou
 	}
 	for index := 0; index < len(right.Order); index ++ {
 		if ! left.Seen[right.Order[index]]{
-			note(tally, isApproved(approved, suite.Name, right.Order[index]), kind + " " + right.Order[index] + ": only on the vm\n")
+			note(tally, isApproved(approved, suite.Name, right.Order[index]), kind + " " + right.Order[index] + ": only in the candidate\n")
 		}
 	}
 }
 
 fn compareSuite(suite Suite, engines[] Engine, out text, approved[] text) -> Tally{
 	let tally Tally = Tally{ Same: 0, Approved: 0, Unexpected: 0, Report: [] text {}}
-	let walker Engine = engines[0]
-	let vm Engine = engines[1]
+	let baseline Engine = engines[0]
+	let candidate Engine = engines[1]
 	let suiteKey text = "suite"
 	let ok bool = isApproved(approved, suite.Name, suiteKey)
-	let leftStatus text = engineText(suite, walker, out, ".status")
-	let rightStatus text = engineText(suite, vm, out, ".status")
-	if leftStatus != rightStatus { note(tally, ok, "suite exit status: walker " + leftStatus + "vm " + rightStatus + "\n")}
-	let leftErr text = engineText(suite, walker, out, ".err")
-	let rightErr text = engineText(suite, vm, out, ".err")
+	let leftStatus text = engineText(suite, baseline, out, ".status")
+	let rightStatus text = engineText(suite, candidate, out, ".status")
+	if leftStatus != rightStatus { note(tally, ok, "suite exit status: baseline " + leftStatus + "candidate " + rightStatus + "\n")}
+	let leftErr text = engineText(suite, baseline, out, ".err")
+	let rightErr text = engineText(suite, candidate, out, ".err")
 	if leftErr != rightErr {
 		let at int = firstDifference(leftErr, rightErr)
-		note(tally, ok, "suite stderr at byte " + raw.Decimal(at) + "\n  walker: " + excerpt(leftErr, at) + "\n  vm:     " + excerpt(rightErr, at) + "\n")
+		note(tally, ok, "suite stderr at byte " + raw.Decimal(at) + "\n  baseline:  " + excerpt(leftErr, at) + "\n  candidate: " + excerpt(rightErr, at) + "\n")
 	}
 	let resultFields[] text = [] text { "event", "outcome", "output", "diagnostic", "tests", "failures"}
-	compareGroups(tally, suite, "test", approved, grouped(lines(engineText(suite, walker, out, ".out")), resultFields, "test"),
-	grouped(lines(engineText(suite, vm, out, ".out")), resultFields, "test"))
+	compareGroups(tally, suite, "test", approved, grouped(lines(engineText(suite, baseline, out, ".out")), resultFields, "test"),
+	grouped(lines(engineText(suite, candidate, out, ".out")), resultFields, "test"))
 	let traceFields[] text = [] text { "args", "stdout", "stderr", "status", "outcome"}
-	compareGroups(tally, suite, "commands", approved, grouped(lines(engineText(suite, walker, out, ".trace")), traceFields, "case"),
-	grouped(lines(engineText(suite, vm, out, ".trace")), traceFields, "case"))
+	compareGroups(tally, suite, "commands", approved, grouped(lines(engineText(suite, baseline, out, ".trace")), traceFields, "case"),
+	grouped(lines(engineText(suite, candidate, out, ".trace")), traceFields, "case"))
 	return tally
 }

@@ -273,15 +273,15 @@ tail -1 "$work/repeat.jsonl"
 ```
 
 The trace fields `body_parses` and `body_parse_ms` count and time entries into
-the shared function-body parser, including function literals. The pilot
-reuses successful semantic checks for direct-file graphs of
-distinct modules with function interfaces in one directory. It resolves
-and reads the graph on each invocation. A private body edit can change the
-artifact while preserving the checks of its importers. A changed function
-signature causes affected importers to be checked again. Package, standard
-library, driver, test and record-bearing graphs use full analysis. Keep the
-cache in a local directory you control. Missing, stale and unreadable entries
-fall back to checking from source.
+the shared function-body parser, including function literals. A build keeps
+one cache entry, the program's artifact. An unchanged program is copied from
+the cache without checking or emitting it (`body_parses` is 0); any edit
+compiles the whole program again, because units share the artifact's tables.
+`axiom check` keeps one entry a unit instead: after a private body edit only
+that unit is checked, and a changed declaration also checks the units that
+import it. Macro graphs always use full analysis. Keep the cache in a local
+directory you control. Missing, stale and unreadable entries fall back to
+compiling from source.
 
 Run the edit matrix with `"$axiom" test --fixtures testdata --run TestM63 test/toolchain`.
 On Apple Silicon macOS, `bash scripts/benchmark-m63.sh TOOLCHAIN_CHECKOUT

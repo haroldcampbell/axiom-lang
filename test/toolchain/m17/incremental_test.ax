@@ -30,20 +30,6 @@ fn command(args[] text, env[] text, expected i32) -> test.CommandResult{
 	return result
 }
 
-// TestM63IncrementalCache measures the compile cache, which reuses walker
-// fragments. ABF v3 has no fragment reuse yet (S05 open question), so these
-// builds stay on the walker format even when AXIOM_ABF3 is set.
-fn walker(args[] text, env[] text, expected i32) -> test.CommandResult{
-	return command(args, append(env, "AXIOM_ABF3"), expected)
-}
-
-// isABF3 reports whether an artifact's AXIOMABF header names format 3.
-fn isABF3(path text) -> bool {
-	let value, ok = raw.ReadBytes(path, 1048576)
-	require(ok && len(value) > 8, "could not read " + path)
-	return value[8] == 3
-}
-
 fn trace(label text, needle text) {
 	let observed text = read(label + ".jsonl")
 	require(raw.TextContains(observed, needle), label + ": missing " + needle + "\n" + observed)
@@ -79,27 +65,34 @@ fn cacheEnvironment(label text) -> [] text {
 }
 
 fn compiled(label text, expectedOutput text) {
-	walker([] text { "build", "-o", label + "-clean.axb", "source/main.ax"},
+	command([] text { "build", "-o", label + "-clean.axb", "source/main.ax"},
 	[] text { "AXIOM_STDLIB", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE"}, 0)
-	walker([] text { "build", "-o", label + "-cached.axb", "source/main.ax"}, cacheEnvironment(label), 0)
+	command([] text { "build", "-o", label + "-cached.axb", "source/main.ax"}, cacheEnvironment(label + "-build"), 0)
 	require(digest(label + "-clean.axb") == digest(label + "-cached.axb"), label + " cached bytes differ")
-	require(walker([] text { "run", label + "-cached.axb"}, [] text {}, 0).Stdout == expectedOutput, label + " runtime result changed")
+	require(command([] text { "run", label + "-cached.axb"}, [] text {}, 0).Stdout == expectedOutput, label + " runtime result changed")
+	command([] text { "check", "source/main.ax"}, cacheEnvironment(label), 0)
 }
 
 fn rejectedSignature(label text) {
-	let plain test.CommandResult = walker([] text { "build", "-o", label + "-clean.axb", "source/main.ax"},
+	let plain test.CommandResult = command([] text { "build", "-o", label + "-clean.axb", "source/main.ax"},
 	[] text { "AXIOM_DIAGNOSTIC_FORMAT=json", "AXIOM_STDLIB", "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE"}, 1)
-	let cached test.CommandResult = walker([] text { "build", "-o", label + "-cached.axb", "source/main.ax"},
+	let cached test.CommandResult = command([] text { "build", "-o", label + "-cached.axb", "source/main.ax"},
+	append(cacheEnvironment(label + "-build"), "AXIOM_DIAGNOSTIC_FORMAT=json"), 1)
+	let checked test.CommandResult = command([] text { "check", "source/main.ax"},
 	append(cacheEnvironment(label), "AXIOM_DIAGNOSTIC_FORMAT=json"), 1)
-	require(plain.Stderr == cached.Stderr, label + " cache changed diagnostic bytes")
+	require(plain.Stderr == cached.Stderr && plain.Stderr == checked.Stderr, label + " cache changed diagnostic bytes")
 	test.Assert(!test.WorkspaceExists(label + "-clean.axb") && ! test.WorkspaceExists(label + "-cached.axb"))
 }
 
+// A build stores its program's artifact and reuses it when no input
+// changed; a check stores a mark per unit and reuses those of the units
+// that an edit cannot affect (M50, on ABF v3 since M55 EQ-03).
 fn TestM63IncrementalCache() {
 	test.Assert(test.StageFixture("m63/636-incremental/base", "source"))
 	test.Assert(test.StageFixture("m63/636-incremental", "variants"))
 	compiled("first", "42\n")
-	trace("first", "\"loaded\":5,\"parsed\":5,\"checked\":5,\"reused\":0,\"lowered\":5")
+	trace("first", "\"loaded\":5,\"parsed\":5,\"checked\":5,\"reused\":0,\"lowered\":0")
+	trace("first-build", "\"loaded\":5,\"parsed\":5,\"checked\":5,\"reused\":0,\"lowered\":5")
 	trace("first", "\"import_source_reads\":4,\"import_source_hits\":1")
 	trace("first", "\"reverse_edges\":5")
 	test.Assert(count(read("first.jsonl"), "/leaf/module.ax\",\"analysis\":") == 1)
@@ -109,10 +102,13 @@ fn TestM63IncrementalCache() {
 	trace("noop", "\"checked\":0,\"reused\":5")
 	trace("first", "\"body_parses\":6,")
 	trace("noop", "\"body_parses\":0,")
-	trace("noop", "\"lowered\":0,")
+	trace("noop-build", "\"checked\":0,\"reused\":5,\"lowered\":0,")
+	trace("noop-build", "\"body_parses\":0,")
 
 	overwrite("source/leaf/module.ax", "variants/private-body.ax")
 	compiled("private-edit", "44\n")
+	// A build has one entry for the whole program; a check has one a unit.
+	trace("private-edit-build", "\"checked\":5,\"reused\":0,\"lowered\":5")
 	trace("private-edit", "\"checked\":1,\"reused\":4")
 	trace("private-edit", "/leaf/module.ax\",\"analysis\":\"checked\"")
 	trace("private-edit", "/left/module.ax\",\"analysis\":\"reused\"")
@@ -145,24 +141,20 @@ fn TestM63IncrementalCache() {
 	}
 	compiled("corrupt-cache", "54\n")
 	trace("corrupt-cache", "\"checked\":5,\"reused\":0")
-	walker([] text { "build", "-o", "options.axb", "source/main.ax"},
+	command([] text { "build", "-o", "options.axb", "source/main.ax"},
 	[] text { "AXIOM_STDLIB=options-changed", "AXIOM_COMPILER_CACHE=cache", "AXIOM_COMPILER_TRACE=options.jsonl"}, 0)
 	// This graph imports no standard-library unit, so an unrelated stdlib root
 	// spelling is intentionally outside its exact closure identity.
 	trace("options", "\"checked\":0,\"reused\":5")
 	test.Assert(digest("options.axb") == digest("import-edge-clean.axb"))
-	walker([] text { "check", "source/main.ax"}, [] text { "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE=full-check.jsonl"}, 0)
+	command([] text { "check", "source/main.ax"}, [] text { "AXIOM_COMPILER_CACHE", "AXIOM_COMPILER_TRACE=full-check.jsonl"}, 0)
 	trace("full-check", "\"checked\":5,\"reused\":0")
 }
 
 fn TestM63SharedBodiesAndDeterministicABF() {
 	test.Assert(test.StageFixture("m63/634-shared-bodies", "bodies"))
 	command([] text { "build", "-o", "braces.axb", "bodies/main.ax"}, [] text { "AXIOM_COMPILER_CACHE"}, 0)
-	if isABF3("braces.axb") {
-		require(digest("braces.axb") == "acae4b410d954e1088078c2c5adda7b4fe73293ca794c5ecbe4648fab75e0791", "ABF v3 digest " + digest("braces.axb"))
-	} else {
-		test.Assert(digest("braces.axb") == "4c579c3d658c0712346008c4b83f4cb125bc782c23d9a5909410aad9f74ecab4")
-	}
+	require(digest("braces.axb") == "acae4b410d954e1088078c2c5adda7b4fe73293ca794c5ecbe4648fab75e0791", "ABF v3 digest " + digest("braces.axb"))
 	test.Assert(command([] text { "run", "braces.axb"}, [] text {}, 0).Stdout == "42\n")
 	command([] text { "build", "-o", "closure.axb", "bodies/closure.ax"}, [] text { "AXIOM_COMPILER_TRACE=closure.jsonl"}, 0)
 	trace("closure", "\"body_parses\":2,")
