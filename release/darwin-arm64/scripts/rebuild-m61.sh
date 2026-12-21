@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Every product is built as ABF v3 (M55).
+export AXIOM_ABF3=1
+
 mode=distribution
 case "${1:-}" in
   --compiler) mode=compiler; shift ;;

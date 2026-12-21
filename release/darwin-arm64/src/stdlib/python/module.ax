@@ -1,10 +1,21 @@
 module stdlib.python
 use std.authority
 
+// Status reports the outcome of a Python call.
+type Status enum<i32> {
+	OK: 0
+	Denied: 1
+	Invalid: 2
+	Unavailable: 3
+	Exception: 4
+	Timeout: 5
+	OutputLimit: 6
+}
+
 type Result struct {
 	JSON text
 	Diagnostic text
-	Status int
+	Status Status
 }
 
 type ProcessResult struct {
@@ -14,18 +25,18 @@ type ProcessResult struct {
 }
 
 fn Call(capability authority.Capability, executable text, module text, function text, inputJSON text, timeoutMS int, maxOutput int) -> Result{
-	if ! authority.Check(capability, "process") { return Result{ Status: python.StatusDenied}}
+	if ! authority.Check(capability, "process") { return Result{ Status: Status.Denied}}
 	if ! raw.IsAbs(executable) || module == "" || function == "" || timeoutMS <= 0 || maxOutput < 0 || maxOutput > 1048576 || ! raw.JSONValid([] byte(inputJSON)) {
-		return Result{ Status: python.StatusInvalid}
+		return Result{ Status: Status.Invalid}
 	}
 	let runner text = "import importlib,json,sys\nvalue=json.load(sys.stdin)\nfn=getattr(importlib.import_module(sys.argv[1]),sys.argv[2])\njson.dump(fn(value),sys.stdout,separators=(\",\",\":\"),sort_keys=True)\nsys.stdout.write(\"\\n\")\n"
 	let process ProcessResult = raw.ProcessInvoke(executable, [] text { "-c", runner, module, function}, inputJSON, timeoutMS, maxOutput, 4096, capability.Token)
 	if process.Outcome == 0 {
-		if ! raw.JSONValid([] byte(process.Output)) { return Result{ Diagnostic: "Python returned invalid JSON", Status: python.StatusException}}
-		return Result{ JSON: process.Output, Diagnostic: process.Diagnostic, Status: python.StatusOK}
+		if ! raw.JSONValid([] byte(process.Output)) { return Result{ Diagnostic: "Python returned invalid JSON", Status: Status.Exception}}
+		return Result{ JSON: process.Output, Diagnostic: process.Diagnostic, Status: Status.OK}
 	}
-	if process.Outcome == 1 { return Result{ Diagnostic: process.Diagnostic, Status: python.StatusUnavailable}}
-	if process.Outcome == 3 { return Result{ Diagnostic: process.Diagnostic, Status: python.StatusTimeout}}
-	if process.Outcome == 4 { return Result{ Diagnostic: process.Diagnostic, Status: python.StatusOutputLimit}}
-	return Result{ Diagnostic: process.Diagnostic, Status: python.StatusException}
+	if process.Outcome == 1 { return Result{ Diagnostic: process.Diagnostic, Status: Status.Unavailable}}
+	if process.Outcome == 3 { return Result{ Diagnostic: process.Diagnostic, Status: Status.Timeout}}
+	if process.Outcome == 4 { return Result{ Diagnostic: process.Diagnostic, Status: Status.OutputLimit}}
+	return Result{ Diagnostic: process.Diagnostic, Status: Status.Exception}
 }

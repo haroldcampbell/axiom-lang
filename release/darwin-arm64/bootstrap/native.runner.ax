@@ -160,8 +160,15 @@ fn initializeFoundation() -> int {
 	native.GlobalStore(41, call2(native.GlobalLoad(0), nullClass, nullSelector))
 	native.GlobalStore(42, call3(native.GlobalLoad(0), native.GlobalLoad(7), boolSelector, native.Untag(1)))
 	native.GlobalStore(43, call3(native.GlobalLoad(0), native.GlobalLoad(7), boolSelector, native.Untag(0)))
-	let bytes int = call1(symbol("malloc"), native.Untag(296))
+	let bytes int = call1(symbol("malloc"), native.Untag(336))
 	if bytes == native.Null() { return 0}
+	// Offset 296 holds the active VM heap (M55 S03), none yet; 304-328 the
+	// C functions the heap calls for every object (vmLibc).
+	native.StoreU64(native.PointerAdd(bytes, 296), native.Tag(native.Null()))
+	native.StoreU64(native.PointerAdd(bytes, 304), native.Tag(native.Symbol("calloc")))
+	native.StoreU64(native.PointerAdd(bytes, 312), native.Tag(native.Symbol("free")))
+	native.StoreU64(native.PointerAdd(bytes, 320), native.Tag(native.Symbol("memset")))
+	native.StoreU64(native.PointerAdd(bytes, 328), native.Tag(native.Symbol("memcpy")))
 	for index := 0; index < 256; index ++ { native.StoreU8(native.PointerAdd(bytes, index), index)}
 	let createNameTable int = symbol("CFDictionaryCreateMutable")
 	let strings int = call4(createNameTable, native.Null(), native.Null(), native.Null(), native.Null())
@@ -302,8 +309,10 @@ fn readArtifactProgram(path int, memo int) -> int {
 	let version int = native.LoadU16(native.PointerAdd(bytes, 8))
 	if version != 1 {
 		if version != 2 {
-			native.GlobalStore(10, appendString(stringObject("unsupported Axiom binary version "), valueDescription(boxedInteger(version))))
-			return native.Null()
+			if version != 3 {
+				native.GlobalStore(10, appendString(stringObject("unsupported Axiom binary version "), valueDescription(boxedInteger(version))))
+				return native.Null()
+			}
 		}
 	}
 	let hostABI int = native.LoadU16(native.PointerAdd(bytes, 10))
@@ -318,7 +327,7 @@ fn readArtifactProgram(path int, memo int) -> int {
 		if hostABI == 9 { supported = true}
 		if hostABI == 10 { supported = true}
 		if hostABI == 11 { supported = true}
-		if supported { supported = version == 2}
+		if supported { supported = version >= 2}
 		if ! supported {
 			native.GlobalStore(10, appendString(stringObject("unsupported Axiom host ABI "), valueDescription(boxedInteger(hostABI))))
 			return native.Null()
@@ -335,6 +344,15 @@ fn readArtifactProgram(path int, memo int) -> int {
 	if checksum != native.Null() { return rejectArtifact("invalid Axiom binary checksum")}
 	let payload int = message2(classNamed("NSData"), "dataWithBytes:length:", payloadBytes, native.Untag(payloadLength))
 	if payload == native.Null() { return native.Null()}
+	if version == 3 {
+		let bytecode int = newDictionary()
+		dictionarySet(bytecode, stringObject("abf3"), payload)
+		dictionarySet(bytecode, stringObject("driver"), boolean(false))
+		dictionarySet(bytecode, stringObject("functions"), newArray())
+		let identity int = message2(classNamed("NSData"), "dataWithBytes:length:", native.PointerAdd(bytes, 20), native.Untag(32))
+		dictionarySet(bytecode, stringObject("artifactFingerprint"), hexValue(bytesValue(identity)))
+		return bytecode
+	}
 	let program int = message3(classNamed("NSJSONSerialization"), "JSONObjectWithData:options:error:", payload, native.Untag(1), native.Null())
 	if program == native.Null() { return rejectArtifact("decode Axiom binary: invalid JSON")}
 	if integerValue(stringField(program, "schema")) != version { return rejectArtifact("Axiom binary metadata does not match header")}
@@ -577,7 +595,6 @@ fn runtimeContext(program int, cliArguments int) -> int {
 	let context int = wrapperCode(10)
 	dictionarySet(context, stringObject("program"), program)
 	dictionarySet(context, stringObject("functions"), newDictionary())
-	dictionarySet(context, stringObject("constants"), runtimeConstants())
 	let builtins int = newDictionary()
 	registerOperation(builtins, "len", 1)
 	registerOperation(builtins, "make", 2)
@@ -674,6 +691,9 @@ fn rejectForeignException(context int, boundary text) {
 }
 
 fn exceptionLocation(failure int) -> int {
+	// An exception from VM code carries its location as text.
+	let located int = stringField(failure, "location")
+	if located != native.Null() { return located}
 	let file int = stringField(failure, "file")
 	let start int = valueDescription(stringField(failure, "start"))
 	let end int = valueDescription(stringField(failure, "end"))
@@ -1393,46 +1413,6 @@ fn builtinCall(context int, name int, arguments int) -> int {
 	return native.Null()
 }
 
-fn runtimeConstants() -> int {
-	let values int = newDictionary()
-	registerOperation(values, "wire.FormatProtobuf", 1)
-	registerOperation(values, "wire.FormatMessagePack", 2)
-	registerOperation(values, "wire.FormatGob", 3)
-	registerOperation(values, "wire.StatusOK", 0)
-	registerOperation(values, "wire.StatusEOF", 1)
-	registerOperation(values, "wire.StatusMalformed", 2)
-	registerOperation(values, "wire.StatusTruncated", 3)
-	registerOperation(values, "wire.StatusLimit", 4)
-	registerOperation(values, "wire.StatusUnsupported", 5)
-	registerOperation(values, "store.StatusOK", 0)
-	registerOperation(values, "store.StatusDenied", 1)
-	registerOperation(values, "store.StatusInvalid", 2)
-	registerOperation(values, "store.StatusUnavailable", 3)
-	registerOperation(values, "store.StatusCorrupt", 4)
-	registerOperation(values, "http.StatusOK", 0)
-	registerOperation(values, "http.StatusDenied", 1)
-	registerOperation(values, "http.StatusInvalidConfig", 2)
-	registerOperation(values, "http.StatusUnavailable", 3)
-	registerOperation(values, "http.StatusServeFailed", 4)
-	registerOperation(values, "sqlite.StatusOK", 0)
-	registerOperation(values, "sqlite.StatusDenied", 1)
-	registerOperation(values, "sqlite.StatusInvalidHandle", 2)
-	registerOperation(values, "sqlite.StatusUnavailable", 3)
-	registerOperation(values, "sqlite.StatusSQL", 4)
-	registerOperation(values, "python.StatusOK", 0)
-	registerOperation(values, "python.StatusDenied", 1)
-	registerOperation(values, "python.StatusInvalid", 2)
-	registerOperation(values, "python.StatusUnavailable", 3)
-	registerOperation(values, "python.StatusException", 4)
-	registerOperation(values, "python.StatusTimeout", 5)
-	registerOperation(values, "python.StatusOutputLimit", 6)
-	registerOperation(values, "host.StatusOK", 0)
-	registerOperation(values, "host.StatusDenied", 1)
-	registerOperation(values, "host.StatusError", 2)
-	registerOperation(values, "host.StatusPanic", 3)
-	return values
-}
-
 fn indexFunctionSuffixes(functions int, localFunctions int) -> int {
 	let suffixes int = newDictionary()
 	let keys int = message0(functions, "allKeys")
@@ -1808,6 +1788,12 @@ fn artifactData(payload int) -> int {
 	var version int = 1
 	if call3(symbol("memcmp"), message0(payloadData, "bytes"), "{\"schema\":2,", native.Untag(12)) == native.Null() { version = 2}
 	var hostABI int = 1
+	if length >= 4 {
+		if call3(symbol("memcmp"), message0(payloadData, "bytes"), "ABF3", native.Untag(4)) == native.Null() {
+			version = 3
+			hostABI = 11
+		}
+	}
 	if version == 2 {
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":2,", native.Untag(12)) == native.Null() { hostABI = 2}
 		if call3(symbol("memcmp"), native.PointerAdd(message0(payloadData, "bytes"), 12), "\"hostABI\":3,", native.Untag(12)) == native.Null() { hostABI = 3}
@@ -2027,7 +2013,25 @@ fn artifactTestCall(path int, name int, caseName int, fixtureRoot int, memo int)
 	dictionarySet(nested, stringObject("captureChannels"), boolean(true))
 	dictionarySet(nested, stringObject("testExecutable"), runningExecutable())
 	dictionarySet(nested, stringObject("testFixtures"), textToString(fixtureRoot))
-	let function int = findRuntimeFunction(nested, textToString(name), stringObject("main"))
+	dictionarySet(nested, stringObject("testCase"), textToString(name))
+	var vm int = native.Null()
+	var function int = native.Null()
+	if stringField(program, "abf3") != native.Null() {
+		let payloadData int = stringField(program, "abf3")
+		vm = vmLoad(message0(payloadData, "bytes"), native.Tag(message0(payloadData, "length")))
+		if vm == native.Null() { return hostResult3(textFromString(stringObject("")), textFromString(native.GlobalLoad(10)), boxedInteger(2))}
+		let index int = vmFunctionQualified(vm, name)
+		if index >= 0 {
+			vmSet(vm, 9, index)
+			vmSet(vm, 13, native.ArgCount())
+			vmSetPointer(vm, 19, cliArguments)
+			vmSetPointer(vm, 14, nested)
+			vmSetPointer(vm, 17, program)
+			function = boolean(true)
+		}
+	} else {
+		function = findRuntimeFunction(nested, textToString(name), stringObject("main"))
+	}
 	if function == native.Null() { return hostResult3(textFromString(stringObject("")), textFromString(stringObject("missing test function")), boxedInteger(2))}
 	let workTemplate int = temporaryTemplate(textFromString(stringObject("axiom-case-")))
 	if workTemplate == native.Null() { return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot create test directory")), boxedInteger(2))}
@@ -2038,7 +2042,14 @@ fn artifactTestCall(path int, name int, caseName int, fixtureRoot int, memo int)
 	if call2(symbol("getcwd"), previous, native.Untag(4096)) == native.Null() { call1(symbol("free"), previous); removeTestWorkspace(workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot save working directory")), boxedInteger(2))}
 	if native.Tag(call1(symbol("chdir"), work)) != 0 { call1(symbol("free"), previous); removeTestWorkspace(workTemplate); return hostResult3(textFromString(stringObject("")), textFromString(stringObject("cannot enter test directory")), boxedInteger(2))}
 	dictionarySet(nested, stringObject("testWorkspace"), rawStringObject(work))
-	let results int = callFunction(nested, function, nullObject(), newArray())
+	var results int = native.Null()
+	var vmFailure int = native.Null()
+	if vm != native.Null() {
+		if vmExecute(vm) == 0 { results = newArray()} else { vmFailure = vmFailureText(vm)}
+		vmRelease(vm)
+	} else {
+		results = callFunction(nested, function, nullObject(), newArray())
+	}
 	cleanupOwnedProcesses(nested)
 	call1(symbol("chdir"), previous)
 	call1(symbol("free"), previous)
@@ -2048,7 +2059,8 @@ fn artifactTestCall(path int, name int, caseName int, fixtureRoot int, memo int)
 	var status int = 0
 	if results == native.Null() {
 		status = 1
-		diagnostic = textFromString(runtimeError(nested))
+		if vmFailure != native.Null() { diagnostic = textFromString(vmFailure)
+		} else { diagnostic = textFromString(runtimeError(nested))}
 	}
 	return hostResult3(output, diagnostic, boxedInteger(status))
 }
@@ -3288,6 +3300,47 @@ fn captureCommands(executable int, commands int, timeout int, limit int, interru
 	return results
 }
 
+// AXIOM_EQ_TRACE=FILE appends one JSON line for every test command: the
+// test case, arguments, stdout, stderr, status and outcome. The M55-EQ-01
+// differential job runs each suite on both engines and compares the lines.
+fn eqTraceText(value int) -> int {
+	let decoded int = textToString(value)
+	if decoded != native.Null() { return decoded}
+	let encoded int = message1(textData(value), "base64EncodedStringWithOptions:", native.Untag(0))
+	return appendString(stringObject("base64:"), encoded)
+}
+
+fn eqTrace(context int, items int, result int, pair int) -> int {
+	let path int = call1(symbol("getenv"), "AXIOM_EQ_TRACE")
+	if path == native.Null() { return result}
+	let record int = newDictionary()
+	var label int = stringField(context, "testCase")
+	if label == native.Null() { label = stringObject("")}
+	dictionarySet(record, stringObject("case"), label)
+	let args int = newArray()
+	for index := 0; index < arrayCount(items); index ++ { arrayAdd(args, eqTraceText(arrayAt(items, index)))}
+	dictionarySet(record, stringObject("args"), args)
+	dictionarySet(record, stringObject("stdout"), eqTraceText(arrayAt(result, 0)))
+	dictionarySet(record, stringObject("stderr"), eqTraceText(arrayAt(result, 1)))
+	dictionarySet(record, stringObject("status"), arrayAt(result, 2))
+	dictionarySet(record, stringObject("outcome"), arrayAt(result, 3))
+	// The two commands of a pair run at once; the job compares them unordered.
+	if pair >= 0 { dictionarySet(record, stringObject("pair"), boxedInteger(pair))}
+	let line int = jsonEncode(record)
+	if line == native.Null() { return result}
+	let data int = message0(textData(line), "mutableCopy")
+	message2(data, "appendBytes:length:", "\n", native.Untag(1))
+	// O_WRONLY | O_APPEND | O_CREAT: one write a line keeps concurrent children whole.
+	// open's mode is variadic, which this target does not pass; fchmod sets it.
+	let fdRaw int = call3(symbol("open"), path, native.Untag(521), native.Untag(420))
+	if native.Tag(fdRaw) < 0 { return result}
+	call2(symbol("fchmod"), fdRaw, native.Untag(420))
+	call3(symbol("write"), fdRaw, message0(data, "bytes"), native.Untag(native.Tag(message0(data, "length"))))
+	call1(symbol("close"), fdRaw)
+	message0(data, "release")
+	return result
+}
+
 fn captureTestCommands(executable int, commands int, timeout int, limit int, interruptProbe bool) -> int {
 	return captureCommands(executable, commands, timeout, limit, interruptProbe, 0, false)
 }
@@ -3532,6 +3585,7 @@ fn testSupervisor() -> int {
 fn artifactRun(path int, arguments int) -> int {
 	let program int = artifactProgram(textToString(path))
 	if program == native.Null() { return 2}
+	if stringField(program, "abf3") != native.Null() { return vmRunEntry(program, native.Null(), arguments, native.Null())}
 	let result int = evaluateEntry(program, arguments)
 	if result == native.Null() { return 2}
 	return valueInteger(result)
@@ -3542,6 +3596,11 @@ fn artifactRunConfigured(path int, arguments int, capabilities int, policy int) 
 	let context int = runtimeContext(program, arguments)
 	dictionarySet(context, stringObject("manifestCapabilities"), textToString(capabilities))
 	dictionarySet(context, stringObject("manifestFFIPolicy"), textToString(policy))
+	if stringField(program, "abf3") != native.Null() {
+		let status int = vmRunEntry(program, native.Null(), arguments, context)
+		cleanupOwnedProcesses(context)
+		return status
+	}
 	let function int = dictionaryGet(dictionaryGet(context, stringObject("functions")), stringField(program, "entry"))
 	if function == native.Null() { return 2}
 	let values int = callFunction(context, function, nullObject(), newArray())
@@ -3553,6 +3612,7 @@ fn artifactRunConfigured(path int, arguments int, capabilities int, policy int) 
 fn artifactInvoke(path int, name int, arguments int) -> int {
 	let program int = artifactProgram(textToString(path))
 	if program == native.Null() { return 2}
+	if stringField(program, "abf3") != native.Null() { return vmRunEntry(program, name, arguments, native.Null())}
 	let values int = newArray()
 	let items int = dictionaryGet(arguments, stringObject("items"))
 	for index := 0; index < arrayCount(items); index ++ { arrayAdd(values, arrayAt(items, index))}
@@ -3566,11 +3626,16 @@ fn runExecutable(path int) -> int {
 	let arguments int = collectionValue(13, newArray(), namedType("text"))
 	let nested int = runtimeContext(program, arguments)
 	dictionarySet(nested, stringObject("captureChannels"), boolean(true))
+	var status int = 2
+	if stringField(program, "abf3") != native.Null() {
+		status = vmRunEntry(program, native.Null(), arguments, nested)
+		cleanupOwnedProcesses(nested)
+		return hostResult2(textFromData(dictionaryGet(nested, stringObject("capturedOut"))), boxedInteger(status))
+	}
 	let function int = dictionaryGet(dictionaryGet(nested, stringObject("functions")), stringField(program, "entry"))
 	if function == native.Null() { return hostResult2(textFromString(stringObject("")), boxedInteger(2))}
 	let values int = callFunction(nested, function, nullObject(), newArray())
 	cleanupOwnedProcesses(nested)
-	var status int = 2
 	if values != native.Null() {
 		if arrayCount(values) == 1 { status = valueInteger(arrayAt(values, 0))}
 	}
@@ -3980,13 +4045,14 @@ fn hostCore(context int, name int, arguments int) -> int {
 	if stringEqual(name, stringObject("raw.TestRunAxiom")) {
 		let executable int = dictionaryGet(context, stringObject("testExecutable"))
 		let items int = dictionaryGet(arrayAt(arguments, 0), stringObject("items"))
-		return captureTestCommand(executable, items, 30000, 1048576, false)
+		return eqTrace(context, items, captureTestCommand(executable, items, 30000, 1048576, false), 0 - 1)
 	}
 	if stringEqual(name, stringObject("raw.TestRunAxiomWith")) {
 		let executable int = dictionaryGet(context, stringObject("testExecutable"))
 		let commands int = newArray()
 		arrayAdd(commands, testCommandFromRecord(arrayAt(arguments, 0)))
-		return arrayAt(captureTestCommands(executable, commands, 30000, 1048576, false), 0)
+		let result int = arrayAt(captureTestCommands(executable, commands, 30000, 1048576, false), 0)
+		return eqTrace(context, dictionaryGet(arrayAt(commands, 0), stringObject("items")), result, 0 - 1)
 	}
 	if stringEqual(name, stringObject("raw.TestRunAxiomPair")) {
 		let executable int = dictionaryGet(context, stringObject("testExecutable"))
@@ -3996,7 +4062,7 @@ fn hostCore(context int, name int, arguments int) -> int {
 		let results int = captureTestCommands(executable, commands, 30000, 1048576, false)
 		let flattened int = newArray()
 		for index := 0; index < 2; index ++ {
-			let result int = arrayAt(results, index)
+			let result int = eqTrace(context, dictionaryGet(arrayAt(commands, index), stringObject("items")), arrayAt(results, index), index)
 			for field := 0; field < 4; field ++ { arrayAdd(flattened, arrayAt(result, field))}
 		}
 		return flattened
@@ -5510,6 +5576,7 @@ fn callValue(context int, callable int, arguments int, environment int, module i
 	if kind == 18 {
 		return callFunction(context, stringField(callable, "function"), stringField(callable, "environment"), arguments)
 	}
+	if kind == 20 { return vmCallback(context, callable, arguments)}
 	if kind == 6 {
 		return callFunction(context, dictionaryGet(callable, stringObject("function")), dictionaryGet(callable, stringObject("environment")), arguments)
 	}
@@ -5706,8 +5773,6 @@ fn evaluateOperation(context int, expression int, environment int, module int, o
 		let kind int = wrapperKind(value)
 		if kind == 3 {
 			let qualified int = appendString(appendString(dictionaryGet(value, stringObject("name")), stringObject(".")), name)
-			let constant int = dictionaryGet(dictionaryGet(context, stringObject("constants")), qualified)
-			if constant != native.Null() { return constant}
 			return symbolValue(qualified)
 		}
 		if kind == 2 {
@@ -6317,12 +6382,8 @@ fn traceEnter(state int, function int, depth int) {
 }
 
 fn traceLeave(state int, function int, depth int, flow int, success bool) {
-	let frame int = traceFrame(state, depth)
-	let region int = native.LoadU64(native.PointerAdd(state, 48))
-	let parent int = native.LoadU64(native.PointerAdd(frame, 8))
-	let attempt int = native.LoadU64(native.PointerAdd(frame, 24))
-	if attempt > 0 {
-		var status int =-1
+	var status int =-1
+	if native.LoadU64(native.PointerAdd(traceFrame(state, depth), 24)) > 0 {
 		if success {
 			if flow != native.Null() {
 				let keys int = traceKeys(state)
@@ -6331,8 +6392,19 @@ fn traceLeave(state int, function int, depth int, flow int, success bool) {
 				status = valueInteger(dictionaryGet(fields, loadTestPointer(native.PointerAdd(keys, 8))))
 			}
 		}
-		traceRecord(state, 4, attempt, region, function, status, depth)
 	}
+	traceFinish(state, function, depth, status, success)
+}
+
+// traceFinish records a frame's leave: the store.Read result (status, -1
+// for an error) when the frame is an attempt, and the region's completion
+// when the frame is a root.
+fn traceFinish(state int, function int, depth int, status int, success bool) {
+	let frame int = traceFrame(state, depth)
+	let region int = native.LoadU64(native.PointerAdd(state, 48))
+	let parent int = native.LoadU64(native.PointerAdd(frame, 8))
+	let attempt int = native.LoadU64(native.PointerAdd(frame, 24))
+	if attempt > 0 { traceRecord(state, 4, attempt, region, function, status, depth)}
 	if region != parent {
 		var status int = 0
 		if ! success { status = 1}
@@ -6350,6 +6422,31 @@ fn traceFunctionName(function int) -> int {
 	}
 	return appendString(appendString(module, stringObject(".")), name)
 }
+
+// traceExtra is the state's word after the two keys: 0 the VM (nil on the
+// walker), 1 the VM's call depth, 2 the depth + 1 of the protected call
+// in progress (0 for none), 3 the index + 1 of a function whose entry
+// waits for its REQUIREs (0 for none).
+fn traceExtra(state int, slot int) -> int { return native.PointerAdd(traceKeys(state), 16 + slot * 8)}
+
+// traceName names a recorded function: a walker function object, or on
+// the VM its index + 1.
+fn traceName(state int, function int) -> int {
+	let vm int = loadTestPointer(traceExtra(state, 0))
+	if vm == native.Null() { return traceFunctionName(function)}
+	return vmFunctionLabel(vm, function - 1)
+}
+
+fn traceLookup(program int, vm int, name int) -> int {
+	if vm == native.Null() { return findTraceFunction(program, name)}
+	for index := 0; index < vmGet(vm, 4); index ++ {
+		if stringEqual(vmFunctionLabel(vm, index), name) { return index + 1}
+	}
+	return native.Null()
+}
+
+// vmFunctionLabel is a VM function's qualified name ("main.main").
+fn vmFunctionLabel(vm int, index int) -> int { return vmString(vmFunctionName(vm, index))}
 
 fn findTraceFunction(program int, name int) -> int {
 	let functions int = stringField(program, "functions")
@@ -6375,7 +6472,7 @@ fn loadTraceConfiguration(path int) -> int {
 	return configuration
 }
 
-fn prepareTrace(program int, configuration int) -> int {
+fn prepareTrace(program int, vm int, configuration int) -> int {
 	let roots int = stringField(configuration, "roots")
 	let scopes int = stringField(configuration, "scopes")
 	let capacity int = stringField(configuration, "maxEvents")
@@ -6404,12 +6501,13 @@ fn prepareTrace(program int, configuration int) -> int {
 		let root int = arrayAt(roots, index)
 		if ! objectIsClass(root, native.GlobalLoad(3)) { return native.Null()}
 		if dictionaryGet(selected, root) != native.Null() { return native.Null()}
-		let function int = findTraceFunction(program, root)
+		let function int = traceLookup(program, vm, root)
 		if function == native.Null() { return native.Null()}
-		arrayAdd(functions, function)
+		// Boxed: a VM function is an index, not an object.
+		arrayAdd(functions, boxedInteger(native.Tag(function)))
 		dictionarySet(selected, root, boolean(true))
 	}
-	let state int = call2(symbol("calloc"), native.Untag(1), native.Untag(33392 + maximum * 192))
+	let state int = call2(symbol("calloc"), native.Untag(1), native.Untag(33424 + maximum * 192))
 	if state == native.Null() { return native.Null()}
 	native.StoreU64(state, maximum)
 	let keys int = traceKeys(state)
@@ -6418,17 +6516,18 @@ fn prepareTrace(program int, configuration int) -> int {
 	native.StoreU64(native.PointerAdd(state, 24), native.Tag(clock))
 	native.StoreU64(native.PointerAdd(state, 72), count)
 	for index := 0; index < count; index ++ {
-		native.StoreU64(native.PointerAdd(state, 96 + index * 8), native.Tag(arrayAt(functions, index)))
+		native.StoreU64(native.PointerAdd(state, 96 + index * 8), integerValue(arrayAt(functions, index)))
 	}
 	if arrayCount(scopes) == 1 {
-		var adapter int = findTraceFunction(program, stringObject("stdlib.store.Read"))
-		if adapter == native.Null() { adapter = findTraceFunction(program, stringObject("store.Read"))}
+		var adapter int = traceLookup(program, vm, stringObject("stdlib.store.Read"))
+		if adapter == native.Null() { adapter = traceLookup(program, vm, stringObject("store.Read"))}
 		native.StoreU64(native.PointerAdd(state, 64), native.Tag(adapter))
 	}
+	native.StoreU64(traceExtra(state, 0), native.Tag(vm))
 	return state
 }
 
-fn traceJSONEvent(event int) -> int {
+fn traceJSONEvent(state int, event int) -> int {
 	let result int = newDictionary()
 	let kind int = native.LoadU64(event)
 	let id int = native.LoadU64(native.PointerAdd(event, 16))
@@ -6446,7 +6545,7 @@ fn traceJSONEvent(event int) -> int {
 		dictionarySet(result, stringObject("event"), name)
 		dictionarySet(result, stringObject("regionId"), boxedInteger(id))
 		if parent > 0 { dictionarySet(result, stringObject("parentId"), boxedInteger(parent))}
-		dictionarySet(result, stringObject("root"), traceFunctionName(loadTestPointer(native.PointerAdd(event, 32))))
+		dictionarySet(result, stringObject("root"), traceName(state, loadTestPointer(native.PointerAdd(event, 32))))
 	} else {
 		var name int = stringObject("operation.attempt")
 		if kind == 4 {
@@ -6467,7 +6566,7 @@ fn traceJSONEvent(event int) -> int {
 		var recorded int = length
 		if recorded > 16 { recorded = 16}
 		for index := 0; index < recorded; index ++ {
-			arrayAdd(path, traceFunctionName(loadTestPointer(native.PointerAdd(event, 56 + index * 8))))
+			arrayAdd(path, traceName(state, loadTestPointer(native.PointerAdd(event, 56 + index * 8))))
 		}
 		dictionarySet(result, stringObject("callPath"), path)
 		if length > 16 { dictionarySet(result, stringObject("partialPath"), boolean(true))}
@@ -6480,7 +6579,7 @@ fn exportScopeTrace(program int, state int, fd int) -> bool {
 	let events int = newArray()
 	let count int = native.LoadU64(native.PointerAdd(state, 8))
 	let dropped int = native.LoadU64(native.PointerAdd(state, 16))
-	for index := 0; index < count; index ++ { arrayAdd(events, traceJSONEvent(traceEvent(state, index)))}
+	for index := 0; index < count; index ++ { arrayAdd(events, traceJSONEvent(state, traceEvent(state, index)))}
 	dictionarySet(result, stringObject("schemaVersion"), boxedInteger(1))
 	dictionarySet(result, stringObject("artifactSHA256"), textToString(stringField(program, "artifactFingerprint")))
 	dictionarySet(result, stringObject("events"), events)
@@ -6504,13 +6603,15 @@ fn exportScopeTrace(program int, state int, fd int) -> bool {
 	return true
 }
 
-fn runTracedEntry(program int, arguments int, configPath int) -> int {
+// runTracedEntry runs the entry under AXIOM_SCOPE_TRACE_CONFIG (M27) on
+// the walker, or with vm set on the VM.
+fn runTracedEntry(program int, vm int, arguments int, configPath int) -> int {
 	let configuration int = loadTraceConfiguration(configPath)
 	let output int = stringField(configuration, "output")
 	if ! objectIsClass(output, native.GlobalLoad(3)) { writeCString(2, "scope-trace: invalid configuration\n"); return 2}
 	let destination int = testCString(textFromString(output))
 	if destination == native.Null() { writeCString(2, "scope-trace: invalid output path\n"); return 2}
-	let state int = prepareTrace(program, configuration)
+	let state int = prepareTrace(program, vm, configuration)
 	if state == native.Null() {
 		call1(symbol("free"), destination)
 		writeCString(2, "scope-trace: invalid configuration or unsupported root\n")
@@ -6535,18 +6636,23 @@ fn runTracedEntry(program int, arguments int, configPath int) -> int {
 		return 2
 	}
 	call1(symbol("free"), destination)
+	let clock int = loadTestPointer(native.PointerAdd(state, 24))
+	if vm != native.Null() {
+		vmSetPointer(vm, 32, state)
+		native.StoreU64(native.PointerAdd(state, 32), native.Tag(call1(clock, native.Untag(8))))
+		let failed bool = vmExecute(vm) != 0
+		if vmGet(vm, 14) != 0 { cleanupOwnedProcesses(vmPointer(vm, 14))}
+		vmSet(vm, 32, 0)
+		finishScopeTrace(program, state, fd)
+		return vmReport(vm, failed)
+	}
 	let context int = runtimeContext(program, arguments)
 	let function int = dictionaryGet(dictionaryGet(context, stringObject("functions")), stringField(program, "entry"))
 	dictionarySet(context, native.GlobalLoad(57), boxedInteger(native.Tag(state)))
-	let clock int = loadTestPointer(native.PointerAdd(state, 24))
 	native.StoreU64(native.PointerAdd(state, 32), native.Tag(call1(clock, native.Untag(8))))
 	let values int = callFunction(context, function, nullObject(), newArray())
 	cleanupOwnedProcesses(context)
-	var exported bool = exportScopeTrace(program, state, fd)
-	let closed bool = native.Tag(closeTestFD(fd)) == 0
-	call1(symbol("free"), state)
-	if ! closed { exported = false}
-	if ! exported { writeCString(2, "scope-trace: export failed\n")}
+	finishScopeTrace(program, state, fd)
 	if arrayCount(values) != 1 {
 		native.GlobalStore(11, runtimeError(context))
 		writeRuntimeFailure()
@@ -6557,14 +6663,28 @@ fn runTracedEntry(program int, arguments int, configPath int) -> int {
 	return 0
 }
 
+// finishScopeTrace writes the trace, closes its file and frees the state.
+fn finishScopeTrace(program int, state int, fd int) {
+	var exported bool = exportScopeTrace(program, state, fd)
+	let closed bool = native.Tag(closeTestFD(fd)) == 0
+	call1(symbol("free"), state)
+	if ! closed { exported = false}
+	if ! exported { writeCString(2, "scope-trace: export failed\n")}
+}
+
+// releaseVerifierCommand reports whether the command line is axiom verify
+// release, whose toolchain driver may call raw.VerifyRun.
+fn releaseVerifierCommand() -> bool {
+	if native.ArgCount() > 2 {
+		if cstringEqual(native.Arg(1), "verify") { return cstringEqual(native.Arg(2), "release")}
+	}
+	return false
+}
+
 fn evaluateNamed(program int, name int, values int, cliArguments int) -> int {
 	let context int = runtimeContext(program, cliArguments)
 	if stringEqual(name, stringObject("command")) {
-		if native.ArgCount() > 2 {
-			if cstringEqual(native.Arg(1), "verify") {
-				if cstringEqual(native.Arg(2), "release") { dictionarySet(context, stringObject("verifyRelease"), boolean(true))}
-			}
-		}
+		if releaseVerifierCommand() { dictionarySet(context, stringObject("verifyRelease"), boolean(true))}
 	}
 	let function int = findRuntimeFunction(context, name, stringObject("main"))
 	if function == native.Null() { return native.Null()}
@@ -6590,8 +6710,9 @@ fn commandArguments(start int) -> int {
 	return collectionValue(13, items, namedType("text"))
 }
 
-fn writeRuntimeFailure() -> int {
-	let detail int = native.GlobalLoad(11)
+fn writeRuntimeFailure() -> int { return writeFailureDetail(native.GlobalLoad(11))}
+
+fn writeFailureDetail(detail int) -> int {
 	if detail == native.Null() { return writeCString(2, "runtime: unsupported Axiom program\n")}
 	if native.Tag(message1(detail, "containsString:", stringObject("index out of range"))) == 1 {
 		return writeCString(2, "runtime: index out of range\n")
@@ -6603,6 +6724,3141 @@ fn writeRuntimeFailure() -> int {
 	return writeCString(2, "\n")
 }
 
+// ABF v3 register VM (M55 S02). The payload layout and instruction set are
+// documented in bootstrap/compiler/bytecode/module.ax. Registers are untagged
+// 64-bit frame slots (M55 S03): integers, i64 values, booleans and enum tags
+// hold their value and objects hold their address. A runner int keeps only
+// 63 bits, so a VM value is read with vmWord and written with vmSetWord, and
+// integer instructions use the Raw* intrinsics; vmGet and vmSet suit lengths,
+// indexes and the VM's own state.
+// Objects are allocated with calloc and not reclaimed until the M55 S03
+// collector exists. A text is [u64 length][bytes]. An array is
+// [u64 length][u64 capacity][u64 element size][u64 data address].
+//
+// VM state slots: 0 code, 1 functions, 2 texts, 3 ints, 4 function count,
+// 5 stack, 6 stack end, 7 calls, 8 call capacity, 9 entry, 10 failure,
+// 11 result count, 12 result, 16 reference maps; 23-31 are the M23
+// deadline state (see vmCheckpoint). A call record is [return pc,
+// caller base, deadline the callee owns, 1 when the callee is a defer
+// thunk].
+
+fn vmGeneration() -> int { return 4}
+fn vmAllocate(bytes int) -> int { return call2(vmLibc(304), native.Untag(bytes + 8), native.Untag(1))}
+
+// vmLibc is a C function the heap calls for every object, looked up once:
+// 304 calloc, 312 free, 320 memset, 328 memcpy (offsets in the runner's
+// global buffer).
+fn vmLibc(offset int) -> int { return native.Untag(native.LoadU64(native.PointerAdd(native.GlobalLoad(4), offset)))}
+
+// vmFree frees a block from vmAllocate.
+fn vmFree(block int) { call1(vmLibc(312), block)}
+fn vmGet(base int, index int) -> int { return native.LoadU64(native.PointerAdd(base, index * 8))}
+fn vmSet(base int, index int, value int) { native.StoreU64(native.PointerAdd(base, index * 8), value)}
+fn vmWord(base int, index int) -> int { return native.LoadWord(native.PointerAdd(base, index * 8))}
+fn vmSetWord(base int, index int, word int) { native.StoreWord(native.PointerAdd(base, index * 8), word)}
+fn vmPointer(base int, index int) -> int { return native.Untag(native.LoadU64(native.PointerAdd(base, index * 8)))}
+fn vmSetPointer(base int, index int, pointer int) { native.StoreU64(native.PointerAdd(base, index * 8), native.Tag(pointer))}
+fn vmU32(at int) -> int { return native.LoadU16(at) + native.LoadU16(native.PointerAdd(at, 2)) * 65536}
+fn vmFail(vm int, message text) -> int {
+	vmSetPointer(vm, 10, stringObject(message))
+	return 0
+}
+
+// vmLength is the length of a text or array; a zero address is empty.
+fn vmLength(object int) -> int {
+	if object == native.Null() { return 0}
+	return vmGet(object, 0)
+}
+
+// M55 S03 heap (M55-MEM-02). Every VM object has a 16-byte header before
+// its address: word -2 is its kind (1 text, 2 array, 3 map, 4 record,
+// 5 closure) + 16 when marked + 32 once a DROP hint named it, word -1 its
+// size in bytes. Records are flat: [type][fields], one word a field. An
+// array's elements and a map's slots live in a buffer the object owns,
+// packed at 1 byte for []byte and 4 for []i32, and are freed with it or
+// when they grow (no other object refers to the buffer). Text literals
+// are not heap objects: they live as long as the VM.
+//
+// Objects live in a region of 64 KB pages the heap reserves (vmPageHeap).
+// A page holds slots of one size, or is part of one large object; the page
+// table says which. The collector traces a word only when it is the exact
+// address of a live object (vmHeapHas), so an integer or a stale slot can
+// retain an object but never corrupt one.
+//
+// The heap's state is in VM slots 36-61: 36 the page heap, 38 live
+// objects, 39 bytes allocated since the last collection, 40 the
+// collection threshold, 41 collections, 42 the protected (M20) root's
+// depth + 1, 43 mode (0 normal, 1 stress, 2 off), 44 objects freed,
+// 45 live bytes after the last collection, 46-48 the base, pc and depth
+// of the latest host call (a callback's outer frames), 49 stack segments
+// of callbacks, 50 their count, 51 collection due, 52 objects allocated,
+// 53 bytes allocated, 54 statistics (objects and bytes by kind; kind 0
+// counts owned buffers; 16 safepoints a protected function deferred), 55 protected callers of callbacks, 56 mark
+// stack, 57 its count, 58 its capacity, 59 report (AXIOM_VM_HEAP),
+// 60 objects marked, 61 the heap active before this VM; during a
+// collection 37, 62 and 63 hold the region's start, the bytes of its
+// pages in use and its page table (vmMark).
+
+fn vmHeap() -> int { return native.Untag(native.LoadU64(native.PointerAdd(native.GlobalLoad(4), 296)))}
+fn vmSetHeap(vm int) { native.StoreU64(native.PointerAdd(native.GlobalLoad(4), 296), native.Tag(vm))}
+
+// vmMinimumThreshold is the allocation that starts the first collection
+// and the least between two (8 MB).
+fn vmMinimumThreshold() -> int { return 8388608}
+
+fn vmHeapInit(vm int) {
+	vmSetPointer(vm, 61, vmHeap())
+	vmSetPointer(vm, 36, vmPageHeap())
+	vmSet(vm, 40, vmMinimumThreshold())
+	vmSetPointer(vm, 49, vmAllocate(256 * 40))
+	vmSetPointer(vm, 54, vmAllocate(17 * 8))
+	vmSetPointer(vm, 56, vmAllocate(4096 * 8))
+	vmSet(vm, 58, 4096)
+	let mode int = call1(symbol("getenv"), "AXIOM_VM_GC")
+	if mode != native.Null() {
+		if call2(symbol("strcmp"), mode, "stress") == native.Null() { vmSet(vm, 43, 1)}
+		if call2(symbol("strcmp"), mode, "off") == native.Null() { vmSet(vm, 43, 2)}
+	}
+	let report int = call1(symbol("getenv"), "AXIOM_VM_HEAP")
+	if report != native.Null() {
+		vmSet(vm, 59, 1)
+		if call2(symbol("strcmp"), report, "trace") == native.Null() { vmSet(vm, 59, 2)}
+	}
+	vmSetHeap(vm)
+}
+
+// vmRegionBytes is the address space a heap reserves (32 GB); pages hold
+// memory only once they are used.
+fn vmRegionBytes() -> int { return 34359738368}
+
+// vmPageHeap reserves a heap's region and makes its page state: [0] the
+// region's address (a number), [1] pages in use from its start, [2] pages
+// in the region, [3] the page table (a word a page), [4] free page runs
+// ([first page, count] pairs), [5] their count, [6] their capacity; for
+// each slot size s (16 to 2048 bytes, index s / 16): [8 + index] its free
+// list, [137 + index] the next unused slot of its current page and
+// [266 + index] that page's end (numbers).
+fn vmPageHeap() -> int {
+	let heap int = vmAllocate(395 * 8)
+	let base int = call6(symbol("mmap"), native.Null(), native.Untag(vmRegionBytes()), native.Untag(3), native.Untag(4098), native.Untag(-1), native.Null())
+	if native.Tag(base) == - 1 { vmOutOfMemory()}
+	vmSet(heap, 0, native.Tag(base))
+	vmSet(heap, 2, vmRegionBytes() / 65536)
+	vmSetPointer(heap, 3, vmAllocate(vmRegionBytes() / 65536 * 8))
+	vmSetPointer(heap, 4, vmAllocate(256 * 16))
+	vmSet(heap, 6, 256)
+	return heap
+}
+
+fn vmOutOfMemory() {
+	writeCString(2, "runtime: out of memory\n")
+	call1(symbol("exit"), native.Untag(2))
+}
+
+// vmSlotSize is the slot an object of total bytes (header included) takes:
+// a multiple of 16 up to 256 bytes, then of 64, 128 and 256 up to 2048.
+// Larger objects take whole pages.
+fn vmSlotSize(total int) -> int {
+	if total <= 256 { return(total + 15) / 16 * 16}
+	if total <= 512 { return(total + 63) / 64 * 64}
+	if total <= 1024 { return(total + 127) / 128 * 128}
+	return(total + 255) / 256 * 256
+}
+
+fn vmPageAddress(heap int, page int) -> int { return native.Untag(vmGet(heap, 0) + page * 65536)}
+
+// vmTakePages returns the first of count free pages in a row, zeroed: a
+// freed run (first fit) or pages past those in use, which are zero already.
+fn vmTakePages(heap int, count int) -> int {
+	let runs int = vmPointer(heap, 4)
+	for index := 0; index < vmGet(heap, 5); index ++ {
+		let first int = vmGet(runs, index * 2)
+		let length int = vmGet(runs, index * 2 + 1)
+		if length >= count {
+			if length == count {
+				let last int = vmGet(heap, 5) - 1
+				vmSet(runs, index * 2, vmGet(runs, last * 2))
+				vmSet(runs, index * 2 + 1, vmGet(runs, last * 2 + 1))
+				vmSet(heap, 5, last)
+			} else {
+				vmSet(runs, index * 2, first + count)
+				vmSet(runs, index * 2 + 1, length - count)
+			}
+			call3(vmLibc(320), vmPageAddress(heap, first), native.Null(), native.Untag(count * 65536))
+			return first
+		}
+	}
+	let first int = vmGet(heap, 1)
+	if first + count > vmGet(heap, 2) { vmOutOfMemory()}
+	vmSet(heap, 1, first + count)
+	return first
+}
+
+// vmFreePages returns count pages from first to the free runs, joined with
+// the runs next to them, and lets the system reclaim their memory.
+fn vmFreePages(heap int, first int, count int) {
+	let table int = vmPointer(heap, 3)
+	for page := first; page < first + count; page ++ { vmSet(table, page, 0)}
+	call3(symbol("madvise"), vmPageAddress(heap, first), native.Untag(count * 65536), native.Untag(5))
+	var start int = first
+	var length int = count
+	let runs int = vmPointer(heap, 4)
+	var index int = 0
+	for index < vmGet(heap, 5) {
+		let other int = vmGet(runs, index * 2)
+		let otherLength int = vmGet(runs, index * 2 + 1)
+		if other + otherLength == start || start + length == other {
+			if other < start { start = other}
+			length = length + otherLength
+			let last int = vmGet(heap, 5) - 1
+			vmSet(runs, index * 2, vmGet(runs, last * 2))
+			vmSet(runs, index * 2 + 1, vmGet(runs, last * 2 + 1))
+			vmSet(heap, 5, last)
+		} else { index = index + 1}
+	}
+	let count2 int = vmGet(heap, 5)
+	if count2 == vmGet(heap, 6) {
+		let grown int = vmAllocate(count2 * 32)
+		call3(vmLibc(328), grown, runs, native.Untag(count2 * 16))
+		vmFree(runs)
+		vmSetPointer(heap, 4, grown)
+		vmSet(heap, 6, count2 * 2)
+	}
+	vmSet(vmPointer(heap, 4), count2 * 2, start)
+	vmSet(vmPointer(heap, 4), count2 * 2 + 1, length)
+	vmSet(heap, 5, count2 + 1)
+}
+
+// vmObject allocates a zeroed VM object of kind with bytes of payload: a
+// slot of its size class, or pages of its own when it is larger than 2048
+// bytes. Without an active heap (runner set-up) it is never freed.
+fn vmObject(kind int, bytes int) -> int {
+	let vm int = vmHeap()
+	var block int = native.Null()
+	if vm == native.Null() { block = vmAllocate(bytes + 16)
+	} else {
+		let heap int = vmPointer(vm, 36)
+		var total int = bytes + 16
+		if total < 32 { total = 32}
+		if total <= 2048 {
+			let size int = vmSlotSize(total)
+			let index int = size / 16
+			block = vmPointer(heap, 8 + index)
+			if block != native.Null() { vmSetPointer(heap, 8 + index, vmPointer(block, 1))
+			} else {
+				var next int = vmGet(heap, 137 + index)
+				if next == 0 || next + size > vmGet(heap, 266 + index) {
+					let page int = vmTakePages(heap, 1)
+					vmSet(vmPointer(heap, 3), page, size)
+					next = vmGet(heap, 0) + page * 65536
+					vmSet(heap, 266 + index, next + 65536)
+				}
+				block = native.Untag(next)
+				vmSet(heap, 137 + index, next + size)
+			}
+		} else {
+			let count int = (total + 65535) / 65536
+			let page int = vmTakePages(heap, count)
+			let table int = vmPointer(heap, 3)
+			vmSet(table, page, 65536 + count)
+			for more := 1; more < count; more ++ { vmSet(table, page + more, 1)}
+			block = vmPageAddress(heap, page)
+		}
+		vmSet(vm, 38, vmGet(vm, 38) + 1)
+		vmSet(vm, 52, vmGet(vm, 52) + 1)
+		let stats int = vmPointer(vm, 54)
+		vmSet(stats, kind, vmGet(stats, kind) + 1)
+		vmSet(stats, kind + 6, vmGet(stats, kind + 6) + bytes + 16)
+		vmHeapCharge(vm, bytes + 16)
+	}
+	vmSet(block, 0, kind)
+	vmSet(block, 1, bytes)
+	return native.PointerAdd(block, 16)
+}
+
+// vmBuffer allocates an owned element or slot buffer and counts it.
+fn vmBuffer(bytes int) -> int {
+	let vm int = vmHeap()
+	if vm != native.Null() {
+		let stats int = vmPointer(vm, 54)
+		vmSet(stats, 0, vmGet(stats, 0) + 1)
+		vmSet(stats, 6, vmGet(stats, 6) + bytes)
+		vmHeapCharge(vm, bytes)
+	}
+	return vmAllocate(bytes)
+}
+
+fn vmHeapCharge(vm int, bytes int) {
+	vmSet(vm, 53, vmGet(vm, 53) + bytes)
+	vmSet(vm, 39, vmGet(vm, 39) + bytes)
+	if vmGet(vm, 43) == 1 { vmSet(vm, 51, 1)
+	} else if vmGet(vm, 43) == 0 {
+		if vmGet(vm, 39) >= vmGet(vm, 40) { vmSet(vm, 51, 1)}
+	}
+}
+
+// vmHeapHas reports whether word is the address of a live object in the
+// heap: inside the pages in use, at a slot boundary of its page's size
+// (or 16 bytes into a large object's first page), with a header.
+fn vmHeapHas(vm int, word int) -> bool {
+	let heap int = vmPointer(vm, 36)
+	let offset int = native.Tag(word) - vmGet(heap, 0)
+	if offset < 16 { return false}
+	if offset >= vmGet(heap, 1) * 65536 { return false}
+	if offset & 15 != 0 { return false}
+	let size int = vmGet(vmPointer(heap, 3), offset / 65536)
+	let within int = (offset & 65535) - 16
+	if size <= 1 { return false}
+	if size > 65536 {
+		if within != 0 { return false}
+	} else {
+		if within < 0 { return false}
+		if within - within / size * size != 0 { return false}
+	}
+	return vmGet(vmHeader(word), 0) != 0
+}
+
+fn vmHeader(object int) -> int { return native.PointerAdd(object, 0 - 16)}
+
+// vmDropHint notes a DROP (97) of a heap object for the coverage report
+// (Idea 41 guard 2): statistics 14 counts objects a hint named, 15 those
+// a later collection found dead.
+fn vmDropHint(vm int, word int) {
+	if vmGet(vm, 59) != 0 {
+		if vmHeapHas(vm, word) {
+			let header int = vmHeader(word)
+			let flags int = vmGet(header, 0)
+			if flags & 32 == 0 {
+				vmSet(header, 0, flags + 32)
+				let stats int = vmPointer(vm, 54)
+				vmSet(stats, 14, vmGet(stats, 14) + 1)
+			}
+		}
+	}
+}
+
+// vmHeapReport writes AXIOM_VM_HEAP's summary to stderr.
+fn vmHeapReport(vm int) {
+	let stats int = vmPointer(vm, 54)
+	writeCString(2, "heap: collections ")
+	vmWriteDecimal(vmGet(vm, 41))
+	writeCString(2, " allocated ")
+	vmWriteDecimal(vmGet(vm, 52))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(vm, 53))
+	writeCString(2, " freed ")
+	vmWriteDecimal(vmGet(vm, 44))
+	writeCString(2, " live ")
+	vmWriteDecimal(vmGet(vm, 38))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(vm, 45))
+	writeCString(2, " gc-ms ")
+	vmWriteDecimal(vmGet(stats, 12) / 1000000)
+	writeCString(2, " max-pause-ms ")
+	vmWriteDecimal(vmGet(stats, 13) / 1000000)
+	writeCString(2, " dropped ")
+	vmWriteDecimal(vmGet(stats, 14))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 15))
+	writeCString(2, " deferred ")
+	vmWriteDecimal(vmGet(stats, 16))
+	writeCString(2, "\nheap: buffers ")
+	vmWriteDecimal(vmGet(stats, 0))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 6))
+	writeCString(2, " text ")
+	vmWriteDecimal(vmGet(stats, 1))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 7))
+	writeCString(2, " array ")
+	vmWriteDecimal(vmGet(stats, 2))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 8))
+	writeCString(2, " map ")
+	vmWriteDecimal(vmGet(stats, 3))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 9))
+	writeCString(2, " record ")
+	vmWriteDecimal(vmGet(stats, 4))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 10))
+	writeCString(2, " closure ")
+	vmWriteDecimal(vmGet(stats, 5))
+	writeCString(2, "/")
+	vmWriteDecimal(vmGet(stats, 11))
+	writeCString(2, "\n")
+}
+
+// M55-MEM-03 collector: non-moving mark-sweep. It runs only between
+// instructions (vmSafepoint, at the bottom of the dispatch loop) once
+// allocation since the last collection reaches the threshold, so code
+// that does not allocate never triggers one; never while a protected (M20)
+// function is on the stack, which defers it until the protected root
+// returns; and it runs no program code: there are no finalizers
+// (M55-MEM-04). Roots are the VM state slots, every live frame of every
+// stack segment (a callback runs on a stack of its own) and the call
+// records (they hold the deadlines frames own). In a frame, only the slots
+// its function's reference map names are traced (vmMarkFrame). A word is
+// traced only when it is the exact address of a heap object (vmHeapHas),
+// so a mapped slot that holds a dead temporary can retain an object but
+// never corrupt one.
+
+fn vmSafepoint(vm int, base int, pc int, depth int) {
+	var allowed bool = vmGet(vm, 55) == 0
+	let root int = vmGet(vm, 42)
+	if root != 0 {
+		if depth + 1 >= root { allowed = false} else { vmSet(vm, 42, 0)}
+	}
+	if allowed { vmCollect(vm, base, pc, depth)
+	} else {
+		let stats int = vmPointer(vm, 54)
+		vmSet(stats, 16, vmGet(stats, 16) + 1)
+	}
+}
+
+// vmMark marks word's object, when word is the address of one, and pushes
+// it on the mark stack. It is vmHeapHas inlined, with the region's start
+// (slot 37), the bytes of its pages in use (62) and its page table (63)
+// that vmCollect sets.
+fn vmMark(vm int, word int) {
+	let offset int = native.Tag(word) - native.LoadU64(native.PointerAdd(vm, 296))
+	if offset >= 16 && offset < native.LoadU64(native.PointerAdd(vm, 496)) && offset & 15 == 0 {
+		let size int = native.LoadU64(native.PointerAdd(native.Untag(native.LoadU64(native.PointerAdd(vm, 504))), (offset >> 16) * 8))
+		let within int = (offset & 65535) - 16
+		var valid bool = false
+		if size > 65536 { valid = within == 0
+		} else if size > 1 && within >= 0 { valid = within - within / size * size == 0}
+		if valid {
+			let header int = native.PointerAdd(word,-16)
+			let flags int = native.LoadU64(header)
+			if flags != 0 && flags & 16 == 0 {
+				native.StoreU64(header, flags + 16)
+				native.StoreU64(native.PointerAdd(vm, 480), native.LoadU64(native.PointerAdd(vm, 480)) + 1)
+				if flags & 15 != 1 {
+					// A text refers to nothing: it is not traced.
+					let count int = native.LoadU64(native.PointerAdd(vm, 456))
+					if count == native.LoadU64(native.PointerAdd(vm, 464)) { vmGrowMarkStack(vm, count)}
+					native.StoreWord(native.PointerAdd(native.Untag(native.LoadU64(native.PointerAdd(vm, 448))), count * 8), word)
+					native.StoreU64(native.PointerAdd(vm, 456), count + 1)
+				}
+			}
+		}
+	}
+}
+
+fn vmGrowMarkStack(vm int, count int) {
+	let grown int = vmAllocate(count * 16)
+	call3(vmLibc(328), grown, vmPointer(vm, 56), native.Untag(count * 8))
+	vmFree(vmPointer(vm, 56))
+	vmSetPointer(vm, 56, grown)
+	vmSet(vm, 58, count * 2)
+}
+
+// vmTrace marks what a marked object refers to: an array's 8-byte
+// elements, a map's values (and text keys), every word of a record or
+// closure. Texts and packed arrays hold no references. A word outside the
+// region's pages in use (an integer, nil, a text literal) is skipped
+// before vmMark.
+fn vmTraceObject(vm int, object int) {
+	let kind int = native.LoadU64(native.PointerAdd(object,-16)) & 15
+	let base int = native.LoadU64(native.PointerAdd(vm, 296))
+	let limit int = native.LoadU64(native.PointerAdd(vm, 496))
+	if kind == 2 {
+		if native.LoadU64(native.PointerAdd(object, 16)) == 8 {
+			let data int = native.Untag(native.LoadU64(native.PointerAdd(object, 24)))
+			let end int = native.PointerAdd(data, native.LoadU64(object) * 8)
+			var at int = data
+			for native.RawLess(at, end) {
+				let word int = native.LoadWord(at)
+				let offset int = native.Tag(word) - base
+				if offset >= 16 && offset < limit { vmMark(vm, word)}
+				at = native.PointerAdd(at, 8)
+			}
+		}
+	} else if kind == 3 {
+		let slots int = native.Untag(native.LoadU64(native.PointerAdd(object, 24)))
+		let textKeys bool = native.LoadU64(native.PointerAdd(object, 16)) == 2
+		let end int = native.PointerAdd(slots, native.LoadU64(native.PointerAdd(object, 8)) * 24)
+		var entry int = slots
+		for native.RawLess(entry, end) {
+			if native.LoadU64(entry) == 1 {
+				if textKeys { vmMark(vm, native.LoadWord(native.PointerAdd(entry, 8)))}
+				vmMark(vm, native.LoadWord(native.PointerAdd(entry, 16)))
+			}
+			entry = native.PointerAdd(entry, 24)
+		}
+	} else if kind >= 4 {
+		let end int = native.PointerAdd(object, native.LoadU64(native.PointerAdd(object,-8)))
+		var at int = object
+		for native.RawLess(at, end) {
+			let word int = native.LoadWord(at)
+			let offset int = native.Tag(word) - base
+			if offset >= 16 && offset < limit { vmMark(vm, word)}
+			at = native.PointerAdd(at, 8)
+		}
+	}
+}
+
+// vmMarkSegment marks a stack segment's live frames, the current one and
+// each caller its call records hold, and the call records themselves.
+fn vmMarkSegment(vm int, base int, pc int, depth int, calls int) {
+	vmMarkFrame(vm, base, pc)
+	for level := 0; level < depth; level ++ {
+		let record int = native.PointerAdd(calls, level * 32)
+		for word := 0; word < 4; word ++ { vmMark(vm, vmWord(record, word))}
+		vmMarkFrame(vm, vmPointer(record, 1), vmGet(record, 0))
+	}
+}
+
+// vmClearFrame zeroes a frame's slots after its parameters (and a
+// closure's captures) as the function is entered, so a slot its reference
+// map names never holds a word an earlier call left there.
+fn vmClearFrame(frame int, params int, slots int) {
+	if slots > params { call3(vmLibc(320), native.PointerAdd(frame, params * 8), native.Null(), native.Untag((slots - params) * 8))}
+}
+
+// vmMarkFrame marks the slots of the frame at base, whose function holds
+// pc, that the function's reference map names (M55-MEM-01); scalar slots
+// are skipped. A caller's frame overlaps its callee's from the call's
+// base, so a slot there is traced when either map names it.
+fn vmMarkFrame(vm int, base int, pc int) {
+	let record int = native.PointerAdd(vmPointer(vm, 1), vmFunctionAt(vm, pc) * 16)
+	let frame int = native.LoadU16(native.PointerAdd(record, 12))
+	let refs int = native.PointerAdd(vmPointer(vm, 16), vmU32(record) * 4)
+	let region int = native.LoadU64(native.PointerAdd(vm, 296))
+	let limit int = native.LoadU64(native.PointerAdd(vm, 496))
+	var first int = 0
+	for first < frame {
+		var bits int = vmU32(native.PointerAdd(refs, first / 8))
+		var slot int = first
+		for bits != 0 {
+			if bits & 1 != 0 {
+				let word int = vmWord(base, slot)
+				let offset int = native.Tag(word) - region
+				if offset >= 16 && offset < limit { vmMark(vm, word)}
+			}
+			bits = bits >> 1
+			slot = slot + 1
+		}
+		first = first + 32
+	}
+}
+
+fn vmNow() -> int { return native.Tag(call1(symbol("clock_gettime_nsec_np"), native.Untag(4)))}
+
+fn vmCollect(vm int, base int, pc int, depth int) {
+	let started int = vmNow()
+	vmSet(vm, 57, 0)
+	vmSet(vm, 60, 0)
+	let heap int = vmPointer(vm, 36)
+	vmSet(vm, 37, vmGet(heap, 0))
+	vmSet(vm, 62, vmGet(heap, 1) * 65536)
+	vmSetPointer(vm, 63, vmPointer(heap, 3))
+	for slot := 0; slot < 36; slot ++ { vmMark(vm, vmWord(vm, slot))}
+	vmMarkSegment(vm, base, pc, depth, vmPointer(vm, 7))
+	for index := 0; index < vmGet(vm, 50); index ++ {
+		let segment int = native.PointerAdd(vmPointer(vm, 49), index * 40)
+		vmMarkSegment(vm, vmPointer(segment, 1), vmGet(segment, 2), vmGet(segment, 3), vmPointer(segment, 4))
+	}
+	var count int = vmGet(vm, 57)
+	for count > 0 {
+		count = count - 1
+		native.StoreU64(native.PointerAdd(vm, 456), count)
+		vmTraceObject(vm, native.LoadWord(native.PointerAdd(native.Untag(native.LoadU64(native.PointerAdd(vm, 448))), count * 8)))
+		count = native.LoadU64(native.PointerAdd(vm, 456))
+	}
+	let marked int = vmNow()
+	vmSweep(vm, false)
+	// The next collection comes due after allocating 3/4 of the live bytes
+	// (at least 8 MB): the heap peaks near 1.75 times its live data.
+	var threshold int = vmGet(vm, 45) * 3 / 4
+	if threshold < vmMinimumThreshold() { threshold = vmMinimumThreshold()}
+	vmSet(vm, 40, threshold)
+	vmSet(vm, 39, 0)
+	vmSet(vm, 51, 0)
+	vmSet(vm, 41, vmGet(vm, 41) + 1)
+	let stats int = vmPointer(vm, 54)
+	let pause int = vmNow() - started
+	vmSet(stats, 12, vmGet(stats, 12) + pause)
+	if pause > vmGet(stats, 13) { vmSet(stats, 13, pause)}
+	if vmGet(vm, 59) == 2 {
+		// AXIOM_VM_HEAP=trace: one line a collection, with the peak RSS so far.
+		let usage int = vmAllocate(160)
+		call2(symbol("getrusage"), native.Null(), usage)
+		writeCString(2, "gc ")
+		vmWriteDecimal(vmGet(vm, 41))
+		writeCString(2, ": live ")
+		vmWriteDecimal(vmGet(vm, 38))
+		writeCString(2, "/")
+		vmWriteDecimal(vmGet(vm, 45))
+		writeCString(2, " pause-ms ")
+		vmWriteDecimal(pause / 1000000)
+		writeCString(2, " mark-ms ")
+		vmWriteDecimal((marked - started) / 1000000)
+		writeCString(2, " max-rss-mb ")
+		vmWriteDecimal(vmGet(usage, 4) / 1048576)
+		writeCString(2, "\n")
+		call1(symbol("free"), usage)
+	}
+}
+
+// vmSweep frees every unmarked object, unmarks the others and records the
+// live bytes (objects and the buffers they own) that set the next
+// threshold. A freed slot is zeroed and joins its size's free list; a
+// freed large object's pages join the free runs. With release (the VM is
+// done) it only frees the buffers objects own.
+fn vmSweep(vm int, release bool) {
+	let heap int = vmPointer(vm, 36)
+	let table int = vmPointer(heap, 3)
+	let stats int = vmPointer(vm, 54)
+	let memset int = vmLibc(320)
+	var live int = 0
+	var kept int = 0
+	var freed int = 0
+	var page int = 0
+	for page < vmGet(heap, 1) {
+		let size int = native.LoadU64(native.PointerAdd(table, page * 8))
+		var step int = 1
+		if size > 1 {
+			var slotSize int = size
+			if size > 65536 {
+				step = size - 65536
+				slotSize = 65536
+			}
+			let start int = vmPageAddress(heap, page)
+			let end int = native.PointerAdd(start, 65536 - slotSize + 1)
+			let list int = native.PointerAdd(heap, (8 + size / 16) * 8)
+			var block int = start
+			for native.RawLess(block, end) {
+				let flags int = native.LoadU64(block)
+				if flags != 0 {
+					let object int = native.PointerAdd(block, 16)
+					let kind int = flags & 15
+					if flags & 16 != 0 && ! release {
+						native.StoreU64(block, flags - 16)
+						kept = kept + 1
+						live = live + native.LoadU64(native.PointerAdd(block, 8)) + 16
+						if kind == 2 { live = live + native.LoadU64(native.PointerAdd(object, 8)) * native.LoadU64(native.PointerAdd(object, 16))}
+						if kind == 3 { live = live + native.LoadU64(native.PointerAdd(object, 8)) * 24}
+					} else {
+						if flags & 32 != 0 { vmSet(stats, 15, vmGet(stats, 15) + 1)}
+						if kind == 2 || kind == 3 { vmFree(native.Untag(native.LoadU64(native.PointerAdd(object, 24))))}
+						freed = freed + 1
+						if ! release {
+							if size > 65536 { vmFreePages(heap, page, step)
+							} else {
+								call3(memset, block, native.Null(), native.Untag(size))
+								native.StoreWord(native.PointerAdd(block, 8), native.LoadWord(list))
+								native.StoreWord(list, block)
+							}
+						}
+					}
+				}
+				block = native.PointerAdd(block, slotSize)
+			}
+		}
+		page = page + step
+	}
+	vmSet(vm, 38, kept)
+	vmSet(vm, 44, vmGet(vm, 44) + freed)
+	vmSet(vm, 45, live)
+}
+
+// vmHeapFree frees every object of a VM that is done (a nested artifact
+// run) and makes the heap that was active before it active again.
+fn vmHeapFree(vm int) {
+	vmSweep(vm, true)
+	let heap int = vmPointer(vm, 36)
+	call2(symbol("munmap"), vmPageAddress(heap, 0), native.Untag(vmRegionBytes()))
+	vmFree(vmPointer(heap, 3))
+	vmFree(vmPointer(heap, 4))
+	vmFree(heap)
+	vmFree(vmPointer(vm, 49))
+	vmFree(vmPointer(vm, 54))
+	vmFree(vmPointer(vm, 56))
+	vmSetHeap(vmPointer(vm, 61))
+}
+
+// vmWriteDecimal writes a non-negative count to stderr without
+// allocating in the heap it reports on.
+fn vmWriteDecimal(value int) {
+	let buffer int = vmAllocate(32)
+	var at int = 31
+	var rest int = value
+	if rest == 0 {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48)
+	}
+	for rest > 0 {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48 + rest - rest / 10 * 10)
+		rest = rest / 10
+	}
+	call3(symbol("write"), native.Untag(2), native.PointerAdd(buffer, at), native.Untag(31 - at))
+	call1(symbol("free"), buffer)
+}
+
+// vmElementWord reads element index of an array as a VM word, whatever
+// its element size.
+fn vmElementWord(array int, index int) -> int {
+	let size int = vmGet(array, 2)
+	let data int = vmPointer(array, 3)
+	if size == 8 { return vmWord(data, index)}
+	if size == 4 { return native.Untag(native.LoadS32(native.PointerAdd(data, index * 4)))}
+	return native.Untag(native.LoadU8(native.PointerAdd(data, index)))
+}
+
+// vmSetElementWord writes a VM word as element index of an array.
+fn vmSetElementWord(array int, index int, word int) {
+	let size int = vmGet(array, 2)
+	let data int = vmPointer(array, 3)
+	if size == 8 { vmSetWord(data, index, word)
+	} else if size == 4 { native.StoreU32(native.PointerAdd(data, index * 4), native.Tag(word))
+	} else { native.StoreU8(native.PointerAdd(data, index), native.Tag(native.RawAnd(word, native.Untag(255))))}
+}
+
+fn vmNewArray(length int, size int) -> int {
+	let array int = vmObject(2, 32)
+	vmSet(array, 0, length)
+	vmSet(array, 1, length)
+	vmSet(array, 2, size)
+	vmSetPointer(array, 3, vmBuffer(length * size))
+	return array
+}
+
+fn vmTextFrom(bytes any, length int) -> int {
+	let object int = vmNewText(length)
+	call3(symbol("memcpy"), native.PointerAdd(object, 8), bytes, native.Untag(length))
+	return object
+}
+
+fn vmWalkerText(object int) -> int {
+	return textFromData(message2(classNamed("NSData"), "dataWithBytes:length:", native.PointerAdd(object, 8), native.Untag(vmLength(object))))
+}
+
+// vmAppend appends a runner value (a tagged int or native.Tag of an
+// address); vmAppendWord appends a VM word.
+fn vmAppend(array int, value int) { vmAppendWord(array, native.Untag(value))}
+
+fn vmAppendWord(array int, word int) {
+	let length int = vmGet(array, 0)
+	let size int = vmGet(array, 2)
+	if length == vmGet(array, 1) {
+		var capacity int = length * 2
+		if capacity < 4 { capacity = 4}
+		let data int = vmBuffer(capacity * size)
+		let old int = vmPointer(array, 3)
+		call3(vmLibc(328), data, old, native.Untag(length * size))
+		vmFree(old)
+		vmSetPointer(array, 3, data)
+		vmSet(array, 1, capacity)
+	}
+	vmSetElementWord(array, length, word)
+	vmSet(array, 0, length + 1)
+}
+
+// vmSlice copies [low, high) of a text or array, or returns Null after
+// recording the failure. high -1 means the length.
+fn vmSlice(vm int, value int, low int, high int, text bool) -> int {
+	let length int = vmLength(value)
+	var end int = high
+	if end < 0 { end = length}
+	var valid bool = true
+	if low < 0 { valid = false}
+	if end < low { valid = false}
+	if end > length { valid = false}
+	if ! valid {
+		vmFail(vm, "slice bounds out of range")
+		return native.Null()
+	}
+	if text { return vmTextFrom(native.PointerAdd(value, 8 + low), end - low)}
+	if value == native.Null() {
+		vmFail(vm, "value is not sliceable")
+		return native.Null()
+	}
+	let size int = vmGet(value, 2)
+	let copy int = vmNewArray(end - low, size)
+	call3(symbol("memcpy"), vmPointer(copy, 3), native.PointerAdd(vmPointer(value, 3), low * size), native.Untag((end - low) * size))
+	return copy
+}
+
+// Maps: [0] count, [1] capacity (a power of two), [2] key kind (1 integer,
+// 2 text, 3 i64), [3] slots, [4] deleted slots. A slot is three words: state
+// (0 empty, 1 used, 2 deleted), key and value. Keys and values are VM words;
+// an i64 key is an integer key since S03.
+fn vmNewMap(kind int) -> int {
+	let table int = vmObject(3, 40)
+	vmSet(table, 1, 8)
+	vmSet(table, 2, kind)
+	vmSetPointer(table, 3, vmBuffer(8 * 24))
+	return table
+}
+
+fn vmHash(kind int, key int) -> int {
+	var hash int = native.Tag(native.RawAnd(native.RawXor(key, native.RawShiftRight(key, native.Untag(31))), native.Untag(1073741823)))
+	if kind == 2 {
+		let value int = key
+		let length int = vmLength(value)
+		hash = length
+		for index := 0; index < length; index ++ { hash = hash * 31 + native.LoadU8(native.PointerAdd(value, 8 + index))}
+	}
+	hash = hash * 1000003
+	return hash ^ (hash >> 20)
+}
+
+fn vmKeyEqual(kind int, left int, right int) -> bool {
+	if kind != 2 { return native.RawEqual(left, right)}
+	let first int = left
+	let second int = right
+	let length int = vmLength(first)
+	if length != vmLength(second) { return false}
+	if length == 0 { return true}
+	return call3(symbol("memcmp"), native.PointerAdd(first, 8), native.PointerAdd(second, 8), native.Untag(length)) == native.Null()
+}
+
+fn vmMapEntry(table int, slot int) -> int { return native.PointerAdd(vmPointer(table, 3), slot * 24)}
+
+// vmMapFind returns the slot holding key, or -1.
+fn vmMapFind(table int, key int) -> int {
+	let capacity int = vmGet(table, 1)
+	let kind int = vmGet(table, 2)
+	var slot int = vmHash(kind, key) & (capacity - 1)
+	var probes int = 0
+	var result int =-1
+	var searching bool = true
+	for searching {
+		let entry int = vmMapEntry(table, slot)
+		let state int = vmGet(entry, 0)
+		if state == 0 { searching = false
+		} else if state == 1 {
+			if vmKeyEqual(kind, vmWord(entry, 1), key) {
+				result = slot
+				searching = false
+			}
+		}
+		if searching {
+			slot = (slot + 1) & (capacity - 1)
+			probes = probes + 1
+			if probes >= capacity { searching = false}
+		}
+	}
+	return result
+}
+
+fn vmMapInsert(table int, key int, value int) {
+	let capacity int = vmGet(table, 1)
+	var slot int = vmHash(vmGet(table, 2), key) & (capacity - 1)
+	var searching bool = true
+	for searching {
+		let entry int = vmMapEntry(table, slot)
+		let state int = vmGet(entry, 0)
+		if state == 1 { slot = (slot + 1) & (capacity - 1)
+		} else {
+			if state == 2 { vmSet(table, 4, vmGet(table, 4) - 1)}
+			vmSet(entry, 0, 1)
+			vmSetWord(entry, 1, key)
+			vmSetWord(entry, 2, value)
+			vmSet(table, 0, vmGet(table, 0) + 1)
+			searching = false
+		}
+	}
+}
+
+fn vmMapGrow(table int) {
+	let capacity int = vmGet(table, 1)
+	let slots int = vmPointer(table, 3)
+	var next int = capacity
+	if vmGet(table, 0) * 2 >= capacity { next = capacity * 2}
+	vmSet(table, 0, 0)
+	vmSet(table, 1, next)
+	vmSet(table, 4, 0)
+	vmSetPointer(table, 3, vmBuffer(next * 24))
+	for slot := 0; slot < capacity; slot ++ {
+		let entry int = native.PointerAdd(slots, slot * 24)
+		if vmGet(entry, 0) == 1 { vmMapInsert(table, vmWord(entry, 1), vmWord(entry, 2))}
+	}
+	call1(symbol("free"), slots)
+}
+
+fn vmMapSet(table int, key int, value int) {
+	let found int = vmMapFind(table, key)
+	if found >= 0 { vmSetWord(vmMapEntry(table, found), 2, value)
+	} else {
+		if(vmGet(table, 0) + vmGet(table, 4) + 1) * 4 > vmGet(table, 1) * 3 { vmMapGrow(table)}
+		vmMapInsert(table, key, value)
+	}
+}
+
+fn vmMapDelete(table int, key int) {
+	let found int = vmMapFind(table, key)
+	if found >= 0 {
+		vmSet(vmMapEntry(table, found), 0, 2)
+		vmSet(table, 0, vmGet(table, 0) - 1)
+		vmSet(table, 4, vmGet(table, 4) + 1)
+	}
+}
+
+// vmToWalker converts a VM word to a tree-walker value for a host call.
+// Codes: 1 integer, 2 bool, 3 text, 4 []byte, 5 []text, 6 []int, 7 []bool,
+// 8 i64. Walker integers keep 63 bits.
+fn vmToWalker(code int, word int) -> int {
+	if code == 1 { return boxedInteger(native.Tag(word))}
+	if code == 2 { return boolean(!native.RawEqual(word, native.Null()))}
+	if code == 3 { return vmWalkerText(word)}
+	if code == 8 { return wideInteger(word)}
+	let array int = word
+	// A nil slice is the walker's empty value of its type, as a zero field is.
+	if array == native.Null() {
+		if code == 4 { return bytesValue(message0(classNamed("NSMutableData"), "data"))}
+	}
+	if code == 4 { return bytesValue(message2(classNamed("NSMutableData"), "dataWithBytes:length:", vmPointer(array, 3), native.Untag(vmLength(array))))}
+	let items int = newArray()
+	for index := 0; index < vmLength(array); index ++ {
+		let item int = vmElementWord(array, index)
+		if code == 5 { arrayAdd(items, vmWalkerText(item))
+		} else if code == 6 { arrayAdd(items, boxedInteger(native.Tag(item)))
+		} else { arrayAdd(items, boolean(!native.RawEqual(item, native.Null())))}
+	}
+	if code == 5 { return collectionValue(13, items, namedType("text"))}
+	if code == 6 { return collectionValue(13, items, namedType("int"))}
+	return collectionValue(13, items, namedType("bool"))
+}
+
+// vmRecordToWalker builds a walker record from a VM record, following a
+// "Type|Field:code,..." descriptor from the emitter.
+fn vmRecordToWalker(descriptor int, record int) -> int {
+	if record == native.Null() { return nullObject()}
+	let bytes int = native.PointerAdd(descriptor, 8)
+	let length int = vmLength(descriptor)
+	let bar int = vmScan(bytes, 0, length, 124)
+	let result int = wrapperCode(2)
+	dictionarySet(result, stringObject("type"), textToString(vmWalkerText(vmTextFrom(bytes, bar))))
+	let fields int = newDictionary()
+	dictionarySet(result, stringObject("fields"), fields)
+	var field int = 0
+	var at int = bar + 1
+	for at < length {
+		let colon int = vmScan(bytes, at, length, 58)
+		let end int = vmScan(bytes, colon + 1, length, 44)
+		var code int = 0
+		for digit := colon + 1; digit < end; digit ++ { code = code * 10 + native.LoadU8(native.PointerAdd(bytes, digit)) - 48}
+		let name int = textToString(vmWalkerText(vmTextFrom(native.PointerAdd(bytes, at), colon - at)))
+		dictionarySet(fields, name, vmToWalker(code, vmWord(record, field + 1)))
+		field = field + 1
+		at = end + 1
+	}
+	return result
+}
+
+// vmScan returns the position of byte wanted in bytes[at:length], or length.
+fn vmScan(bytes int, at int, length int, wanted int) -> int {
+	var position int = at
+	var found bool = false
+	for position < length {
+		if native.LoadU8(native.PointerAdd(bytes, position)) == wanted { found = true}
+		if ! found { position = position + 1}
+		if found { return position}
+	}
+	return length
+}
+
+// vmFromWalker converts a host result to a VM word (store it with
+// vmSetWord). An unsupported kind sets VM slot 15.
+fn vmFromWalker(vm int, value int) -> int {
+	if value == native.Null() { return native.Null()}
+	if isNull(value) { return native.Null()}
+	if objectIsClass(value, native.GlobalLoad(7)) { return native.Untag(integerValue(value))}
+	let kind int = wrapperKind(value)
+	if kind == 1 { return vmTextFrom(textBytes(value), textLength(value))}
+	if kind == 8 {
+		let data int = byteData(value)
+		let length int = native.Tag(message0(data, "length"))
+		let bytes int = vmNewArray(length, 1)
+		call3(symbol("memcpy"), vmPointer(bytes, 3), message0(data, "bytes"), native.Untag(length))
+		return bytes
+	}
+	if isSequenceKind(kind) {
+		let items int = dictionaryGet(value, stringObject("items"))
+		let array int = vmNewArray(0, 8)
+		for index := 0; index < arrayCount(items); index ++ { vmAppendWord(array, vmFromWalker(vm, arrayAt(items, index)))}
+		return array
+	}
+	if kind == 16 { return integerBits(value)}
+	vmSet(vm, 15, 1)
+	return native.Null()
+}
+
+fn vmContext(vm int) -> int {
+	if vmGet(vm, 14) == 0 { vmSetPointer(vm, 14, runtimeContext(vmPointer(vm, 17), commandArguments(vmGet(vm, 13))))}
+	return vmPointer(vm, 14)
+}
+
+fn vmNewText(length int) -> int {
+	let object int = vmObject(1, length + 8)
+	vmSet(object, 0, length)
+	return object
+}
+
+// vmLoad validates a payload and returns the VM state, or Null with the
+// reason in native global 10. The payload is "ABF3", generation, host set,
+// entry, section count and a section table (id, offset, bytes, count);
+// the ten sections follow back to back in id order (see
+// compiler/bytecode: texts, ints, types, functions, code, hosts, files,
+// spans, names, refs).
+fn vmLoad(payload int, length int) -> int {
+	if length < 20 { return rejectArtifact("truncated ABF v3 payload")}
+	if call3(symbol("memcmp"), payload, "ABF3", native.Untag(4)) != native.Null() { return rejectArtifact("invalid ABF v3 payload")}
+	let generation int = vmU32(native.PointerAdd(payload, 4))
+	if generation != vmGeneration() {
+		native.GlobalStore(10, appendString(appendString(stringObject("artifact from compiler generation "), valueDescription(boxedInteger(generation))),
+		stringObject(" cannot run on this runner; rebuild it with this axiom")))
+		return native.Null()
+	}
+	let entry int = vmU32(native.PointerAdd(payload, 12))
+	if vmU32(native.PointerAdd(payload, 16)) != 10 { return rejectArtifact("invalid ABF v3 section table")}
+	if length < 20 + 10 * 16 { return rejectArtifact("truncated ABF v3 section table")}
+	var expected int = 20 + 10 * 16
+	for index := 0; index < 10; index ++ {
+		let row int = native.PointerAdd(payload, 20 + index * 16)
+		if vmU32(row) != index + 1 { return rejectArtifact("invalid ABF v3 section table")}
+		if vmU32(native.PointerAdd(row, 4)) != expected { return rejectArtifact("invalid ABF v3 section table")}
+		expected = expected + vmU32(native.PointerAdd(row, 8))
+		let width int = vmSectionWidth(index + 1)
+		if width > 0 {
+			if vmU32(native.PointerAdd(row, 8)) != width * vmU32(native.PointerAdd(row, 12)) { return rejectArtifact("invalid ABF v3 section table")}
+		}
+	}
+	if expected != length { return rejectArtifact("truncated ABF v3 payload")}
+	let texts int = vmSectionCount(payload, 1)
+	let ints int = vmSectionCount(payload, 2)
+	let functions int = vmSectionCount(payload, 4)
+	let instructions int = vmSectionCount(payload, 5)
+	let hosts int = vmSectionCount(payload, 6)
+	if vmSectionCount(payload, 9) != functions { return rejectArtifact("invalid ABF v3 names")}
+	let vm int = vmAllocate(64 * 8)
+	vmHeapInit(vm)
+	let textTable int = vmAllocate(texts * 8)
+	var at int = vmSectionOffset(payload, 1)
+	let textEnd int = at + vmSectionBytes(payload, 1)
+	for index := 0; index < texts; index ++ {
+		if at + 4 > textEnd { return rejectArtifact("truncated ABF v3 text table")}
+		let size int = vmU32(native.PointerAdd(payload, at))
+		if at + 4 + size > textEnd { return rejectArtifact("truncated ABF v3 text table")}
+		// Literal texts live as long as the VM, outside the heap.
+		let object int = vmAllocate(size + 8)
+		vmSet(object, 0, size)
+		call3(symbol("memcpy"), native.PointerAdd(object, 8), native.PointerAdd(payload, at + 4), native.Untag(size))
+		vmSetPointer(textTable, index, object)
+		at = at + 4 + (size + 3) / 4 * 4
+	}
+	let intTable int = native.PointerAdd(payload, vmSectionOffset(payload, 2))
+	let functionTable int = native.PointerAdd(payload, vmSectionOffset(payload, 4))
+	let code int = native.PointerAdd(payload, vmSectionOffset(payload, 5))
+	let names int = native.PointerAdd(payload, vmSectionOffset(payload, 9))
+	let refs int = vmSectionCount(payload, 10)
+	if entry >= functions {
+		if entry != vmDriverEntry() { return rejectArtifact("invalid ABF v3 entry")}
+	}
+	for index := 0; index < functions; index ++ {
+		let record int = native.PointerAdd(functionTable, index * 16)
+		if vmU32(native.PointerAdd(record, 4)) >= instructions { return rejectArtifact("invalid ABF v3 function")}
+		if vmU32(native.PointerAdd(names, index * 4)) >= texts { return rejectArtifact("invalid ABF v3 names")}
+		// The reference map has a bit for every frame slot.
+		if vmU32(record) + (native.LoadU16(native.PointerAdd(record, 12)) + 31) / 32 > refs { return rejectArtifact("invalid ABF v3 reference map")}
+	}
+	let hostTable int = vmLoadHosts(payload, hosts, textTable, texts)
+	if hostTable == native.Null() { return rejectArtifact("invalid ABF v3 host-call table")}
+	// HOSTN names a host-call table entry, checked once here.
+	for pc := 0; pc < instructions; pc ++ {
+		let named int = native.LoadU16(native.PointerAdd(code, pc * 8))
+		if named == 53 || named == 108 {
+			if native.LoadU16(native.PointerAdd(code, pc * 8 + 2)) >= hosts { return rejectArtifact("invalid ABF v3 host call")}
+		}
+	}
+	let stackSlots int = 2097152
+	let stack int = vmAllocate(stackSlots * 8)
+	let callCapacity int = 262144
+	vmSetPointer(vm, 0, code)
+	vmSetPointer(vm, 1, functionTable)
+	vmSetPointer(vm, 2, textTable)
+	vmSetPointer(vm, 3, intTable)
+	vmSet(vm, 4, functions)
+	vmSetPointer(vm, 5, stack)
+	vmSetPointer(vm, 6, native.PointerAdd(stack, (stackSlots - 65536) * 8))
+	vmSetPointer(vm, 7, vmAllocate(callCapacity * 32))
+	vmSet(vm, 8, callCapacity)
+	vmSet(vm, 9, entry)
+	vmSetPointer(vm, 30, vmNewException(0, native.Tag(vmTextFrom("DeadlineExceeded", 16)), 0))
+	vmSetPointer(vm, 34, hostTable)
+	vmSetPointer(vm, 35, names)
+	vmSetPointer(vm, 16, native.PointerAdd(payload, vmSectionOffset(payload, 10)))
+	return vm
+}
+
+// vmSectionWidth is the item size of a fixed-width section, or 0.
+fn vmSectionWidth(id int) -> int {
+	if id == 2 { return 8}
+	if id == 4 { return 16}
+	if id == 5 { return 8}
+	if id == 8 { return 16}
+	if id == 9 { return 4}
+	if id == 10 { return 4}
+	return 0
+}
+
+fn vmSectionOffset(payload int, id int) -> int { return vmU32(native.PointerAdd(payload, 20 + (id - 1) * 16 + 4))}
+
+fn vmSectionBytes(payload int, id int) -> int { return vmU32(native.PointerAdd(payload, 20 + (id - 1) * 16 + 8))}
+
+fn vmSectionCount(payload int, id int) -> int { return vmU32(native.PointerAdd(payload, 20 + (id - 1) * 16 + 12))}
+
+// vmLoadHosts prepares the host-call table: per entry the walker name
+// string, the argument count, the record result count and the codes, so
+// HOSTN converts no name at run time. It returns Null when an entry
+// overruns the section or names no text.
+fn vmLoadHosts(payload int, hosts int, textTable int, texts int) -> int {
+	let table int = vmAllocate(hosts * 8 + 8)
+	var at int = vmSectionOffset(payload, 6)
+	let end int = at + vmSectionBytes(payload, 6)
+	for index := 0; index < hosts; index ++ {
+		if at + 8 > end { return native.Null()}
+		let name int = vmU32(native.PointerAdd(payload, at))
+		let arguments int = native.LoadU16(native.PointerAdd(payload, at + 4))
+		let results int = native.LoadU16(native.PointerAdd(payload, at + 6))
+		let count int = arguments + results
+		if name >= texts { return native.Null()}
+		if at + 8 + (count + count - count / 2 * 2) * 2 > end { return native.Null()}
+		let entry int = vmAllocate((count + 3) * 8)
+		// Retained: the entry outlives any autorelease pool a call drains.
+		vmSetPointer(entry, 0, retainObject(vmString(vmPointer(textTable, name))))
+		vmSet(entry, 1, arguments)
+		vmSet(entry, 2, results)
+		for code := 0; code < count; code ++ { vmSet(entry, code + 3, native.LoadU16(native.PointerAdd(payload, at + 8 + code * 2)))}
+		vmSetPointer(table, index, entry)
+		at = at + 8 + (count + count - count / 2 * 2) * 2
+	}
+	return table
+}
+
+// vmFunctionName is function index's module.name, from the names section.
+fn vmFunctionName(vm int, index int) -> int {
+	return vmPointer(vmPointer(vm, 2), vmU32(native.PointerAdd(vmPointer(vm, 35), index * 4)))
+}
+
+fn vmTrace(pc int, op int) {
+	let position int = vmDecimal(pc)
+	call3(symbol("write"), native.Untag(2), native.PointerAdd(position, 8), native.Untag(vmGet(position, 0)))
+	writeCString(2, " ")
+	let code int = vmDecimal(op)
+	call3(symbol("write"), native.Untag(2), native.PointerAdd(code, 8), native.Untag(vmGet(code, 0)))
+	writeCString(2, "\n")
+}
+
+// vmMake runs MAKE (26) outside vmExecuteLoop: a slice of b's length
+// with c-byte elements into a.
+fn vmMake(vm int, base int, a int, b int, c int) -> bool {
+	let length int = vmGet(base, b)
+	if length < 0 {
+		vmFail(vm, "make: negative length")
+		return false
+	}
+	vmSetPointer(base, a, vmNewArray(length, c))
+	return true
+}
+
+// vmHostCall runs HOST (30) outside vmExecuteLoop; no host function runs
+// while a cooperative deadline is active.
+fn vmHostCall(vm int, host int, frame int) -> bool {
+	if vmPointer(vm, 23) != native.Null() {
+		vmFail(vm, "host call is unavailable inside a cooperative deadline")
+		return false
+	}
+	let pool int = newAutoreleasePool()
+	let done bool = vmHost(vm, host, frame)
+	if ! done { retainObject(vmPointer(vm, 10))}
+	drainAutoreleasePool(pool)
+	return done
+}
+
+fn vmIndexFailure(vm int) -> int { return vmFail(vm, "index out of range")}
+
+// vmRangeFailure is the walker's message for a read past the end: kind is
+// "text", "byte" or "sequence".
+fn vmRangeFailure(vm int, kind text, position int, length int) -> int {
+	var message int = appendString(stringObject(kind), stringObject(" index out of range at "))
+	message = appendString(appendString(message, vmString(vmDecimal(position))), stringObject(" of "))
+	vmSetPointer(vm, 10, appendString(message, vmString(vmDecimal(length))))
+	return 0
+}
+
+// vmArrayRangeFailure reports a read past an array's end; one-byte
+// elements are []byte, the walker's byte kind.
+fn vmArrayRangeFailure(vm int, array int, position int) -> int {
+	if vmGet(array, 2) == 1 { return vmRangeFailure(vm, "byte", position, vmGet(array, 0))}
+	return vmRangeFailure(vm, "sequence", position, vmGet(array, 0))
+}
+
+fn vmDecimal(value int) -> int {
+	let buffer int = vmAllocate(32)
+	var at int = 31
+	var rest int = value
+	var negative bool = false
+	if rest < 0 { negative = true}
+	if rest == 0 {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48)
+	}
+	for rest != 0 {
+		var digit int = rest - rest / 10 * 10
+		if digit < 0 { digit = 0 - digit}
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48 + digit)
+		rest = rest / 10
+	}
+	if negative {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 45)
+	}
+	let object int = vmNewText(31 - at)
+	call3(symbol("memcpy"), native.PointerAdd(object, 8), native.PointerAdd(buffer, at), native.Untag(31 - at))
+	call1(symbol("free"), buffer)
+	return object
+}
+
+fn vmFits32(value int) -> bool {
+	var limit int = 65536
+	limit = limit * 32768
+	if value < 0 - limit { return false}
+	return value < limit
+}
+
+fn vmHost(vm int, host int, frame int) -> bool {
+	if host == 1 {
+		let value int = vmPointer(frame, 0)
+		if vmLength(value) > 0 {
+			if ! vmCaptured(vm, "capturedOut", value) { call3(symbol("write"), native.Untag(1), native.PointerAdd(value, 8), native.Untag(vmLength(value)))}
+		}
+		return true
+	}
+	if host == 2 {
+		let value int = vmPointer(frame, 0)
+		if vmLength(value) > 0 {
+			if ! vmCaptured(vm, "capturedErr", value) { call3(symbol("write"), native.Untag(2), native.PointerAdd(value, 8), native.Untag(vmLength(value)))}
+		}
+		return true
+	}
+	if host == 3 {
+		if vmGet(vm, 19) != 0 {
+			vmSetPointer(frame, 0, vmTexts(vmPointer(vm, 19)))
+			return true
+		}
+		let arguments int = vmNewArray(0, 8)
+		for index := vmGet(vm, 13); index < native.ArgCount(); index ++ {
+			let argument int = native.Arg(index)
+			vmAppend(arguments, native.Tag(vmTextFrom(argument, native.Tag(call1(symbol("strlen"), argument)))))
+		}
+		vmSetPointer(frame, 0, arguments)
+		return true
+	}
+	if host == 4 {
+		let result int = fsReadOrHash(vmWalkerText(vmPointer(frame, 0)), vmGet(frame, 1), false)
+		let data int = byteData(arrayAt(result, 0))
+		let length int = native.Tag(message0(data, "length"))
+		let bytes int = vmNewArray(length, 1)
+		call3(symbol("memcpy"), vmPointer(bytes, 3), message0(data, "bytes"), native.Untag(length))
+		vmSetPointer(frame, 0, bytes)
+		vmSet(frame, 1, integerValue(arrayAt(result, 1)))
+		return true
+	}
+	if host == 5 {
+		if textToString(vmWalkerText(vmPointer(frame, 0))) == native.Null() { vmSet(frame, 0, 0)} else { vmSet(frame, 0, 1)}
+		return true
+	}
+	vmFail(vm, "unsupported host function")
+	return false
+}
+
+// vmExecute runs the entry function. It returns 0 on success and 2 on a
+// runtime failure, whose message is in VM slot 10.
+// vmNewException builds an M34 exception as a VM record: field 0 payload,
+// 1 type text, 2 location text, 3 frames, 4 secondary exceptions,
+// 5 truncated.
+fn vmNewException(payload int, type int, location int) -> int {
+	let object int = vmObject(4, 56)
+	vmSetWord(object, 1, payload)
+	vmSet(object, 2, type)
+	vmSet(object, 3, location)
+	vmSetPointer(object, 4, vmNewArray(0, 8))
+	vmSetPointer(object, 5, vmNewArray(0, 8))
+	return object
+}
+
+fn vmAppendSecondary(primary int, secondary int) {
+	let failures int = vmPointer(primary, 5)
+	if vmLength(failures) < 4 { vmAppend(failures, native.Tag(secondary))
+	} else { vmSet(primary, 6, 1)}
+}
+
+// vmRecordSecondary keeps primary as the exception in flight and notes a
+// cleanup exception, with its own secondaries, as the tree walker does.
+fn vmRecordSecondary(primary int, secondary int) {
+	if primary != secondary {
+		vmAppendSecondary(primary, secondary)
+		let nested int = vmPointer(secondary, 5)
+		for index := 0; index < vmLength(nested); index ++ { vmAppendSecondary(primary, vmPointer(vmPointer(nested, 3), index))}
+		if vmGet(secondary, 6) != 0 { vmSet(primary, 6, 1)}
+	}
+}
+
+// vmExceptionFrame records the function containing pc as a frame the
+// exception left: a function literal is ".", and a defer thunk adds none.
+fn vmExceptionFrame(vm int, exception int, pc int) {
+	let name int = vmFunctionName(vm, vmFunctionAt(vm, pc))
+	let length int = vmLength(name)
+	var marker int = vmScan(native.PointerAdd(name, 8), 0, length, 36)
+	var last int = marker
+	for marker < length {
+		last = marker
+		marker = vmScan(native.PointerAdd(name, 8), marker + 1, length, 36)
+	}
+	var label int = name
+	var thunk bool = false
+	if last < length {
+		label = vmTextFrom(".", 1)
+		if last + 1 < length {
+			if native.LoadU8(native.PointerAdd(name, 9 + last)) == 100 { thunk = true}
+		}
+	}
+	if ! thunk {
+		let frames int = vmPointer(exception, 4)
+		if vmLength(frames) < 32 { vmAppend(frames, native.Tag(label))
+		} else { vmSet(exception, 6, 1)}
+	}
+}
+
+// vmFunctionAt is the index of the function whose code holds pc.
+fn vmFunctionAt(vm int, pc int) -> int {
+	let functions int = vmPointer(vm, 1)
+	var low int = 0
+	var high int = vmGet(vm, 4) - 1
+	for low < high {
+		let middle int = (low + high + 1) / 2
+		if vmU32(native.PointerAdd(native.PointerAdd(functions, middle * 16), 4)) <= pc { low = middle} else { high = middle - 1}
+	}
+	return low
+}
+
+// vmFailureChain prefixes a failure that is not an exception with the
+// name of each function on the stack, outermost first, as the walker's
+// callFunctionInner does frame by frame ("TestX: helper: message").
+// pc is the failing frame's next instruction; each call record holds its
+// caller's. VM slot 33 is set only by a deadline failure.
+fn vmFailureChain(vm int, depth int, pc int) {
+	if vmGet(vm, 18) == 0 {
+		if vmGet(vm, 10) != 0 {
+			let calls int = vmPointer(vm, 7)
+			var message int = vmPointer(vm, 10)
+			var at int = pc - 1
+			var level int = depth
+			// A deadline failure (slot 33: owner level + 1) starts at the
+			// owner's caller.
+			if vmGet(vm, 33) > 0 {
+				level = vmGet(vm, 33) - 2
+				vmSet(vm, 33, 0)
+				if level >= 0 { at = vmGet(native.PointerAdd(calls, level * 32), 0) - 1}
+			}
+			for level >= 0 {
+				let name int = vmShortName(vm, vmFunctionAt(vm, at))
+				if name != native.Null() { message = appendString(appendString(name, stringObject(": ")), message)}
+				level = level - 1
+				if level >= 0 { at = vmGet(native.PointerAdd(calls, level * 32), 0) - 1}
+			}
+			vmSetPointer(vm, 10, message)
+		}
+	}
+}
+
+// vmShortName is a function's name without its module, as the walker
+// names a function in a failure chain: empty for a function literal
+// (name$N), and nil for a defer thunk (name$dN), which the walker does
+// not call. A macro expansion ($macroN) keeps its name.
+fn vmShortName(vm int, index int) -> int {
+	let label int = vmFunctionName(vm, index)
+	let length int = vmLength(label)
+	var start int = 0
+	var marker int = 0 - 1
+	for at := 0; at < length; at ++ {
+		let byte int = native.LoadU8(native.PointerAdd(label, 8 + at))
+		if byte == 46 { start = at + 1; marker = 0 - 1
+		} else if byte == 36 {
+			if at > start { marker = at}
+		}
+	}
+	if marker >= 0 {
+		if marker + 1 < length {
+			if native.LoadU8(native.PointerAdd(label, 9 + marker)) == 100 { return native.Null()}
+		}
+		return stringObject("")
+	}
+	return vmString(vmTextFrom(native.PointerAdd(label, 8 + start), length - start))
+}
+
+fn vmConcat(left int, right int) -> int {
+	let leftLength int = vmLength(left)
+	let rightLength int = vmLength(right)
+	let object int = vmNewText(leftLength + rightLength)
+	call3(symbol("memcpy"), native.PointerAdd(object, 8), native.PointerAdd(left, 8), native.Untag(leftLength))
+	call3(symbol("memcpy"), native.PointerAdd(object, 8 + leftLength), native.PointerAdd(right, 8), native.Untag(rightLength))
+	return object
+}
+
+fn vmTextEqual(left int, right int) -> int {
+	if vmLength(left) != vmLength(right) { return 0}
+	if vmLength(left) == 0 { return 1}
+	if call3(symbol("memcmp"), native.PointerAdd(left, 8), native.PointerAdd(right, 8), native.Untag(vmLength(left))) == native.Null() { return 1}
+	return 0
+}
+
+fn vmTextLess(left int, right int) -> int {
+	var length int = vmLength(left)
+	if vmLength(right) < length { length = vmLength(right)}
+	var compared int = 0
+	if length > 0 { compared = native.Tag(call3(symbol("memcmp"), native.PointerAdd(left, 8), native.PointerAdd(right, 8), native.Untag(length)))}
+	if compared < 0 { return 1}
+	if compared == 0 {
+		if vmLength(left) < vmLength(right) { return 1}
+	}
+	return 0
+}
+
+// vmClone copies an array for ACLONE (M55 S05 C5): a new array with the
+// same length, element size and elements; at depth > 1 each element is
+// an array, cloned to depth - 1. nil stays nil. The collector runs only
+// between instructions, so the arrays built here need no root.
+fn vmClone(array int, depth int) -> int {
+	if array == native.Null() { return array}
+	let length int = vmLength(array)
+	let copy int = vmNewArray(length, vmGet(array, 2))
+	vmCopy(copy, array)
+	if depth > 1 {
+		let data int = vmPointer(copy, 3)
+		for index := 0; index < length; index ++ { vmSetPointer(data, index, vmClone(vmPointer(data, index), depth - 1))}
+	}
+	return copy
+}
+
+fn vmCopy(destination int, source int) -> int {
+	var count int = vmLength(destination)
+	if vmLength(source) < count { count = vmLength(source)}
+	if count > 0 {
+		let size int = vmGet(destination, 2)
+		if size == vmGet(source, 2) { call3(symbol("memmove"), vmPointer(destination, 3), vmPointer(source, 3), native.Untag(count * size))
+		} else {
+			// A host-built array holds 8-byte elements; a packed one may not.
+			for index := 0; index < count; index ++ { vmSetElementWord(destination, index, vmElementWord(source, index))}
+		}
+	}
+	return count
+}
+
+// vmClosure builds a function value: the function's index, its capture
+// count and the captured values.
+fn vmClosure(functions int, function int, captures int) -> int {
+	let record int = native.PointerAdd(functions, function * 16)
+	let count int = native.LoadU16(native.PointerAdd(record, 14))
+	let object int = vmObject(5, (count + 2) * 8)
+	vmSet(object, 0, function)
+	vmSet(object, 1, count)
+	for index := 0; index < count; index ++ { vmSetWord(object, index + 2, vmWord(captures, index))}
+	return object
+}
+
+// vmHostNamed runs HOSTN: entry is its prepared host-call table entry
+// (walker name, argument count, record result count, then the codes; a
+// code of 256 or more names a record or callback descriptor). The results
+// replace the arguments in frame.
+fn vmHostNamed(vm int, entry int, frame int) -> bool {
+	// The walker values a host call makes are released when it returns
+	// (M55 S03): its results are VM objects by then, a failure message is
+	// retained, and the run context, made first, lives in the outer pool.
+	vmContext(vm)
+	let pool int = newAutoreleasePool()
+	let done bool = vmHostNamedIn(vm, entry, frame)
+	drainAutoreleasePool(pool)
+	return done
+}
+
+fn vmHostNamedIn(vm int, entry int, frame int) -> bool {
+	let count int = vmGet(entry, 1)
+	let described int = vmGet(entry, 2)
+	let texts int = vmPointer(vm, 2)
+	let label int = vmPointer(entry, 0)
+	let arguments int = newArray()
+	for index := 0; index < count; index ++ {
+		let kind int = vmGet(entry, index + 3)
+		if kind >= 256 {
+			let descriptor int = vmPointer(texts, kind - 256)
+			if vmIsCallback(descriptor) { arrayAdd(arguments, vmCallbackValue(vm, descriptor, vmGet(frame, index)))
+			} else { arrayAdd(arguments, vmRecordToWalker(descriptor, vmPointer(frame, index)))}
+		} else { arrayAdd(arguments, vmToWalker(kind, vmWord(frame, index)))}
+	}
+	let context int = vmContext(vm)
+	let result int = hostCall(context, label, arguments)
+	// A callback that failed fails the call even when the host function
+	// returns, as the walker checks the run after every host call.
+	var failed bool = result == native.Null()
+	if ! runtimeOK(context) { failed = true}
+	if failed {
+		vmSetPointer(vm, 10, retainObject(runtimeError(context)))
+		return false
+	}
+	for index := 0; index < arrayCount(result); index ++ {
+		var code int = 0
+		if index < described { code = vmGet(entry, count + index + 3)}
+		if code >= 256 { vmSetPointer(frame, index, vmRecordFromWalker(vm, vmPointer(texts, code - 256), arrayAt(result, index)))
+		} else { vmSetWord(frame, index, vmFromWalker(vm, arrayAt(result, index)))}
+	}
+	if vmGet(vm, 15) != 0 {
+		vmSetPointer(vm, 10, retainObject(stringObject("unsupported host result")))
+		return false
+	}
+	return true
+}
+
+// A function passed to a raw host function (M55-VM-03) becomes a walker
+// callable of kind 20 holding the VM, the closure and an "fn|params|results"
+// descriptor of host type codes (a code of 256 or more names a record
+// descriptor). Calling it runs the closure on a stack of its own, since the
+// VM does not track where the caller's frames end.
+fn vmIsCallback(descriptor int) -> bool {
+	if vmLength(descriptor) < 3 { return false}
+	let bytes int = native.PointerAdd(descriptor, 8)
+	if native.LoadU8(bytes) != 102 { return false}
+	if native.LoadU8(native.PointerAdd(bytes, 1)) != 110 { return false}
+	return native.LoadU8(native.PointerAdd(bytes, 2)) == 124
+}
+
+fn vmCallbackValue(vm int, descriptor int, word int) -> int {
+	if native.Untag(word) == native.Null() { return nullObject()}
+	let result int = wrapperCode(20)
+	dictionarySet(result, stringObject("vm"), boxedInteger(native.Tag(vm)))
+	dictionarySet(result, stringObject("closure"), boxedInteger(word))
+	dictionarySet(result, stringObject("descriptor"), boxedInteger(native.Tag(descriptor)))
+	return result
+}
+
+// vmCodeAt parses the decimal host type code in bytes[at:end].
+fn vmCodeAt(bytes int, at int, end int) -> int {
+	var code int = 0
+	for digit := at; digit < end; digit ++ { code = code * 10 + native.LoadU8(native.PointerAdd(bytes, digit)) - 48}
+	return code
+}
+
+// vmRecordFromWalker builds a VM record from a walker record, following a
+// "Type|Field:code,..." descriptor (the inverse of vmRecordToWalker).
+fn vmRecordFromWalker(vm int, descriptor int, value int) -> int {
+	if isNull(value) { return native.Null()}
+	let bytes int = native.PointerAdd(descriptor, 8)
+	let length int = vmLength(descriptor)
+	let bar int = vmScan(bytes, 0, length, 124)
+	var count int = 0
+	for at := bar + 1; at < length; at ++ {
+		if native.LoadU8(native.PointerAdd(bytes, at)) == 58 { count = count + 1}
+	}
+	let record int = vmObject(4, count * 8 + 8)
+	let fields int = dictionaryGet(value, stringObject("fields"))
+	var field int = 0
+	var at int = bar + 1
+	for at < length {
+		let colon int = vmScan(bytes, at, length, 58)
+		let end int = vmScan(bytes, colon + 1, length, 44)
+		let name int = textToString(vmWalkerText(vmTextFrom(native.PointerAdd(bytes, at), colon - at)))
+		var item int = native.Null()
+		if fields != native.Null() { item = dictionaryGet(fields, name)}
+		vmSetWord(record, field + 1, vmFromWalker(vm, item))
+		field = field + 1
+		at = end + 1
+	}
+	return record
+}
+
+fn vmCallback(context int, callable int, arguments int) -> int {
+	let vm int = native.Untag(valueInteger(dictionaryGet(callable, stringObject("vm"))))
+	let closure int = native.Untag(valueInteger(dictionaryGet(callable, stringObject("closure"))))
+	let descriptor int = native.Untag(valueInteger(dictionaryGet(callable, stringObject("descriptor"))))
+	let texts int = vmPointer(vm, 2)
+	let bytes int = native.PointerAdd(descriptor, 8)
+	let length int = vmLength(descriptor)
+	let bar int = vmScan(bytes, 3, length, 124)
+	let slots int = 262144
+	let stack int = vmAllocate(slots * 8)
+	let capacity int = 16384
+	let calls int = vmAllocate(capacity * 32)
+	var slot int = 0
+	var at int = 3
+	for at < bar {
+		let end int = vmScan(bytes, at, bar, 44)
+		let code int = vmCodeAt(bytes, at, end)
+		var item int = native.Null()
+		if slot < arrayCount(arguments) { item = arrayAt(arguments, slot)}
+		if code >= 256 { vmSetPointer(stack, slot, vmRecordFromWalker(vm, vmPointer(texts, code - 256), item))
+		} else { vmSetWord(stack, slot, vmFromWalker(vm, item))}
+		slot = slot + 1
+		at = end + 1
+	}
+	let captured int = vmGet(closure, 1)
+	for index := 0; index < captured; index ++ { vmSetWord(stack, slot + index, vmWord(closure, index + 2))}
+	let savedStack int = vmGet(vm, 5)
+	let savedEnd int = vmGet(vm, 6)
+	let savedCalls int = vmGet(vm, 7)
+	let savedCapacity int = vmGet(vm, 8)
+	let savedEntry int = vmGet(vm, 9)
+	// The caller's frames stay live on their own stack: a segment records
+	// where (its start, the host call's base, pc and depth, and its call
+	// records) for the collector. A protected caller keeps the callback
+	// from collecting.
+	if vmGet(vm, 50) >= 256 { return runtimeFail(context, stringObject("callbacks nested too deeply"))}
+	let segment int = native.PointerAdd(vmPointer(vm, 49), vmGet(vm, 50) * 40)
+	vmSet(segment, 0, savedStack)
+	vmSet(segment, 1, vmGet(vm, 46))
+	vmSet(segment, 2, vmGet(vm, 47))
+	vmSet(segment, 3, vmGet(vm, 48))
+	vmSet(segment, 4, savedCalls)
+	vmSet(vm, 50, vmGet(vm, 50) + 1)
+	let savedRoot int = vmGet(vm, 42)
+	if savedRoot != 0 { vmSet(vm, 55, vmGet(vm, 55) + 1)}
+	vmSet(vm, 42, 0)
+	vmSetPointer(vm, 5, stack)
+	vmSetPointer(vm, 6, native.PointerAdd(stack, (slots - 65536) * 8))
+	vmSetPointer(vm, 7, calls)
+	vmSet(vm, 8, capacity)
+	vmSet(vm, 9, vmGet(closure, 0))
+	let status int = vmExecute(vm)
+	vmSet(vm, 5, savedStack)
+	vmSet(vm, 6, savedEnd)
+	vmSet(vm, 7, savedCalls)
+	vmSet(vm, 8, savedCapacity)
+	vmSet(vm, 9, savedEntry)
+	vmSet(vm, 50, vmGet(vm, 50) - 1)
+	vmSet(vm, 42, savedRoot)
+	if savedRoot != 0 { vmSet(vm, 55, vmGet(vm, 55) - 1)}
+	let results int = newArray()
+	if status == 0 {
+		var index int = 0
+		at = bar + 1
+		for at < length {
+			let end int = vmScan(bytes, at, length, 44)
+			let code int = vmCodeAt(bytes, at, end)
+			if code >= 256 { arrayAdd(results, vmRecordToWalker(vmPointer(texts, code - 256), vmPointer(stack, index)))
+			} else { arrayAdd(results, vmToWalker(code, vmWord(stack, index)))}
+			index = index + 1
+			at = end + 1
+		}
+	}
+	call1(symbol("free"), stack)
+	call1(symbol("free"), calls)
+	if status == 0 { return results}
+	let exception int = vmPointer(vm, 18)
+	if exception == native.Null() { return runtimeFail(context, vmFailureText(vm))}
+	// An exception escaping the callback becomes a walker exception, so the
+	// host reports it at its boundary as it does for walker callbacks.
+	vmSetPointer(vm, 18, native.Null())
+	let failure int = wrapperCode(19)
+	dictionarySet(failure, stringObject("payload"), nullObject())
+	dictionarySet(failure, stringObject("type"), vmString(vmPointer(exception, 2)))
+	dictionarySet(failure, stringObject("location"), vmString(vmPointer(exception, 3)))
+	let frames int = newArray()
+	let vmFrames int = vmPointer(exception, 4)
+	for index := 0; index < vmLength(vmFrames); index ++ { arrayAdd(frames, vmString(vmPointer(vmPointer(vmFrames, 3), index)))}
+	dictionarySet(failure, stringObject("frames"), frames)
+	let secondary int = newArray()
+	let vmSecondary int = vmPointer(exception, 5)
+	for index := 0; index < vmLength(vmSecondary); index ++ {
+		let item int = vmPointer(vmPointer(vmSecondary, 3), index)
+		let entry int = wrapperCode(19)
+		dictionarySet(entry, stringObject("type"), vmString(vmPointer(item, 2)))
+		dictionarySet(entry, stringObject("location"), vmString(vmPointer(item, 3)))
+		arrayAdd(secondary, entry)
+	}
+	dictionarySet(failure, stringObject("secondary"), secondary)
+	dictionarySet(failure, stringObject("truncated"), boolean(vmGet(exception, 6) != 0))
+	dictionarySet(context, stringObject("error"), failure)
+	return native.Null()
+}
+
+// vmDeref reads the variable a pointer refers to: field 0 of its cell.
+fn vmDeref(vm int, base int, a int, b int) -> bool {
+	let cell int = vmPointer(base, b)
+	if cell == native.Null() { return vmFail(vm, "cannot dereference value") != 0}
+	vmSetWord(base, a, vmWord(cell, 1))
+	return true
+}
+
+// An i64 is a raw 64-bit word in its slot (M55 S03), like int; the i64
+// instructions differ from the int ones only in checking overflow.
+fn vmWideFits(raw int, width int) -> bool {
+	let limit int = native.RawShiftLeft(native.Untag(1), native.Untag(width - 1))
+	if native.RawLess(raw, native.RawSub(native.Null(), limit)) { return false}
+	return native.RawLess(raw, limit)
+}
+
+// vmWideText formats raw i64 bits in decimal.
+fn vmWideText(raw int) -> int {
+	let buffer int = vmAllocate(32)
+	var at int = 31
+	var rest int = raw
+	let ten int = native.Untag(10)
+	if native.RawEqual(rest, native.Null()) {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48)
+	}
+	for ! native.RawEqual(rest, native.Null()) {
+		var digit int = native.RawSub(rest, native.RawMul(native.RawDiv(rest, ten), ten))
+		if native.RawLess(digit, native.Null()) { digit = native.RawSub(native.Null(), digit)}
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 48 + native.Tag(digit))
+		rest = native.RawDiv(rest, ten)
+	}
+	if native.RawLess(raw, native.Null()) {
+		at = at - 1
+		native.StoreU8(native.PointerAdd(buffer, at), 45)
+	}
+	let object int = vmTextFrom(native.PointerAdd(buffer, at), 31 - at)
+	call1(symbol("free"), buffer)
+	return object
+}
+
+// vmWideParse reads an i64 literal the checker accepted: an optional sign
+// and decimal digits, with optional underscores.
+fn vmWideParse(literal int) -> int {
+	let length int = vmLength(literal)
+	var at int = 0
+	var negative bool = false
+	if length > 0 {
+		let first int = native.LoadU8(native.PointerAdd(literal, 8))
+		if first == 45 {
+			negative = true
+			at = 1
+		}
+		if first == 43 { at = 1}
+	}
+	var raw int = native.Null()
+	let ten int = native.Untag(10)
+	for index := at; index < length; index ++ {
+		let digit int = native.LoadU8(native.PointerAdd(literal, 8 + index))
+		if digit >= 48 {
+			if digit <= 57 { raw = native.RawSub(native.RawMul(raw, ten), native.Untag(digit - 48))}
+		}
+	}
+	if ! negative { raw = native.RawSub(native.Null(), raw)}
+	return raw
+}
+
+fn vmWideFail(vm int, message text) -> bool {
+	vmFail(vm, message)
+	return false
+}
+
+// vmWideArithmetic is the walker's checked 64-bit operation: op 72 add,
+// 73 subtract, 74 multiply, 75 divide, 76 remainder, 77 and, 78 or,
+// 79 xor, 80 shift left, 81 shift right (the count is any integer word).
+// It stores the result in slot target of base, or fails the run.
+fn vmWideArithmetic(vm int, op int, a int, b int, base int, target int) -> bool {
+	let zero int = native.Null()
+	let negativeA bool = native.RawLess(a, zero)
+	let negativeB bool = native.RawLess(b, zero)
+	var result int = zero
+	if op == 72 {
+		result = native.RawAdd(a, b)
+		if negativeA == negativeB {
+			if native.RawLess(result, zero) != negativeA { return vmWideFail(vm, "i64 overflow")}
+		}
+	} else if op == 73 {
+		result = native.RawSub(a, b)
+		if negativeA != negativeB {
+			if native.RawLess(result, zero) != negativeA { return vmWideFail(vm, "i64 overflow")}
+		}
+	} else if op == 74 {
+		result = native.RawMul(a, b)
+		if ! native.RawEqual(b, zero) {
+			if ! native.RawEqual(native.RawDiv(result, b), a) { return vmWideFail(vm, "i64 overflow")}
+			if negativeA == negativeB {
+				if native.RawLess(result, zero) { return vmWideFail(vm, "i64 overflow")}
+			}
+		}
+	} else if op == 75 {
+		if native.RawEqual(b, zero) { return vmWideFail(vm, "division by zero")}
+		result = native.RawDiv(a, b)
+		if negativeA == negativeB {
+			if native.RawLess(result, zero) { return vmWideFail(vm, "i64 overflow")}
+		}
+	} else if op == 76 {
+		if native.RawEqual(b, zero) { return vmWideFail(vm, "division by zero")}
+		result = native.RawSub(a, native.RawMul(native.RawDiv(a, b), b))
+	} else if op == 77 { result = native.RawAnd(a, b)
+	} else if op == 78 { result = native.RawOr(a, b)
+	} else if op == 79 { result = native.RawXor(a, b)
+	} else {
+		if negativeB { return vmWideFail(vm, "fixed-width shift count out of range")}
+		if ! native.RawLess(b, native.Untag(64)) { return vmWideFail(vm, "fixed-width shift count out of range")}
+		if op == 80 {
+			result = native.RawShiftLeft(a, b)
+			if ! native.RawEqual(native.RawShiftRight(result, b), a) { return vmWideFail(vm, "i64 overflow")}
+		} else { result = native.RawShiftRight(a, b)}
+	}
+	vmSetWord(base, target, result)
+	return true
+}
+
+// vmWide runs the i64 instructions 71-88 (see the emitter's list), and
+// op 70, which records a secondary exception, kept out of vmExecuteLoop's
+// frame. i64 values are raw slot words.
+fn vmWide(vm int, op int, base int, a int, b int, c int) -> bool {
+	if op == 70 {
+		vmRecordSecondary(vmPointer(base, a), vmPointer(base, b))
+		return true
+	}
+	if op == 71 {
+		vmSetWord(base, a, vmWideParse(vmPointer(vmPointer(vm, 2), b + c * 65536)))
+		return true
+	}
+	if op <= 81 { return vmWideArithmetic(vm, op, vmWord(base, b), vmWord(base, c), base, a)}
+	if op <= 84 {
+		let left int = vmWord(base, b)
+		let right int = vmWord(base, c)
+		var value bool = false
+		if op == 82 { value = native.RawEqual(left, right)
+		} else if op == 83 { value = native.RawLess(left, right)
+		} else { value = !native.RawLess(right, left)}
+		if value { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+		return true
+	}
+	if op == 85 {
+		vmSetWord(base, a, vmWord(base, b))
+		return true
+	}
+	if op == 86 {
+		// To int (width 63 in the emitter: the walker's int) every i64 fits,
+		// since int is 64-bit on the VM.
+		let raw int = vmWord(base, b)
+		if c < 63 {
+			if ! vmWideFits(raw, c) {
+				if c == 32 { return vmFail(vm, "i32 overflow") != 0}
+				return vmFail(vm, "int overflow") != 0
+			}
+		}
+		vmSetWord(base, a, raw)
+		return true
+	}
+	if op == 87 {
+		vmSetPointer(base, a, vmWideText(vmWord(base, b)))
+		return true
+	}
+	return vmWideArithmetic(vm, 73, native.Null(), vmWord(base, b), base, a)
+}
+
+fn vmPushHandler(entry int, target int, depth int, base int, register int) {
+	vmSet(entry, 0, target)
+	vmSet(entry, 1, depth)
+	vmSetPointer(entry, 2, base)
+	vmSet(entry, 3, register)
+}
+
+// M23 deadlines (M55 S02 D2) follow the walker's callFunction, checkpoint
+// for checkpoint, so the test clock sees the same reads. VM slots: 23 the
+// active deadline, 24 the expired one, 25 cleanup depth, 26 a deadline that
+// expired during cleanup, 27 the clock step in nanoseconds (0 not read yet,
+// -1 the real clock), 28 the test clock, 29 the deadline the entry frame
+// owns, 30 the expiry marker, 31 vmLeave's in-flight result. A deadline is
+// an exception record (secondaries in fields 5 and 6) with 3 its handler
+// + 1, 7 its start, 8 its duration in milliseconds and 9 the deadline it
+// replaced.
+fn vmClock(vm int) -> int {
+	var step int = vmGet(vm, 27)
+	if step == 0 {
+		step =-1
+		let context int = vmPointer(vm, 14)
+		if context != native.Null() {
+			if stringField(context, "testExecutable") != native.Null() {
+				let selected int = call1(symbol("getenv"), "AXIOM_TEST_DEADLINE_STEP")
+				if selected != native.Null() {
+					let millis int = native.Tag(call1(symbol("atoll"), selected))
+					if millis > 0 {
+						if millis <= 1000 { step = millis * 1000000}
+					}
+				}
+			}
+		}
+		vmSet(vm, 27, step)
+	}
+	if step > 0 {
+		let tick int = vmGet(vm, 28)
+		vmSet(vm, 28, tick + step)
+		return tick
+	}
+	return native.Tag(call1(symbol("clock_gettime_nsec_np"), native.Untag(6)))
+}
+
+// vmCheckpoint is the walker's deadlineCheckpoint: false once the active
+// deadline has expired. During cleanup an expiry is held, not raised.
+fn vmCheckpoint(vm int) -> bool {
+	let active int = vmPointer(vm, 23)
+	if active == native.Null() { return true}
+	if vmPointer(vm, 24) != native.Null() { return false}
+	if vmPointer(vm, 26) != native.Null() { return true}
+	let elapsed int = (vmClock(vm) - vmGet(active, 7)) / 1000000
+	if elapsed < vmGet(active, 8) { return true}
+	if vmGet(vm, 25) > 0 {
+		vmSetPointer(vm, 26, active)
+		return true
+	}
+	vmSetPointer(vm, 24, active)
+	return false
+}
+
+// vmStartDeadline starts a deadline unless the active one ends first, as
+// the walker's startDeadline does; it returns the new deadline or nil.
+fn vmStartDeadline(vm int, handler int, duration int) -> int {
+	let now int = vmClock(vm)
+	let previous int = vmPointer(vm, 23)
+	if previous != native.Null() {
+		let remaining int = vmGet(previous, 8) - (now - vmGet(previous, 7)) / 1000000
+		if duration >= remaining { return native.Null()}
+	}
+	// A heap record, so the collector traces its arrays.
+	let deadline int = vmObject(4, 80)
+	vmSet(deadline, 3, handler)
+	vmSetPointer(deadline, 4, vmNewArray(0, 8))
+	vmSetPointer(deadline, 5, vmNewArray(0, 8))
+	vmSet(deadline, 7, now)
+	vmSet(deadline, 8, duration)
+	vmSetPointer(deadline, 9, previous)
+	vmSetPointer(vm, 23, deadline)
+	return deadline
+}
+
+// vmExpire returns the expiry marker; an exception in flight becomes a
+// secondary of the expired deadline.
+fn vmExpire(vm int, current int) -> int {
+	let marker int = vmPointer(vm, 30)
+	if current != native.Null() {
+		if current != marker { vmRecordSecondary(vmPointer(vm, 24), current)}
+	}
+	return marker
+}
+
+// vmOwnerWord is the address that holds the deadline the frame at depth
+// owns.
+fn vmOwnerWord(vm int, depth int) -> int {
+	if depth == 0 { return native.PointerAdd(vm, 29 * 8)}
+	return native.PointerAdd(vmPointer(vm, 7), (depth - 1) * 32 + 16)
+}
+
+// vmIsThunk reports whether function index is a defer thunk (name$dN): the
+// walker calls a deferred function directly, so a thunk reads no clock.
+fn vmIsThunk(vm int, index int) -> bool {
+	let name int = vmFunctionName(vm, index)
+	let length int = vmLength(name)
+	var marker int = vmScan(native.PointerAdd(name, 8), 0, length, 36)
+	var last int = marker
+	for marker < length {
+		last = marker
+		marker = vmScan(native.PointerAdd(name, 8), marker + 1, length, 36)
+	}
+	if last + 1 < length { return native.LoadU8(native.PointerAdd(name, 9 + last)) == 100}
+	return false
+}
+
+// vmEntryChecks reads the clock as the walker does before a call while a
+// deadline is active: once before a deadline function (its DEADLINE reads
+// the rest), twice before any other. False means the deadline expired.
+fn vmEntryChecks(vm int, index int) -> bool {
+	if ! vmCheckpoint(vm) { return false}
+	var at int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
+	let code int = vmPointer(vm, 0)
+	for vmPrologueOp(native.LoadU16(native.PointerAdd(code, at * 8))) { at = at + 1}
+	if native.LoadU16(native.PointerAdd(code, at * 8)) == 90 { return true}
+	return vmCheckpoint(vm)
+}
+
+// vmPrologueOp reports PROTECT and REQUIRE, which precede DEADLINE.
+fn vmPrologueOp(op int) -> bool {
+	if op == 94 { return true}
+	return op == 95
+}
+
+// vmDeadlineFailure is the walker's deadlineDescription.
+fn vmDeadlineFailure(vm int, deadline int) {
+	var result int = stringObject("DeadlineExceeded")
+	let secondary int = vmPointer(deadline, 5)
+	for index := 0; index < vmLength(secondary); index ++ {
+		let item int = vmPointer(vmPointer(secondary, 3), index)
+		result = appendString(appendString(result, stringObject("\n  secondary exception ")), vmString(vmPointer(item, 2)))
+		result = appendString(appendString(result, stringObject(" at ")), vmString(vmPointer(item, 3)))
+	}
+	if vmGet(deadline, 6) != 0 { result = appendString(result, stringObject("\n  exception metadata truncated"))}
+	vmSetPointer(vm, 10, result)
+}
+
+// vmLeave applies the walker's callFunction rules as the frame at level
+// returns or unwinds with inflight (nil, an exception or the marker): it
+// reads the clock for the active deadline (not for a defer thunk), restores
+// the deadline the frame replaced, and when the frame's own deadline
+// expired runs its handler in the frame's place. It returns 0 with the
+// in-flight value in slot 31, 1 having entered the handler (pc, base and
+// depth in slots 19-21), or 2 when a deadline without a handler failed the
+// run.
+fn vmLeave(vm int, level int, frameBase int, inflight int) -> int {
+	let marker int = vmPointer(vm, 30)
+	var current int = inflight
+	var thunk bool = false
+	if level > 0 { thunk = vmGet(native.PointerAdd(vmPointer(vm, 7), (level - 1) * 32), 3) != 0}
+	if ! thunk {
+		if current != marker {
+			if ! vmCheckpoint(vm) { current = vmExpire(vm, current)}
+		}
+	}
+	let word int = vmOwnerWord(vm, level)
+	let owned int = vmPointer(word, 0)
+	vmSetPointer(vm, 31, current)
+	if owned == native.Null() { return 0}
+	vmSetPointer(word, 0, native.Null())
+	vmSetPointer(vm, 23, vmPointer(owned, 9))
+	if current != marker {
+		if vmPointer(vm, 26) != owned { return 0}
+		vmSetPointer(vm, 26, native.Null())
+		vmSetPointer(vm, 24, owned)
+		current = vmExpire(vm, current)
+		vmSetPointer(vm, 31, current)
+	}
+	if vmPointer(vm, 24) != owned { return 0}
+	vmSetPointer(vm, 24, native.Null())
+	let handler int = vmGet(owned, 3)
+	if handler == 0 {
+		vmDeadlineFailure(vm, owned)
+		// The walker fails at the owner's call, after its frame is gone.
+		vmSet(vm, 33, level + 1)
+		return 2
+	}
+	if vmPointer(vm, 23) != native.Null() {
+		if ! vmEntryChecks(vm, handler - 1) { return 0}
+	}
+	vmSetPointer(vm, 31, native.Null())
+	vmSet(vm, 19, vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), (handler - 1) * 16), 4)))
+	vmSetPointer(vm, 20, frameBase)
+	vmSet(vm, 21, level)
+	return 1
+}
+
+// vmRequire is the walker's requiredCapabilityValid for REQUIRE (M25):
+// the capability record must name the scope and hold a token the run
+// granted for it. descriptor is "scope field,token field|scope|message".
+fn vmRequire(vm int, capability int, descriptor int) -> bool {
+	let bytes int = native.PointerAdd(descriptor, 8)
+	let length int = vmLength(descriptor)
+	let comma int = vmScan(bytes, 0, length, 44)
+	let bar int = vmScan(bytes, comma + 1, length, 124)
+	let second int = vmScan(bytes, bar + 1, length, 124)
+	let wanted int = vmTextFrom(native.PointerAdd(bytes, bar + 1), second - bar - 1)
+	if capability != native.Null() {
+		let scope int = vmPointer(capability, vmCodeAt(bytes, 0, comma) + 1)
+		let token int = vmPointer(capability, vmCodeAt(bytes, comma + 1, bar) + 1)
+		if vmTextEqual(scope, wanted) != 0 {
+			let granted int = dictionaryGet(dictionaryGet(vmContext(vm), stringObject("capabilities")), vmString(token))
+			if granted != native.Null() {
+				if stringEqual(granted, vmString(wanted)) { return true}
+			}
+		}
+	}
+	vmSetPointer(vm, 10, vmString(vmTextFrom(native.PointerAdd(bytes, second + 1), length - second - 1)))
+	return false
+}
+
+// vmLateOp runs DEREF (89), DEADLINE (90), CATCHCHK (91), CLEANUP (92),
+// CLEANED (93), REQUIRE (94), PROTECT (95, a marker only a scope trace
+// reads), MOVE (96) and DROP (97) outside vmExecuteLoop, whose frame is close to the native
+// backend's cap. It returns the next pc, -1 when the
+// active deadline expired and the marker is raised, or -2 when the run
+// fails.
+// vmNativeOp stops the run at an instruction above the fused branches.
+// NATIVE (108) is a native-subset intrinsic, built for the native backend;
+// the walker's host dispatch refuses it with the same text.
+fn vmNativeOp(vm int, op int, a int) -> int {
+	if op == 108 {
+		vmSetPointer(vm, 10, appendString(stringObject("unknown host function "), vmPointer(vmPointer(vmPointer(vm, 34), a), 0)))
+		return 0
+	}
+	return vmFail(vm, "unsupported instruction")
+}
+
+// vmAnyOp runs the dynamic any instructions (M55 S05 B1; see the
+// emitter's list): AEQ (109), ATOA (110) and UNBOX (111). A box is a
+// record of its type name (word 1) and its value (word 2); nil is no box.
+fn vmAnyOp(vm int, base int, op int, a int, b int, c int) -> bool {
+	let box int = vmPointer(base, b)
+	if op == 109 {
+		vmSet(base, a, vmAnyEqual(box, vmPointer(base, c)))
+		return true
+	}
+	if op == 110 {
+		if box == native.Null() {
+			vmSetPointer(base, a, vmTextFrom("<nil>", 5))
+			return true
+		}
+		let kind int = vmAnyKind(vmPointer(box, 1))
+		if kind == 1 { vmSetPointer(base, a, vmWideText(vmWord(box, 2)))
+		} else if kind == 2 {
+			if vmGet(box, 2) == 0 { vmSetPointer(base, a, vmTextFrom("false", 5))} else { vmSetPointer(base, a, vmTextFrom("true", 4))}
+		} else if kind == 3 { vmSetWord(base, a, vmWord(box, 2))
+		} else {
+			vmSetPointer(vm, 10, appendString(appendString(stringObject("cannot convert any value of type "), vmString(vmPointer(box, 1))), stringObject(" to text")))
+			return false
+		}
+		return true
+	}
+	if op == 111 {
+		let wanted int = vmPointer(base, c)
+		if box == native.Null() {
+			if vmAnyKind(wanted) == 0 {
+				vmSet(base, a, 0)
+				return true
+			}
+			vmSetPointer(vm, 10, appendString(stringObject("any value is nil, not "), vmString(wanted)))
+			return false
+		}
+		let tag int = vmPointer(box, 1)
+		let word int = vmWord(box, 2)
+		if vmTextEqual(tag, wanted) == 1 {
+			vmSetWord(base, a, word)
+			return true
+		}
+		if vmAnyKind(tag) == 1 && vmAnyKind(wanted) == 1 {
+			if vmTextIs(wanted, "i32") && ! vmWideFits(word, 32) { return vmFail(vm, "i32 overflow") != 0}
+			if vmTextIs(wanted, "byte") && (native.RawLess(word, native.Null()) || native.RawLess(native.Untag(255), word)) { return vmFail(vm, "byte overflow") != 0}
+			vmSetWord(base, a, word)
+			return true
+		}
+		vmSetPointer(vm, 10, appendString(appendString(appendString(stringObject("any value of type "), vmString(tag)), stringObject(" is not ")), vmString(wanted)))
+		return false
+	}
+	return vmFail(vm, "unsupported instruction") != 0
+}
+
+// vmAnyKind classifies a box's type name: 1 an integer type, 2 bool,
+// 3 text, 0 any other.
+fn vmAnyKind(tag int) -> int {
+	if vmTextIs(tag, "int") || vmTextIs(tag, "i64") || vmTextIs(tag, "i32") || vmTextIs(tag, "byte") { return 1}
+	if vmTextIs(tag, "bool") { return 2}
+	if vmTextIs(tag, "text") { return 3}
+	return 0
+}
+
+// vmAnyEqual compares two boxes: both nil, or the same type (any two
+// integer types count as one) and the same value, texts by content.
+fn vmAnyEqual(left int, right int) -> int {
+	if left == native.Null() || right == native.Null() {
+		if left == right { return 1}
+		return 0
+	}
+	let leftTag int = vmPointer(left, 1)
+	let rightTag int = vmPointer(right, 1)
+	let kind int = vmAnyKind(leftTag)
+	if vmTextEqual(leftTag, rightTag) == 0 {
+		if kind != 1 || vmAnyKind(rightTag) != 1 { return 0}
+	}
+	if kind == 3 { return vmTextEqual(vmPointer(left, 2), vmPointer(right, 2))}
+	if native.RawEqual(vmWord(left, 2), vmWord(right, 2)) { return 1}
+	return 0
+}
+
+fn vmLateOp(vm int, base int, depth int, op int, a int, b int, c int, pc int) -> int {
+	if op == 89 {
+		if vmDeref(vm, base, a, b) { return pc}
+		return 0 - 2
+	}
+	if op == 95 {
+		// PROTECT (M20): no collection until this frame returns.
+		if vmGet(vm, 42) == 0 { vmSet(vm, 42, depth + 1)}
+		return pc
+	}
+	// MOVE (96) and DROP (97) are Idea 41's ownership hints: until the S03
+	// collector reads them, MOVE copies like MOV and DROP does nothing.
+	if op == 96 {
+		vmSetWord(base, a, vmWord(base, b))
+		return pc
+	}
+	if op == 97 {
+		vmDropHint(vm, vmWord(base, a))
+		return pc
+	}
+	if op > 97 {
+		vmFail(vm, "unsupported instruction")
+		return 0 - 2
+	}
+	let target int = b + c * 65536
+	if op == 94 {
+		if vmRequire(vm, vmPointer(base, a), vmPointer(vmPointer(vm, 2), target)) {
+			if vmGet(vm, 32) != 0 { vmTraceRequired(vm, pc)}
+			return pc
+		}
+		return 0 - 2
+	}
+	if op == 90 {
+		vmSetPointer(vmOwnerWord(vm, depth), 0, vmStartDeadline(vm, a, target))
+		if vmCheckpoint(vm) { return pc}
+		return 0 - 1
+	}
+	if op == 91 {
+		if vmPointer(base, a) == vmPointer(vm, 30) { return target}
+		if vmCheckpoint(vm) { return pc}
+		vmSetPointer(base, a, vmExpire(vm, vmPointer(base, a)))
+		return target
+	}
+	if op == 92 { vmBeginCleanup(vm, base, a)
+	} else { vmEndCleanup(vm, base, a, target)}
+	return pc
+}
+
+// vmBeginCleanup is the walker's beginCleanup: an expired deadline is held
+// while a finally block or deferred call runs.
+fn vmBeginCleanup(vm int, base int, pending int) {
+	if vmPointer(base, pending) == vmPointer(vm, 30) { vmSet(base, pending, 0)}
+	let expired int = vmPointer(vm, 24)
+	if expired != native.Null() {
+		vmSetPointer(vm, 26, expired)
+		vmSetPointer(vm, 24, native.Null())
+	}
+	vmSet(vm, 25, vmGet(vm, 25) + 1)
+}
+
+// vmEndCleanup is the walker's endCleanup: a deadline that expired during
+// cleanup takes the pending and cleanup exceptions as secondaries, and
+// expires again (pending becomes the marker) once no cleanup is left.
+fn vmEndCleanup(vm int, base int, pending int, failure int) {
+	vmCheckpoint(vm)
+	let depth int = vmGet(vm, 25) - 1
+	vmSet(vm, 25, depth)
+	let expired int = vmPointer(vm, 26)
+	if expired != native.Null() {
+		let previous int = vmPointer(base, pending)
+		let raised int = vmPointer(base, failure)
+		if previous != native.Null() { vmRecordSecondary(expired, previous)}
+		if raised != native.Null() {
+			if raised != previous { vmRecordSecondary(expired, raised)}
+		}
+		vmSet(base, pending, 0)
+		vmSet(base, failure, 0)
+		if depth == 0 {
+			vmSetPointer(vm, 24, expired)
+			vmSetPointer(vm, 26, native.Null())
+			vmSetPointer(base, pending, vmPointer(vm, 30))
+		}
+	}
+}
+
+// vmUnwind leaves frames up to the innermost handler, recording each frame
+// left, and resumes there: it leaves pc, base, depth and the handler count
+// in VM slots 19-22 and returns 1. Leaving a frame applies the deadline
+// rules (vmLeave), which may run a deadline handler in its place (1) or
+// fail the run (2). With no handler the exception is uncaught: it is kept
+// in slot 18 and vmUnwind returns 0.
+fn vmUnwind(vm int, exception int, handlers int, count int, depth int, pc int, base int) -> int {
+	let calls int = vmPointer(vm, 7)
+	let marker int = vmPointer(vm, 30)
+	var current int = exception
+	var level int = depth
+	var at int = pc
+	var frameBase int = base
+	for level >= 0 {
+		if count > 0 {
+			let entry int = native.PointerAdd(handlers, (count - 1) * 32)
+			if vmGet(entry, 1) == level {
+				let resume int = vmPointer(entry, 2)
+				vmSetPointer(resume, vmGet(entry, 3), current)
+				vmSet(vm, 19, vmGet(entry, 0))
+				vmSetPointer(vm, 20, resume)
+				vmSet(vm, 21, level)
+				vmSet(vm, 22, count - 1)
+				return 1
+			}
+		}
+		if current != marker { vmExceptionFrame(vm, current, at - 1)}
+		if vmPointer(vm, 23) != native.Null() {
+			let outcome int = vmLeave(vm, level, frameBase, current)
+			if outcome == 1 {
+				vmSet(vm, 22, count)
+				return 1
+			}
+			if outcome == 2 { return 2}
+			current = vmPointer(vm, 31)
+		}
+		if vmGet(vm, 32) != 0 { vmTraceLeave(vm, frameBase, false)}
+		level = level - 1
+		if level >= 0 {
+			let record int = native.PointerAdd(calls, level * 32)
+			at = vmGet(record, 0)
+			frameBase = vmPointer(record, 1)
+		}
+	}
+	vmSetPointer(vm, 18, current)
+	return 0
+}
+
+fn vmWriteText(object int) {
+	call3(symbol("write"), native.Untag(2), native.PointerAdd(object, 8), native.Untag(vmLength(object)))
+}
+
+fn vmWriteLocated(exception int) {
+	vmWriteText(vmPointer(exception, 2))
+	writeCString(2, " at ")
+	vmWriteText(vmPointer(exception, 3))
+}
+
+// vmWriteFailure reports a failed run: an uncaught exception as the tree
+// walker reports it, any other failure by its message.
+fn vmWriteFailure(vm int) -> int {
+	let exception int = vmPointer(vm, 18)
+	if exception == native.Null() { return writeFailureDetail(vmPointer(vm, 10))}
+	writeCString(2, "runtime: uncaught exception ")
+	vmWriteLocated(exception)
+	let frames int = vmPointer(exception, 4)
+	for index := 0; index < vmLength(frames); index ++ {
+		writeCString(2, "\n  in ")
+		vmWriteText(vmPointer(vmPointer(frames, 3), index))
+	}
+	let secondary int = vmPointer(exception, 5)
+	for index := 0; index < vmLength(secondary); index ++ {
+		writeCString(2, "\n  secondary exception ")
+		vmWriteLocated(vmPointer(vmPointer(secondary, 3), index))
+	}
+	if vmGet(exception, 6) != 0 { writeCString(2, "\n  exception metadata truncated")}
+	return writeCString(2, "\n")
+}
+
+// vmExecute runs the function in slot 9. Under a scope trace (slot 32)
+// it enters that function in the trace and, once the loop stops, leaves
+// as failed every frame a runtime failure left open.
+fn vmExecute(vm int) -> int {
+	if vmGet(vm, 59) != 0 {
+		if vmGet(vm, 50) == 0 {
+			// AXIOM_VM_HEAP: report once the outermost run ends.
+			let result int = vmExecuteTraced(vm)
+			vmHeapReport(vm)
+			return result
+		}
+	}
+	return vmExecuteTraced(vm)
+}
+
+fn vmExecuteTraced(vm int) -> int {
+	if vmGet(vm, 32) == 0 { return vmExecuteLoop(vm)}
+	let state int = vmPointer(vm, 32)
+	let start int = native.LoadU64(traceExtra(state, 1))
+	vmTraceCall(vm, vmGet(vm, 9))
+	let status int = vmExecuteLoop(vm)
+	for native.LoadU64(traceExtra(state, 1)) > start { vmTraceLeave(vm, native.Null(), false)}
+	return status
+}
+
+// vmTraceCall traces a VM call of function index once its frame is
+// pushed. The walker checks @requires before it enters a function in the
+// trace, so a function starting with REQUIRE (after PROTECT) is entered
+// when its last REQUIRE passes (vmTraceRequired); a failed one ends the
+// run with the function never entered.
+fn vmTraceCall(vm int, index int) {
+	let code int = vmPointer(vm, 0)
+	var at int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
+	if native.LoadU16(native.PointerAdd(code, at * 8)) == 95 { at = at + 1}
+	if native.LoadU16(native.PointerAdd(code, at * 8)) == 94 { native.StoreU64(traceExtra(vmPointer(vm, 32), 3), index + 1)
+	} else { vmTraceEnter(vm, index)}
+}
+
+// vmTraceRequired runs after a REQUIRE passes, with pc at the next
+// instruction: after the last one it enters the pending function.
+fn vmTraceRequired(vm int, pc int) {
+	if native.LoadU16(native.PointerAdd(vmPointer(vm, 0), pc * 8)) != 94 {
+		let slot int = traceExtra(vmPointer(vm, 32), 3)
+		let pending int = native.LoadU64(slot)
+		if pending > 0 {
+			native.StoreU64(slot, 0)
+			vmTraceEnter(vm, pending - 1)
+		}
+	}
+}
+
+// vmTraceEnter is the walker's callFunctionManaged and traceEnter for a
+// VM call of function index: it counts calls inside a protected call
+// (M20) and starts a protected call at a function that begins with
+// PROTECT (95). The trace keeps frames for the first 1024 levels.
+fn vmTraceEnter(vm int, index int) {
+	let state int = vmPointer(vm, 32)
+	let depth int = native.LoadU64(traceExtra(state, 1))
+	if native.LoadU64(traceExtra(state, 2)) > 0 { traceIncrement(state, 80)
+	} else {
+		let start int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
+		if native.LoadU16(native.PointerAdd(vmPointer(vm, 0), start * 8)) == 95 { native.StoreU64(traceExtra(state, 2), depth + 1)}
+	}
+	if depth < 1024 { traceEnter(state, index + 1, depth)}
+	native.StoreU64(traceExtra(state, 1), depth + 1)
+}
+
+// vmTraceLeave leaves the innermost traced frame. On a return, base holds
+// the result; a store.Read result's Status is its second field.
+fn vmTraceLeave(vm int, base int, success bool) {
+	let state int = vmPointer(vm, 32)
+	let depth int = native.LoadU64(traceExtra(state, 1)) - 1
+	native.StoreU64(traceExtra(state, 1), depth)
+	if depth < 1024 {
+		let frame int = traceFrame(state, depth)
+		var status int =-1
+		if success {
+			if native.LoadU64(native.PointerAdd(frame, 24)) > 0 { status = vmGet(vmPointer(base, 0), 2)}
+		}
+		traceFinish(state, loadTestPointer(frame), depth, status, success)
+	}
+	if native.LoadU64(traceExtra(state, 2)) == depth + 1 {
+		native.StoreU64(traceExtra(state, 2), 0)
+		traceIncrement(state, 88)
+	}
+}
+
+// vmNarrowOp runs the checked i32 operations (38-42, 44, and the shifts
+// SHL32 and SHR32, 112-113), the bitwise ones (33-37), ACLONE (114) and
+// the checked byte operations (115-119); false after a failure. They are
+// cold, so they live here to leave vmExecuteLoop frame room for the fused
+// branches.
+fn vmNarrowOp(vm int, base int, op int, a int, b int, c int) -> bool {
+	if op >= 115 {
+		// byte arithmetic leaves 0-255 only by overflowing (M55-EQ-06).
+		// Operands are bytes, so no int result wraps first.
+		let left int = vmGet(base, b)
+		let right int = vmGet(base, c)
+		var value int = 0
+		if op >= 118 {
+			if right < 0 || right >= 8 {
+				vmFail(vm, "fixed-width shift count out of range")
+				return false
+			}
+			if op == 119 { value = left >> right} else { value = left << right}
+		} else if op == 115 { value = left + right
+		} else if op == 116 { value = left - right
+		} else { value = left * right}
+		if value >= 0 && value <= 255 {
+			vmSet(base, a, value)
+			return true
+		}
+		vmFail(vm, "byte overflow")
+		return false
+	}
+	if op == 114 {
+		vmSetPointer(base, a, vmClone(vmPointer(base, b), c))
+		return true
+	}
+	if op >= 112 {
+		// As on the walker: the count must be below 32, and a left shift
+		// that leaves the i32 range overflows. An i32 shifted by at most 31
+		// bits fits an int, so the shift itself cannot lose bits.
+		let left int = vmGet(base, b)
+		let count int = vmGet(base, c)
+		if count < 0 || count >= 32 {
+			vmFail(vm, "fixed-width shift count out of range")
+			return false
+		}
+		if op == 113 {
+			vmSet(base, a, left >> count)
+			return true
+		}
+		let value int = left << count
+		if vmFits32(value) {
+			vmSet(base, a, value)
+			return true
+		}
+		vmFail(vm, "i32 overflow")
+		return false
+	}
+	if op >= 38 {
+		let left int = vmGet(base, b)
+		var value int = 0
+		if op == 44 { value = 0 - left
+		} else {
+			let right int = vmGet(base, c)
+			if op == 38 { value = left + right
+			} else if op == 39 { value = left - right
+			} else if op == 40 { value = left * right
+			} else if right == 0 {
+				vmFail(vm, "division by zero")
+				return false
+			} else if op == 41 { value = left / right
+			} else { value = left - left / right * right}
+		}
+		if vmFits32(value) {
+			vmSet(base, a, value)
+			return true
+		}
+		vmFail(vm, "i32 overflow")
+		return false
+	}
+	let left int = vmWord(base, b)
+	let right int = vmWord(base, c)
+	var value int = native.Null()
+	if op == 33 { value = native.RawAnd(left, right)
+	} else if op == 34 { value = native.RawOr(left, right)
+	} else if op == 35 { value = native.RawXor(left, right)
+	} else if op == 36 { value = native.RawShiftLeft(left, right)
+	} else { value = native.RawShiftRight(left, right)}
+	vmSetWord(base, a, value)
+	return true
+}
+
+// vmExecuteLoop is the dispatch loop: nested range tests on the opcode, hot
+// instructions inline. native.backend.ax gives every function a fixed
+// native frame and refuses one whose locals exceed 7,900 bytes ("frame
+// exceeds native stack allocation"); this function is close to that cap,
+// so a new or rarely used instruction goes in a helper (vmWide, vmLateOp,
+// vmHostNamed) that the loop calls, not inline here. Nesting depth was a
+// second limit while the runner's main stack was 8 MB; at 256 MB a
+// 200-arm else-if chain builds (TestM55DeepElseIfChain).
+fn vmExecuteLoop(vm int) -> int {
+	let code int = vmPointer(vm, 0)
+	let functions int = vmPointer(vm, 1)
+	let texts int = vmPointer(vm, 2)
+	let ints int = vmPointer(vm, 3)
+	let stackEnd int = vmPointer(vm, 6)
+	let calls int = vmPointer(vm, 7)
+	let callCapacity int = vmGet(vm, 8)
+	var base int = vmPointer(vm, 5)
+	var pc int = vmU32(native.PointerAdd(native.PointerAdd(functions, vmGet(vm, 9) * 16), 4))
+	var depth int = 0
+	var running bool = true
+	var status int = 0
+	let handlers int = vmAllocate(callCapacity * 32)
+	var handlerCount int = 0
+	var raised int = native.Null()
+	let tracing bool = call1(symbol("getenv"), "AXIOM_VM_TRACE") != native.Null()
+	for running {
+		let at int = native.PointerAdd(code, pc * 8)
+		let op int = native.LoadU16(at)
+		let a int = native.LoadU16(native.PointerAdd(at, 2))
+		let b int = native.LoadU16(native.PointerAdd(at, 4))
+		let c int = native.LoadU16(native.PointerAdd(at, 6))
+		if tracing { vmTrace(pc, op)}
+		pc = pc + 1
+		if op < 16 {
+			if op < 8 {
+				if op == 3 { vmSetWord(base, a, vmWord(base, b))
+				} else if op == 4 { vmSetWord(base, a, native.RawAdd(vmWord(base, b), vmWord(base, c)))
+				} else if op == 1 {
+					var value int = b + c * 65536
+					if c >= 32768 {
+						var wrap int = 65536
+						wrap = wrap * 65536
+						value = value - wrap
+					}
+					vmSet(base, a, value)
+				} else if op == 5 { vmSetWord(base, a, native.RawSub(vmWord(base, b), vmWord(base, c)))
+				} else if op == 6 { vmSetWord(base, a, native.RawMul(vmWord(base, b), vmWord(base, c)))
+				} else if op == 7 {
+					let divisor int = vmWord(base, c)
+					if native.RawEqual(divisor, native.Null()) { vmFail(vm, "division by zero"); status = 2; running = false
+					} else { vmSetWord(base, a, native.RawDiv(vmWord(base, b), divisor))}
+				} else if op == 2 { vmSetWord(base, a, native.LoadWord(native.PointerAdd(ints, (b + c * 65536) * 8)))
+				} else { running = false}
+			} else {
+				if op == 15 {
+					pc = b + c * 65536
+					if a != 0 {
+						if vmPointer(vm, 23) != native.Null() {
+							if ! vmCheckpoint(vm) { raised = vmPointer(vm, 30)}
+						}
+					}
+				} else if op == 12 {
+					if native.RawLess(vmWord(base, b), vmWord(base, c)) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+				} else if op == 10 {
+					if native.RawEqual(vmWord(base, b), vmWord(base, c)) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+				} else if op == 13 {
+					if native.RawLess(vmWord(base, c), vmWord(base, b)) { vmSet(base, a, 0)} else { vmSet(base, a, 1)}
+				} else if op == 11 {
+					if native.RawEqual(vmWord(base, b), vmWord(base, c)) { vmSet(base, a, 0)} else { vmSet(base, a, 1)}
+				} else if op == 14 {
+					if native.RawEqual(vmWord(base, b), native.Null()) { vmSet(base, a, 1)} else { vmSet(base, a, 0)}
+				} else if op == 8 {
+					let divisor int = vmWord(base, c)
+					if native.RawEqual(divisor, native.Null()) { vmFail(vm, "division by zero"); status = 2; running = false
+					} else {
+						let dividend int = vmWord(base, b)
+						vmSetWord(base, a, native.RawSub(dividend, native.RawMul(native.RawDiv(dividend, divisor), divisor)))
+					}
+				} else { vmSetWord(base, a, native.RawSub(native.Null(), vmWord(base, b)))}
+			}
+		} else if op >= 98 {
+			// Fused compare-and-branch (G1), inline because it is hot:
+			// 98-101 compare registers a and b, 102-107 register a with the
+			// signed immediate in b; c is a signed offset from the next
+			// instruction.
+			var right int = native.Null()
+			var relation int = op - 98
+			if relation < 4 { right = vmWord(base, b)
+			} else {
+				relation = relation - 4
+				if b >= 32768 { right = native.Untag(b - 65536)} else { right = native.Untag(b)}
+			}
+			let left int = vmWord(base, a)
+			var step int = c
+			if c >= 32768 { step = c - 65536}
+			if relation == 0 {
+				if native.RawEqual(left, right) { pc = pc + step}
+			} else if relation == 1 {
+				if ! native.RawEqual(left, right) { pc = pc + step}
+			} else if relation == 2 {
+				if native.RawLess(left, right) { pc = pc + step}
+			} else if relation == 3 {
+				if ! native.RawLess(right, left) { pc = pc + step}
+			} else if relation == 4 {
+				if native.RawLess(right, left) { pc = pc + step}
+			} else if relation == 5 {
+				if ! native.RawLess(left, right) { pc = pc + step}
+			} else if op > 111 {
+				if ! vmNarrowOp(vm, base, op, a, b, c) { status = 2; running = false}
+			} else if op > 108 {
+				if ! vmAnyOp(vm, base, op, a, b, c) { status = 2; running = false}
+			} else { vmNativeOp(vm, op, a); status = 2; running = false}
+		} else if op < 24 {
+			if op == 17 {
+				if vmGet(base, a) == 0 { pc = b + c * 65536}
+			} else if op == 16 {
+				if vmGet(base, a) != 0 { pc = b + c * 65536}
+			} else if op == 18 {
+				let record int = native.PointerAdd(functions, a * 16)
+				let callee int = native.PointerAdd(base, b * 8)
+				let frame int = native.LoadU16(native.PointerAdd(record, 12))
+				if depth >= callCapacity { vmFail(vm, "call depth exceeded"); status = 2; running = false
+				} else if native.RawLess(stackEnd, native.PointerAdd(callee, frame * 8)) { vmFail(vm, "stack overflow"); status = 2; running = false
+				} else {
+					var thunk int = 0
+					if vmPointer(vm, 23) != native.Null() {
+						if vmIsThunk(vm, a) { thunk = 1
+						} else if ! vmEntryChecks(vm, a) { raised = vmPointer(vm, 30)}
+					}
+					if raised == native.Null() {
+						let saved int = native.PointerAdd(calls, depth * 32)
+						vmSet(saved, 0, pc)
+						vmSetPointer(saved, 1, base)
+						vmSet(saved, 3, thunk)
+						depth = depth + 1
+						base = callee
+						pc = vmU32(native.PointerAdd(record, 4))
+						vmClearFrame(callee, native.LoadU16(native.PointerAdd(record, 8)), frame)
+						if vmGet(vm, 32) != 0 { vmTraceCall(vm, a)}
+					}
+				}
+			} else if op == 19 {
+				for index := 0; index < b; index ++ { vmSetWord(base, index, vmWord(base, a + index))}
+				var leaving bool = true
+				if vmPointer(vm, 23) != native.Null() {
+					let outcome int = vmLeave(vm, depth, base, native.Null())
+					if outcome == 1 {
+						pc = vmGet(vm, 19)
+						base = vmPointer(vm, 20)
+						depth = vmGet(vm, 21)
+						leaving = false
+					} else if outcome == 2 {
+						status = 2
+						running = false
+						leaving = false
+					} else { raised = vmPointer(vm, 31)}
+				}
+				if leaving {
+					if vmGet(vm, 42) == depth + 1 { vmSet(vm, 42, 0)}
+					if vmGet(vm, 32) != 0 { vmTraceLeave(vm, base, true)}
+					if depth == 0 {
+						vmSet(vm, 11, b)
+						if b > 0 { vmSet(vm, 12, vmGet(base, 0))}
+						running = false
+					} else {
+						depth = depth - 1
+						let saved int = native.PointerAdd(calls, depth * 32)
+						pc = vmGet(saved, 0)
+						base = vmPointer(saved, 1)
+					}
+				}
+			} else if op == 20 { vmSet(base, a, native.LoadU64(native.PointerAdd(texts, (b + c * 65536) * 8)))
+			} else if op == 21 { vmSet(base, a, vmLength(vmPointer(base, b)))
+			} else if op == 22 {
+				let value int = vmPointer(base, b)
+				let position int = vmGet(base, c)
+				if position < 0 { vmIndexFailure(vm); status = 2; running = false
+				} else if position >= vmLength(value) { vmRangeFailure(vm, "text", position, vmLength(value)); status = 2; running = false
+				} else { vmSet(base, a, native.LoadU8(native.PointerAdd(value, 8 + position)))}
+			} else { vmSetPointer(base, a, vmConcat(vmPointer(base, b), vmPointer(base, c)))}
+		} else if op < 32 {
+			if op == 28 {
+				let array int = vmPointer(base, b)
+				let position int = vmGet(base, c)
+				if array == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
+				} else if position < 0 { vmIndexFailure(vm); status = 2; running = false
+				} else if position >= vmGet(array, 0) { vmArrayRangeFailure(vm, array, position); status = 2; running = false
+				} else if vmGet(array, 2) == 8 { vmSetWord(base, a, vmWord(vmPointer(array, 3), position))
+				} else { vmSetWord(base, a, vmElementWord(array, position))}
+			} else if op == 29 {
+				let array int = vmPointer(base, a)
+				let position int = vmGet(base, b)
+				if array == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
+				} else if position < 0 { vmIndexFailure(vm); status = 2; running = false
+				} else if position >= vmGet(array, 0) { vmIndexFailure(vm); status = 2; running = false
+				} else if vmGet(array, 2) == 8 { vmSetWord(vmPointer(array, 3), position, vmWord(base, c))
+				} else { vmSetElementWord(array, position, vmWord(base, c))}
+			} else if op == 27 { vmSet(base, a, vmLength(vmPointer(base, b)))
+			} else if op == 24 { vmSetPointer(base, a, vmWideText(vmWord(base, b)))
+			} else if op == 25 { vmSet(base, a, vmTextEqual(vmPointer(base, b), vmPointer(base, c)))
+			} else if op == 26 {
+				if ! vmMake(vm, base, a, b, c) { status = 2; running = false}
+			} else if op == 30 {
+				if ! vmHostCall(vm, a, native.PointerAdd(base, b * 8)) { status = 2; running = false}
+			} else {
+				// byte(n) is checked (M55-EQ-06): write byte(n & 255) to
+				// keep the low 8 bits.
+				let value int = vmGet(base, b)
+				if value < 0 || value > 255 { vmFail(vm, "byte overflow"); status = 2; running = false
+				} else { vmSet(base, a, value)}
+			}
+		} else if op < 45 {
+			if op == 32 {
+				var step int = c
+				if c >= 32768 { step = c - 65536}
+				vmSetWord(base, a, native.RawAdd(vmWord(base, b), native.Untag(step)))
+			} else if op == 43 {
+				// ADDI32 also checks int-to-i32 conversions (step 0), so it
+				// reads the whole 64-bit word.
+				var step int = c
+				if c >= 32768 { step = c - 65536}
+				let value int = native.RawAdd(vmWord(base, b), native.Untag(step))
+				if vmWideFits(value, 32) { vmSetWord(base, a, value)} else { vmFail(vm, "i32 overflow"); status = 2; running = false}
+			} else if ! vmNarrowOp(vm, base, op, a, b, c) { status = 2; running = false}
+		} else if op < 54 {
+			if op == 47 {
+				let array int = vmPointer(base, a)
+				if array == native.Null() { vmFail(vm, "append expects a slice"); status = 2; running = false
+				} else { vmAppendWord(array, vmWord(base, b))}
+			} else if op == 45 {
+				let result int = vmSlice(vm, vmPointer(base, b), vmGet(base, c), vmGet(base, c + 1), true)
+				if result == native.Null() { status = 2; running = false} else { vmSetPointer(base, a, result)}
+			} else if op == 46 {
+				let result int = vmSlice(vm, vmPointer(base, b), vmGet(base, c), vmGet(base, c + 1), false)
+				if result == native.Null() { status = 2; running = false} else { vmSetPointer(base, a, result)}
+			} else if op == 48 {
+				let bytes int = vmPointer(base, b)
+				vmSetPointer(base, a, vmTextFrom(vmPointer(bytes, 3), vmLength(bytes)))
+			} else if op == 49 {
+				let value int = vmPointer(base, b)
+				let bytes int = vmNewArray(vmLength(value), 1)
+				call3(symbol("memcpy"), vmPointer(bytes, 3), native.PointerAdd(value, 8), native.Untag(vmLength(value)))
+				vmSetPointer(base, a, bytes)
+			} else if op == 51 {
+				let record int = vmPointer(base, b)
+				if record == native.Null() { vmSet(base, a, 0)
+				} else { vmSetWord(base, a, vmWord(record, c + 1))}
+			} else if op == 52 {
+				let record int = vmPointer(base, a)
+				if record == native.Null() { vmFail(vm, "unknown field"); status = 2; running = false
+				} else { vmSetWord(record, b + 1, vmWord(base, c))}
+			} else if op == 50 {
+				let record int = vmObject(4, b * 8 + 8)
+				vmSet(record, 0, c)
+				vmSetPointer(base, a, record)
+			} else if op == 53 {
+				// Where this frame is, in case the host calls back (a segment).
+				vmSetPointer(vm, 46, base)
+				vmSet(vm, 47, pc)
+				vmSet(vm, 48, depth)
+				if vmPointer(vm, 23) != native.Null() { vmFail(vm, "host call is unavailable inside a cooperative deadline"); status = 2; running = false
+				} else if ! vmHostNamed(vm, vmPointer(vmPointer(vm, 34), a), native.PointerAdd(base, b * 8)) { status = 2; running = false}
+			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
+		} else {
+			if op == 56 {
+				let table int = vmPointer(base, b)
+				if table == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
+				} else {
+					let found int = vmMapFind(table, vmWord(base, c))
+					if found >= 0 { vmSetWord(base, a, vmWord(vmMapEntry(table, found), 2))} else { vmSet(base, a, 0)}
+				}
+			} else if op == 57 {
+				let table int = vmPointer(base, b)
+				if table == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
+				} else {
+					let found int = vmMapFind(table, vmWord(base, c))
+					if found >= 0 {
+						vmSetWord(base, a, vmWord(vmMapEntry(table, found), 2))
+						vmSet(base, a + 1, 1)
+					} else {
+						vmSet(base, a, 0)
+						vmSet(base, a + 1, 0)
+					}
+				}
+			} else if op == 58 {
+				let table int = vmPointer(base, a)
+				if table == native.Null() { vmFail(vm, "value is not indexable"); status = 2; running = false
+				} else { vmMapSet(table, vmWord(base, b), vmWord(base, c))}
+			} else if op == 55 { vmSetPointer(base, a, vmNewMap(b))
+			} else if op == 59 {
+				let table int = vmPointer(base, a)
+				if table != native.Null() { vmMapDelete(table, vmWord(base, b))}
+			} else if op == 60 { vmSet(base, a, vmLength(vmPointer(base, b)))
+			} else if op == 61 {
+				if vmGet(base, b) == 0 { vmSetPointer(base, a, vmTextFrom("false", 5))} else { vmSetPointer(base, a, vmTextFrom("true", 4))}
+			} else if op == 62 { vmSet(base, a, vmTextLess(vmPointer(base, b), vmPointer(base, c)))
+			} else if op >= 64 {
+				if op < 66 {
+					if op == 64 { vmSetPointer(base, a, vmClosure(functions, b, native.PointerAdd(base, c * 8)))
+					} else {
+						let object int = vmPointer(base, a)
+						if object == native.Null() { vmFail(vm, "value is not callable"); status = 2; running = false
+						} else {
+							let record int = native.PointerAdd(functions, vmGet(object, 0) * 16)
+							let callee int = native.PointerAdd(base, b * 8)
+							let frame int = native.LoadU16(native.PointerAdd(record, 12))
+							if depth >= callCapacity { vmFail(vm, "call depth exceeded"); status = 2; running = false
+							} else if native.RawLess(stackEnd, native.PointerAdd(callee, frame * 8)) { vmFail(vm, "stack overflow"); status = 2; running = false
+							} else {
+								let index int = vmGet(object, 0)
+								var thunk int = 0
+								if vmPointer(vm, 23) != native.Null() {
+									if vmIsThunk(vm, index) { thunk = 1
+									} else if ! vmEntryChecks(vm, index) { raised = vmPointer(vm, 30)}
+								}
+								if raised == native.Null() {
+									let count int = vmGet(object, 1)
+									for capture := 0; capture < count; capture ++ { vmSetWord(callee, c + capture, vmWord(object, capture + 2))}
+									let saved int = native.PointerAdd(calls, depth * 32)
+									vmSet(saved, 0, pc)
+									vmSetPointer(saved, 1, base)
+									vmSet(saved, 3, thunk)
+									depth = depth + 1
+									base = callee
+									pc = vmU32(native.PointerAdd(record, 4))
+									vmClearFrame(callee, native.LoadU16(native.PointerAdd(record, 8)), frame)
+									if vmGet(vm, 32) != 0 { vmTraceCall(vm, index)}
+								}
+							}
+						}
+					}
+				} else if op == 66 {
+					if handlerCount >= callCapacity { vmFail(vm, "exception handler depth exceeded"); status = 2; running = false
+					} else {
+						vmPushHandler(native.PointerAdd(handlers, handlerCount * 32), b + c * 65536, depth, base, a)
+						handlerCount = handlerCount + 1
+					}
+				} else if op == 67 { handlerCount = handlerCount - 1
+				} else if op == 68 {
+					raised = vmNewException(vmWord(base, a), vmGet(base, b), vmGet(base, c))
+				} else if op == 69 {
+					raised = vmPointer(base, a)
+					if raised == native.Null() { vmFail(vm, "no active exception to rethrow"); status = 2; running = false}
+				} else if op < 89 {
+					if ! vmWide(vm, op, base, a, b, c) { status = 2; running = false}
+				} else {
+					let next int = vmLateOp(vm, base, depth, op, a, b, c, pc)
+					if next >= 0 { pc = next
+					} else if next == - 1 { raised = vmPointer(vm, 30)
+					} else { status = 2; running = false}
+				}
+			} else if op == 63 { vmSet(base, a, vmCopy(vmPointer(base, b), vmPointer(base, c)))
+			} else { vmFail(vm, "unsupported instruction"); status = 2; running = false}
+		}
+		if raised != native.Null() {
+			if vmUnwind(vm, raised, handlers, handlerCount, depth, pc, base) == 1 {
+				pc = vmGet(vm, 19)
+				base = vmPointer(vm, 20)
+				depth = vmGet(vm, 21)
+				handlerCount = vmGet(vm, 22)
+				if vmGet(vm, 42) > depth + 1 { vmSet(vm, 42, 0)}
+			} else {
+				status = 2
+				running = false
+			}
+			raised = native.Null()
+		}
+		if vmGet(vm, 51) != 0 { vmSafepoint(vm, base, pc, depth)}
+	}
+	if status != 0 { vmFailureChain(vm, depth, pc)}
+	return status
+}
+
+// vmRun executes an ABF v3 artifact the way runArtifact runs an ABF v2 one:
+// the entry's result is printed on success and a runtime failure exits 2.
+fn vmDriverEntry() -> int {
+	var value int = 65536
+	value = value * 65536
+	return value - 1
+}
+
+// vmFunctionNamed returns the index of main.<name>, or -1.
+fn vmFunctionNamed(vm int, name any) -> int {
+	let length int = native.Tag(call1(symbol("strlen"), name))
+	for index := 0; index < vmGet(vm, 4); index ++ {
+		let label int = vmFunctionName(vm, index)
+		if vmLength(label) == length + 5 {
+			if call3(symbol("memcmp"), native.PointerAdd(label, 8), "main.", native.Untag(5)) == native.Null() {
+				if call3(symbol("memcmp"), native.PointerAdd(label, 13), name, native.Untag(length)) == native.Null() { return index}
+			}
+		}
+	}
+	return 0 - 1
+}
+
+// vmFunctionQualified returns the index of the function a test names as
+// module.Name (Name alone in module main), or -1.
+fn vmFunctionQualified(vm int, name int) -> int {
+	let bytes int = textBytes(name)
+	let length int = textLength(name)
+	for index := 0; index < vmGet(vm, 4); index ++ {
+		let label int = vmFunctionName(vm, index)
+		if vmLength(label) == length {
+			if call3(symbol("memcmp"), native.PointerAdd(label, 8), bytes, native.Untag(length)) == native.Null() { return index}
+		}
+		if vmLength(label) == length + 5 {
+			if call3(symbol("memcmp"), native.PointerAdd(label, 8), "main.", native.Untag(5)) == native.Null() {
+				if call3(symbol("memcmp"), native.PointerAdd(label, 13), bytes, native.Untag(length)) == native.Null() { return index}
+			}
+		}
+	}
+	return 0 - 1
+}
+
+// vmCaptured appends text to a test's captured channel when the VM runs
+// under a context that captures output (axiom test).
+fn vmCaptured(vm int, channel any, value int) -> bool {
+	if vmGet(vm, 14) == 0 { return false}
+	let context int = vmPointer(vm, 14)
+	if ! valueTruth(dictionaryGet(context, stringObject("captureChannels"))) { return false}
+	message2(dictionaryGet(context, rawStringObject(channel)), "appendBytes:length:", native.PointerAdd(value, 8), native.Untag(vmLength(value)))
+	return true
+}
+
+// vmFailureText describes a failed run as runtimeError does for the walker.
+fn vmFailureText(vm int) -> int {
+	let exception int = vmPointer(vm, 18)
+	if exception == native.Null() {
+		if vmGet(vm, 10) == 0 { return stringObject("unsupported Axiom program")}
+		return vmPointer(vm, 10)
+	}
+	var result int = appendString(stringObject("uncaught exception "), vmString(vmPointer(exception, 2)))
+	result = appendString(appendString(result, stringObject(" at ")), vmString(vmPointer(exception, 3)))
+	let frames int = vmPointer(exception, 4)
+	for index := 0; index < vmLength(frames); index ++ {
+		result = appendString(appendString(result, stringObject("\n  in ")), vmString(vmPointer(vmPointer(frames, 3), index)))
+	}
+	let secondary int = vmPointer(exception, 5)
+	for index := 0; index < vmLength(secondary); index ++ {
+		let item int = vmPointer(vmPointer(secondary, 3), index)
+		result = appendString(appendString(result, stringObject("\n  secondary exception ")), vmString(vmPointer(item, 2)))
+		result = appendString(appendString(result, stringObject(" at ")), vmString(vmPointer(item, 3)))
+	}
+	if vmGet(exception, 6) != 0 { result = appendString(result, stringObject("\n  exception metadata truncated"))}
+	return result
+}
+
+// vmTexts converts a walker []text collection to a VM array of texts.
+fn vmTexts(collection int) -> int {
+	let items int = dictionaryGet(collection, stringObject("items"))
+	let result int = vmNewArray(0, 8)
+	for index := 0; index < arrayCount(items); index ++ {
+		let item int = arrayAt(items, index)
+		vmAppend(result, native.Tag(vmTextFrom(textBytes(item), textLength(item))))
+	}
+	return result
+}
+
+// vmRunEntry runs a v3 artifact in process for the toolchain: its entry,
+// or with name the main-module function of that name given the argument
+// texts. CLIArgs yields arguments; context, when given, supplies capture
+// and launch configuration. It returns the integer result, or 2 with the
+// failure in global 11.
+fn vmRunEntry(program int, name int, arguments int, context int) -> int {
+	let payloadData int = stringField(program, "abf3")
+	let vm int = vmLoad(message0(payloadData, "bytes"), native.Tag(message0(payloadData, "length")))
+	if vm == native.Null() {
+		native.GlobalStore(11, native.GlobalLoad(10))
+		return 2
+	}
+	vmSetPointer(vm, 17, program)
+	vmSet(vm, 13, native.ArgCount())
+	vmSetPointer(vm, 19, arguments)
+	if context != native.Null() { vmSetPointer(vm, 14, context)}
+	if name != native.Null() {
+		let index int = vmFunctionQualified(vm, name)
+		if index < 0 {
+			native.GlobalStore(11, stringObject("missing function"))
+			return 2
+		}
+		vmSet(vm, 9, index)
+		let items int = dictionaryGet(arguments, stringObject("items"))
+		let stack int = vmPointer(vm, 5)
+		for slot := 0; slot < arrayCount(items); slot ++ {
+			let item int = arrayAt(items, slot)
+			vmSetPointer(stack, slot, vmTextFrom(textBytes(item), textLength(item)))
+		}
+	} else if vmGet(vm, 9) == vmDriverEntry() {
+		native.GlobalStore(11, stringObject("driver artifact has no entry"))
+		return 2
+	}
+	var status int = 0
+	if vmExecute(vm) != 0 {
+		native.GlobalStore(11, vmFailureText(vm))
+		status = 2
+	} else if vmGet(vm, 11) > 0 { status = vmGet(vm, 12)}
+	vmRelease(vm)
+	return status
+}
+
+fn vmString(object int) -> int { return textToString(vmWalkerText(object))}
+
+// vmRelease frees a VM's stacks once its run is over (axiom test loads one
+// VM per test case). Objects stay until the S03 collector.
+fn vmRelease(vm int) {
+	vmHeapFree(vm)
+	call1(symbol("free"), vmPointer(vm, 5))
+	call1(symbol("free"), vmPointer(vm, 7))
+	call1(symbol("free"), vm)
+}
+
+fn vmTextIs(object int, value any) -> bool {
+	let length int = native.Tag(call1(symbol("strlen"), value))
+	if vmLength(object) != length { return false}
+	if length == 0 { return true}
+	return call3(symbol("memcmp"), native.PointerAdd(object, 8), value, native.Untag(length)) == native.Null()
+}
+
+fn vmItem(array int, index int) -> int { return vmPointer(vmPointer(array, 3), index)}
+
+// vmDriver enters a driver artifact the way runArtifact enters a walker
+// driver: the command line's shape picks the function and its arguments.
+fn vmDriver(vm int, commandOnly bool) -> int {
+	let arguments int = vmNewArray(0, 8)
+	for index := vmGet(vm, 13); index < native.ArgCount(); index ++ {
+		let argument int = native.Arg(index)
+		vmAppend(arguments, native.Tag(vmTextFrom(argument, native.Tag(call1(symbol("strlen"), argument)))))
+	}
+	var count int = vmLength(arguments)
+	var function int = 0 - 1
+	var shape int = 0
+	var first int = 0
+	var second int = 0
+	var verb int = 0
+	if count > 0 { verb = vmItem(arguments, 0)}
+	if commandOnly { count = 0}
+	if count == 1 {
+		if vmTextIs(verb, "supports-build-pair") {
+			if vmFunctionNamed(vm, "bootstrapPair") < 0 { return 2}
+			return 0
+		}
+	}
+	if count == 5 {
+		if vmTextIs(verb, "build-pair") {
+			function = vmFunctionNamed(vm, "bootstrapPair")
+			if function < 0 { return 2}
+		}
+	}
+	if count == 4 {
+		if vmTextIs(verb, "build") {
+			if vmTextIs(vmItem(arguments, 1), "-o") {
+				function = vmFunctionNamed(vm, "build")
+				shape = 2
+				first = vmItem(arguments, 3)
+				second = vmItem(arguments, 2)
+			}
+		}
+	}
+	if function < 0 {
+		if count > 2 {
+			if vmTextIs(verb, "check") {
+				for index := 1; index < count; index ++ {
+					if vmTextIs(vmItem(arguments, index), "--scope-report") {
+						function = vmFunctionNamed(vm, "checkScopeReport")
+						shape = 0
+					}
+				}
+			}
+		}
+	}
+	if function < 0 {
+		if count == 4 {
+			if vmTextIs(verb, "check") {
+				if vmTextIs(vmItem(arguments, 1), "--scope-policy") {
+					function = vmFunctionNamed(vm, "checkWithScopePolicy")
+					shape = 2
+					first = vmItem(arguments, 3)
+					second = vmItem(arguments, 2)
+				}
+			}
+		}
+	}
+	if function < 0 {
+		if count == 2 {
+			shape = 1
+			first = vmItem(arguments, 1)
+			if vmTextIs(verb, "check") { function = vmFunctionNamed(vm, "check")}
+			if vmTextIs(verb, "inspect") { function = vmFunctionNamed(vm, "inspect")}
+		}
+	}
+	if function < 0 {
+		function = vmFunctionNamed(vm, "command")
+		shape = 0
+		if releaseVerifierCommand() { dictionarySet(vmContext(vm), stringObject("verifyRelease"), boolean(true))}
+	}
+	if function < 0 {
+		writeCString(2, "runtime: driver has no entry for this command\n")
+		return 2
+	}
+	let stack int = vmPointer(vm, 5)
+	if shape == 0 { vmSetPointer(stack, 0, arguments)
+	} else { vmSetPointer(stack, 0, first)}
+	if shape == 2 { vmSetPointer(stack, 1, second)}
+	vmSet(vm, 9, function)
+	let failed bool = vmExecute(vm) != 0
+	// As on the walker, processes the driver still owns end with it.
+	if vmGet(vm, 14) != 0 { cleanupOwnedProcesses(vmPointer(vm, 14))}
+	if failed {
+		vmWriteFailure(vm)
+		return 2
+	}
+	return vmGet(vm, 12)
+}
+
+fn vmRun(program int, start int, commandOnly bool) -> int {
+	let payloadData int = stringField(program, "abf3")
+	let vm int = vmLoad(message0(payloadData, "bytes"), native.Tag(message0(payloadData, "length")))
+	if vm == native.Null() {
+		writeCString(2, "artifact: ")
+		writeDescriptor(2, native.GlobalLoad(10))
+		writeCString(2, "\n")
+		return 2
+	}
+	vmSet(vm, 13, start)
+	vmSetPointer(vm, 17, program)
+	if vmGet(vm, 9) == vmDriverEntry() { return vmDriver(vm, commandOnly)}
+	let traceConfig int = call1(symbol("getenv"), "AXIOM_SCOPE_TRACE_CONFIG")
+	if traceConfig != native.Null() { return runTracedEntry(program, vm, native.Null(), textFromCString(traceConfig))}
+	let failed bool = vmExecute(vm) != 0
+	// As on the walker, processes the program still owns end with it.
+	if vmGet(vm, 14) != 0 { cleanupOwnedProcesses(vmPointer(vm, 14))}
+	return vmReport(vm, failed)
+}
+
+// vmReport ends a run: the failure on stderr and status 2, or the
+// entry's result on stdout.
+fn vmReport(vm int, failed bool) -> int {
+	if failed {
+		vmWriteFailure(vm)
+		return 2
+	}
+	if vmGet(vm, 11) > 0 {
+		let result int = vmDecimal(vmGet(vm, 12))
+		call3(symbol("write"), native.Untag(1), native.PointerAdd(result, 8), native.Untag(vmGet(result, 0)))
+		writeCString(1, "\n")
+	}
+	return 0
+}
+
 fn runArtifact(path int, start int, commandOnly bool) -> int {
 	let program int = artifactProgram(path)
 	if program == native.Null() {
@@ -6611,6 +9867,8 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 		writeCString(2, "\n")
 		return 2
 	}
+	let bytecode int = stringField(program, "abf3")
+	if bytecode != native.Null() { return vmRun(program, start, commandOnly)}
 	let cliArguments int = commandArguments(start)
 	var result int = native.Null()
 	if boolValue(stringField(program, "driver")) {
@@ -6696,7 +9954,7 @@ fn runArtifact(path int, start int, commandOnly bool) -> int {
 		}
 	} else {
 		let traceConfig int = call1(symbol("getenv"), "AXIOM_SCOPE_TRACE_CONFIG")
-		if traceConfig != native.Null() { return runTracedEntry(program, cliArguments, textFromCString(traceConfig))}
+		if traceConfig != native.Null() { return runTracedEntry(program, native.Null(), cliArguments, textFromCString(traceConfig))}
 		result = evaluateEntry(program, cliArguments)
 	}
 	if result == native.Null() {

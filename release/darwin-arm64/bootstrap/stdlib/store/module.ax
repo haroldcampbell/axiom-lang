@@ -1,39 +1,48 @@
 module stdlib.store
 use std.authority
 
-type Result struct {
-	Value[] byte
-	Status int
+// Status reports the outcome of a store operation.
+type Status enum<i32> {
+	OK: 0
+	Denied: 1
+	Invalid: 2
+	Unavailable: 3
+	Corrupt: 4
 }
 
-fn Write(capability authority.Capability, path text, value[] byte) -> int {
+type Result struct {
+	Value[] byte
+	Status Status
+}
+
+fn Write(capability authority.Capability, path text, value[] byte) -> Status{
 	if ! authority.Check(capability, "store") {
-		return store.StatusDenied
+		return Status.Denied
 	}
 	if path == "" || len(value) > 1048576 {
-		return store.StatusInvalid
+		return Status.Invalid
 	}
 	let record[] byte = encode(value)
-	if ! raw.AtomicWrite(path, record) { return store.StatusUnavailable}
-	return store.StatusOK
+	if ! raw.AtomicWrite(path, record) { return Status.Unavailable}
+	return Status.OK
 }
 
 fn Read(capability authority.Capability, path text) -> Result{
 	if ! authority.Check(capability, "store") {
-		return Result{ Value: [] byte {}, Status: store.StatusDenied}
+		return Result{ Value: [] byte {}, Status: Status.Denied}
 	}
 	if path == "" {
-		return Result{ Value: [] byte {}, Status: store.StatusInvalid}
+		return Result{ Value: [] byte {}, Status: Status.Invalid}
 	}
 	var record[] byte = [] byte {}
 	var read bool = false
 	record, read = raw.ReadBytes(path, 1048632)
-	if ! read { return Result{ Value: [] byte {}, Status: store.StatusUnavailable}}
+	if ! read { return Result{ Value: [] byte {}, Status: Status.Unavailable}}
 	var value[] byte = [] byte {}
 	var valid bool = false
 	value, valid = decode(record)
-	if ! valid { return Result{ Value: [] byte {}, Status: store.StatusCorrupt}}
-	return Result{ Value: value, Status: store.StatusOK}
+	if ! valid { return Result{ Value: [] byte {}, Status: Status.Corrupt}}
+	return Result{ Value: value, Status: Status.OK}
 }
 
 fn encode(value[] byte) -> [] byte {

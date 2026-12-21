@@ -122,9 +122,14 @@ fn generation(g int, runner json.Value, compilerSource text, toolchainSource tex
 	stages = append(stages, processStage("linker" + suffix, "native", after, [] text { hostRunner, hostCompiler, "native-active-sources"},
 	[] text { "linker" + suffix + ".axb"}, hostCompiler, runnerArtifact,
 	[] text { "run", compilerArtifact, "--", "build", "-o", "artifact:linker" + suffix + ".axb", "source:" + name(runner, "linker")}, 0, timeout, 25, ""))
-	stages = append(stages, processStage("runner-payload" + suffix, "native", after, [] text { hostRunner, hostCompiler, "native-active-sources"},
-	[] text { "runner" + suffix + ".axb"}, hostCompiler, runnerArtifact,
-	[] text { "run", compilerArtifact, "--", "build", "-o", "artifact:runner" + suffix + ".axb", "source:" + name(runner, "source")}, 0, timeout, 25, ""))
+	// The native backend lowers only ABF v3 (M55 I2), so this generation's
+	// own compiler builds the runner payload: the previous generation's
+	// may predate ABF v3. The compiler frames the artifact itself, so
+	// every generation publishes the same bytes.
+	stages = append(stages, processStage("runner-payload" + suffix, "native", [] text { "compiler" + suffix},
+	[] text { hostRunner, "compiler" + suffix + ".axb", "native-active-sources"},
+	[] text { "runner" + suffix + ".axb"}, "compiler" + suffix + ".axb", runnerArtifact,
+	[] text { "run", "artifact:compiler" + suffix + ".axb", "--", "build", "-o", "artifact:runner" + suffix + ".axb", "source:" + name(runner, "source")}, 0, timeout, 25, ""))
 	stages = append(stages, processStage("runner" + suffix, "native", [] text { "linker" + suffix, "runner-payload" + suffix},
 	[] text { hostRunner, "linker" + suffix + ".axb", "runner" + suffix + ".axb"}, [] text { "axiom" + suffix}, "linker" + suffix + ".axb", runnerArtifact,
 	[] text { "run", "artifact:linker" + suffix + ".axb", "--", "build", "-o", "artifact:axiom" + suffix, "artifact:runner" + suffix + ".axb"}, 0, timeout, 25,
@@ -271,7 +276,7 @@ fn Expand(recipe json.Value) -> (text, text) {
 	for index := 0; index < len(seed); index ++ {
 		if seed[index] == '/' { stockDirectory = seed[index + 1:]}
 	}
-	let build text = "\"build\":{\"target\":" + q(target) + ",\"slots\":4,\"environment\":" + list(environment) +
+	let build text = "\"build\":{\"target\":" + q(target) + ",\"fixedPoint\":" + raw.Decimal(fixedPoint) + ",\"slots\":4,\"environment\":" + list(environment) +
 	",\"sourceManifest\":" + q(sources) + ",\"seedDirectory\":" + q(seed) + ",\"seedPolicy\":\"installed\"," +
 	"\"seedFiles\":{\"distribution\":[\"axiom\",\"compiler.axb\"],\"installed\":[\"bin/axiom\",\"lib/axiom/compiler.axb\"]," +
 	"\"distributionProvenance\":\"PROVENANCE.json\",\"installedProvenance\":\"share/axiom/PROVENANCE.json\"}," +
@@ -304,6 +309,7 @@ type Stage struct {
 	AssemblerRunner text
 	AssemblerCompiler text
 	ExecutableOutputs[] text
+	Environment[] text
 	ReceiptFile text
 	ReceiptText text
 	EqualArtifacts[] ArtifactPair
@@ -326,6 +332,7 @@ type Graph struct {
 	Target text
 	Environment[] text
 	Slots int
+	FixedPoint int
 	Manifest text
 	SeedDirectory text
 	SeedPolicy text
@@ -461,6 +468,16 @@ fn BuildGraph(loaded Loaded) -> (Graph, text) {
 		if field(source, "executableOutputs").Kind != json.Kind.Invalid && ! executableOutputsOK {
 			return Graph{}, "invalid executable outputs for " + id
 		}
+		// A stage's own environment entries follow the recipe's.
+		let environment, environmentOK = strings(source, "environment")
+		if field(source, "environment").Kind != json.Kind.Invalid && ! environmentOK {
+			return Graph{}, "invalid environment for " + id
+		}
+		for entry := 0; entry < len(environment); entry ++ {
+			if ! raw.TextContains(environment[entry], "=") || environment[entry][0] == '=' {
+				return Graph{}, "invalid environment for " + id
+			}
+		}
 		let comparisons json.Value = field(source, "equalArtifacts")
 		var equalArtifacts[] ArtifactPair = [] ArtifactPair{}
 		for pairIndex := 0; pairIndex < len(comparisons.Values); pairIndex ++ {
@@ -478,7 +495,7 @@ fn BuildGraph(loaded Loaded) -> (Graph, text) {
 		authored[id] = Stage{ Job: job, Kind: kind, Builder: builder, FixtureInputs: fixtures,
 			Executable: executable, Arguments: arguments, AcceptedExit: exit,
 			AssemblerRunner: name(action, "runner"), AssemblerCompiler: name(action, "compiler"), ExecutableOutputs: executableOutputs,
-			ReceiptFile: receiptFile, ReceiptText: name(receipt, "contents"), EqualArtifacts: equalArtifacts}
+			Environment: environment, ReceiptFile: receiptFile, ReceiptText: name(receipt, "contents"), EqualArtifacts: equalArtifacts}
 	}
 	let plan, invalid = localrunner.PlanJobs(jobs, slots)
 	if invalid != "" { return Graph{}, invalid}
@@ -504,7 +521,7 @@ fn BuildGraph(loaded Loaded) -> (Graph, text) {
 	if len(targets["build"]) == 0 || len(targets["preflight"]) == 0 || len(targets["release"]) == 0 {
 		return Graph{}, "qualification requires build, preflight, and release targets"
 	}
-	return Graph{ Stages: ordered, Targets: targets, TargetNames: targetDefinitions.Names, Target: target, Environment: environment, Slots: slots, Manifest: manifest, SeedDirectory: seedDirectory,
+	return Graph{ Stages: ordered, Targets: targets, TargetNames: targetDefinitions.Names, Target: target, Environment: environment, Slots: slots, FixedPoint: number(definition, "fixedPoint"), Manifest: manifest, SeedDirectory: seedDirectory,
 		SeedPolicy: seedPolicy, DistributionSeed: distributionSeed, InstalledSeed: installedSeed,
 		DistributionProvenance: distributionProvenance, InstalledProvenance: installedProvenance, SourceGroups: sourceGroups}, ""
 }
@@ -607,7 +624,7 @@ fn ProbeInputs() -> map[text] text {
 	inputs["nativeBackend"] = "testdata/m62/627-native-backend/main.ax"
 	inputs["unsupported"] = "testdata/m62/627-aarch64/unsupported.ax"
 	inputs["unresolved"] = "testdata/m64/639-fixups/unresolved.ax"
-	inputs["invalidRegister"] = "testdata/m64/638-aarch64/invalid-register.ax"
+	inputs["invalidRegister"] = "testdata/m55/native/invalid-register.ax"
 	inputs["compilerProbe"] = "testdata/m6/602-language/main.ax"
 	inputs["legacyExampleVerifier"] = "lang-examples/verify.sh"
 	return inputs

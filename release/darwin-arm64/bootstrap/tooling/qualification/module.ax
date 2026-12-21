@@ -103,8 +103,12 @@ fn recipeStages(graph qualificationrecipe.Graph) -> [] Stage{
 	for index := 0; index < len(graph.Stages); index ++ {
 		let entry qualificationrecipe.Stage = graph.Stages[index]
 		let job localrunner.Job = entry.Job
+		// A copy: appending a stage's entries must not grow the shared list.
+		var environment[] text = [] text {}
+		for at := 0; at < len(graph.Environment); at ++ { environment = append(environment, graph.Environment[at])}
+		for at := 0; at < len(entry.Environment); at ++ { environment = append(environment, entry.Environment[at])}
 		let item Stage = Stage{ Name: job.ID, Kind: entry.Kind, Inputs: job.Inputs, Predecessors: job.Needs, Outputs: job.Outputs,
-			Target: graph.Target, Builder: entry.Builder, Environment: graph.Environment, TimeoutMS: job.TimeoutMS,
+			Target: graph.Target, Builder: entry.Builder, Environment: environment, TimeoutMS: job.TimeoutMS,
 			MemoryFloorPercent: job.MemoryFloorPercent, FailurePolicy: "stop-new-work-and-retain-evidence",
 			CancellationPolicy: "terminate-and-reap-owned-process-group", Definition: entry}
 		stages = append(stages, item)
@@ -1751,12 +1755,12 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 		}
 		priorBuild = raw.PathJoin(resume, "build")
 	}
-	let seedCheck SeedCheck = startSeedCheck(token, seed, cache, raw.PathJoin(evidence, "seed-check"), noCache)
+	let seedCheck SeedCheck = startSeedCheck(token, seed, cache, raw.PathJoin(evidence, "seed-check"), noCache, graph.Environment)
 	let status int = runBuildGraph(checkout, seed, buildEvidence, cache, noCache, priorBuild, "release", "", make(map[text] text))
 	let seedResult text = finishSeedCheck(token, seedCheck)
 	if status != 0 { return status}
 	if seedResult == "" { return common.Operational("qualify", "seed self-reproduction failed. See " + raw.PathJoin(evidence, "seed-check"))}
-	let fixedPoint, proved = fixedPointReceipt(buildEvidence)
+	let fixedPoint, proved = fixedPointReceipt(buildEvidence, graph.FixedPoint)
 	if ! proved { return common.Operational("qualify", "could not record the fixed-point digests")}
 	let distribution text = raw.PathJoin(buildEvidence, "artifacts/distribution")
 	let stock text = raw.PathJoin(checkout, releaseConfig.Distribution)
@@ -1791,26 +1795,30 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 }
 
 // The fixed point is proved once, by the build graph. The receipt records
-// the digests of generations 1 and 2 for every product (M54-FIX-06).
-fn fixedPointReceipt(buildEvidence text) -> (text, bool) {
+// the digests of the two compared generations for every product
+// (M54-FIX-06): bootstrap.fixedPoint and the one it builds.
+fn fixedPointReceipt(buildEvidence text, generation int) -> (text, bool) {
+	let left text = "-g" + raw.Decimal(generation)
+	let right text = "-g" + raw.Decimal(generation + 1)
 	let artifacts text = raw.PathJoin(buildEvidence, "artifacts")
 	let products[] text = [] text { "runner", "linker", "runner-payload", "compiler", "toolchain"}
-	let first[] text = [] text { "axiom-g1", "linker-g1.axb", "runner-g1.axb", "compiler-g1.axb", "toolchain-g1.axb"}
-	let second[] text = [] text { "axiom-g2", "linker-g2.axb", "runner-g2.axb", "compiler-g2.axb", "toolchain-g2.axb"}
+	let files[] text = [] text { "axiom", "linker", "runner", "compiler", "toolchain"}
 	var rows[] text = [] text {}
 	for index := 0; index < len(products); index ++ {
-		let a, aOK = fileSHA256(raw.PathJoin(artifacts, first[index]), 16777216)
-		let b, bOK = fileSHA256(raw.PathJoin(artifacts, second[index]), 16777216)
+		var extension text = ".axb"
+		if index == 0 { extension = ""}
+		let a, aOK = fileSHA256(raw.PathJoin(artifacts, files[index] + left + extension), 16777216)
+		let b, bOK = fileSHA256(raw.PathJoin(artifacts, files[index] + right + extension), 16777216)
 		// The stage key is derived from the frozen inputs (M54-FIX-03).
-		let trace, traced = fs.ReadText(raw.PathJoin(raw.PathJoin(buildEvidence, products[index] + "-g1"), "trace"), 4096)
+		let trace, traced = fs.ReadText(raw.PathJoin(raw.PathJoin(buildEvidence, products[index] + left), "trace"), 4096)
 		let at int = text.Index(trace, "\nkey=")
 		if ! aOK || ! bOK || a != b || traced != fs.ReadStatus.Ok || at < 0 || len(trace) < at + 69 { return "", false}
-		rows = append(rows, json.Quote(products[index]) + ":{\"generations\":[1,2],\"sha256\":" + json.Quote(a) +
+		rows = append(rows, json.Quote(products[index]) + ":{\"generations\":[" + raw.Decimal(generation) + "," + raw.Decimal(generation + 1) + "],\"sha256\":" + json.Quote(a) +
 		",\"stageKey\":" + json.Quote(trace[at + 5: at + 69]) + "}")
 	}
 	let report, read = fs.ReadText(raw.PathJoin(buildEvidence, "build-report.json"), 1048576)
 	if read != fs.ReadStatus.Ok{ return "", false}
-	return "{\"generation\":1,\"products\":{" + common.Join(rows, ",") + "},\"buildReportSHA256\":" + json.Quote(digestText(report)) + "}", true
+	return "{\"generation\":" + raw.Decimal(generation) + ",\"products\":{" + common.Join(rows, ",") + "},\"buildReportSHA256\":" + json.Quote(digestText(report)) + "}", true
 }
 
 type SeedCheck struct {
@@ -1825,10 +1833,11 @@ type SeedCheck struct {
 }
 
 // The seed must rebuild itself byte for byte from the sources it ships.
-// The check is keyed by the seed's artifacts and sources, so a release
-// reuses a passing record for the same seed (M54-FIX-04). It runs beside
-// the build graph.
-fn startSeedCheck(token text, seed text, cache text, work text, noCache bool) -> SeedCheck{
+// The check builds in the recipe's environment, as the graph does. It is
+// keyed by that environment and the seed's artifacts and sources, so a
+// release reuses a passing record for the same seed (M54-FIX-04). It runs
+// beside the build graph.
+fn startSeedCheck(token text, seed text, cache text, work text, noCache bool, environment[] text) -> SeedCheck{
 	var check SeedCheck = SeedCheck{ Key: "", Seed: seed, Work: work, Record: "", Reused: false, Failed: true,
 		Handles: [] process.AsyncPrimitive{}, Names: [] text {}}
 	let runner, runnerOK = fileSHA256(raw.PathJoin(seed, "axiom"), 16777216)
@@ -1836,7 +1845,7 @@ fn startSeedCheck(token text, seed text, cache text, work text, noCache bool) ->
 	let toolchain, toolchainOK = fileSHA256(raw.PathJoin(seed, "toolchain.axb"), 16777216)
 	let inventory, sources, listed = activeInventoryAt(seed, "toolchain/active-sources.txt")
 	if ! runnerOK || ! compilerOK || ! toolchainOK || ! listed || inventory == "" { return check}
-	check.Key = digestText("seed-check-v1\nrunner=" + runner + "\ncompiler=" + compiler + "\ntoolchain=" + toolchain + "\nsources=" + sources + "\n")
+	check.Key = digestText("seed-check-v2\nenvironment=" + common.Join(environment, " ") + "\nrunner=" + runner + "\ncompiler=" + compiler + "\ntoolchain=" + toolchain + "\nsources=" + sources + "\n")
 	check.Record = raw.PathJoin(raw.PathJoin(cache, "seed-checks"), check.Key)
 	let recorded, read = fs.ReadText(check.Record, 4096)
 	if ! noCache && read == fs.ReadStatus.Ok && recorded == "status=pass\nkey=" + check.Key + "\n" {
@@ -1849,8 +1858,10 @@ fn startSeedCheck(token text, seed text, cache text, work text, noCache bool) ->
 	let outputs[] text = [] text { "runner.axb", "linker.axb", "compiler.axb", "toolchain.axb"}
 	let inputs[] text = [] text { "bootstrap/native.runner.ax", "bootstrap/native.backend.ax", "bootstrap/compiler.ax", "bootstrap/toolchain.ax"}
 	for index := 0; index < len(outputs); index ++ {
-		let handle process.AsyncPrimitive = process.Start(token, qualificationRequest(raw.PathJoin(seed, "axiom"), seed,
-		[] text { "run", compilerPath, "--", "build", "-o", raw.PathJoin(work, outputs[index]), inputs[index]}, 900000))
+		let request process.Request = qualificationRequest(raw.PathJoin(seed, "axiom"), seed,
+		[] text { "run", compilerPath, "--", "build", "-o", raw.PathJoin(work, outputs[index]), inputs[index]}, 900000)
+		request.Environment = environment
+		let handle process.AsyncPrimitive = process.Start(token, request)
 		check.Handles = append(check.Handles, handle)
 		check.Names = append(check.Names, outputs[index])
 	}
