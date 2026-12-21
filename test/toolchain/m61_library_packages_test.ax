@@ -1,0 +1,429 @@
+module m61LibraryPackages
+use std.test
+use std.text
+use fixture_support
+use package_fixture
+
+// M61: a library package names its root module after itself, can keep its
+// source at the package root, and is imported with from KEY use. Every test
+// builds its packages from text, so each one shows the whole program.
+
+fn write(path text, value text) {
+	let folder text = raw.PathDir(path)
+	fixture_support.Require(folder == "" || raw.IsDir(folder) || raw.MkdirAll(folder, 493), "could not create a folder for " + path)
+	fixture_support.WriteText(path, value)
+}
+
+fn manifest(name text, dependencies text, views text) -> text {
+	return "{\n  \"schema\": 1,\n  \"package\": \"example.com/" + name + "\",\n  \"release\": \"1.0.0\",\n  \"source\": \"src\",\n" +
+	"  \"dependencies\": {" + dependencies + "},\n  \"apiViews\": {" + views + "}\n}\n"
+}
+
+// sums is a library whose root module is the package itself, in two files.
+fn sums(root text) {
+	write(root + "/axiom.json", manifest("sums", "", ""))
+	write(root + "/src/module.ax", "module sums\n\nfn Add(a i32, b i32) -> i32 { return a + b }\n")
+	write(root + "/src/twice.ax", "module sums\n\nfn Twice(a i32) -> i32 { return Add(a, a) }\n")
+}
+
+fn app(root text, imports text, result text) {
+	write(root + "/axiom.json", manifest("app", "\"sums\": { \"path\": \"../sums\" }", ""))
+	write(root + "/src/main.ax", "module main\n" + imports + "\n\nfn main() -> i32 { return " + result + " }\n")
+}
+
+fn command(args[] text, expected i32) -> test.CommandResult{ return fixture_support.Run(args, expected)}
+
+fn prints(root text, artifact text, expected text) {
+	command([] text { "build", "-o", artifact, root}, 0)
+	let ran test.CommandResult = command([] text { "run", artifact}, 0)
+	fixture_support.Require(ran.Stdout == expected + "\n", artifact + ": expected " + expected + ", got " + ran.Stdout)
+}
+
+fn rejects(root text, message text) {
+	let result test.CommandResult = command([] text { "build", "-o", "rejected.axb", root}, 1)
+	fixture_support.RequireText(result.Stderr, message)
+	package_fixture.RequireAbsent("rejected.axb")
+}
+
+fn TestM61Case6101RootModuleIsTheLibrary() {
+	sums("sums")
+	app("app", "from sums use sums", "sums.Add(40, 1) + sums.Twice(1) - 1")
+	prints("app", "app.axb", "42")
+	// A module of the library imports its root module without from.
+	write("sums/src/extra/module.ax", "module extra\nuse sums\n\nfn Answer() -> i32 { return sums.Twice(21) }\n")
+	app("app", "from sums use extra", "extra.Answer()")
+	prints("app", "extra.axb", "42")
+	// A view exports the root module like any other.
+	write("sums/axiom.json", manifest("sums", "", "\"1\": [\"sums.*\"]"))
+	app("app", "from sums use sums", "sums.Twice(21)")
+	prints("app", "view.axb", "42")
+	fixture_support.RequireText(command([] text { "api", "emit", "--view", "1", "sums"}, 0).Stdout, "\"sums\",\"function\",\"Twice\"")
+}
+
+fn TestM61Case6101NearbySearchListsTheRootModule() {
+	sums("sums")
+	write("app/axiom.json", manifest("app", "", ""))
+	write("app/src/main.ax", "module main\nfrom sums use sums\n\nfn main() -> i32 { return sums.Twice(21) }\n")
+	fixture_support.RequireText(command([] text { "build", "-o", "app.axb", "app"}, 1).Stderr, "run: axiom pkg fix")
+	fixture_support.RequireText(command([] text { "pkg", "find", "app"}, 0).Stdout, "sums")
+	command([] text { "pkg", "fix", "app"}, 0)
+	prints("app", "app.axb", "42")
+}
+
+fn TestM61Case6102OneModuleInTheSourceRoot() {
+	sums("sums")
+	write("sums/src/main.ax", "module main\n\nfn main() -> i32 { return 0 }\n")
+	app("app", "from sums use sums", "sums.Twice(21)")
+	rejects("app", "but src/main.ax declares main; the files in src/ belong to one module")
+}
+
+fn TestM61Case6103RootModuleHasOneFolder() {
+	sums("sums")
+	write("sums/src/sums/module.ax", "module sums\n\nfn Other() -> i32 { return 1 }\n")
+	app("app", "from sums use sums", "sums.Twice(21)")
+	rejects("app", "module sums has two folders: src and src/sums")
+}
+
+fn TestM61Case6104LayoutMessageNamesBothRootModules() {
+	sums("sums")
+	write("sums/src/other.ax", "module other\n")
+	app("app", "from sums use sums", "sums.Twice(21)")
+	rejects("app", "src/other.ax: module layout mismatch: declared other; expected main or sums; expected directory src/other/")
+	// A package whose name isn't a module name still expects main.
+	write("plain/axiom.json", manifest("plain", "", ""))
+	write("plain/src/main.ax", "module main\n\nfn main() -> i32 { return 0 }\n")
+	write("plain/src/render.ax", "module views\n")
+	rejects("plain", "declared views; expected main or plain")
+}
+
+fn TestM61Case6105BuildingALibraryChecksIt() {
+	sums("sums")
+	let built test.CommandResult = command([] text { "build", "sums"}, 0)
+	fixture_support.Require(built.Stdout == "checked example.com/sums: library, no artifact written\n", built.Stdout)
+	package_fixture.RequireAbsent("build")
+	fixture_support.RequireText(command([] text { "build", "-o", "sums.axb", "sums"}, 2).Stderr,
+	"example.com/sums is a library and has no main module, so there is no artifact for -o")
+	package_fixture.RequireAbsent("sums.axb")
+	// An error in any module fails the build.
+	write("sums/src/broken/module.ax", "module broken\n\nfn Bad() -> i32 { return \"x\" }\n")
+	fixture_support.RequireText(command([] text { "build", "sums"}, 1).Stderr, "AX102")
+	// A library with only child modules is a library too.
+	write("children/axiom.json", manifest("children", "", ""))
+	write("children/src/parts/module.ax", "module parts\n\nfn One() -> i32 { return 1 }\n")
+	fixture_support.RequireText(command([] text { "build", "children"}, 0).Stdout, "library, no artifact written")
+	// An executable package builds as before.
+	app("app", "from sums use sums", "0")
+	write("sums/src/broken/module.ax", "module broken\n")
+	prints("app", "app.axb", "0")
+}
+
+// rootLibrary is a library with its source next to axiom.json. Its manifest
+// says nothing about the source folder unless extra names one.
+fn rootLibrary(root text, extra text, views text) {
+	write(root + "/axiom.json", "{\n  \"schema\": 1,\n  \"package\": \"example.com/auth\",\n  \"release\": \"1.0.0\",\n" + extra +
+	"  \"dependencies\": {},\n  \"apiViews\": {" + views + "}\n}\n")
+	write(root + "/module.ax", "module auth\n\nfn Name() -> i32 { return 40 }\n")
+	write(root + "/web/tokens/module.ax", "module web.tokens\nuse auth\n\nfn Value() -> i32 { return auth.Name() + 2 }\n")
+}
+
+fn authApp(root text, dependency text) {
+	write(root + "/axiom.json", manifest("app", "\"auth\": " + dependency, ""))
+	write(root + "/src/main.ax", "module main\nfrom auth use auth\nfrom auth use web.tokens\n\nfn main() -> i32 { return tokens.Value() - auth.Name() + 40 }\n")
+}
+
+fn digest(root text) -> text {
+	return fixture_support.JSONTextField(command([] text { "api", "emit", "--view", "1", root}, 0).Stdout, "payloadDigest")
+}
+
+fn TestM61Case6107SourceNextToManifest() {
+	rootLibrary("auth", "", "")
+	authApp("app", "{ \"path\": \"../auth\" }")
+	prints("app", "app.axb", "42")
+	fixture_support.RequireText(command([] text { "build", "auth"}, 0).Stdout, "checked example.com/auth: library, no artifact written")
+	rootLibrary("auth", "  \"source\": \".\",\n", "")
+	prints("app", "explicit.axb", "42")
+}
+
+fn TestM61Case6108ManifestFolderChecks() {
+	rootLibrary("auth", "  \"source\": \"lib\",\n", "")
+	fixture_support.RequireText(command([] text { "pkg", "manifest", "validate", "--workspace", "auth"}, 1).Stderr, "manifest source must be \".\" or \"src\"")
+	let cases[] text = [] text { "\"test\": \"/tmp/x\"", "\"test\": \"../x\"", "\"build\": \".\"", "\"test\": \"checks\", \"build\": \"checks\""}
+	let messages[] text = [] text { "manifest test must be a folder inside the package", "manifest test must be a folder inside the package",
+		"manifest build can't be the source folder", "manifest test and build name the same folder checks"}
+	for index := 0; index < len(cases); index ++ {
+		rootLibrary("auth", "  " + cases[index] + ",\n", "")
+		fixture_support.RequireText(command([] text { "pkg", "manifest", "validate", "--workspace", "auth"}, 1).Stderr, messages[index])
+	}
+	// The manifest commands set and remove the fields.
+	rootLibrary("auth", "", "")
+	command([] text { "pkg", "manifest", "set", "--test", "checks", "--build", "out", "--workspace", "auth"}, 0)
+	fixture_support.RequireText(fixture_support.ReadFixtureText("auth/axiom.json"), "\"test\":\"checks\"")
+	command([] text { "pkg", "manifest", "unset", "test", "--workspace", "auth"}, 0)
+	fixture_support.Require(!text.Contains(fixture_support.ReadFixtureText("auth/axiom.json"), "\"test\""), "unset left test")
+	fixture_support.RequireText(command([] text { "pkg", "manifest", "unset", "release", "--workspace", "auth"}, 1).Stderr, "unset takes source, test or build")
+}
+
+fn TestM61Case6109OnlySourceIsInThePackage() {
+	rootLibrary("auth", "  \"test\": \"checks\",\n  \"build\": \"out\",\n", "\"1\": [\"auth.*\", \"web.tokens.*\"]")
+	let before text = digest("auth")
+	write("auth/.axiom/cache/x/module.ax", "module broken\n")
+	write("auth/.copy.ax", "module broken\n")
+	write("auth/checks/a_test.ax", "module checks\nuse std.test\n\nfn TestA() {}\n")
+	write("auth/out/old.ax", "module broken\n")
+	write("auth/nested/axiom.json", manifest("nested", "", ""))
+	write("auth/nested/src/main.ax", "module main\n")
+	write("auth/notes.md", "notes\n")
+	fixture_support.Require(digest("auth") == before, "files outside the package changed its digest")
+	fixture_support.RequireText(command([] text { "test", "auth"}, 0).Stdout, "1 tests, 0 failures")
+	// An executable with a build folder writes there and replaces its own artifact.
+	write("tool/axiom.json", rootManifest("tool", "  \"build\": \"out\",\n"))
+	write("tool/main.ax", "module main\n\nfn main() -> i32 { return 42 }\n")
+	command([] text { "build", "tool"}, 0)
+	command([] text { "build", "tool"}, 0)
+	let ran test.CommandResult = command([] text { "run", "tool/out/out.axb"}, 0)
+	fixture_support.Require(ran.Stdout == "42\n", ran.Stdout)
+	write("tool/out/out.axb", "not an artifact\n")
+	fixture_support.RequireText(command([] text { "build", "tool"}, 2).Stderr, "exists and is not an Axiom artifact")
+	// Without test or build keys, folders named examples, test and build are
+	// ordinary modules.
+	write("plain/axiom.json", rootManifest("plain", ""))
+	write("plain/main.ax", "module main\nuse examples\nuse test\nuse build\n\nfn main() -> i32 { return examples.A() + test.B() + build.C() }\n")
+	write("plain/examples/module.ax", "module examples\n\nfn A() -> i32 { return 40 }\n")
+	write("plain/test/module.ax", "module test\n\nfn B() -> i32 { return 1 }\n")
+	write("plain/build/module.ax", "module build\n\nfn C() -> i32 { return 1 }\n")
+	prints("plain", "plain.axb", "42")
+}
+
+fn rootManifest(name text, extra text) -> text {
+	return "{\n  \"schema\": 1,\n  \"package\": \"example.com/" + name + "\",\n  \"release\": \"1.0.0\",\n" + extra +
+	"  \"dependencies\": {},\n  \"apiViews\": {}\n}\n"
+}
+
+// symlink makes a symbolic link with /bin/ln, through a small program that
+// holds the process.exec capability. The test library can't make links.
+fn symlink(target text, folder text, name text) {
+	if ! raw.IsRegular("link.axb") {
+		write("link.ax", "module main\nuse std.authority\nuse std.cli\nuse std.process\n\nfn main() -> i32 {\n" +
+		"\tlet args[] text = cli.Args()\n\tlet grant, _ = authority.Request(\"process.exec\")\n" +
+		"\tlet result process.Result = process.Run(grant, process.Request{ Executable: \"/bin/ln\", Directory: args[0],\n" +
+		"\t\tArgs: [] text { \"-s\", args[1], args[2]}, Environment: [] text {}, TimeoutMS: 5000,\n" +
+		"\t\tStdout: process.StreamMode.Discard, Stderr: process.StreamMode.Discard, StdoutBytes: 0, StderrBytes: 0})\n" +
+		"\tif result.HasExitCode && result.ExitCode == 0 { return 0}\n\treturn 1\n}\n")
+		command([] text { "build", "-o", "link.axb", "link.ax"}, 0)
+	}
+	let absolute text = raw.TestFixtureRoot(folder)
+	fixture_support.Require(absolute != "", "missing folder " + folder)
+	let made test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "run", "link.axb", "--", absolute, target, name},
+		Environment: [] text { "AXIOM_CAPABILITIES=process.exec"}})
+	fixture_support.Require(made.Outcome == test.CommandOutcome.Exited && made.Stdout == "0\n", "could not link " + folder + "/" + name + ": " + made.Stderr)
+}
+
+fn TestM61Case6110SymlinksAndLayoutHints() {
+	rootLibrary("auth", "  \"test\": \"checks\",\n", "")
+	write("auth/checks/a_test.ax", "module checks\n")
+	symlink("../module.ax", "auth/checks", "link.ax")
+	command([] text { "build", "auth"}, 0)
+	symlink("../module.ax", "auth/web", "link.ax")
+	fixture_support.RequireText(command([] text { "build", "auth"}, 1).Stderr, "symlink rejected in package source: web/link.ax")
+	// A test folder that isn't named in axiom.json is source, and the message
+	// says which key fixes it.
+	rootLibrary("hints", "", "")
+	write("hints/test/a_test.ax", "module regression\n")
+	fixture_support.RequireText(command([] text { "build", "hints"}, 1).Stderr,
+	"test/a_test.ax: module layout mismatch: declared regression; expected test; expected directory regression/; if this is a test, name its folder in axiom.json: \"test\": \"test\"")
+	// A package written for the old default keeps its source in src/.
+	write("old/axiom.json", rootManifest("old", ""))
+	write("old/src/main.ax", "module main\n\nfn main() -> i32 { return 0 }\n")
+	fixture_support.RequireText(command([] text { "build", "old"}, 1).Stderr, "the source is next to axiom.json unless it says \"source\": \"src\"")
+}
+
+fn TestM61Case6111ReleasedRootPackage() {
+	rootLibrary("auth", "  \"test\": \"checks\",\n", "\"1\": [\"auth.*\", \"web.tokens.*\"]")
+	write("auth/checks/a_test.ax", "module checks\n")
+	write("auth/notes.md", "notes\n")
+	let payload text = digest("auth")
+	// The repository holds a copy of the folder, extra files included.
+	rootLibrary("repo/payloads/sha256/" + payload, "  \"test\": \"checks\",\n", "\"1\": [\"auth.*\", \"web.tokens.*\"]")
+	write("repo/payloads/sha256/" + payload + "/checks/a_test.ax", "module checks\n")
+	write("repo/payloads/sha256/" + payload + "/notes.md", "notes\n")
+	write("repo/snapshot.json", "{\"packages\":[{\"digest\":\"" + payload + "\",\"package\":\"example.com/auth\",\"release\":\"1.0.0\"}],\"schema\":1}\n")
+	authApp("app", "{ \"package\": \"example.com/auth\", \"release\": \"1.0.0\", \"api\": \"1\" }")
+	package_fixture.Resolve("repo", "cache", "app", 0)
+	package_fixture.BuildLocked("cache", "app", "app.axb", 0)
+	let ran test.CommandResult = command([] text { "run", "app.axb"}, 0)
+	fixture_support.Require(ran.Stdout == "42\n", ran.Stdout)
+	// The cache holds exactly the package's files.
+	let cached text = "cache/sha256/" + payload
+	fixture_support.Require(raw.IsRegular(cached + "/module.ax") && raw.IsRegular(cached + "/web/tokens/module.ax"), "cache is missing source")
+	package_fixture.RequireAbsent(cached + "/notes.md")
+	package_fixture.RequireAbsent(cached + "/checks")
+	fixture_support.Require(digest(cached) == payload, "the cached package has another digest")
+}
+
+fn TestM61Case6112InitLibrary() {
+	command([] text { "init", "--lib", "--package", "example.com/tools", "tools"}, 0)
+	let manifestText text = fixture_support.ReadFixtureText("tools/axiom.json")
+	fixture_support.Require(!text.Contains(manifestText, "\"source\""), manifestText)
+	fixture_support.RequireText(manifestText, "\"1\": [\"tools.*\"]")
+	package_fixture.RequireAbsent("tools/main.ax")
+	package_fixture.RequireAbsent("tools/src")
+	fixture_support.RequireText(command([] text { "build", "tools"}, 0).Stdout, "library, no artifact written")
+	command([] text { "fmt", "--check", "tools"}, 0)
+	write("app/axiom.json", manifest("app", "\"tools\": { \"path\": \"../tools\" }", ""))
+	write("app/src/main.ax", "module main\nuse std.cli\nfrom tools use tools\n\nfn main() -> i32 {\n\tcli.Out(tools.Hello(\"you\") + \"\\n\")\n\treturn 0\n}\n")
+	command([] text { "build", "-o", "app.axb", "app"}, 0)
+	let ran test.CommandResult = command([] text { "run", "app.axb"}, 0)
+	fixture_support.Require(text.HasPrefix(ran.Stdout, "Hello, you\n"), ran.Stdout)
+	// Without --lib, init still writes src/main.ax.
+	command([] text { "init", "--package", "example.com/runner", "runner"}, 0)
+	fixture_support.Require(raw.IsRegular("runner/src/main.ax"), "init without --lib wrote no src/main.ax")
+	fixture_support.RequireText(fixture_support.ReadFixtureText("runner/axiom.json"), "\"source\": \"src\"")
+}
+
+// auth is a library with its source next to axiom.json and modules three
+// levels deep. user imports from it.
+fn authLibrary(root text) {
+	write(root + "/axiom.json", rootManifest("auth", ""))
+	write(root + "/module.ax", "module auth\n\nfn Name() -> i32 { return 40 }\n")
+	write(root + "/web/module.ax", "module web\n\nfn Value() -> i32 { return 1 }\n")
+	write(root + "/web/tokens/module.ax", "module web.tokens\n\nfn Value() -> i32 { return 2 }\n")
+	write(root + "/client/linux/module.ax", "module client.linux\n\nfn Value() -> i32 { return 3 }\n")
+	write(root + "/client/linux/tokens/module.ax", "module client.linux.tokens\n\nfn Value() -> i32 { return 4 }\n")
+}
+
+fn user(root text, imports text, result text) {
+	write(root + "/axiom.json", manifest("user", "\"auth\": { \"path\": \"../auth\" }", ""))
+	write(root + "/src/main.ax", "module main\n" + imports + "\n\nfn main() -> i32 { return " + result + " }\n")
+}
+
+fn TestM61Case6113ImportForms() {
+	authLibrary("auth")
+	user("user", "from auth use web", "web.Value()")
+	prints("user", "one.axb", "1")
+	user("user", "from auth use { web, web.tokens }", "web.Value() * 10 + tokens.Value()")
+	prints("user", "braced.axb", "12")
+	user("user", "from auth use { auth, client.linux.tokens as linux, }", "auth.Name() + linux.Value()")
+	prints("user", "trailing.axb", "44")
+	user("user", "from auth use {\n\tweb, // the site\n\tclient.linux as cl,\n\tweb.tokens\n}", "web.Value() * 100 + cl.Value() * 10 + tokens.Value()")
+	prints("user", "block.axb", "132")
+	user("user", "from auth use { }", "0")
+	rejects("user", "AX101: an import list names at least one module")
+}
+
+fn TestM61Case6114OldFormSaysWhatToWrite() {
+	authLibrary("auth")
+	user("user", "use web from auth", "web.Value()")
+	rejects("user", "src/main.ax:2:1: AX101: an import from a dependency starts with from; write: from auth use web\n")
+	user("user", "use web as w from auth", "w.Value()")
+	rejects("user", "AX101: an import from a dependency starts with from; write: from auth use web as w\n")
+	// std and the package's own modules still use the plain form.
+	user("user", "use std.text\nuse web", "web.Value() + len(text.Trim(\" a \"))")
+	write("user/src/web/module.ax", "module web\n\nfn Value() -> i32 { return 41 }\n")
+	prints("user", "local.axb", "42")
+}
+
+fn TestM61Case6115FromAndUseStayNames() {
+	write("names.ax", "module main\n\ntype Box struct {\n\tuse i32\n}\n\nfn main() -> i32 {\n\tlet from i32 = 40\n\tlet box Box = Box{ use: 2}\n\treturn from + box.use\n}\n")
+	prints("names.ax", "names.axb", "42")
+}
+
+fn TestM61Case6116FromNamesADependency() {
+	authLibrary("auth")
+	user("user", "from auth.web use tokens", "tokens.Value()")
+	rejects("user", "AX104: from names a dependency in axiom.json; write: from auth use web.tokens")
+}
+
+fn TestM61Case6117SameFinalNameNeedsAs() {
+	authLibrary("auth")
+	user("user", "from auth use { web.tokens, client.linux.tokens }", "tokens.Value()")
+	let result test.CommandResult = command([] text { "build", "-o", "rejected.axb", "user"}, 1)
+	fixture_support.RequireText(result.Stderr, "AX103")
+	fixture_support.RequireText(result.Stderr, "write: client.linux.tokens as ")
+}
+
+fn advice(args[] text, format text) -> text {
+	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: args, Environment: [] text { "AXIOM_DIAGNOSTIC_FORMAT=" + format}})
+	fixture_support.Require(result.ExitStatus == 0, result.Stderr)
+	return result.Stderr
+}
+
+fn repeated() {
+	authLibrary("auth")
+	user("user", "from auth use web\nfrom auth use web.tokens\nfrom auth use web", "web.Value() + tokens.Value()")
+}
+
+fn TestM61Case6118RepeatedFromIsAdvice() {
+	repeated()
+	let plain text = advice([] text { "build", "-o", "a.axb", "user"}, "text")
+	fixture_support.RequireText(plain, "src/main.ax:3:1: advice.repeated-from: second \"from auth\" in this file; axiom fmt merges them")
+	fixture_support.RequireText(plain, "advice.repeated-from: web is already imported from auth; axiom fmt removes the copy")
+	let encoded text = advice([] text { "build", "-o", "b.axb", "user"}, "json-v1")
+	fixture_support.RequireText(encoded, "\"severity\":\"advice\",\"kind\":\"advice.repeated-from\"")
+	fixture_support.Require(advice([] text { "build", "--hints", "off", "-o", "c.axb", "user"}, "text") == "", "--hints off printed advice")
+	fixture_support.Require(command([] text { "run", "a.axb"}, 0).Stdout == "3\n", "the repeated imports changed the program")
+	// A dependency with the same pattern is not this package's to fix.
+	write("mid/axiom.json", "{\n  \"schema\": 1,\n  \"package\": \"example.com/mid\",\n  \"release\": \"1.0.0\",\n  \"dependencies\": { \"auth\": { \"path\": \"../auth\" } },\n  \"apiViews\": {}\n}\n")
+	write("mid/module.ax", "module mid\nfrom auth use web\nfrom auth use web.tokens\n\nfn Value() -> i32 { return web.Value() + tokens.Value() }\n")
+	write("top/axiom.json", manifest("top", "\"mid\": { \"path\": \"../mid\" }", ""))
+	write("top/src/main.ax", "module main\nfrom mid use mid\n\nfn main() -> i32 { return mid.Value() }\n")
+	fixture_support.Require(advice([] text { "build", "-o", "top.axb", "top"}, "text") == "", "a dependency's advice was printed")
+}
+
+fn TestM61Case6119CheckHints() {
+	repeated()
+	for index := 0; index < 2; index ++ {
+		var input text = "user"
+		if index == 1 { input = "user/src/main.ax"}
+		fixture_support.RequireText(advice([] text { "check", input}, "text"), "advice.repeated-from: second \"from auth\"")
+		fixture_support.RequireText(advice([] text { "check", "--hints", "on", input}, "text"), "advice.repeated-from")
+		fixture_support.Require(advice([] text { "check", "--hints", "off", input}, "text") == "", input + ": --hints off printed advice")
+	}
+	fixture_support.RequireText(command([] text { "check", "--hints", "maybe", "user"}, 2).Stderr, "axiom check [--hints on|off] INPUT")
+}
+
+// A watched package has no dependencies, so the interpolation advice stands
+// in for a repeated from: it takes the same path. A session that builds once
+// prints it once.
+fn TestM61Case6120WatchPrintsAdviceOnce() {
+	write("watched/axiom.json", rootManifest("watched", ""))
+	write("watched/main.ax", "module main\nuse std.cli\n\nfn main() -> i32 {\n\tlet n i32 = 1\n\tcli.Out(\"${n}\")\n\treturn 0\n}\n")
+	let watched test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "build", "--watch", "-o", "watched.axb", "watched"}, Environment: [] text { "AXIOM_WATCH_TEST_MODE=1"}})
+	fixture_support.Require(watched.ExitStatus == 0, watched.Stderr)
+	let first int = text.Index(watched.Stderr, "advice.interpolation-prefix")
+	fixture_support.Require(first >= 0, watched.Stderr)
+	fixture_support.Require(text.Index(watched.Stderr[first + 1:], "advice.interpolation-prefix") < 0, watched.Stderr)
+}
+
+fn TestM61Case6121FormatMergesImports() {
+	authLibrary("auth")
+	user("user", "// auth tools\nfrom auth use web.tokens // tokens\nuse std.cli\nfrom auth use {\n\tweb, // web\n\tweb.tokens,\n}\nfrom auth use client.linux.tokens as linux", "0")
+	command([] text { "fmt", "--check", "user/src/main.ax"}, 1)
+	command([] text { "fmt", "user/src/main.ax"}, 0)
+	fixture_support.RequireText(fixture_support.ReadFixtureText("user/src/main.ax"),
+	"module main\n// auth tools\nfrom auth use {\n\tclient.linux.tokens as linux,\n\tweb, // web\n\tweb.tokens, // tokens\n}\nuse std.cli\n")
+	command([] text { "fmt", "--check", "user/src/main.ax"}, 0)
+	let formatted text = fixture_support.ReadFixtureText("user/src/main.ax")
+	command([] text { "fmt", "user/src/main.ax"}, 0)
+	fixture_support.Require(fixture_support.ReadFixtureText("user/src/main.ax") == formatted, "formatting twice changed the file")
+	// One line when it fits the width, one item per line when it doesn't.
+	user("user", "from auth use web\nfrom auth use client.linux.tokens as linux\nfrom auth use web.tokens as tokens", "0")
+	fixture_support.RequireText(command([] text { "fmt", "--stdout", "user/src/main.ax"}, 0).Stdout,
+	"module main\nfrom auth use { client.linux.tokens as linux, web, web.tokens as tokens }\n")
+	fixture_support.RequireText(command([] text { "fmt", "--width", "60", "--stdout", "user/src/main.ax"}, 0).Stdout,
+	"module main\nfrom auth use {\n\tclient.linux.tokens as linux,\n\tweb,\n\tweb.tokens as tokens,\n}\n")
+	command([] text { "fmt", "--width", "20", "--stdout", "user/src/main.ax"}, 2)
+}
+
+fn TestM61Case6122PackageToolsReadTheNewForm() {
+	authLibrary("auth")
+	write("user/axiom.json", manifest("user", "", ""))
+	write("user/src/main.ax", "module main\nfrom auth use {\n\tweb,\n\tclient.linux,\n}\n\nfn main() -> i32 { return web.Value() + linux.Value() }\n")
+	fixture_support.RequireText(command([] text { "pkg", "fix", "user"}, 0).Stdout, "added auth -> ../auth")
+	prints("user", "fixed.axb", "4")
+	fixture_support.RequireText(command([] text { "pkg", "find", "user"}, 0).Stdout, "(dependency auth)")
+	user("user", "use auth.web", "web.Value()")
+	rejects("user", "\"auth\" is a dependency in axiom.json; write: from auth use web\n")
+	user("user", "from auth use web\nuse auth.client.linux as cl", "web.Value() + cl.Value()")
+	rejects("user", "\"auth\" is a dependency in axiom.json; add client.linux as cl to the import from auth\n")
+}

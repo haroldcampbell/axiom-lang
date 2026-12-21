@@ -152,7 +152,26 @@ fn Check(path text) -> int { return check(path)}
 fn CheckPackage(path text, policies[] frontend.PackagePolicy) -> int {
 	return compileWithPolicy(path, "", false, false, true, policies)
 }
+// CheckWithOptions checks a package file without writing an artifact and
+// collects build advice when options ask for it.
+fn CheckWithOptions(path text, policies[] frontend.PackagePolicy, options frontend.BuildOptions) -> int {
+	return compileConfigured(path, "", false, false, true, policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"), [] text {}, false, "", options)
+}
 fn CheckWithScopePolicy(path text, policyPath text) -> int { return checkWithScopePolicy(path, policyPath)}
+// CheckHinted checks one file as axiom check does, and writes the build
+// advice for it when hints are on.
+fn CheckHinted(path text, hints bool) -> int {
+	if path == "--help" {
+		raw.CLIOut(help.CheckPage())
+		return 0
+	}
+	let options frontend.BuildOptions = frontend.BuildOptions{ Hints: hints}
+	let status int = compileConfigured(path, "", false, false, true, checkPolicies(path), nil, raw.Getenv("AXIOM_COMPILER_TRACE"), [] text {}, false, "", options)
+	if status == 0 {
+		for index := 0; index < len(options.Advice); index ++ { diagnostics.Advise(options.Advice[index])}
+	}
+	return status
+}
 fn CheckScopeReport(args[] text) -> int { return checkScopeReport(args)}
 fn Inspect(path text) -> int { return inspect(path)}
 
@@ -304,6 +323,10 @@ fn compileConfigured(path text, output text, requireEntry bool, testing bool, al
 	if program.BuildHints{
 		program.Advice = [] diagnostics.Advisory{}
 		program.SeenAdvice = make(map[text] bool)
+		for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+			let unitAdvice[] diagnostics.Advisory = program.Units[unitIndex].ImportAdvice
+			for index := 0; index < len(unitAdvice); index ++ { program.Advice = append(program.Advice, unitAdvice[index])}
+		}
 	}
 	let emitting bool = requireEntry || testing
 	var cachePlan cache.Plan

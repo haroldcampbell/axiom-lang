@@ -1,5 +1,6 @@
 module tooling.nearby
 use stdlib.text
+use compiler.frontend
 use tooling.common
 use tooling.json
 
@@ -120,26 +121,39 @@ fn describe(from text, root text) -> (Match, bool) {
 			}
 		}
 	}
-	if len(views) == 0 { modules = sourceModules(root)}
+	if len(views) == 0 { modules = sourceModules(root, identity, fields)}
 	return Match{ Root: root, Path: Relative(from, root), Package: identity, Name: Name(identity),
 		Views: raw.SortText(views), Modules: raw.SortText(modules)}, true
 }
 
 // sourceModules lists a package's modules when it declares no view.
-fn sourceModules(root text) -> [] text {
-	let source text = raw.PathJoin(root, "src")
+fn sourceModules(root text, identity text, fields[] text) -> [] text {
+	let source text = manifestText(fields, "source", ".")
+	let files, listed, _ = common.PackageFiles(root, source, manifestText(fields, "test", ""), manifestText(fields, "build", ""))
 	var modules[] text = [] text {}
 	let seen map[text] bool = make(map[text] bool)
-	let files[] text = raw.ListFiles(source, ".ax")
-	for index := 0; index < len(files); index ++ {
-		let relative, related = raw.PathRelative(source, files[index])
-		if ! related { continue}
-		let module, valid = common.ModuleForFile(relative)
+	for index := 0; listed && index < len(files); index ++ {
+		let relative text = files[index]
+		if ! text.HasSuffix(relative, ".ax") { continue}
+		var module, valid = common.ModuleForFile(relative)
+		if valid && module == "main" {
+			// A file in the source root can hold the package's root module.
+			let body, read = raw.ReadText(raw.PathJoin(raw.PathJoin(root, source), relative), 1048576)
+			if read { module = frontend.PackageFileModule(relative, frontend.PackageModuleHeader(body), identity)}
+		}
 		if ! valid || module == "main" || seen[module]{ continue}
 		seen[module] = true
 		modules = append(modules, module)
 	}
 	return modules
+}
+
+fn manifestText(fields[] text, key text, fallback text) -> text {
+	let encoded, present = json.Field(fields, key)
+	if ! present { return fallback}
+	let value, valid = json.String(encoded)
+	if ! valid || value == "" { return fallback}
+	return value
 }
 
 fn physical(path text) -> text {

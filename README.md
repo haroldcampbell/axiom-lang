@@ -292,11 +292,15 @@ median wall time and peak resident memory against the milestone budgets.
 
 ## Use another package
 
-In the importing file, name the module and the package.
+In the importing file, name the package and its modules.
 
 ```axiom
-use template from html_views
+from html_views use template
+from auth use { auth, web.tokens }
 ```
+
+A library made with `axiom init --lib` has no `main.ax`. Its source is next to
+`axiom.json`, and its root module is named after the package.
 
 `axiom build` names the nearby package if `axiom.json` doesn't list it yet.
 Add it, or name a folder yourself.

@@ -21,7 +21,16 @@ type Pending struct {
 fn Command(input[] text, checkSource fn(text, text) -> int) -> int {
 	var checkOnly bool = false
 	var preview bool = false
+	// --width N sets the line width for import lists; it can come first.
+	var width int = 100
 	var args[] text = input
+	if len(args) > 1 && args[0] == "--width" {
+		var value int = 0
+		for digit := 0; digit < len(args[1]) && digit < 4 && text.IsASCIIDigit(args[1][digit]); digit ++ { value = value * 10 + int(args[1][digit] - '0')}
+		if len(args[1]) == 0 || len(args[1]) > 3 || value < 40 || value > 400 || raw.Decimal(value) != args[1]{ return common.Operational("usage", "--width takes a number from 40 to 400")}
+		width = value
+		args = args[2:]
+	}
 	if len(args) > 0 && args[0] == "--check" {
 		checkOnly = true
 		args = args[1:]
@@ -37,7 +46,7 @@ fn Command(input[] text, checkSource fn(text, text) -> int) -> int {
 		args = args[: 1]
 	}
 	if len(args) == 0 || (preview && (checkOnly || len(args) != 1)) {
-		return common.Operational("usage", "axiom fmt [--check] PATH ... | axiom fmt --stdout FILE.ax [--as PATH]")
+		return common.Operational("usage", "axiom fmt [--width N] [--check] PATH ... | axiom fmt [--width N] --stdout FILE.ax [--as PATH]")
 	}
 	let files, collected = formatPaths(args, preview)
 	if ! collected { return 2}
@@ -50,8 +59,9 @@ fn Command(input[] text, checkSource fn(text, text) -> int) -> int {
 		source, ok = raw.ReadText(file, 1048576)
 		if ! ok { return common.Operational("format", "cannot read " + file)}
 		if checkSource(file, replaced) != 0 { return 2}
-		let formatted text = canonical(source)
-		if ! frontend.FormatCompatible(source, formatted) {
+		let imports text = MergeImports(source, width)
+		let formatted text = canonical(imports)
+		if ! frontend.FormatCompatible(imports, formatted) {
 			return common.Operational("format", "token boundaries would change in " + file)
 		}
 		if preview { cli.Out(formatted); return 0}
@@ -74,8 +84,251 @@ fn Command(input[] text, checkSource fn(text, text) -> int) -> int {
 }
 
 fn Canonical(source text) -> (text, bool) {
-	let formatted text = canonical(source)
-	return formatted, frontend.FormatCompatible(source, formatted)
+	let imports text = MergeImports(source, 100)
+	let formatted text = canonical(imports)
+	return formatted, frontend.FormatCompatible(imports, formatted)
+}
+
+type ImportItem struct {
+	Module text
+	Alias text
+	Leading[] text
+	Trailing text
+}
+
+type ImportLine struct {
+	From text
+	Text text
+	Items[] ImportItem
+	Leading[] text
+	BlankBefore bool
+}
+
+// MergeImports rewrites the import lines so that each dependency has one
+// from line: every from KEY use ... in the file joins the first one, sorted by
+// module, without exact copies. One module is written without braces, a list
+// on one line when it fits width, and otherwise one module per line with a
+// trailing comma. Comments stay with their imports. A file whose import
+// lines it can't read, or whose imports it would change, is returned as it is.
+fn MergeImports(source text, width int) -> text {
+	let tokens[] Token = scan(source)
+	if len(tokens) < 2 || tokens[0].Value != "module" { return source}
+	var at int = 1
+	for at + 1 < len(tokens) && tokens[at + 1].Value == "." { at += 2}
+	let headerStart int = tokens[at].End
+	at ++
+	var lines[] ImportLine = [] ImportLine{}
+	var keys map[text] int = make(map[text] int)
+	var merged bool = false
+	var end int = headerStart
+	for at < len(tokens) {
+		let first int = at
+		var leading[] text = [] text {}
+		for at < len(tokens) && tokens[at].Kind == "comment" && ownLine(source, tokens, at) {
+			leading = append(leading, tokens[at].Value)
+			at ++
+		}
+		if at >= len(tokens) { at = first; break}
+		let blank bool = newlinesBefore(source, tokens, first) > 1
+		var line ImportLine = ImportLine{ Leading: leading, BlankBefore: blank, Items: [] ImportItem{}}
+		if tokens[at].Value == "use" {
+			let item, next, ok = importItem(tokens, at + 1)
+			if ! ok || next < len(tokens) && tokens[next].Value == "from" && ! ownLine(source, tokens, next) { return source}
+			line.Text = source[tokens[at].Start: tokens[next - 1].End]
+			at = next
+		} else if tokens[at].Value == "from" && at + 2 < len(tokens) && tokens[at + 1].Kind == "word" && tokens[at + 2].Value == "use" {
+			line.From = tokens[at + 1].Value
+			at += 3
+			if at < len(tokens) && tokens[at].Value == "{" {
+				at ++
+				for at < len(tokens) && tokens[at].Value != "}" {
+					var itemLeading[] text = [] text {}
+					for at < len(tokens) && tokens[at].Kind == "comment" && ownLine(source, tokens, at) {
+						itemLeading = append(itemLeading, tokens[at].Value)
+						at ++
+					}
+					if at < len(tokens) && tokens[at].Value == "}" {
+						if len(itemLeading) > 0 { return source}
+						break
+					}
+					var item, next, ok = importItem(tokens, at)
+					if ! ok { return source}
+					at = next
+					if at < len(tokens) && tokens[at].Value == "," { at ++}
+					if at < len(tokens) && tokens[at].Kind == "comment" && ! ownLine(source, tokens, at) {
+						item.Trailing = tokens[at].Value
+						at ++
+					}
+					item.Leading = itemLeading
+					line.Items = append(line.Items, item)
+				}
+				if at >= len(tokens) || len(line.Items) == 0 { return source}
+				at ++
+			} else {
+				let item, next, ok = importItem(tokens, at)
+				if ! ok { return source}
+				line.Items = append(line.Items, item)
+				at = next
+			}
+		} else {
+			at = first
+			break
+		}
+		if at < len(tokens) && tokens[at].Kind == "comment" && ! ownLine(source, tokens, at) {
+			if line.From == "" {
+				line.Text += " " + tokens[at].Value
+			} else {
+				line.Items[len(line.Items) - 1].Trailing = tokens[at].Value
+			}
+			at ++
+		}
+		end = tokens[at - 1].End
+		if line.From != "" {
+			let earlier, seen = keys[line.From]
+			if seen {
+				// A later from line joins the first one for its dependency.
+				if len(line.Leading) > 0 {
+					var joined[] text = line.Leading
+					for comment := 0; comment < len(line.Items[0].Leading); comment ++ { joined = append(joined, line.Items[0].Leading[comment])}
+					line.Items[0].Leading = joined
+				}
+				for index := 0; index < len(line.Items); index ++ { lines[earlier].Items = append(lines[earlier].Items, line.Items[index])}
+				merged = true
+				continue
+			}
+			keys[line.From] = len(lines)
+		}
+		lines = append(lines, line)
+	}
+	var output text = source[: headerStart]
+	var changed bool = merged
+	for index := 0; index < len(lines); index ++ {
+		let line ImportLine = lines[index]
+		output += "\n"
+		if line.BlankBefore{ output += "\n"}
+		for item := 0; item < len(line.Leading); item ++ { output += line.Leading[item] + "\n"}
+		if line.From == "" {
+			output += line.Text
+		} else {
+			output += renderFrom(line.From, uniqueItems(line.Items), width)
+			changed = true
+		}
+	}
+	if ! changed { return source}
+	let result text = output + source[end:]
+	if ! sameImports(source, result) { return source}
+	return result
+}
+
+fn importItem(tokens[] Token, start int) -> (ImportItem, int, bool) {
+	var at int = start
+	if at >= len(tokens) || tokens[at].Kind != "word" { return ImportItem{}, at, false}
+	var module text = tokens[at].Value
+	at ++
+	for at + 1 < len(tokens) && tokens[at].Value == "." && tokens[at + 1].Kind == "word" {
+		module += "." + tokens[at + 1].Value
+		at += 2
+	}
+	var alias text = ""
+	if at + 1 < len(tokens) && tokens[at].Value == "as" && tokens[at + 1].Kind == "word" {
+		alias = tokens[at + 1].Value
+		at += 2
+	}
+	return ImportItem{ Module: module, Alias: alias, Leading: [] text {}}, at, true
+}
+
+fn newlinesBefore(source text, tokens[] Token, index int) -> int {
+	if index == 0 { return 0}
+	var count int = 0
+	for at := tokens[index - 1].End; at < tokens[index].Start; at ++ { if source[at] == '\n' { count ++}}
+	return count
+}
+
+fn ownLine(source text, tokens[] Token, index int) -> bool { return newlinesBefore(source, tokens, index) > 0}
+
+// uniqueItems sorts the items by module and local name and drops exact
+// copies, keeping the first one's comments.
+fn uniqueItems(items[] ImportItem) -> [] ImportItem{
+	var keys[] text = [] text {}
+	let byKey map[text] int = make(map[text] int)
+	for index := 0; index < len(items); index ++ {
+		let key text = items[index].Module + " " + items[index].Alias
+		let earlier, seen = byKey[key]
+		if seen {
+			if items[earlier].Trailing == "" { items[earlier].Trailing = items[index].Trailing}
+			for line := 0; line < len(items[index].Leading); line ++ { items[earlier].Leading = append(items[earlier].Leading, items[index].Leading[line])}
+			continue
+		}
+		byKey[key] = index
+		keys = append(keys, key)
+	}
+	let sorted[] text = raw.SortText(keys)
+	var result[] ImportItem = [] ImportItem{}
+	for index := 0; index < len(sorted); index ++ { result = append(result, items[byKey[sorted[index]]])}
+	return result
+}
+
+fn itemText(item ImportItem) -> text {
+	if item.Alias == "" { return item.Module}
+	return item.Module + " as " + item.Alias
+}
+
+fn renderFrom(key text, items[] ImportItem, width int) -> text {
+	let head text = "from " + key + " use "
+	var comments bool = false
+	for index := 0; index < len(items); index ++ {
+		if len(items[index].Leading) > 0 || items[index].Trailing != "" && index < len(items) - 1 { comments = true}
+	}
+	if len(items) == 1 && len(items[0].Leading) == 0 {
+		var single text = head + itemText(items[0])
+		if items[0].Trailing != "" { single += " " + items[0].Trailing}
+		return single
+	}
+	if ! comments {
+		var names[] text = [] text {}
+		for index := 0; index < len(items); index ++ { names = append(names, itemText(items[index]))}
+		var oneLine text = head + "{ " + common.Join(names, ", ") + " }"
+		if items[len(items) - 1].Trailing != "" { oneLine += " " + items[len(items) - 1].Trailing}
+		if columns(oneLine) <= width { return oneLine}
+	}
+	var block text = head + "{\n"
+	for index := 0; index < len(items); index ++ {
+		for line := 0; line < len(items[index].Leading); line ++ { block += "\t" + items[index].Leading[line] + "\n"}
+		block += "\t" + itemText(items[index]) + ","
+		if items[index].Trailing != "" { block += " " + items[index].Trailing}
+		block += "\n"
+	}
+	return block + "}"
+}
+
+// columns counts Unicode scalar values, with a tab as 4.
+fn columns(value text) -> int {
+	var count int = 0
+	for index := 0; index < len(value); index ++ {
+		if value[index] == '\t' { count += 4} else if value[index] & 192 != 128 { count ++}
+	}
+	return count
+}
+
+// sameImports reports whether two versions of a file import the same modules
+// under the same names.
+fn sameImports(before text, after text) -> bool {
+	let left[] text = importKeys(frontend.PackageImports(before))
+	let right[] text = importKeys(frontend.PackageImports(after))
+	if len(left) != len(right) { return false}
+	for index := 0; index < len(left); index ++ { if left[index] != right[index]{ return false}}
+	return true
+}
+
+fn importKeys(imports[] frontend.ImportInfo) -> [] text {
+	var keys[] text = [] text {}
+	let seen map[text] bool = make(map[text] bool)
+	for index := 0; index < len(imports); index ++ {
+		let key text = imports[index].From + " " + imports[index].Name + " " + imports[index].Alias
+		if ! seen[key]{ keys = append(keys, key)}
+		seen[key] = true
+	}
+	return raw.SortText(keys)
 }
 
 fn formatPaths(args[] text, preview bool) -> ([] text, bool) {
@@ -117,6 +370,9 @@ fn canonical(source text) -> text {
 	var caseBody bool = false
 	var pendingSwitch bool = false
 	var caseLabel bool = false
+	// An import list on one line is written { a, b }, with a space inside
+	// both braces.
+	var importBrace bool = false
 	for index := 0; index < len(tokens); index ++ {
 		// Bound the prefix copied by text concatenation on large source files.
 		if index > 0 && index % 128 == 0 {
@@ -150,9 +406,11 @@ fn canonical(source text) -> text {
 				if newlines > 1 { output += "\n"}
 			}
 			for indent := 0; indent < level; indent ++ { output += "\t"}
-		} else if needsSpace(previous, current, unary, genericDepth, opensGeneric) {
+		} else if needsSpace(previous, current, unary, genericDepth, opensGeneric) || current.Value == "}" && importBrace && previous.Value != "{" {
 			output += " "
 		}
+		if current.Value == "{" && previous.Value == "use" { importBrace = true}
+		if current.Value == "}" { importBrace = false}
 		output += current.Value
 		if current.Value == "{" {
 			if pendingSwitch { switchLevels = append(switchLevels, level); pendingSwitch = false}

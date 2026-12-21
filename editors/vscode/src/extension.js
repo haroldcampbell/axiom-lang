@@ -423,7 +423,7 @@ function registerDependencies(context, recheck) {
   context.subscriptions.push(vscode.languages.registerCompletionItemProvider(selector, {
     async provideCompletionItems(document, position, cancellation) {
       if (!tooling.toolingAllowed(vscode.workspace.isTrusted, document.uri.scheme)) return undefined;
-      const before = document.lineAt(position.line).text.slice(0, position.character);
+      const before = document.getText(new vscode.Range(new vscode.Position(0, 0), position));
       const current = dependencies.importContext(before);
       if (!current) return undefined;
       const route = await findWorkspaceRoute(document);
@@ -435,11 +435,23 @@ function registerDependencies(context, recheck) {
       } catch { /* The package's own dependency keys are still useful. */ }
       if (cancellation.isCancellationRequested) return undefined;
       const range = new vscode.Range(position.translate(0, -current.prefix.length), position);
+      const line = document.lineAt(position.line);
+      const source = document.getText();
       return dependencies.importChoices(current, packages, route.manifest).map((choice, index) => {
         const item = new vscode.CompletionItem({ label: choice.label, description: choice.detail }, vscode.CompletionItemKind.Module);
         item.insertText = choice.label;
         item.range = range;
         item.sortText = String(index).padStart(5, "0");
+        if (current.kind === "module") {
+          // use MODULE becomes from KEY use MODULE, or joins the file's
+          // import from KEY.
+          const result = dependencies.importEdits(source, document.offsetAt(line.range.start), document.offsetAt(line.range.end), choice.key, choice.module);
+          item.range = line.range;
+          item.filterText = line.text.slice(0, position.character - current.prefix.length) + choice.module;
+          item.insertText = result.line;
+          item.additionalTextEdits = result.edits.map((edit) =>
+            vscode.TextEdit.replace(new vscode.Range(document.positionAt(edit.start), document.positionAt(edit.end)), edit.text));
+        }
         if (choice.add) {
           item.detail = "Adds the package to axiom.json";
           item.command = {
@@ -451,7 +463,7 @@ function registerDependencies(context, recheck) {
         return item;
       });
     }
-  }, " "));
+  }, " ", "{", ","));
 
   context.subscriptions.push(vscode.languages.registerCodeActionsProvider(selector, {
     provideCodeActions(document, range) {

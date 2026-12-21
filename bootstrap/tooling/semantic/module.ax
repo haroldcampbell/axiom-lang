@@ -1131,7 +1131,7 @@ fn inventory(program frontend.FrontProgram, root text, sourcePrefix text, option
 		var path text = unit.Path
 		if sourcePrefix != "" {
 			path = relativeInspectionPath(root, unit.Path)
-			if ! text.HasPrefix(path, sourcePrefix) { continue}
+			if ! ownSource(sourcePrefix, unit.Path, path) { continue}
 		}
 		var lines[] int = [] int {}
 		if ! options.Simple{ lines = inspectionLineStarts(unit.Source)}
@@ -1227,10 +1227,8 @@ fn snapshotInput(root text) -> (SnapshotInput, bool, text) {
 	if len(data.Manifest.Dependencies) != 0 {
 		return SnapshotInput{}, false, "dependency graphs are not supported"
 	}
-	let sourceRoot text = raw.PathJoin(clean, data.Manifest.Source)
-	var files[] text = [] text {}
-	files, ok = raw.ListTree(sourceRoot)
-	if ! ok { return SnapshotInput{}, false, "could not inspect package source"}
+	let sourceRoot text = raw.PathClean(raw.PathJoin(clean, data.Manifest.Source))
+	let files[] text = data.Files
 	var sources[] text = [] text {}
 	for index := 0; index < len(files); index ++ {
 		if text.HasSuffix(files[index], ".ax") { sources = append(sources, files[index])}
@@ -1244,7 +1242,7 @@ fn snapshotInput(root text) -> (SnapshotInput, bool, text) {
 	if ! ok { return SnapshotInput{}, false, "axiom.json: unavailable"}
 	pairs = append(pairs, "[\"axiom.json\"," + json.Quote(raw.Hex(raw.SHA256(bytes))) + "]")
 	for index := 0; index < len(sources); index ++ {
-		let relative text = data.Manifest.Source + "/" + sources[index]
+		let relative text = common.SourcePath(data.Manifest.Source, sources[index])
 		bytes, ok = raw.ReadBytes(raw.PathJoin(sourceRoot, sources[index]), 1048576)
 		if ! ok { return SnapshotInput{}, false, relative + ": unavailable"}
 		pairs = append(pairs, "[" + json.Quote(relative) + "," + json.Quote(raw.Hex(raw.SHA256(bytes))) + "]")
@@ -1258,7 +1256,7 @@ fn snapshotInput(root text) -> (SnapshotInput, bool, text) {
 
 fn emitSnapshot(input SnapshotInput, options InspectionOptions) -> int {
 	let selection text = options.Selection
-	let entry text = raw.PathJoin(raw.PathJoin(input.Root, input.Data.Manifest.Source), "main.ax")
+	let entry text = raw.PathJoin(raw.PathClean(raw.PathJoin(input.Root, input.Data.Manifest.Source)), "main.ax")
 	var source text = ""
 	var ok bool = false
 	source, ok = raw.ReadText(entry, 1048576)
@@ -1310,7 +1308,7 @@ fn declarationRecords(input SnapshotInput, program frontend.FrontProgram) -> [] 
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit frontend.UnitInfo = program.Units[unitIndex]
 		let path text = packagePath(input, unit.Path)
-		if ! text.HasPrefix(path, input.Data.Manifest.Source + "/") { continue}
+		if ! ownSource(input.Data.Manifest.Source + "/", unit.Path, path) { continue}
 		for functionIndex := 0; functionIndex < len(unit.Functions); functionIndex ++ {
 			let declared frontend.FunctionInfo = unit.Functions[functionIndex]
 			if declared.Macro{ continue}
@@ -1446,7 +1444,7 @@ fn referenceRecords(input SnapshotInput, program frontend.FrontProgram) -> [] te
 	for index := 0; index < len(program.References); index ++ {
 		let reference frontend.DirectReference = program.References[index]
 		let path text = packagePath(input, reference.Path)
-		if ! text.HasPrefix(path, input.Data.Manifest.Source + "/") { continue}
+		if ! ownSource(input.Data.Manifest.Source + "/", reference.Path, path) { continue}
 		let caller text = declarationKey(input.Data.Manifest.Package, reference.CallerModule, reference.CallerName)
 		let target text = declarationKey(input.Data.Manifest.Package, reference.TargetModule, reference.TargetName)
 		let record text = "{\"caller\":" + caller + ",\"span\":" + span(path, reference.Start, reference.End) +
@@ -1487,6 +1485,14 @@ fn diagnosticRecord(input SnapshotInput, program frontend.FrontProgram) -> text 
 	",\"message\":" + json.Quote(program.FailureMessage) + ",\"span\":" +
 	span(path, program.FailureStart, program.FailureEnd) +
 	",\"stage\":" + json.Quote(program.FailureStage) + "}"
+}
+
+// ownSource reports whether a unit is a file of the inspected package, given
+// its path relative to the package root. With source "." every package file
+// is under the root, and standard modules have virtual paths.
+fn ownSource(sourcePrefix text, absolute text, relative text) -> bool {
+	if sourcePrefix != "./" { return text.HasPrefix(relative, sourcePrefix)}
+	return raw.IsAbs(absolute) && relative != "" && relative != ".." && ! text.HasPrefix(relative, "../")
 }
 
 fn packagePath(input SnapshotInput, path text) -> text {

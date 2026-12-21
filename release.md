@@ -4,6 +4,29 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M61 · Library packages and grouped imports
+
+- A library's root module is named after the package: `example.com/auth`
+  declares `module auth` in the files next to `axiom.json`. `axiom build` on a
+  library checks it, prints `checked PACKAGE: library, no artifact written`,
+  and writes nothing. `axiom init --lib` makes one.
+- `source` in `axiom.json` is optional and is `.` or `src`. Without it the
+  source is next to `axiom.json`. New `test` and `build` keys name folders that
+  are not part of the package. Folders whose names start with `.` and folders
+  with their own `axiom.json` are skipped. `axiom pkg manifest set` takes
+  `--source`, `--test` and `--build`, and `axiom pkg manifest unset` removes one.
+- Imports from a dependency are `from KEY use MODULE` or
+  `from KEY use { A, B as C }`. A second `from KEY` in a file is advice,
+  `advice.repeated-from`, and `axiom fmt` merges them. `axiom fmt --width N`
+  sets the line width, 100 by default. `axiom check` prints advice and takes
+  `--hints on|off`. A watch prints an advice once per change to its file.
+- `axiom check FILE` checks a file in a package with the package's
+  dependencies.
+- VS Code extension 0.4.0 completes and highlights the new imports.
+- Upgrade note: `use MODULE from KEY` is an error. Write
+  `from KEY use MODULE`; the error gives the line. A manifest without
+  `source` whose files are in `src/` needs `"source": "src"`.
+
 ## M60 · Record type identity
 
 - Two records with the same name in different modules are different types.

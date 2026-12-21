@@ -105,19 +105,24 @@ async function verifyDependencies(root, manifestPath, previous) {
   const app = path.dirname(manifestPath);
   const file = path.join(app, "src", "views", "module.ax");
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const source = "module views\nuse template from html_views\n\nfn Show() -> i32 { return template.Answer()}\n";
+  const source = "module views\nfrom html_views use template\n\nfn Show() -> i32 { return template.Answer()}\n";
   fs.writeFileSync(file, "module views\n");
   const editing = await open(vscode.Uri.file(file));
   const before = fs.readFileSync(manifestPath, "utf8");
 
-  await replaceBuffer(editing, "module views\nuse template from \n");
+  await replaceBuffer(editing, "module views\nfrom \n");
   let items = (await completion(editing, editing.getText().length - 1, " ")).items;
   let item = items.find((entry) => (entry.label.label || entry.label) === "html_views");
   assert.ok(item, "a nearby package was not offered after from");
   assert.equal(item.command.command, "axiom.addDependency");
   await replaceBuffer(editing, "module views\nuse \n");
   items = (await completion(editing, editing.getText().length - 1, " ")).items;
-  assert.ok(items.some((entry) => (entry.label.label || entry.label) === "template from html_views"), "exported modules were not offered after use");
+  item = items.find((entry) => (entry.label.label || entry.label) === "template");
+  assert.ok(item, "exported modules were not offered after use");
+  assert.equal(item.insertText, "from html_views use template");
+  await replaceBuffer(editing, "module views\nfrom html_views use { \n");
+  items = (await completion(editing, editing.getText().length - 1, " ")).items;
+  assert.ok(items.some((entry) => (entry.label.label || entry.label) === "template"), "exported modules were not offered in braces");
   assert.equal(fs.readFileSync(manifestPath, "utf8"), before, "completion changed axiom.json");
 
   await replaceBuffer(editing, source);
@@ -135,10 +140,10 @@ async function verifyDependencies(root, manifestPath, previous) {
   await waitFor(() => vscode.languages.getDiagnostics(editing.uri).length === 0, "the error stayed after the quick fix");
 
   // Formatting and completion work with the dependency in place.
-  await replaceBuffer(editing, source.replace("template from", "template   from"));
+  await replaceBuffer(editing, source.replace("from html_views", "from   html_views"));
   const edits = await vscode.commands.executeCommand("vscode.executeFormatDocumentProvider", editing.uri, { tabSize: 4, insertSpaces: true });
   assert.ok(edits?.length > 0, "a file that uses a dependency was not formatted");
-  await replaceBuffer(editing, "module views\nuse template from \n");
+  await replaceBuffer(editing, "module views\nfrom \n");
   items = (await completion(editing, editing.getText().length - 1, " ")).items;
   item = items.find((entry) => (entry.label.label || entry.label) === "html_views");
   assert.equal(item.command, undefined, "an existing dependency would be added again");

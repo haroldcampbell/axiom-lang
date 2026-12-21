@@ -25,6 +25,11 @@ type ImportInfo struct {
 	From text
 	FromStart int
 	FromEnd int
+	// Group numbers the from line an import is written in, from 0, or is -1
+	// for use. GroupStart and GroupEnd span its "from KEY".
+	Group int
+	GroupStart int
+	GroupEnd int
 }
 
 type ParameterInfo struct {
@@ -164,6 +169,9 @@ type UnitInfo struct {
 	MaximumNesting int
 	Entry bool
 	Checked bool
+	// ImportAdvice is advice about the import lines: a repeated from line,
+	// or a module imported twice. A build with hints reports it.
+	ImportAdvice[] diagnostics.Advisory
 }
 
 // The token slice is read-only after lexing. Each root still gets its own
@@ -220,6 +228,9 @@ type PackagePolicy struct {
 	Exports[] text
 	Edges[] PackageEdge
 	Files[] text
+	// RootModule is the module that the files in the source root declare:
+	// main, the package's root module, or "" when there are none.
+	RootModule text
 	LocalStandard bool
 }
 
@@ -661,21 +672,45 @@ fn validatePackageLayouts(program FrontProgram) -> bool {
 				reject(program, candidate, "", 0, 0, "AX104", "unavailable module source", "resolver")
 				return false
 			}
-			var expected text = "main"
-			let directory text = raw.PathDir(member)
-			if directory != "" && directory != "." { expected = moduleForDirectory(directory)}
 			let declared text = packageModuleHeader(body.Text)
-			if declared == expected { continue}
+			if declared == PackageFileModule(member, declared, policy.Package) { continue}
 			var shown text = declared
 			if shown == "" { shown = "<missing>"}
-			var expectedDirectory text = packageNamespaceDirectory(policy.SourceRoot, declared)
-			if declared == "" || declared == "main" { expectedDirectory = policy.SourceRoot}
 			reject(program, candidate, body.Text, 0, tokenEnd(body.Text, 0), "AX104", "module layout mismatch: declared " + shown +
-			"; expected " + expected + "; expected directory " + expectedDirectory, "resolver")
+			"; expected " + PackageLayoutExpectation(member, policy.Package) + "; expected directory " +
+			PackageModuleDirectory(policy.SourceRoot, declared, policy.Package), "resolver")
 			return false
 		}
 	}
 	return true
+}
+
+// PackageFileModule names the module that owns a package source file, given
+// relative to the source root. A file in a folder belongs to the module that
+// the folder names. A file in the source root belongs to main, or to the
+// package's root module when its header declares that: the name part of the
+// package identity, so example.com/tools has root module tools.
+fn PackageFileModule(member text, declared text, identity text) -> text {
+	let directory text = raw.PathDir(member)
+	if directory != "" && directory != "." { return moduleForDirectory(directory)}
+	if declared != "" && declared == packageBase(identity) { return declared}
+	return "main"
+}
+
+// PackageLayoutExpectation says which modules a file in that place can
+// declare, for a layout message.
+fn PackageLayoutExpectation(member text, identity text) -> text {
+	let directory text = raw.PathDir(member)
+	if directory != "" && directory != "." { return moduleForDirectory(directory)}
+	let root text = packageBase(identity)
+	if root == "" || root == "main" { return "main"}
+	return "main or " + root
+}
+
+// PackageModuleDirectory is the folder that holds a module of a package.
+fn PackageModuleDirectory(sourceRoot text, module text, identity text) -> text {
+	if module == "" || module == "main" || module == packageBase(identity) { return sourceRoot}
+	return packageNamespaceDirectory(sourceRoot, module)
 }
 
 fn moduleForDirectory(directory text) -> text {
@@ -799,19 +834,45 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 		return false
 	}
 	var imports[] ImportInfo = [] ImportInfo{}
-	var aliases map[text] bool = make(map[text] bool)
-	for cursor.Token.Value == "use" {
-		advance(cursor)
-		let imported ImportInfo = parseImport(cursor)
-		if cursor.Failed{
-			rejectCursor(program, clean, source, cursor, "parser")
+	var importAdvice[] diagnostics.Advisory = [] diagnostics.Advisory{}
+	let parsedImports ImportList = parseImportList(cursor, source)
+	if cursor.Failed{
+		rejectCursor(program, clean, source, cursor, "parser")
+		return false
+	}
+	if parsedImports.Code != "" {
+		reject(program, clean, source, parsedImports.Start, parsedImports.End, parsedImports.Code, parsedImports.Message, "resolver")
+		return false
+	}
+	let aliases map[text] int = make(map[text] int)
+	let groups map[text] int = make(map[text] int)
+	for index := 0; index < len(parsedImports.Imports); index ++ {
+		let imported ImportInfo = parsedImports.Imports[index]
+		if imported.Group >= 0 {
+			let first, seen = groups[imported.From]
+			if ! seen {
+				groups[imported.From] = imported.Group
+			} else if first != imported.Group && (index == 0 || parsedImports.Imports[index - 1].Group != imported.Group) {
+				importAdvice = append(importAdvice, diagnostics.Advisory{ Path: clean, Source: source, Start: imported.GroupStart, End: imported.GroupEnd,
+					Kind: "repeated-from", Message: "second \"from " + imported.From + "\" in this file; axiom fmt merges them"})
+			}
+		}
+		let previous, named = aliases[imported.Alias]
+		if named {
+			let other ImportInfo = imports[previous]
+			if other.Name == imported.Name && other.From == imported.From && imported.From != "" {
+				importAdvice = append(importAdvice, diagnostics.Advisory{ Path: clean, Source: source, Start: imported.Start, End: imported.End,
+					Kind: "repeated-from", Message: imported.Name + " is already imported from " + imported.From + "; axiom fmt removes the copy"})
+				continue
+			}
+			var message text = "invalid or duplicate import"
+			if other.Name != imported.Name{
+				message += ": " + imported.Alias + " already names " + other.Name + "; write: " + imported.Name + " as NAME"
+			}
+			reject(program, clean, source, imported.Start, imported.End, "AX103", message, "resolver")
 			return false
 		}
-		if aliases[imported.Alias]{
-			reject(program, clean, source, imported.Start, imported.End, "AX103", "invalid or duplicate import", "resolver")
-			return false
-		}
-		aliases[imported.Alias] = true
+		aliases[imported.Alias] = len(imports)
 		imports = append(imports, imported)
 	}
 	var functions[] FunctionInfo = [] FunctionInfo{}
@@ -907,14 +968,129 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 		return false
 	}
 	let unitIndex int = len(program.Units)
-	program.Units = append(program.Units, UnitInfo{ Path: clean, Source: source, Module: module, Imports: imports, Functions: functions, Records: records, Aliases: typeAliases, Constraints: constraints, Enums: enums, Tokens: tokens, MaximumNesting: cursor.MaximumNesting, Entry: entry})
+	program.Units = append(program.Units, UnitInfo{ Path: clean, Source: source, Module: module, Imports: imports, ImportAdvice: importAdvice, Functions: functions, Records: records, Aliases: typeAliases, Constraints: constraints, Enums: enums, Tokens: tokens, MaximumNesting: cursor.MaximumNesting, Entry: entry})
 	program.UnitByPath[clean] = unitIndex + 1
 	if program.Profile{ program.ParseMillis += raw.MonotonicMillis() - start}
 	return true
 }
 
-// parseImport reads MODULE [as NAME] [from KEY]. The words as and from are
-// ordinary identifiers everywhere else.
+type ImportList struct {
+	Imports[] ImportInfo
+	// A failure that isn't a parse error: its code, span and message.
+	Code text
+	Start int
+	End int
+	Message text
+}
+
+// parseImportList reads the import lines after the module header:
+//
+//	use MODULE [as NAME]
+//	from KEY use ITEM
+//	from KEY use { ITEM, ITEM, ... }
+//
+// ITEM is MODULE [as NAME]. A list can span lines and end with a comma. The
+// words from, use and as start an import only here; they are ordinary
+// identifiers everywhere else.
+fn parseImportList(cursor Cursor, source text) -> ImportList{
+	let list ImportList = ImportList{ Imports: [] ImportInfo{}}
+	var group int = 0
+	for ! cursor.Failed{
+		if cursor.Token.Value == "use" {
+			let lineStart int = cursor.Token.Start
+			advance(cursor)
+			let imported ImportInfo = parseImport(cursor)
+			if cursor.Failed{ return list}
+			if cursor.Token.Value == "from" && ! contains(source[previousEnd(cursor): cursor.Token.Start], "\n") {
+				// The M59 form, on one line: use MODULE [as NAME] from KEY.
+				advance(cursor)
+				let key text = importWord(cursor, "expected a dependency name from axiom.json after from")
+				if cursor.Failed{ return list}
+				var written text = "from " + key + " use " + imported.Name
+				if imported.Renamed{ written += " as " + imported.Alias}
+				fail(cursor, lineStart, previousEnd(cursor), "an import from a dependency starts with from; write: " + written)
+				return list
+			}
+			imported.Group =-1
+			list.Imports = append(list.Imports, imported)
+		} else if cursor.Token.Value == "from" && cursor.Pos + 1 < len(cursor.Tokens) && cursor.Tokens[cursor.Pos + 1].Class == "string" {
+			// A path belongs in axiom.json; the source names its key.
+			advance(cursor)
+			fail(cursor, cursor.Token.Start, cursor.Token.End, "expected a dependency name from axiom.json after from")
+			return list
+		} else if cursor.Token.Value == "from" && cursor.Pos + 1 < len(cursor.Tokens) && cursor.Tokens[cursor.Pos + 1].Class == "identifier" {
+			let groupStart int = cursor.Token.Start
+			advance(cursor)
+			let keyStart int = cursor.Token.Start
+			let key text = importWord(cursor, "expected a dependency name from axiom.json after from")
+			var rest text = ""
+			for ! cursor.Failed && cursor.Token.Value == "." {
+				advance(cursor)
+				rest += importWord(cursor, "expected a name after .") + "."
+			}
+			let keyEnd int = previousEnd(cursor)
+			if cursor.Failed{ return list}
+			if cursor.Token.Value != "use" {
+				fail(cursor, cursor.Token.Start, cursor.Token.End, "expected use after from " + key)
+				return list
+			}
+			advance(cursor)
+			var items[] ImportInfo = [] ImportInfo{}
+			if cursor.Token.Value == "{" {
+				let open FrontToken = cursor.Token
+				advance(cursor)
+				for ! cursor.Failed && cursor.Token.Value != "}" {
+					items = append(items, parseImport(cursor))
+					if cursor.Token.Value == "," {
+						advance(cursor)
+					} else if cursor.Token.Value != "}" {
+						fail(cursor, cursor.Token.Start, cursor.Token.End, "expected , or } in the import list")
+					}
+				}
+				if cursor.Failed{ return list}
+				if len(items) == 0 {
+					fail(cursor, open.Start, cursor.Token.End, "an import list names at least one module")
+					return list
+				}
+				advance(cursor)
+			} else {
+				items = append(items, parseImport(cursor))
+				if cursor.Failed{ return list}
+			}
+			if rest != "" {
+				// from auth.web use tokens means from auth use web.tokens.
+				var written text = "from " + key + " use "
+				if len(items) > 1 { written += "{ "}
+				for index := 0; index < len(items); index ++ {
+					if index > 0 { written += ", "}
+					written += rest + items[index].Name
+					if items[index].Renamed{ written += " as " + items[index].Alias}
+				}
+				if len(items) > 1 { written += " }"}
+				list.Code = "AX104"
+				list.Start = keyStart
+				list.End = keyEnd
+				list.Message = "from names a dependency in axiom.json; write: " + written
+				return list
+			}
+			for index := 0; index < len(items); index ++ {
+				items[index].From = key
+				items[index].FromStart = keyStart
+				items[index].FromEnd = keyEnd
+				items[index].Group = group
+				items[index].GroupStart = groupStart
+				items[index].GroupEnd = keyEnd
+				list.Imports = append(list.Imports, items[index])
+			}
+			group ++
+		} else {
+			break
+		}
+	}
+	return list
+}
+
+// parseImport reads MODULE [as NAME].
 fn parseImport(cursor Cursor) -> ImportInfo{
 	let start int = cursor.Token.Start
 	let name text = qualified(cursor)
@@ -923,12 +1099,6 @@ fn parseImport(cursor Cursor) -> ImportInfo{
 		advance(cursor)
 		imported.Alias = importWord(cursor, "expected a local name after as")
 		imported.Renamed = true
-	}
-	if ! cursor.Failed && cursor.Token.Value == "from" {
-		advance(cursor)
-		imported.FromStart = cursor.Token.Start
-		imported.From = importWord(cursor, "expected a dependency name from axiom.json after from")
-		imported.FromEnd = previousEnd(cursor)
 	}
 	return imported
 }
@@ -952,12 +1122,7 @@ fn PackageImports(source text) -> [] ImportInfo{
 	let cursor Cursor = newCursor(tokens, 0, 0, 0)
 	if ! expect(cursor, "module") { return imports}
 	let module text = qualified(cursor)
-	for ! cursor.Failed && cursor.Token.Value == "use" {
-		advance(cursor)
-		let imported ImportInfo = parseImport(cursor)
-		if ! cursor.Failed{ imports = append(imports, imported)}
-	}
-	return imports
+	return parseImportList(cursor, source).Imports
 }
 
 fn loadImports(program FrontProgram, unitIndex int) -> bool {
@@ -1002,11 +1167,20 @@ fn loadImports(program FrontProgram, unitIndex int) -> bool {
 			let written text = dependencyImport(program, imports[importIndex], owner)
 			if written != "" {
 				let key text = firstName(dependency)
+				// A file that already imports from the dependency adds the
+				// module to that import instead of starting another.
+				var advice text = "write: " + written
+				for other := 0; other < len(imports); other ++ {
+					if imports[other].From == key {
+						advice = "add " + written[len("from " + key + " use "):] + " to the import from " + key
+						break
+					}
+				}
 				if ! program.Failed{
-					program.FailureDetail = diagnostics.Detail{ Kind: "resolver.dependency-import", Hint: "write: " + written}
+					program.FailureDetail = diagnostics.Detail{ Kind: "resolver.dependency-import", Hint: advice}
 				}
 				reject(program, clean, source, imports[importIndex].Start, imports[importIndex].End, "AX104", "\"" + key +
-				"\" is a dependency in axiom.json; write: " + written, "resolver")
+				"\" is a dependency in axiom.json; " + advice, "resolver")
 				return false
 			}
 			reject(program, clean, source, imports[importIndex].Start, imports[importIndex].End, "AX104", "missing or invalid module " + dependency, "resolver")
@@ -1035,11 +1209,14 @@ fn resolve(program FrontProgram, input text, dependency text) -> (text, text, in
 }
 
 fn resolvePackageFrom(program FrontProgram, policy PackagePolicy, directory text, dependency text) -> (text, text, int) {
-	let expectedDir text = packageNamespaceDirectory(policy.SourceRoot, dependency)
+	let expectedDir text = PackageModuleDirectory(policy.SourceRoot, dependency, policy.Package)
+	let rootModule bool = dependency != "main" && dependency == policy.RootModule
 	var first text = ""
 	for index := 0; index < len(policy.Files); index ++ {
 		let member text = policy.Files[index]
-		if ! hasSuffix(member, ".ax") || ! fileInModule(member, dependency) { continue}
+		if ! hasSuffix(member, ".ax") { continue}
+		let inRoot bool = raw.PathDir(member) == "" || raw.PathDir(member) == "."
+		if ! (rootModule && inRoot) && ! fileInModule(member, dependency) { continue}
 		let candidate text = raw.PathJoin(policy.SourceRoot, member)
 		let body ModuleSource = readModule(program, candidate)
 		if body.Status != 0 { return candidate, "", 2}
@@ -1151,6 +1328,10 @@ fn importableModules(policy PackagePolicy) -> [] text {
 		}
 		return modules
 	}
+	if policy.RootModule != "" && policy.RootModule != "main" {
+		modules = append(modules, policy.RootModule)
+		seen[policy.RootModule] = true
+	}
 	for index := 0; index < len(policy.Files); index ++ {
 		let directory text = raw.PathDir(policy.Files[index])
 		if ! hasSuffix(policy.Files[index], ".ax") || directory == "" || directory == "." { continue}
@@ -1172,7 +1353,10 @@ fn dependencyImport(program FrontProgram, imported ImportInfo, owner int) -> tex
 		if edge.Alias != key || edge.TargetRoot == "" { continue}
 		let target int = packagePolicyForPath(program, edge.TargetRoot)
 		if target < 0 { return ""}
-		var module text = packageBase(edge.TargetPackage) + imported.Name[len(key):]
+		// Module names inside a package are short: auth.web is web in auth,
+		// and the key alone names the package's root module.
+		var module text = packageBase(edge.TargetPackage)
+		if len(imported.Name) > len(key) { module = imported.Name[len(key) + 1:]}
 		let modules[] text = importableModules(program.PackagePolicies[target])
 		var known bool = false
 		for item := 0; item < len(modules); item ++ { if modules[item] == module { known = true}}
@@ -1180,9 +1364,9 @@ fn dependencyImport(program FrontProgram, imported ImportInfo, owner int) -> tex
 			if len(modules) == 0 { return ""}
 			module = modules[0]
 		}
-		var written text = "use " + module
+		var written text = "from " + key + " use " + module
 		if finalName(module) != imported.Alias{ written += " as " + imported.Alias}
-		return written + " from " + key
+		return written
 	}
 	return ""
 }
@@ -2300,6 +2484,12 @@ fn sharedModules(policies[] PackagePolicy) -> map[int] bool {
 		let previous, known = owners[identity]
 		if known { shared[previous] = true; shared[index] = true}
 		owners[identity] = index
+		let root text = policies[index].RootModule
+		if root != "" && root != "main" {
+			let owner, found = owners[root]
+			if found && owner != index { shared[owner] = true; shared[index] = true}
+			owners[root] = index
+		}
 		for item := 0; item < len(policies[index].Files); item ++ {
 			let directory text = raw.PathDir(policies[index].Files[item])
 			if ! hasSuffix(policies[index].Files[item], ".ax") || directory == "" || directory == "." { continue}
