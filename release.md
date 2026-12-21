@@ -4,6 +4,16 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M59 S07 · Export a module
+
+- An API view can export every public declaration of a module with one entry,
+  `"template.*"`. `axiom api emit` still prints each declaration, and
+  `axiom api check` reports one that was added. Quote it in a shell:
+  `axiom pkg manifest view create 1 --export 'template.*'`.
+- A program can have 1,048,576 tokens in all files together. The limit for one
+  file is still 262,144.
+- Releases before this one can't read a package that uses `MODULE.*`.
+
 ## M59 S06 · Correct package names
 
 - `axiom pkg fix` writes `_` for `-` in the package names in `axiom.json`, for

@@ -189,7 +189,31 @@ fn annotateExceptions(packageData package.PackageData, symbols[] Symbol) {
 	}
 }
 
-fn symbolsFor(packageData package.PackageData, exports[] text) -> ([] Symbol, bool, text) {
+// expandExports replaces each MODULE.* with the module's public declarations.
+fn expandExports(listed[] text, modules[] text, paths[] text, sources[] text) -> ([] text, text) {
+	var result[] text = [] text {}
+	for index := 0; index < len(listed); index ++ {
+		if ! text.HasSuffix(listed[index], ".*") {
+			result = append(result, listed[index])
+			continue
+		}
+		let module text = listed[index][: len(listed[index]) - 2]
+		let before int = len(result)
+		for item := 0; item < len(sources); item ++ {
+			if modules[item] != module { continue}
+			let names, diagnostic = frontend.PublishedNames(paths[item], sources[item])
+			if diagnostic != "" { return result, paths[item] + ": " + diagnostic}
+			for name := 0; name < len(names); name ++ {
+				let full text = module + "." + names[name]
+				if ! collections.ContainsText(result, full) { result = append(result, full)}
+			}
+		}
+		if len(result) == before { return result, listed[index] + " exports nothing, because module " + module + " has no public declarations"}
+	}
+	return raw.SortText(result), ""
+}
+
+fn symbolsFor(packageData package.PackageData, listed[] text) -> ([] Symbol, bool, text) {
 	let sourceRoot text = raw.PathJoin(packageData.Root, packageData.Manifest.Source)
 	var files[] text = [] text {}
 	var ok bool = false
@@ -207,6 +231,8 @@ fn symbolsFor(packageData package.PackageData, exports[] text) -> ([] Symbol, bo
 		modules = append(modules, declaredModule(source))
 		paths = append(paths, files[index])
 	}
+	let exports, problem = expandExports(listed, modules, paths, sources)
+	if problem != "" { return[] Symbol{}, false, problem}
 	let parsed map[int][] frontend.FunctionInfo = make(map[int][] frontend.FunctionInfo)
 	let parsedConstraints map[int][] frontend.ConstraintInfo = make(map[int][] frontend.ConstraintInfo)
 	let parsedSources map[int] bool = make(map[int] bool)

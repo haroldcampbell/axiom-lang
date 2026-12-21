@@ -367,6 +367,80 @@ fn TestM59Case5919FindSkipsGeneratedFolders() {
 	fixture_support.RequireText(command([] text { "pkg", "find", "app"}, 0).Stdout, "html_views  ../libs/views  template  (dependency html_views)\n")
 }
 
+// wide is a library whose module template has two files and every kind of
+// public declaration, next to a module that no view exports.
+fn wide(views text) {
+	write("views/axiom.json", manifest("html_views", "", views))
+	write("views/src/template/module.ax", "module template\n\ntype Page struct {\n\tSize i32\n}\n\ntype Mode enum {\n\tFast\n}\n\nfn First() -> Page { return Page{ Size: 40}}\n\nfn hidden() -> i32 { return 2}\n")
+	write("views/src/template/more.ax", "module template\n\nfn Second(page Page) -> i32 { return page.Size + hidden()}\n")
+	write("views/src/template/parts/module.ax", "module template.parts\n\nfn Row() -> i32 { return 3}\n")
+	write("views/src/other/module.ax", "module other\n\nfn Run() -> i32 { return 4}\n")
+}
+
+fn TestM59Case5926WildcardExports() {
+	let entry text = "\"html_views\": { \"path\": \"../views\" }"
+	wide("\"1\": [\"template.*\"]")
+	app("app", entry, "use template from html_views\n\nfn total(page template.Page) -> i32 { return template.Second(page)}", "total(template.First())")
+	prints("app", "app.axb", "42")
+	app("app", entry, "use template from html_views", "template.hidden()")
+	rejects("app", "template.hidden")
+	app("app", entry, "use other from html_views", "other.Run()")
+	rejects("app", "view 1 does not export other.Run")
+	app("app", entry, "use template.parts from html_views", "parts.Row()")
+	rejects("app", "view 1 does not export template.parts.Row")
+	wide("\"1\": [\"other.Run\", \"template.*\"]")
+	app("app", entry, "use other from html_views\nuse template from html_views", "other.Run() + template.Second(template.First())")
+	prints("app", "mixed.axb", "46")
+	// A released package is read with the same view.
+	let emitted text = command([] text { "api", "emit", "--view", "1", "views"}, 0).Stdout
+	let mark text = "\"payloadDigest\":\""
+	let at int = text.Index(emitted, mark) + len(mark)
+	let digest text = emitted[at: at + 64]
+	copyTree("views", "repo/payloads/sha256/" + digest)
+	write("repo/snapshot.json", "{\"packages\":[{\"digest\":\"" + digest + "\",\"package\":\"example.com/html_views\",\"release\":\"1.0.0\"}],\"schema\":1}\n")
+	app("app", "\"html_views\": { \"package\": \"example.com/html_views\", \"release\": \"1.0.0\", \"api\": \"1\" }", "use template from html_views", "template.Second(template.First())")
+	command([] text { "pkg", "resolve", "--repo", "repo", "--cache", "cache", "app"}, 0)
+	command([] text { "build", "--locked", "--offline", "--cache", "cache", "-o", "locked.axb", "app"}, 0)
+	fixture_support.Require(command([] text { "run", "locked.axb"}, 0).Stdout == "42\n", "the locked build did not print 42")
+}
+
+fn copyTree(from text, to text) {
+	let files, listed = raw.ListTree(from)
+	fixture_support.Require(listed && len(files) > 0, "could not list " + from)
+	for index := 0; index < len(files); index ++ {
+		write(to + "/" + files[index], fixture_support.ReadFixtureText(from + "/" + files[index]))
+	}
+}
+
+fn TestM59Case5927WildcardInterfaces() {
+	let named text = "\"1\": [\"template.First\", \"template.Mode\", \"template.Page\", \"template.Second\"]"
+	wide(named)
+	let listed text = command([] text { "api", "emit", "--view", "1", "views"}, 0).Stdout
+	wide("\"1\": [\"template.*\"]")
+	let expanded text = command([] text { "api", "emit", "--view", "1", "views"}, 0).Stdout
+	let symbols text = "\"symbols\":"
+	fixture_support.Require(listed[text.Index(listed, symbols):] == expanded[text.Index(expanded, symbols):], "a wildcard changed the interface:\n" + expanded)
+	write("baseline.json", expanded)
+	let pin text = raw.Hex(raw.SHA256([] byte(expanded)))
+	command([] text { "api", "check", "--baseline", "baseline.json", "--digest", pin, "views"}, 0)
+	write("views/src/template/more.ax", "module template\n\nfn Second(page Page) -> i32 { return page.Size + hidden()}\n\nfn Third() -> i32 { return 3}\n")
+	let changed text = command([] text { "api", "check", "--baseline", "baseline.json", "--digest", pin, "views"}, 1).Stdout
+	fixture_support.RequireText(changed, "\"change\":\"added\"")
+	fixture_support.RequireText(changed, "Third")
+	wide("\"1\": [\"template.*\", \"template.First\"]")
+	fixture_support.RequireText(command([] text { "pkg", "manifest", "validate", "--workspace", "views"}, 1).Stderr, "API view 1 lists template.First, which template.* already exports")
+	wide(named)
+	command([] text { "pkg", "manifest", "view", "add-export", "1", "template.*", "--workspace", "views"}, 0)
+	fixture_support.RequireText(fixture_support.ReadFixtureText("views/axiom.json"), "{\"1\":[\"template.*\"]}")
+	command([] text { "pkg", "manifest", "validate", "--workspace", "views"}, 0)
+	fixture_support.RequireText(command([] text { "pkg", "manifest", "view", "add-export", "1", "template.First", "--workspace", "views"}, 1).Stderr, "already exports template.First through template.*")
+	fixture_support.RequireText(command([] text { "pkg", "manifest", "view", "remove-export", "1", "template.First", "--workspace", "views"}, 1).Stderr, "exports template.First through template.*")
+	command([] text { "pkg", "manifest", "view", "create", "2", "--export", "other.*", "--workspace", "views"}, 0)
+	write("views/src/other/module.ax", "module other\n\nfn run() -> i32 { return 4}\n")
+	fixture_support.RequireText(command([] text { "pkg", "manifest", "validate", "--workspace", "views"}, 1).Stderr, "other.* exports nothing, because module other has no public declarations")
+	fixture_support.RequireText(command([] text { "pkg", "manifest", "view", "create", "3", "--export", "*", "--workspace", "views"}, 1).Stderr, "export *")
+}
+
 fn TestM59Case5920CheckPackage() {
 	library("views", "html_views", view(), "42")
 	app("app", "\"html_views\": { \"path\": \"../views\" }", "use template from html_views", "template.Answer()")
