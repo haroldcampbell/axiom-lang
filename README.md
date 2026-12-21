@@ -290,6 +290,22 @@ command against the same workload checkout for baseline and candidate.
 `sh scripts/compare-m63.sh BASELINE_EVIDENCE CANDIDATE_EVIDENCE` compares
 median wall time and peak resident memory against the milestone budgets.
 
+## Use another package
+
+In the importing file, name the module and the package.
+
+```axiom
+use template from html_views
+```
+
+`axiom build` names the nearby package if `axiom.json` doesn't list it yet.
+Add it, or name a folder yourself.
+
+```sh
+axiom pkg fix
+axiom pkg add html_views ../html-views
+```
+
 ## Edit a package manifest
 
 Run these commands from a package root or add `--workspace ROOT`.

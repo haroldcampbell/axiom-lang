@@ -4,6 +4,33 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M59 · Source dependencies and explicit imports
+
+- `use MODULE from KEY` imports a module of the dependency KEY in
+  `axiom.json`. `use MODULE as NAME` gives a module a local name. The package
+  name no longer has to match a module name.
+- A dependency can be a folder: `"html_views": { "path": "../html-views" }`.
+  Each build reads its current source, with no repository or lockfile.
+  `--locked` refuses such a build.
+- An import from an undeclared package is an error that names the nearby
+  match. `axiom pkg fix` adds it, `axiom pkg add KEY PATH` adds a chosen one
+  and `axiom pkg find` lists what is nearby. A build never edits `axiom.json`.
+- `axiom check ROOT` checks every module of a package with its dependencies.
+  `axiom fmt` formats files that import a dependency.
+- `_` is valid in a package name, and a folder `src/html-views/` holds
+  `module html_views`.
+- A module that an API view exports must exist.
+- Packages in one build can have modules with the same name. Two of them can't
+  both declare the same record in such a module.
+- Private VS Code extension 0.3.0 completes imports, adds dependencies and
+  checks whole packages. It also restores standard-library completion, which
+  stopped working when library modules became `stdlib.NAME`.
+- Upgrade note: change `use KEY` for a dependency to `use MODULE from KEY`. The
+  error prints the exact line.
+- Upgrade note: change `-` to `_` in the name part of a package identity, in
+  `axiom.json` and in the manifests that request it, then run
+  `axiom pkg resolve`. A publisher such as `my-team.dev` keeps its hyphen.
+
 ## M55 · Portable bytecode and register VM
 
 - Programs compile to ABF v3, a compact register bytecode, and run on a
