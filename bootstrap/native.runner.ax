@@ -6672,14 +6672,19 @@ fn finishScopeTrace(program int, state int, fd int) {
 	if ! exported { writeCString(2, "scope-trace: export failed\n")}
 }
 
+// releaseVerifierCommand reports whether the command line is axiom verify
+// release, whose toolchain driver may call raw.VerifyRun.
+fn releaseVerifierCommand() -> bool {
+	if native.ArgCount() > 2 {
+		if cstringEqual(native.Arg(1), "verify") { return cstringEqual(native.Arg(2), "release")}
+	}
+	return false
+}
+
 fn evaluateNamed(program int, name int, values int, cliArguments int) -> int {
 	let context int = runtimeContext(program, cliArguments)
 	if stringEqual(name, stringObject("command")) {
-		if native.ArgCount() > 2 {
-			if cstringEqual(native.Arg(1), "verify") {
-				if cstringEqual(native.Arg(2), "release") { dictionarySet(context, stringObject("verifyRelease"), boolean(true))}
-			}
-		}
+		if releaseVerifierCommand() { dictionarySet(context, stringObject("verifyRelease"), boolean(true))}
 	}
 	let function int = findRuntimeFunction(context, name, stringObject("main"))
 	if function == native.Null() { return native.Null()}
@@ -9798,6 +9803,7 @@ fn vmDriver(vm int, commandOnly bool) -> int {
 	if function < 0 {
 		function = vmFunctionNamed(vm, "command")
 		shape = 0
+		if releaseVerifierCommand() { dictionarySet(vmContext(vm), stringObject("verifyRelease"), boolean(true))}
 	}
 	if function < 0 {
 		writeCString(2, "runtime: driver has no entry for this command\n")
@@ -9808,7 +9814,10 @@ fn vmDriver(vm int, commandOnly bool) -> int {
 	} else { vmSetPointer(stack, 0, first)}
 	if shape == 2 { vmSetPointer(stack, 1, second)}
 	vmSet(vm, 9, function)
-	if vmExecute(vm) != 0 {
+	let failed bool = vmExecute(vm) != 0
+	// As on the walker, processes the driver still owns end with it.
+	if vmGet(vm, 14) != 0 { cleanupOwnedProcesses(vmPointer(vm, 14))}
+	if failed {
 		vmWriteFailure(vm)
 		return 2
 	}
