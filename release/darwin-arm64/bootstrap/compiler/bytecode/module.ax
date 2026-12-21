@@ -67,7 +67,8 @@ use compiler.intrinsics
 //   70 SECOND primary, secondary (note a cleanup exception, M34)
 // i64 values are raw 64-bit slot words like int (M55 S03); these
 // instructions check overflow:
-//   71 WK a, text[k] (a literal's spelling)
+//   71 WK a, text[k] (a literal's spelling; the emitter uses LI and LK
+//      since M55 PERF)
 //   72 WADD a, b, c  73 WSUB  74 WMUL  75 WDIV  76 WMOD  77 WAND  78 WOR
 //   79 WXOR  80 WSHL  81 WSHR (c is an integer count), checked
 //   82 WEQ a, b, c  83 WLT  84 WLE   85 WFROM a, int b (a move)
@@ -236,7 +237,10 @@ type Emitter struct {
 	Keys map[text] int
 	Emitted map[text] int
 	Order[] int
+	// Code holds four ints an instruction, Count instructions in use; removing
+	// the last instruction only lowers Count (a slice would copy).
 	Code[] int
+	Count int
 	Texts[] text
 	TextIndex map[text] int
 	Ints[] int
@@ -273,6 +277,9 @@ type Emitter struct {
 	Caught int
 	Handler int
 	Thunk text
+	// Label is the last instruction a patched branch goes to: the one
+	// before it cannot be changed for the code after it.
+	Label int
 	Addressed map[text] bool
 	Cells map[int] bool
 	Blocks int
@@ -481,8 +488,15 @@ fn fileFor(e Emitter, path text, source text) -> int {
 }
 
 fn emit(e Emitter, op int, a int, b int, c int) -> int {
-	let at int = len(e.Code) / 4
-	e.Code = append(e.Code, op, a & 65535, b & 65535, c & 65535)
+	let at int = e.Count
+	if at * 4 == len(e.Code) { e.Code = append(e.Code, op, a & 65535, b & 65535, c & 65535)
+	} else {
+		e.Code[at * 4] = op
+		e.Code[at * 4 + 1] = a & 65535
+		e.Code[at * 4 + 2] = b & 65535
+		e.Code[at * 4 + 3] = c & 65535
+	}
+	e.Count = at + 1
 	// M55-ABF-05: an instruction that can fail starts with the span of the
 	// statement or expression being lowered; span() may refine it.
 	if e.Fails[op]{ span(e, e.At)}
@@ -494,6 +508,7 @@ fn emitTarget(e Emitter, op int, a int, target int) -> int {
 }
 
 fn patch(e Emitter, at int, target int) {
+	if target > e.Label{ e.Label = target}
 	let op int = e.Code[at * 4]
 	if op >= 98 && op <= 107 {
 		let offset int = target - at - 1
@@ -505,7 +520,32 @@ fn patch(e Emitter, at int, target int) {
 	}
 }
 
-fn here(e Emitter) -> int { return len(e.Code) / 4}
+fn here(e Emitter) -> int { return e.Count}
+
+// named reports a register that holds a binding, which an expression can
+// read; any other register is a temporary.
+fn named(e Emitter, register int) -> bool {
+	for index := len(e.Registers) - 1; index >= 0; index -- { if e.Registers[index] == register { return true}}
+	return false
+}
+
+// writesOne reports an instruction whose only effect is a new value in
+// its first register, written after it has read its operands.
+fn writesOne(op int) -> bool {
+	return op >= 1 && op <= 14 || op >= 20 && op <= 28 || op >= 31 && op <= 46 || op == 48 || op == 49 || op == 51 || op >= 60 && op <= 62 ||
+	op >= 112 && op <= 113 || op >= 115 && op <= 119
+}
+
+// move copies a temporary into register; the temporary is not read again.
+// The instruction that made the value writes register itself when nothing
+// branches past it.
+fn move(e Emitter, register int, value int) {
+	let at int = here(e) - 1
+	if at >= e.Starts[len(e.Starts) - 1] && e.Label <= at && writesOne(e.Code[at * 4]) && e.Code[at * 4 + 1] == value && ! named(e, value) {
+		if e.Code[at * 4] == 3 && e.Code[at * 4 + 2] == register { e.Count = at
+		} else { e.Code[at * 4 + 1] = register}
+	} else { emit(e, 3, register, value, 0)}
+}
 
 // span gives the last instruction the location at start, replacing the
 // one emit gave it.
@@ -724,7 +764,7 @@ fn referenceMap(e Emitter, function frontend.FunctionInfo, first int, frame int)
 	let code[] int = e.Code
 	let writers[] bool = e.Writers
 	var copies[] int = [] int {}
-	for at := first * 4; at < len(code); at += 4 {
+	for at := first * 4; at < e.Count * 4; at += 4 {
 		let op int = code[at]
 		if op == 3 || op == 96 {
 			copies = append(copies, code[at + 1], code[at + 2])
@@ -1172,7 +1212,9 @@ fn field(e Emitter, node frontend.BodyNode, target int) -> bool {
 fn recordComposite(e Emitter, node frontend.BodyNode, position int, target int) -> bool {
 	let fields[] frontend.FieldInfo = e.Records[position].Fields
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
-	let value int = temp(e)
+	// A record is built in target itself unless an element can read it.
+	var value int = target
+	if named(e, target) { value = temp(e)}
 	emit(e, 50, value, len(fields), typeReference(e, position))
 	var given[] bool = make([] bool, len(fields))
 	for index := 0; index < len(elements); index ++ {
@@ -1184,8 +1226,8 @@ fn recordComposite(e Emitter, node frontend.BodyNode, position int, target int) 
 		}
 		if slot < 0 || slot >= len(fields) { return fail(e, elements[index].Token.Start, "record element")}
 		let saved int = e.Next
-		let item int = temp(e)
-		if ! storeAs(e, element, fields[slot].Type, item) { return false}
+		let item, ok = storedOperand(e, element, fields[slot].Type)
+		if ! ok { return false}
 		emit(e, 52, value, slot, item)
 		e.Next = saved
 		given[slot] = true
@@ -1200,7 +1242,7 @@ fn recordComposite(e Emitter, node frontend.BodyNode, position int, target int) 
 			e.Next = saved
 		}
 	}
-	emit(e, 3, target, value, 0)
+	if value != target { emit(e, 3, target, value, 0)}
 	return true
 }
 
@@ -1322,6 +1364,17 @@ fn storeAs(e Emitter, node frontend.BodyNode, wanted text, target int) -> bool {
 	} else { emit(e, 114, target, value, depth)}
 	e.Next = saved
 	return true
+}
+
+// storedOperand is operand for a value being stored at once: a local that
+// needs no conversion or copy is read in place, as storeAs would move it.
+fn storedOperand(e Emitter, node frontend.BodyNode, wanted text) -> (int, bool) {
+	if plainNode(node) && ! isAny(e, wanted) && ! isInterface(wanted) && ! boxed(e, node) && arrayPlace(e, node) == 0 {
+		let local int = plainLocal(e, node)
+		if local >= 0 { return local, true}
+	}
+	let register int = temp(e)
+	return register, storeAs(e, node, wanted, register)
 }
 
 // zeroArray makes the zero value of a fixed array type: N elements, each
@@ -1613,8 +1666,8 @@ fn ifStatement(e Emitter, node frontend.BodyNode) -> bool {
 }
 
 fn switchStatement(e Emitter, node frontend.BodyNode) -> bool {
-	let subject int = temp(e)
-	if ! into(e, node.Operands[0], subject) { return false}
+	let subject, valued = operand(e, node.Operands[0])
+	if ! valued { return false}
 	let kind text = typeKind(node.Operands[0].Checked.Type)
 	var exits[] int = [] int {}
 	var fallback int =-1
@@ -1624,13 +1677,18 @@ fn switchStatement(e Emitter, node frontend.BodyNode) -> bool {
 			fallback = index
 		} else {
 			let saved int = e.Next
-			let value, ok = operand(e, arm.Operands[0])
-			if ! ok { return false}
-			let test int = temp(e)
-			if kind == "text" { emit(e, 25, test, subject, value)
-			} else if kind == "i64" { emit(e, 82, test, subject, value)
-			} else { emit(e, 10, test, subject, value)}
-			let skip int = emitTarget(e, 17, test, 0)
+			let constant, small = smallConstant(arm.Operands[0])
+			var skip int = 0
+			if small && (kind == "int" || kind == "i32" || kind == "byte") { skip = emit(e, 103, subject, constant, 0)
+			} else {
+				let value, ok = operand(e, arm.Operands[0])
+				if ! ok { return false}
+				let test int = temp(e)
+				if kind == "text" { emit(e, 25, test, subject, value)
+				} else if kind == "i64" { emit(e, 82, test, subject, value)
+				} else { emit(e, 10, test, subject, value)}
+				skip = emitTarget(e, 17, test, 0)
+			}
 			e.Next = saved
 			if ! block(e, arm.Operands[1]) { return false}
 			exits = append(exits, emitTarget(e, 15, 0, 0))
@@ -1687,7 +1745,14 @@ fn loop(e Emitter, node frontend.BodyNode) -> bool {
 	let end int = here(e)
 	patchAll(e, exits, end)
 	for index := 0; index < len(current.Breaks); index ++ { patch(e, current.Breaks[index], end)}
-	for index := 0; index < len(current.Continues); index ++ { patch(e, current.Continues[index], continueTarget)}
+	for index := 0; index < len(current.Continues); index ++ {
+		// Without a post statement, continue is the jump back itself.
+		if hasPost { patch(e, current.Continues[index], continueTarget)
+		} else {
+			patch(e, current.Continues[index], top)
+			e.Code[current.Continues[index] * 4 + 1] = 1
+		}
+	}
 	e.Loops = e.Loops[: len(e.Loops) - 1]
 	e.Names = e.Names[: names]
 	e.Registers = e.Registers[: names]
@@ -1816,7 +1881,7 @@ fn store(e Emitter, target frontend.BodyNode, value int) -> bool {
 		if target.Token.Value == "_" { return true}
 		let register int = lookup(e, target.Token.Value)
 		if register < 0 { return fail(e, target.Token.Start, "assignment to " + target.Token.Value)}
-		if e.Cells[register]{ emit(e, 52, register, 0, value)} else { emit(e, 3, register, value, 0)}
+		if e.Cells[register]{ emit(e, 52, register, 0, value)} else { move(e, register, value)}
 		return true
 	}
 	if target.Kind == "select" {
@@ -1910,7 +1975,18 @@ fn operand(e Emitter, node frontend.BodyNode) -> (int, bool) {
 		if register >= 0 && ! e.Cells[register]{ return register, true}
 	}
 	let register int = temp(e)
-	return register, into(e, node, register)
+	if ! into(e, node, register) { return register, false}
+	// A call leaves its result in its window: read it there.
+	let at int = here(e) - 1
+	if e.Label <= at && at > 0 && e.Code[at * 4] == 3 && e.Code[at * 4 + 1] == register && e.Code[at * 4 - 4] == 18 {
+		let result int = e.Code[at * 4 + 2]
+		if result == e.Code[at * 4 - 2] && ! named(e, result) {
+			e.Count = at
+			if e.Next <= result { e.Next = result + 1}
+			return result, true
+		}
+	}
+	return register, true
 }
 
 // into lowers an expression into target. Instructions that can fail and
@@ -1925,7 +2001,7 @@ fn into(e Emitter, node frontend.BodyNode, target int) -> bool {
 
 fn intoNode(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if len(node.WideLiteral) > 0 {
-		emitTarget(e, 71, target, textConstant(e, node.WideLiteral))
+		loadInteger(e, target, wideInteger(node.WideLiteral))
 		return true
 	}
 	if len(node.ResultBranch) > 0 { return resultValue(e, node, target)}
@@ -2384,7 +2460,12 @@ fn intoValue(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if kind == "call" {
 		let builtin, handled, ok = builtinCall(e, node, target)
 		if handled { return ok}
+		// The window starts at an unnamed target that is the last register
+		// in use, so the result needs no move.
+		let next int = e.Next
+		if target == next - 1 && ! named(e, target) { e.Next = target}
 		let results, count, called = call(e, node)
+		if e.Next < next { e.Next = next}
 		if ! called { return false}
 		if count == 0 { return fail(e, node.Token.Start, "call without a result")}
 		if results != target { emit(e, 3, target, results, 0)}
@@ -2411,6 +2492,18 @@ fn literal(e Emitter, node frontend.BodyNode, target int) -> bool {
 	return true
 }
 
+// wideInteger is an i64 literal's value from the checker's spelling, an
+// optional - and decimal digits in range. It counts down, because the
+// least i64 has no positive counterpart.
+fn wideInteger(spelling text) -> int {
+	var value int = 0
+	var start int = 0
+	if spelling[0] == '-' { start = 1}
+	for position := start; position < len(spelling); position ++ { value = value * 10 - int(spelling[position] - '0')}
+	if start == 1 { return value}
+	return-value
+}
+
 // parseDecimal reads a value the front end recorded in decimal: literals
 // (M55-EQ-04), enum tags and backing values. The emitter parses no
 // literal spellings.
@@ -2425,6 +2518,20 @@ fn parseDecimal(digits text) -> (int, bool) {
 }
 
 fn binary(e Emitter, node frontend.BodyNode, target int) -> bool {
+	let last text = node.Operators[len(node.Operators) - 1].Value
+	if(last == "&&" || last == "||") && node.Kind == "binary" && plainNode(node) && len(node.Operands) == len(node.Operators) + 1 {
+		// The value of a condition is what its jumps decide.
+		let saved int = e.Next
+		let skips, decided = condJump(e, node, false)
+		if ! decided { return false}
+		e.Next = saved
+		emitTarget(e, 1, target, 1)
+		let done int = emitTarget(e, 15, 0, 0)
+		patchAll(e, skips, here(e))
+		emitTarget(e, 1, target, 0)
+		patch(e, done, here(e))
+		return true
+	}
 	var left int = 0
 	var ok bool = false
 	left, ok = operand(e, node.Operands[0])
@@ -2617,8 +2724,8 @@ fn condJump(e Emitter, node frontend.BodyNode, when bool) -> ([] int, bool) {
 }
 
 // chainPrefix is the first count operators of a flat chain and their
-// operands, as a node of its own; it is a bool, since a logical operator
-// follows it.
+// operands, as a node of its own. Its type is bool, right before a logical
+// operator; before a comparison only its operators are read.
 fn chainPrefix(node frontend.BodyNode, count int) -> frontend.BodyNode{
 	var operands[] frontend.BodyNode = [] frontend.BodyNode{}
 	var operators[] frontend.FrontToken = [] frontend.FrontToken{}
@@ -2635,25 +2742,36 @@ fn chainPrefix(node frontend.BodyNode, count int) -> frontend.BodyNode{
 		GenericOperations: generic, Checked: frontend.ExpressionInfo{ Type: "bool", Start: node.Checked.Start, End: node.Checked.End}}
 }
 
-// compareBranch lowers a single comparison that binary() would emit as EQ,
+// compareBranch lowers a comparison that binary() would emit as EQ,
 // NE, LT or LE as one fused compare-and-branch that jumps when the result
 // is when; handled is false for any other node, before anything is emitted.
 fn compareBranch(e Emitter, node frontend.BodyNode, when bool) -> (int, bool, bool) {
-	if node.Kind != "binary" || len(node.Operators) != 1 || len(node.Operands) != 2 || ! plainNode(node) { return 0, false, true}
+	let last int = len(node.Operators) - 1
+	if node.Kind != "binary" || last < 0 || len(node.Operands) != last + 2 || ! plainNode(node) { return 0, false, true}
 	let relations[] text = [] text { "==", "!=", "<", "<=", ">", ">="}
 	var relation int =-1
 	for index := 0; index < len(relations); index ++ {
-		if node.Operators[0].Value == relations[index]{ relation = index}
+		if node.Operators[last].Value == relations[index]{ relation = index}
 	}
 	if relation < 0 { return 0, false, true}
-	if boxed(e, node.Operands[0]) || boxed(e, node.Operands[1]) { return 0, false, true}
+	for index := 0; index < len(node.Operands); index ++ { if boxed(e, node.Operands[index]) { return 0, false, true}}
+	// The operators before the comparison form its left side: a + 1 < b.
 	var width int = 0
-	if len(node.FixedOperations) > 0 { width = node.FixedOperations[0]}
-	if len(node.GenericOperations) > 0 && node.GenericOperations[0] != "" { return 0, false, true}
-	if width != 0 && width != 32 { return 0, false, true}
-	let leftNode frontend.BodyNode = node.Operands[0]
-	let rightNode frontend.BodyNode = node.Operands[1]
-	let kind text = operationKind(typeKind(known(e, leftNode)), typeKind(known(e, rightNode)), width)
+	var leftKind text = typeKind(known(e, node.Operands[0]))
+	for index := 0; index <= last; index ++ {
+		width = 0
+		if index < len(node.FixedOperations) { width = node.FixedOperations[index]}
+		if index < len(node.GenericOperations) && node.GenericOperations[index] != "" { return 0, false, true}
+		if width != 0 && width != 32 { return 0, false, true}
+		if index == last { break}
+		leftKind = operationKind(leftKind, typeKind(known(e, node.Operands[index + 1])), width)
+		if leftKind != "int" && leftKind != "i32" { return 0, false, true}
+		for next := 0; next < len(relations); next ++ { if node.Operators[index].Value == relations[next]{ return 0, false, true}}
+	}
+	var leftNode frontend.BodyNode = node.Operands[0]
+	if last > 0 { leftNode = chainPrefix(node, last)}
+	let rightNode frontend.BodyNode = node.Operands[last + 1]
+	let kind text = operationKind(leftKind, typeKind(known(e, rightNode)), width)
 	if kind == "text" || kind == "i64" { return 0, false, true}
 	if kind != "int" && kind != "i32" && kind != "byte" && kind != "bool" && relation > 1 { return 0, false, true}
 	// Negate for a jump on false: == and != swap, < and >=, <= and >.
@@ -3484,8 +3602,9 @@ fn hostEntry(e Emitter, name text, arguments int, codes[] int) -> int {
 }
 
 // recordArgument describes a record passed to a raw host function: 256 plus
-// the index of a "Type|Field:code,..." text the VM uses to build the host
-// record. It returns 0 when a field has no host type code.
+// the index of a "Type|Field:code,..." text that tells the runner where a
+// named field is. The code of a field that is not a host value is 0. It
+// returns 0 when type is not a record.
 fn recordArgument(e Emitter, type text) -> int {
 	let position int = record(e, type)
 	if position < 0 { return 0}
@@ -3494,7 +3613,6 @@ fn recordArgument(e Emitter, type text) -> int {
 	for index := 0; index < len(info.Fields); index ++ {
 		var code int = hostArgument(info.Fields[index].Type)
 		if code == 0 && isEnum(e, info.Fields[index].Type) { code = 1}
-		if code == 0 { return 0}
 		if index > 0 { descriptor = descriptor + ","}
 		descriptor = descriptor + info.Fields[index].Name + ":" + text(code)
 	}
@@ -3933,7 +4051,7 @@ fn encode(e Emitter, entry int) -> text {
 		textConstant(e, e.RecordModules[position] + "." + info.Name)
 		for field := 0; field < len(info.Fields); field ++ { textConstant(e, info.Fields[field].Name)}
 	}
-	let counts[] int = [] int { len(e.Texts), len(e.Ints), len(e.TypeTable), len(e.Order), len(e.Code) / 4, len(e.Hosts),
+	let counts[] int = [] int { len(e.Texts), len(e.Ints), len(e.TypeTable), len(e.Order), e.Count, len(e.Hosts),
 		len(e.Files), len(e.Spans) / 4, len(names), len(e.Refs)}
 	// The section table is written with zero offsets and sizes, then each
 	// section is appended in place and its row filled in.
@@ -3976,7 +4094,7 @@ fn encode(e Emitter, entry int) -> text {
 		bytes = put16(bytes, e.Captures[index] + widths)
 	}
 	start = section(bytes, 4, start)
-	for index := 0; index < len(e.Code); index ++ { bytes = put16(bytes, e.Code[index])}
+	for index := 0; index < e.Count * 4; index ++ { bytes = put16(bytes, e.Code[index])}
 	start = section(bytes, 5, start)
 	for index := 0; index < len(e.Hosts); index ++ {
 		let host HostEntry = e.Hosts[index]

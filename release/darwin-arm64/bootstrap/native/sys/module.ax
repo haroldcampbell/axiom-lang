@@ -1,0 +1,490 @@
+module native.sys
+
+// The runner's operating-system interface: the only runner module that
+// calls the system. This file is the Darwin arm64 implementation; a port
+// supplies its own (docs/porting.md).
+//
+// Conventions. An address is a raw word, a number is a tagged integer. A
+// call that can fail returns a negative number: the negated error number,
+// unless its comment says otherwise. Names and paths are C strings. A
+// "block" is caller-owned memory of 8-byte words.
+
+// function returns C function name, looked up once: slot is its place in
+// the module's table, which native global 60 holds.
+fn function(slot int, name text) -> int {
+	let table int = native.GlobalLoad(60)
+	let saved int = native.LoadWord(native.PointerAdd(table, slot * 8))
+	if saved != native.Null() { return saved}
+	let address int = native.Symbol(name)
+	if address == native.Null() {
+		native.Call3(native.Symbol("write"), native.Untag(2), "sys: missing C function\n", native.Untag(24))
+		native.Call1(native.Symbol("_exit"), native.Untag(2))
+	}
+	native.StoreWord(native.PointerAdd(table, slot * 8), address)
+	return address
+}
+
+// Start prepares the module. Call it once, before anything else here.
+fn Start() -> bool {
+	let table int = native.Call2(native.Symbol("calloc"), native.Untag(128), native.Untag(8))
+	if table == native.Null() { return false}
+	native.GlobalStore(60, table)
+	return true
+}
+
+// number is a C int result: its low 32 bits, sign-extended.
+fn number(result int) -> int {
+	return native.Tag(native.RawShiftRight(native.RawShiftLeft(result, native.Untag(32)), native.Untag(32)))
+}
+
+// checked is a C int result, or the negated error number when it is
+// negative; checkedLong is the same for a C long.
+fn checked(result int) -> int {
+	let value int = number(result)
+	if value < 0 { return 0 - errorNumber()}
+	return value
+}
+
+fn checkedLong(result int) -> int {
+	let value int = native.Tag(result)
+	if value < 0 { return 0 - errorNumber()}
+	return value
+}
+
+fn errorNumber() -> int { return native.LoadS32(native.Call0(function(0, "__error")))}
+
+fn load32(at int) -> int { return native.LoadU16(at) + native.LoadU16(native.PointerAdd(at, 2)) * 65536}
+
+fn word(block int, index int) -> int { return native.PointerAdd(block, index * 8)}
+
+// Error kinds of a negated result.
+fn NotFound(result int) -> bool { return result == - 2}
+fn Interrupted(result int) -> bool { return result == - 4}
+fn NoProcess(result int) -> bool { return result == - 3}
+fn NoChildren(result int) -> bool { return result == - 10}
+fn WouldBlock(result int) -> bool { return result == - 35}
+
+// ErrorKind maps a negated result to the raw file functions' status:
+// 2 not found, 3 wrong kind, 4 refused, 8 exists, 5 anything else.
+fn ErrorKind(result int) -> int {
+	let code int = 0 - result
+	if code == 2 { return 2}
+	if code == 20 || code == 21 || code == 62 { return 3}
+	if code == 1 || code == 13 { return 4}
+	if code == 17 { return 8}
+	return 5
+}
+
+// Memory.
+
+// Allocate returns count zeroed bytes, or Null.
+fn Allocate(count int) -> int { return native.Call2(function(1, "calloc"), native.Untag(count), native.Untag(1))}
+fn Free(block int) { native.Call1(function(2, "free"), block)}
+fn Copy(to int, from any, count int) { native.Call3(function(3, "memcpy"), to, from, native.Untag(count))}
+// Move copies between ranges that may overlap.
+fn Move(to int, from int, count int) { native.Call3(function(4, "memmove"), to, from, native.Untag(count))}
+fn Clear(at int, count int) { native.Call3(function(5, "memset"), at, native.Null(), native.Untag(count))}
+// Compare orders count bytes: negative, zero or positive.
+fn Compare(left int, right any, count int) -> int { return number(native.Call3(function(6, "memcmp"), left, right, native.Untag(count)))}
+fn Equal(left int, right any, count int) -> bool { return Compare(left, right, count) == 0}
+// Find returns the address of byte value in count bytes, or Null.
+fn Find(at int, value int, count int) -> int { return native.Call3(function(7, "memchr"), at, native.Untag(value), native.Untag(count))}
+// Length is a C string's length.
+fn Length(value any) -> int { return native.Tag(native.Call1(function(8, "strlen"), value))}
+fn SameString(left any, right any) -> bool { return number(native.Call2(function(9, "strcmp"), left, right)) == 0}
+
+// Reserve reserves count bytes of zeroed address space, or returns Null.
+// It holds memory only where it is written.
+fn Reserve(count int) -> int {
+	let region int = native.Call6(function(10, "mmap"), native.Null(), native.Untag(count), native.Untag(3), native.Untag(4098), native.Untag(-1), native.Null())
+	if native.Tag(region) == - 1 { return native.Null()}
+	return region
+}
+fn Unreserve(region int, count int) { native.Call2(function(11, "munmap"), region, native.Untag(count))}
+// Reclaim lets the system take back the memory of a range no longer used.
+fn Reclaim(at int, count int) { native.Call3(function(12, "madvise"), at, native.Untag(count), native.Untag(5))}
+
+// PeakMemory is this process's peak resident size in bytes.
+fn PeakMemory() -> int {
+	let usage int = Allocate(160)
+	native.Call2(function(13, "getrusage"), native.Null(), usage)
+	let peak int = native.LoadU64(word(usage, 4))
+	Free(usage)
+	return peak
+}
+
+// SHA256 writes the 32-byte digest of count bytes. DigestStart, DigestAdd
+// and DigestFinish do it in parts, over a 128-byte block.
+fn SHA256(at int, count int, digest int) { native.Call3(function(14, "CC_SHA256"), at, native.Untag(count), digest)}
+fn DigestStart(state int) { native.Call1(function(15, "CC_SHA256_Init"), state)}
+fn DigestAdd(state int, at int, count int) { native.Call3(function(16, "CC_SHA256_Update"), state, at, native.Untag(count))}
+fn DigestFinish(state int, digest int) { native.Call2(function(17, "CC_SHA256_Final"), digest, state)}
+
+// Entropy fills count bytes (at most 256) with random ones.
+fn Entropy(at int, count int) -> int { return checked(native.Call2(function(18, "getentropy"), at, native.Untag(count)))}
+
+// The process and its environment.
+
+fn Exit(status int) { native.Call1(function(19, "exit"), native.Untag(status))}
+// Getenv returns a variable's value, or Null.
+fn Getenv(name any) -> int { return native.Call1(function(20, "getenv"), name)}
+fn Setenv(name any, value any) { native.Call3(function(21, "setenv"), name, value, native.Untag(1))}
+// Environment is the "NAME=value" strings, ending with a zero word.
+fn Environment() -> int { return native.LoadWord(native.Call0(function(22, "_NSGetEnviron")))}
+// ExecutablePath writes the running executable's physical path into
+// buffer (4096 bytes).
+fn ExecutablePath(buffer int) -> int {
+	let size int = Allocate(8)
+	let path int = Allocate(4096)
+	native.StoreU32(size, 4096)
+	var status int = number(native.Call2(function(23, "_NSGetExecutablePath"), path, size))
+	if status == 0 { status = RealPath(path, buffer)} else { status =-63}
+	Free(size)
+	Free(path)
+	return status
+}
+fn CurrentDirectory(buffer int) -> int {
+	if native.Call2(function(24, "getcwd"), buffer, native.Untag(4096)) == native.Null() { return 0 - errorNumber()}
+	return 0
+}
+fn ChangeDirectory(path int) -> int { return checked(native.Call1(function(25, "chdir"), path))}
+// TemporaryDirectory writes the user's directory for temporary files.
+fn TemporaryDirectory(buffer int) {
+	let configured int = Getenv("TMPDIR")
+	var length int = 0
+	if configured != native.Null() { length = Length(configured)}
+	if length > 0 && length < 4096 { Copy(buffer, configured, length + 1)
+	} else {
+		// _CS_DARWIN_USER_TEMP_DIR
+		length = native.Tag(native.Call3(function(26, "confstr"), native.Untag(65537), buffer, native.Untag(4096)))
+		if length <= 0 || length > 4096 { Copy(buffer, "/tmp", 5)}
+	}
+}
+
+// Time, in nanoseconds: Uptime excludes system sleep, Monotonic includes
+// it and Precise is the cheapest fine clock.
+fn Uptime() -> int { return clock(8)}
+fn Monotonic() -> int { return clock(6)}
+fn Precise() -> int { return clock(4)}
+fn clock(id int) -> int { return native.Tag(native.Call1(function(27, "clock_gettime_nsec_np"), native.Untag(id)))}
+fn SleepMicros(count int) { native.Call1(function(28, "usleep"), native.Untag(count))}
+
+// Files. A descriptor is a small integer.
+
+fn Read(file int, at int, count int) -> int { return checkedLong(native.Call3(function(29, "read"), native.Untag(file), at, native.Untag(count)))}
+fn Write(file int, at any, count int) -> int { return checkedLong(native.Call3(function(30, "write"), native.Untag(file), at, native.Untag(count)))}
+fn Close(file int) -> int { return checked(native.Call1(function(31, "close"), native.Untag(file)))}
+
+// openFlags are the ways to open a file:
+// 1 read; 2 read, not a symbolic link and never blocking; 3 a directory,
+// not a symbolic link; 4 append, as 2; 5 create a new file for writing;
+// 6 create or truncate for writing; 7 append to an existing file.
+fn openFlags(way int) -> int {
+	if way == 1 { return 16777216}
+	if way == 2 { return 16777476}
+	if way == 3 { return 17826048}
+	if way == 4 { return 16777485}
+	if way == 5 { return 16779777}
+	if way == 6 { return 16778753}
+	return 16777225
+}
+
+// Open opens path one of the ways of openFlags; a file it creates gets
+// mode.
+fn Open(path any, way int, mode int) -> int { return OpenAt(-2, path, way, mode)}
+// OpenAt opens a path relative to an open directory.
+fn OpenAt(directory int, path any, way int, mode int) -> int {
+	let file int = checked(native.Call4(function(32, "openat"), native.Untag(directory), path, native.Untag(openFlags(way)), native.Untag(mode)))
+	// openat is variadic, so its mode does not arrive on Apple arm64.
+	if file >= 0 && (way == 5 || way == 6) { SetMode(file, mode)}
+	return file
+}
+fn SetMode(file int, mode int) -> int { return checked(native.Call2(function(33, "fchmod"), native.Untag(file), native.Untag(mode)))}
+
+// Stat describes an open file; StatPath a path, following a symbolic link
+// when follow is set. The block's 10 words: 0 mode, 1 size, 2 links,
+// 3 device, 4 file number, 5 and 6 modification time (seconds,
+// nanoseconds), 7 and 8 creation time. 
+fn Stat(file int, block int) -> int {
+	let facts int = Allocate(144)
+	let status int = checked(native.Call2(function(34, "fstat"), native.Untag(file), facts))
+	return describe(status, facts, block)
+}
+fn StatPath(path any, follow bool, block int) -> int {
+	let facts int = Allocate(144)
+	var status int = 0
+	if follow { status = checked(native.Call2(function(35, "stat"), path, facts))
+	} else { status = checked(native.Call2(function(36, "lstat"), path, facts))}
+	return describe(status, facts, block)
+}
+fn describe(status int, stat int, block int) -> int {
+	if status == 0 {
+		native.StoreU64(block, native.LoadU16(native.PointerAdd(stat, 4)))
+		native.StoreU64(word(block, 1), native.LoadU64(native.PointerAdd(stat, 96)))
+		native.StoreU64(word(block, 2), native.LoadU16(native.PointerAdd(stat, 6)))
+		native.StoreU64(word(block, 3), load32(stat))
+		native.StoreU64(word(block, 4), native.LoadU64(native.PointerAdd(stat, 8)))
+		native.StoreU64(word(block, 5), native.LoadU64(native.PointerAdd(stat, 48)))
+		native.StoreU64(word(block, 6), native.LoadU64(native.PointerAdd(stat, 56)))
+		native.StoreU64(word(block, 7), native.LoadU64(native.PointerAdd(stat, 80)))
+		native.StoreU64(word(block, 8), native.LoadU64(native.PointerAdd(stat, 88)))
+	}
+	Free(stat)
+	return status
+}
+
+// Allowed reports whether this process may use path: way is a sum of
+// 1 execute, 2 write and 4 read.
+fn Allowed(path any, way int) -> int { return checked(native.Call2(function(37, "access"), path, native.Untag(way)))}
+fn Rename(from any, to any) -> int { return checked(native.Call2(function(38, "rename"), from, to))}
+// RenameNew fails when to exists.
+fn RenameNew(from any, to any) -> int { return checked(native.Call3(function(39, "renamex_np"), from, to, native.Untag(4)))}
+fn RenameIn(directory int, from any, to any, replace bool) -> int {
+	var flags int = 4
+	if replace { flags = 0}
+	return checked(native.Call5(function(40, "renameatx_np"), native.Untag(directory), from, native.Untag(directory), to, native.Untag(flags)))
+}
+// Remove removes a file, or a directory that is empty.
+fn Remove(path any) -> int {
+	let removed int = checked(native.Call1(function(41, "unlink"), path))
+	if removed == - 1 || removed == - 21 { return checked(native.Call1(function(42, "rmdir"), path))}
+	return removed
+}
+fn RemoveIn(directory int, path any) -> int { return checked(native.Call3(function(43, "unlinkat"), native.Untag(directory), path, native.Null()))}
+fn MakeDirectory(path any, mode int) -> int { return checked(native.Call2(function(44, "mkdir"), path, native.Untag(mode)))}
+// MakeTemporaryDirectory and MakeTemporaryFile replace the final XXXXXX
+// of template; the second returns an open descriptor.
+fn MakeTemporaryDirectory(template int) -> int {
+	if native.Call1(function(45, "mkdtemp"), template) == native.Null() { return 0 - errorNumber()}
+	return 0
+}
+fn MakeTemporaryFile(template int) -> int { return checked(native.Call1(function(46, "mkstemp"), template))}
+// RealPath writes a path's physical path into buffer (4096 bytes).
+fn RealPath(path any, buffer int) -> int {
+	if native.Call2(function(47, "realpath"), path, buffer) == native.Null() { return 0 - errorNumber()}
+	return 0
+}
+// CopyFile copies a file with its mode and attributes to a new path.
+fn CopyFile(from any, to any) -> int { return checked(native.Call4(function(48, "copyfile"), from, to, native.Null(), native.Untag(16777216)))}
+fn Rewind(file int) -> int { return checkedLong(native.Call3(function(49, "lseek"), native.Untag(file), native.Null(), native.Null()))}
+// TryLock takes the exclusive lock of an open file without waiting.
+fn TryLock(file int) -> int { return checked(native.Call2(function(50, "flock"), native.Untag(file), native.Untag(6)))}
+// GetAttribute reads a named attribute of a file, returning its size.
+fn GetAttribute(file int, name text, at int, count int) -> int {
+	return checkedLong(native.Call6(function(51, "fgetxattr"), native.Untag(file), name, at, native.Untag(count), native.Null(), native.Null()))
+}
+fn SetAttribute(file int, name text, at int, count int) -> int {
+	return checked(native.Call6(function(52, "fsetxattr"), native.Untag(file), name, at, native.Untag(count), native.Null(), native.Null()))
+}
+
+// OpenDirectory returns a directory to list, or Null. NextEntry returns
+// its next entry's name as a C string valid until the next call, or Null
+// at the end; the names "." and ".." are skipped.
+fn OpenDirectory(path any) -> int { return native.Call1(function(53, "opendir"), path)}
+fn NextEntry(directory int) -> int {
+	for {
+		let entry int = native.Call1(function(54, "readdir"), directory)
+		if entry == native.Null() { return entry}
+		let name int = native.PointerAdd(entry, 21)
+		if ! SameString(name, ".") && ! SameString(name, "..") { return name}
+	}
+	return native.Null()
+}
+fn CloseDirectory(directory int) { native.Call1(function(55, "closedir"), directory)}
+
+// Signals. A set is an integer with bit n - 1 for signal n.
+
+// BlockSignals adds set to the blocked signals and returns those blocked
+// before; SetBlockedSignals replaces them.
+fn BlockSignals(set int) -> int { return signalMask(1, set)}
+fn UnblockSignals(set int) -> int { return signalMask(2, set)}
+fn SetBlockedSignals(set int) -> int { return signalMask(3, set)}
+fn signalMask(how int, set int) -> int {
+	let sets int = Allocate(16)
+	native.StoreU32(sets, set)
+	native.Call3(function(56, "pthread_sigmask"), native.Untag(how), sets, native.PointerAdd(sets, 8))
+	let before int = load32(native.PointerAdd(sets, 8))
+	Free(sets)
+	return before
+}
+// PendingSignals are the blocked signals waiting for this process.
+fn PendingSignals() -> int {
+	let set int = Allocate(8)
+	native.Call1(function(57, "sigpending"), set)
+	let pending int = load32(set)
+	Free(set)
+	return pending
+}
+// TakeSignal waits for a signal of a blocked set and consumes it.
+fn TakeSignal(set int) {
+	let block int = Allocate(16)
+	native.StoreU32(block, set)
+	native.Call2(function(58, "sigwait"), block, native.PointerAdd(block, 8))
+	Free(block)
+}
+fn DefaultSignal(signal int) { native.Call2(function(59, "signal"), native.Untag(signal), native.Null())}
+fn Raise(signal int) { native.Call1(function(60, "raise"), native.Untag(signal))}
+// Kill signals a process, or the group of a negated process; signal 0
+// only checks that it exists.
+fn Kill(process int, signal int) -> int { return checked(native.Call2(function(61, "kill"), native.Untag(process), native.Untag(signal)))}
+fn StopSignal() -> int { return 17}
+
+// Processes.
+
+// Pipe makes a pipe: block word 0 is its reading end, 1 its writing end.
+fn Pipe(block int) -> int {
+	let ends int = Allocate(8)
+	let status int = checked(native.Call1(function(62, "pipe"), ends))
+	native.StoreU64(block, load32(ends))
+	native.StoreU64(word(block, 1), load32(native.PointerAdd(ends, 4)))
+	Free(ends)
+	return status
+}
+
+// Spawn starts arguments[0] with arguments and environment (each an array
+// of C strings ending with a zero word) in directory (Null: this one).
+// input, output and diagnostic are the child's standard streams: a
+// descriptor, -1 for /dev/null or -2 for this process's own. The child
+// inherits no other descriptor, leads its own process group, starts with
+// the signals of blocked blocked and handles interruption by default,
+// whatever this process inherited. It returns the process number, or a
+// negative number.
+fn Spawn(arguments int, environment int, directory int, input int, output int, diagnostic int, blocked int) -> int {
+	let block int = Allocate(48)
+	let actions int = block
+	let attributes int = word(block, 1)
+	native.Call1(function(63, "posix_spawn_file_actions_init"), actions)
+	native.Call1(function(64, "posix_spawnattr_init"), attributes)
+	var status int = 0
+	if directory != native.Null() { status = number(native.Call2(function(65, "posix_spawn_file_actions_addchdir_np"), actions, directory))}
+	if status == 0 { status = spawnStream(actions, 0, input)}
+	if status == 0 { status = spawnStream(actions, 1, output)}
+	if status == 0 { status = spawnStream(actions, 2, diagnostic)}
+	native.StoreU32(word(block, 3), blocked)
+	// SIGINT and SIGQUIT.
+	native.StoreU32(word(block, 4), 6)
+	native.Call2(function(66, "posix_spawnattr_setpgroup"), attributes, native.Null())
+	native.Call2(function(67, "posix_spawnattr_setsigmask"), attributes, word(block, 3))
+	native.Call2(function(68, "posix_spawnattr_setsigdefault"), attributes, word(block, 4))
+	// CLOEXEC_DEFAULT, SETSIGMASK, SETSIGDEF and SETPGROUP.
+	if status == 0 { status = number(native.Call2(function(69, "posix_spawnattr_setflags"), attributes, native.Untag(16398)))}
+	if status == 0 {
+		status = number(native.Call6(function(70, "posix_spawn"), word(block, 2), native.LoadWord(arguments), actions, attributes, arguments, environment))
+	}
+	let process int = load32(word(block, 2))
+	native.Call1(function(71, "posix_spawnattr_destroy"), attributes)
+	native.Call1(function(72, "posix_spawn_file_actions_destroy"), actions)
+	Free(block)
+	if status != 0 { return 0 - status}
+	return process
+}
+
+fn spawnStream(actions int, stream int, source int) -> int {
+	if source == - 2 { return number(native.Call2(function(73, "posix_spawn_file_actions_addinherit_np"), actions, native.Untag(stream)))}
+	if source == - 1 {
+		var way int = 1
+		if stream == 0 { way = 0}
+		return number(native.Call5(function(74, "posix_spawn_file_actions_addopen"), actions, native.Untag(stream), "/dev/null", native.Untag(way), native.Null()))
+	}
+	return number(native.Call3(function(75, "posix_spawn_file_actions_adddup2"), actions, native.Untag(source), native.Untag(stream)))
+}
+
+// Wait returns process once it has ended, 0 while it runs (only when
+// block is false) or a negated error. The result block's words: 0 the
+// exit status, 1 the signal that ended it or 0, 2 its peak resident bytes.
+fn Wait(process int, block bool, result int) -> int {
+	let usage int = Allocate(168)
+	var options int = 1
+	if block { options = 0}
+	var waited int = 0
+	var waiting bool = true
+	for waiting {
+		waited = checked(native.Call4(function(76, "wait4"), native.Untag(process), usage, native.Untag(options), word(usage, 1)))
+		waiting = Interrupted(waited)
+	}
+	if waited > 0 {
+		let status int = load32(usage)
+		native.StoreU64(result, (status >> 8) & 255)
+		native.StoreU64(word(result, 1), status & 127)
+		native.StoreU64(word(result, 2), native.LoadU64(word(usage, 5)))
+	}
+	Free(usage)
+	return waited
+}
+
+// Children writes the process numbers of a process's children, at most
+// capacity, as block words and returns their count.
+fn Children(process int, block int, capacity int) -> int {
+	let list int = Allocate(capacity * 4)
+	let count int = number(native.Call3(function(77, "proc_listchildpids"), native.Untag(process), list, native.Untag(capacity * 4)))
+	for index := 0; index < count && index < capacity; index ++ { native.StoreU64(word(block, index), load32(native.PointerAdd(list, index * 4)))}
+	Free(list)
+	return count
+}
+
+// A poll list is an array of one word a slot. SetPoll makes a slot wait
+// for input from file (-1: unused), PollFile is its file, PollReady is
+// whether the last Poll saw it ready or closed.
+fn SetPoll(list int, slot int, file int) {
+	native.StoreU32(word(list, slot), file)
+	native.StoreU32(native.PointerAdd(list, slot * 8 + 4), 1)
+}
+fn PollFile(list int, slot int) -> int { return native.LoadS32(word(list, slot))}
+fn PollReady(list int, slot int) -> bool { return native.LoadU16(native.PointerAdd(list, slot * 8 + 6)) != 0}
+// Poll waits at most milliseconds for a slot and returns how many are ready.
+fn Poll(list int, count int, milliseconds int) -> int { return checked(native.Call3(function(78, "poll"), list, native.Untag(count), native.Untag(milliseconds)))}
+
+// Sockets.
+
+// Listen opens a TCP socket on an IPv4 address and port. It returns -1
+// when it cannot, and -2 for an invalid address.
+fn Listen(host any, port int) -> int {
+	let address int = Allocate(16)
+	native.StoreU8(address, 16)
+	native.StoreU8(native.PointerAdd(address, 1), 2)
+	native.StoreU8(native.PointerAdd(address, 2), port >> 8)
+	native.StoreU8(native.PointerAdd(address, 3), port & 255)
+	var file int =-2
+	if number(native.Call3(function(79, "inet_pton"), native.Untag(2), host, native.PointerAdd(address, 4))) == 1 {
+		file = number(native.Call3(function(80, "socket"), native.Untag(2), native.Untag(1), native.Null()))
+		if file >= 0 {
+			// SO_REUSEADDR, and SO_NOSIGPIPE, which its clients inherit:
+			// writing to one that has gone fails without a signal.
+			setSocket(file, 4)
+			setSocket(file, 4130)
+			var status int = number(native.Call3(function(82, "bind"), native.Untag(file), address, native.Untag(16)))
+			if status == 0 { status = number(native.Call2(function(83, "listen"), native.Untag(file), native.Untag(16)))}
+			if status != 0 { Close(file); file =-1}
+		}
+	}
+	Free(address)
+	return file
+}
+fn Accept(file int) -> int { return checked(native.Call3(function(84, "accept"), native.Untag(file), native.Null(), native.Null()))}
+// setSocket turns on an option of SOL_SOCKET.
+fn setSocket(file int, option int) {
+	let enabled int = Allocate(8)
+	native.StoreU32(enabled, 1)
+	native.Call5(function(81, "setsockopt"), native.Untag(file), native.Untag(65535), native.Untag(option), enabled, native.Untag(4))
+	Free(enabled)
+}
+fn Receive(file int, at int, count int) -> int { return checkedLong(native.Call4(function(85, "recv"), native.Untag(file), at, native.Untag(count), native.Null()))}
+fn Send(file int, at int, count int) -> int { return checkedLong(native.Call4(function(86, "send"), native.Untag(file), at, native.Untag(count), native.Null()))}
+
+// Dynamic libraries, for SQLite and the C interface.
+
+// Library loads a library and all it needs, or returns Null.
+fn Library(path any) -> int { return native.Call2(function(87, "dlopen"), path, native.Untag(262))}
+// LoadedLibrary returns a library only when it is loaded already.
+fn LoadedLibrary(path any) -> int { return native.Call2(function(87, "dlopen"), path, native.Untag(276))}
+fn CloseLibrary(library int) { native.Call1(function(88, "dlclose"), library)}
+// Symbol is the address of a library's function, or Null.
+fn Symbol(library int, name any) -> int { return native.Call2(function(89, "dlsym"), library, name)}
+// Invoke calls a function address with count (0 to 5) raw words.
+fn Invoke(address int, count int, a any, b any, c any, d any, e any) -> int {
+	if count == 0 { return native.Call0(address)}
+	if count == 1 { return native.Call1(address, a)}
+	return native.Call5(address, a, b, c, d, e)
+}
+// InvokeNumber is Invoke for a function that returns a C int.
+fn InvokeNumber(address int, count int, a any, b any, c any, d any, e any) -> int { return number(Invoke(address, count, a, b, c, d, e))}
