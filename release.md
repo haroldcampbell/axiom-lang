@@ -19,7 +19,8 @@ See [Install and use](README.md#install-and-use) for the current setup.
   `axiom fmt` formats files that import a dependency.
 - `_` is valid in a package name, and a folder `src/html-views/` holds
   `module html_views`.
-- A module that an API view exports must exist.
+- A module that an API view exports must exist. `axiom pkg manifest validate`
+  now rejects a package whose source tree a build would reject.
 - Packages in one build can have modules with the same name. Two of them can't
   both declare the same record in such a module.
 - Private VS Code extension 0.3.0 completes imports, adds dependencies and
