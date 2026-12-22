@@ -89,3 +89,11 @@ test("lookup reads the selected distribution, refreshes, and handles unavailable
   assert.deepEqual(await lookup(path.join(alias, "axiom"), root, "enums"), []);
   assert.deepEqual(await lookup(path.join(root, "missing"), root, "fs"), []);
 });
+
+test("placeholder scanner agrees with the compiler on M62 case 6225", async () => {
+  const { literalEnd } = require("../src/stdlib-help");
+  const table = path.join(__dirname, "..", "..", "..", "testdata", "m62-formatted-interpolation", "6225-literals.txt");
+  const lines = (await fs.readFile(table, "utf8")).split("\n").filter((line) => line !== "");
+  assert.ok(lines.length >= 15);
+  for (const line of lines) assert.equal(literalEnd(line, 0), line.length, line);
+});

@@ -40,8 +40,12 @@ function literalStart(source, at) {
     source.charCodeAt(at) === 96 || source.startsWith('$"', at);
 }
 
+// placeholderEnd mirrors the compiler's scanPlaceholder (M62-FMT-02): the
+// first ':' outside brackets, literals and comments starts a format spec,
+// in which only {name} nests and quotes, '/' and '$' are plain.
 function placeholderEnd(source, start, nesting) {
   let braces = 1;
+  let inner = 0;
   for (let at = start; at < source.length;) {
     if (source.startsWith("//", at)) return -1;
     if (source.startsWith("/*", at)) {
@@ -54,12 +58,28 @@ function placeholderEnd(source, start, nesting) {
       if (at < 0) return -1;
       continue;
     }
+    if (source[at] === ":" && braces === 1 && inner === 0) return specEnd(source, at + 1);
+    if (source[at] === "(" || source[at] === "[") inner++;
+    if ((source[at] === ")" || source[at] === "]") && inner > 0) inner--;
     if (source[at] === "{") braces++;
     if (source[at] === "}") {
       braces--;
       if (braces === 0) return at + 1;
     }
     at++;
+  }
+  return -1;
+}
+
+function specEnd(source, start) {
+  for (let at = start; at < source.length; at++) {
+    if (source[at] === "\n" || source[at] === "\r") return -1;
+    if (source[at] === "}") return at + 1;
+    if (source[at] === "{") {
+      const close = source.indexOf("}", at + 1);
+      if (close < 0) return -1;
+      at = close;
+    }
   }
   return -1;
 }
@@ -293,4 +313,4 @@ function createLibraryIndex() {
   };
 }
 
-module.exports = { completionContext, signatureContext, moduleMembers, filesystemDocs, createLibraryIndex };
+module.exports = { literalEnd, completionContext, signatureContext, moduleMembers, filesystemDocs, createLibraryIndex };

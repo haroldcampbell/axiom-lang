@@ -1197,8 +1197,68 @@ fn loadImports(program FrontProgram, unitIndex int) -> bool {
 		if len(parents) == 0 { parents = [] int {}}
 		program.Parents[resolved] = append(parents, unitIndex)
 	}
+	if unit.Module != "stdlib.text" && unit.Module != "std.text" && TokensFormat(unit.Tokens) {
+		if ! loadFormatting(program, unitIndex, owner) { return false}
+	}
 	program.EmitOrder = append(program.EmitOrder, unitIndex)
 	return true
+}
+
+// loadFormatting loads std.text for a unit with a formatted placeholder,
+// which lowers to calls into it. The unit gains no import or name
+// (M62-FMT-08).
+fn loadFormatting(program FrontProgram, unitIndex int, owner int) -> bool {
+	let clean text = program.Units[unitIndex].Path
+	var dependencyPath text = ""
+	var dependencySource text = ""
+	var found bool = false
+	if owner >= 0 && program.PackagePolicies[owner].LocalStandard{
+		var status int = 0
+		dependencyPath, dependencySource, status = resolvePackageFrom(program, program.PackagePolicies[owner], raw.PathDir(clean), "stdlib.text")
+		found = status == 0
+	} else { dependencyPath, dependencySource, found = driver.Standard("std.text")}
+	if ! found {
+		reject(program, clean, program.Units[unitIndex].Source, 0, 0, "AX104", "missing or invalid module std.text, needed by a format spec", "resolver")
+		return false
+	}
+	if ! Load(program, dependencyPath, dependencySource, false, false) { return false}
+	let resolved text = raw.PathClean(dependencyPath)
+	var parents[] int = program.Parents[resolved]
+	if len(parents) == 0 { parents = [] int {}}
+	program.Parents[resolved] = append(parents, unitIndex)
+	return true
+}
+
+// TokensFormat reports whether an interpolated literal among tokens, or
+// one nested in a placeholder, has a format spec.
+fn TokensFormat(tokens[] FrontToken) -> bool {
+	for index := 0; index < len(tokens); index ++ {
+		if tokens[index].Class == "interpolated" && literalFormats(tokens[index].Value) { return true}
+	}
+	return false
+}
+
+fn literalFormats(raw text) -> bool {
+	var at int = 2
+	for at < len(raw) - 1 {
+		if raw[at] == '\\' {
+			let next, ok = interpolationEscape(raw, at, len(raw) - 1)
+			if ! ok { return false}
+			at = next
+			continue
+		}
+		if raw[at] == '$' && at + 1 < len(raw) - 1 && raw[at + 1] == '{' {
+			let end, ok, failureStart, failureEnd, message, colon = scanPlaceholder(raw, at + 2, 1)
+			if ! ok { return false}
+			if colon >= 0 { return true}
+			let tokens, lexed, lexStart, lexEnd, lexMessage = lex(raw[at + 2: end - 1])
+			if lexed && TokensFormat(tokens) { return true}
+			at = end
+			continue
+		}
+		at ++
+	}
+	return false
 }
 
 fn resolve(program FrontProgram, input text, dependency text) -> (text, text, int) {
@@ -2213,19 +2273,29 @@ fn scanInterpolationQuoted(source text, start int) -> (int, bool) {
 }
 
 fn scanInterpolationPlaceholder(source text, start int, nesting int) -> (int, bool, int, int, text) {
+	let end, ok, failureStart, failureEnd, message, colon = scanPlaceholder(source, start, nesting)
+	return end, ok, failureStart, failureEnd, message
+}
+
+// scanPlaceholder finds the end of the placeholder whose expression starts
+// at start, and the offset of the ':' that starts its format spec, or -1
+// (M62-FMT-02): the first ':' outside brackets, quoted literals and
+// comments. In the spec only {name} nests; quotes, '/' and '$' are plain.
+fn scanPlaceholder(source text, start int, nesting int) -> (int, bool, int, int, text, int) {
 	var at int = start
 	var depth int = 1
+	var inner int = 0
 	for at < len(source) {
-		if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+		if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal",-1}
 		if source[at] == '$' && at + 1 < len(source) && source[at + 1] == '"' {
 			let end, ok, failureStart, failureEnd, message = scanInterpolation(source, at, nesting + 1)
-			if ! ok { return end, false, failureStart, failureEnd, message}
+			if ! ok { return end, false, failureStart, failureEnd, message,-1}
 			at = end
 			continue
 		}
 		if source[at] == '"' || source[at] == '\'' || source[at] == '`' {
 			let end, ok = scanInterpolationQuoted(source, at)
-			if ! ok { return end, false, at, end, "unterminated literal in interpolation placeholder"}
+			if ! ok { return end, false, at, end, "unterminated literal in interpolation placeholder",-1}
 			at = end
 			continue
 		}
@@ -2238,24 +2308,48 @@ fn scanInterpolationPlaceholder(source text, start int, nesting int) -> (int, bo
 			let commentStart int = at
 			at += 2
 			for at + 1 < len(source) && !(source[at] == '*' && source[at + 1] == '/') {
-				if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+				if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal",-1}
 				at ++
 			}
-			if at + 1 >= len(source) { return at, false, commentStart, len(source), "unterminated block comment in interpolation placeholder"}
+			if at + 1 >= len(source) { return at, false, commentStart, len(source), "unterminated block comment in interpolation placeholder",-1}
 			at += 2
 			continue
 		}
+		if source[at] == ':' && depth == 1 && inner == 0 {
+			let end, ok, failureStart, failureEnd, message = scanSpec(source, at + 1)
+			return end, ok, failureStart, failureEnd, message, at
+		}
+		if source[at] == '(' || source[at] == '[' { inner ++}
+		if(source[at] == ')' || source[at] == ']') && inner > 0 { inner --}
 		if source[at] == '{' {
 			depth ++
-			if depth + nesting > 256 { return at, false, at, at + 1, "nesting limit exceeds 256"}
+			if depth + nesting > 256 { return at, false, at, at + 1, "nesting limit exceeds 256",-1}
 		}
 		if source[at] == '}' {
 			depth --
-			if depth == 0 { return at + 1, true, 0, 0, ""}
+			if depth == 0 { return at + 1, true, 0, 0, "",-1}
 		}
 		at ++
 	}
-	return at, false, start - 2, start, "unterminated interpolation placeholder"
+	return at, false, start - 2, start, "unterminated interpolation placeholder",-1
+}
+
+// scanSpec finds the '}' that ends a format spec starting at start.
+fn scanSpec(source text, start int) -> (int, bool, int, int, text) {
+	var at int = start
+	for at < len(source) {
+		if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+		if source[at] == '}' { return at + 1, true, 0, 0, ""}
+		if source[at] == '{' {
+			at ++
+			for at < len(source) && source[at] != '}' {
+				if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+				at ++
+			}
+		}
+		if at < len(source) { at ++}
+	}
+	return at, false, start - 1, start, "unterminated interpolation placeholder"
 }
 
 fn scanInterpolation(source text, start int, nesting int) -> (int, bool, int, int, text) {
@@ -3544,12 +3638,19 @@ fn readInterpolated(parser BodyParser, token FrontToken) -> BodyNode{
 		if raw[at] == '$' && at + 1 < len(raw) - 1 && raw[at + 1] == '{' {
 			segments = append(segments, DecodeInterpolationSegment(raw[segmentStart: at]))
 			let expressionStart int = at + 2
-			let placeholderEnd, ok, failureStart, failureEnd, message = scanInterpolationPlaceholder(raw, expressionStart, 1)
+			let placeholderEnd, ok, failureStart, failureEnd, message, colon = scanPlaceholder(raw, expressionStart, 1)
 			if ! ok {
 				fail(cursor, token.Start + failureStart, token.Start + failureEnd, message)
 				break
 			}
-			operands = append(operands, readInterpolationExpression(parser, token, raw, expressionStart, placeholderEnd - 1))
+			if colon < 0 {
+				operands = append(operands, readInterpolationExpression(parser, token, raw, expressionStart, placeholderEnd - 1))
+			} else {
+				// The checker reads the spec (M62-FMT-01).
+				let expression BodyNode = readInterpolationExpression(parser, token, raw, expressionStart, colon)
+				let spec FrontToken = FrontToken{ Kind: "spec", Class: "spec", Value: raw[colon + 1: placeholderEnd - 1], Start: token.Start + colon + 1, End: token.Start + placeholderEnd - 1}
+				operands = append(operands, BodyNode{ Kind: "formatted", Token: spec, End: spec.End, Operands: [] BodyNode{ expression}})
+			}
 			at = placeholderEnd
 			segmentStart = at
 			continue
@@ -4393,10 +4494,18 @@ fn interpolationHint(context SemanticContext, token FrontToken) -> bool {
 			let start int = index + 2
 			index = start
 			for index < len(value) && identifierByte(value[index]) { index ++}
-			if index == start || index >= len(value) || value[index] != '}' || digit(value[start]) { return false}
-			let binding int = findBinding(context, value[start: index])
+			let nameEnd int = index
+			if index < len(value) && value[index] == ':' {
+				// A spec the checker would accept as written (M62-FMT-09).
+				let specStart int = index + 1
+				for index < len(value) && value[index] != '}' && value[index] != '{' { index ++}
+				if index >= len(value) || value[index] != '}' || parseFormatSpec(value[specStart: index]).Problem != "" { return false}
+			}
+			if nameEnd == start || index >= len(value) || value[index] != '}' || digit(value[start]) { return false}
+			let binding int = findBinding(context, value[start: nameEnd])
 			if binding < 0 { return false}
 			let kind text = context.Bindings[binding].Type
+			// The M37 kinds: M37's fixtures record no advice for i64 (M62 divergence).
 			if kind != "text" && kind != "i32" && kind != "int" && kind != "bool" { return false}
 			found = true
 		}
@@ -4688,17 +4797,271 @@ fn checkEnumHelper(context SemanticContext, node BodyNode, helper text, args[] E
 	return result
 }
 
+// FormatSpec is a placeholder's format spec as written (M62-FMT-01).
+type FormatSpec struct {
+	Fill text
+	Align int
+	Plus bool
+	Alternate bool
+	Zero bool
+	Width int
+	WidthName text
+	HasPrecision bool
+	Precision int
+	PrecisionName text
+	Type byte
+	Problem text
+}
+
+fn specScalarLength(value text) -> int {
+	let lead byte = value[0]
+	var size int = 1
+	if lead >= 192 { size = 2}
+	if lead >= 224 { size = 3}
+	if lead >= 240 { size = 4}
+	if size > len(value) { size = len(value)}
+	return size
+}
+
+fn alignCode(value byte) -> int {
+	if value == '<' { return 1}
+	if value == '>' { return 2}
+	if value == '^' { return 3}
+	return 0
+}
+
+// specCount reads a count or a {name} at at. It returns the count, the
+// name, the offset after it and a problem.
+fn specCount(spec text, at int, what text, least int) -> (int, text, int, text) {
+	if at < len(spec) && spec[at] == '{' {
+		var close int = at + 1
+		for close < len(spec) && spec[close] != '}' { close ++}
+		let name text = spec[at + 1: close]
+		var plain bool = len(name) > 0 && !(name[0] >= '0' && name[0] <= '9')
+		for index := 0; index < len(name); index ++ {
+			let c byte = name[index]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { plain = false}
+		}
+		if ! plain { return 0, "", close + 1, "dynamic " + what + " must name an int or i32 binding"}
+		return 0, name, close + 1, ""
+	}
+	var end int = at
+	for end < len(spec) && spec[end] >= '0' && spec[end] <= '9' { end ++}
+	if end == at { return-1, "", at, ""}
+	if end - at > 1 && spec[at] == '0' { return 0, "", end, "format spec: expected [[fill]align][+][#][0][width][.precision][type]"}
+	if end - at > 3 { return 0, "", end, "format " + what + " must be " + raw.Decimal(least) + " through 255"}
+	var count int = 0
+	for index := at; index < end; index ++ { count = count * 10 + int(spec[index] - '0')}
+	if count < least || count > 255 { return 0, "", end, "format " + what + " must be " + raw.Decimal(least) + " through 255"}
+	return count, "", end, ""
+}
+
+fn parseFormatSpec(spec text) -> FormatSpec{
+	let grammar text = "format spec: expected [[fill]align][+][#][0][width][.precision][type]"
+	var result FormatSpec = FormatSpec{ Width: 0}
+	if len(spec) == 0 {
+		result.Problem = "empty format spec"
+		return result
+	}
+	var at int = 0
+	let first int = specScalarLength(spec)
+	if first < len(spec) && alignCode(spec[first]) > 0 {
+		result.Fill = spec[: first]
+		result.Align = alignCode(spec[first])
+		at = first + 1
+	} else if alignCode(spec[0]) > 0 {
+		result.Align = alignCode(spec[0])
+		at = 1
+	}
+	if result.Fill == "{" || result.Fill == "}" {
+		result.Problem = grammar
+		return result
+	}
+	if at < len(spec) && (spec[at] == '-' || spec[at] == ' ') {
+		result.Problem = "only + is a format sign"
+		return result
+	}
+	if at < len(spec) && spec[at] == '+' {
+		result.Plus = true
+		at ++
+	}
+	if at < len(spec) && spec[at] == '#' {
+		result.Alternate = true
+		at ++
+	}
+	if at < len(spec) && spec[at] == '0' {
+		result.Zero = true
+		at ++
+	}
+	let width, widthName, afterWidth, widthProblem = specCount(spec, at, "width", 1)
+	if widthProblem != "" {
+		result.Problem = widthProblem
+		return result
+	}
+	if width > 0 { result.Width = width}
+	result.WidthName = widthName
+	at = afterWidth
+	if at < len(spec) && spec[at] == '.' {
+		let precision, precisionName, afterPrecision, precisionProblem = specCount(spec, at + 1, "precision", 0)
+		if precisionProblem != "" {
+			result.Problem = precisionProblem
+			return result
+		}
+		if precision < 0 && precisionName == "" {
+			result.Problem = grammar
+			return result
+		}
+		result.HasPrecision = true
+		result.Precision = precision
+		result.PrecisionName = precisionName
+		at = afterPrecision
+	}
+	if at + 1 == len(spec) {
+		let letter byte = spec[at]
+		if letter == 'x' || letter == 'X' || letter == 'o' || letter == 'b' || letter == 'c' {
+			result.Type = letter
+			return result
+		}
+		if(letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z') {
+			result.Problem = "unknown format type " + spec[at:] + "; use x, X, o, b or c"
+			return result
+		}
+	}
+	if at != len(spec) { result.Problem = grammar}
+	return result
+}
+
+fn intArgument(value int) -> BodyNode{
+	let token FrontToken = FrontToken{ Kind: "number", Class: "number", Value: raw.Decimal(value)}
+	return BodyNode{ Kind: "literal", Token: token, Checked: ExpressionInfo{ Type: "int"}, ConstantInt: value, ConstantIntKnown: true}
+}
+
+fn textArgument(value text) -> BodyNode{
+	let digits text = "0123456789abcdef"
+	var quoted text = "\""
+	for index := 0; index < len(value); index ++ {
+		let b int = int(value[index])
+		quoted += "\\x" + digits[b / 16: b / 16 + 1] + digits[b % 16: b % 16 + 1]
+	}
+	quoted += "\""
+	let token FrontToken = FrontToken{ Kind: "string", Class: "string", Value: quoted}
+	return BodyNode{ Kind: "literal", Token: token, Checked: ExpressionInfo{ Type: "text"}}
+}
+
+// formatCall is a call to a std.text placeholder entry point, bound by its
+// full name so no name in the file can change it (M62-FMT-08).
+fn formatCall(operand BodyNode, spec FrontToken, function text, arguments[] BodyNode) -> BodyNode{
+	var at FrontToken = spec
+	if at.Kind == "" { at = operand.Token}
+	let callee BodyNode = BodyNode{ Kind: "name", Token: FrontToken{ Kind: "identifier", Class: "identifier", Value: function, Start: at.Start, End: at.End}, StaticName: "stdlib.text." + function}
+	var operands[] BodyNode = [] BodyNode{ callee}
+	for index := 0; index < len(arguments); index ++ { operands = append(operands, arguments[index])}
+	return BodyNode{ Kind: "call", Token: at, End: at.End, Operands: operands, Checked: ExpressionInfo{ Type: "text", Start: at.Start, End: at.End}}
+}
+
+// specName checks a dynamic width or precision name in the caller's scope.
+fn specName(context SemanticContext, spec FrontToken, name text, what text) -> (BodyNode, bool) {
+	if name == "" { return BodyNode{}, false}
+	let token FrontToken = FrontToken{ Kind: "identifier", Class: "identifier", Value: name, Start: spec.Start, End: spec.End}
+	let node BodyNode = BodyNode{ Kind: "name", Token: token, End: spec.End}
+	let failedBefore bool = context.Program.Failed
+	let checked ExpressionInfo = checkExpression(context, node)
+	if ! failedBefore && context.Program.Failed{ return node, true}
+	if checked.Type != "int" && checked.Type != "i32" {
+		reject(context.Program, context.Function.Path, context.Function.Source, spec.Start, spec.End, "AX102", "dynamic " + what + " must name an int or i32 binding", "checker")
+	}
+	return node, true
+}
+
+// specTypeName is a type as a format diagnostic names it: Color for
+// enum:main.Color, text.Cell for stdlib.text.Cell.
+fn specTypeName(name text) -> text {
+	var result text = name
+	if hasPrefix(result, "enum:") { result = result[5:]}
+	if hasPrefix(result, "main.") { result = result[5:]}
+	if hasPrefix(result, "stdlib.") { result = result[7:]}
+	return result
+}
+
+// checkFormatted checks a placeholder's spec against its value's type and
+// lowers it to one std.text call (M62-FMT-03, 06, 07).
+fn checkFormatted(context SemanticContext, operand BodyNode, checked ExpressionInfo, spec FrontToken) -> BodyNode{
+	let program FrontProgram = context.Program
+	let path text = context.Function.Path
+	let source text = context.Function.Source
+	let typeName text = specTypeName(checked.Type)
+	var kind text = ""
+	if typeName == "i32" || typeName == "int" || typeName == "i64" || typeName == "number" { kind = "integer"}
+	if typeName == "byte" { kind = "byte"}
+	if typeName == "text" { kind = "text"}
+	if typeName == "bool" { kind = "bool"}
+	if typeName == "text.Cell" { kind = "cell"}
+	let format FormatSpec = parseFormatSpec(spec.Value)
+	var problem text = format.Problem
+	if problem == "" && kind == "" { problem = "format spec needs text, bool, text.Cell or an integer; got " + typeName}
+	let number bool = kind == "integer" || kind == "byte"
+	if problem == "" && format.Type == 'c' && kind != "byte" { problem = "format type c needs a byte; got " + typeName}
+	if problem == "" && format.Type != 0 && format.Type != 'c' && ! number { problem = "format type " + spec.Value[len(spec.Value) - 1:] + " needs an integer; got " + typeName}
+	if problem == "" && ! number && format.Plus{ problem = "+ needs a number; got " + typeName}
+	if problem == "" && ! number && format.Alternate{ problem = "# needs a number; got " + typeName}
+	if problem == "" && ! number && format.Zero{ problem = "0 needs a number; got " + typeName}
+	if problem == "" && format.Type == 'c' && (format.Plus || format.Alternate || format.Zero || format.HasPrecision) { problem = "c takes no sign, #, 0 or precision"}
+	if problem == "" && format.HasPrecision && kind != "text" { problem = "precision applies to text; got " + typeName}
+	if problem == "" && format.Alternate && !(format.Type == 'x' || format.Type == 'X' || format.Type == 'o' || format.Type == 'b') { problem = "# needs x, X, o or b"}
+	if problem == "" && format.Zero && format.Align != 0 { problem = "0 can't be combined with fill or align"}
+	if problem != "" {
+		reject(program, path, source, spec.Start, spec.End, "AX102", problem, "checker")
+		return operand
+	}
+	var width BodyNode = intArgument(format.Width)
+	let widthNode, dynamicWidth = specName(context, spec, format.WidthName, "width")
+	if dynamicWidth { width = widthNode}
+	var fill text = format.Fill
+	if fill == "" { fill = " "}
+	if kind == "text" {
+		var precision BodyNode = intArgument(format.Precision)
+		let precisionNode, dynamicPrecision = specName(context, spec, format.PrecisionName, "precision")
+		if dynamicPrecision { precision = precisionNode}
+		var flags int = 0
+		if format.HasPrecision{ flags = 8}
+		return formatCall(operand, spec, "placeholderText", [] BodyNode{ operand, textArgument(fill), intArgument(format.Align), intArgument(flags), width, precision})
+	}
+	if kind == "bool" { return formatCall(operand, spec, "placeholderBool", [] BodyNode{ operand, textArgument(fill), intArgument(format.Align), width})}
+	if kind == "cell" { return formatCall(operand, spec, "placeholderCell", [] BodyNode{ operand, textArgument(fill), intArgument(format.Align), width})}
+	var flags int = 0
+	if format.Plus{ flags += 1}
+	if format.Alternate{ flags += 2}
+	if format.Zero{ flags += 4}
+	var style int = 0
+	if format.Type == 'b' { style = 1}
+	if format.Type == 'o' { style = 2}
+	if format.Type == 'x' { style = 3}
+	if format.Type == 'X' { style = 4}
+	if format.Type == 'c' { style = 5}
+	return formatCall(operand, spec, "placeholderNumber", [] BodyNode{ operand, textArgument(fill), intArgument(format.Align), intArgument(flags), width, intArgument(style)})
+}
+
 fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	let token FrontToken = node.Token
 	if node.Kind == "interpolation" {
 		for index := 0; index < len(node.Operands); index ++ {
-			let operand BodyNode = node.Operands[index]
+			var operand BodyNode = node.Operands[index]
+			var spec FrontToken = FrontToken{}
+			let formatted bool = operand.Kind == "formatted"
+			if formatted {
+				spec = operand.Token
+				operand = operand.Operands[0]
+			}
 			let propagationAllowed bool = context.PropagationAllowed
 			context.PropagationAllowed = false
 			let checked ExpressionInfo = checkExpression(context, operand)
 			context.PropagationAllowed = propagationAllowed
-			if checked.Type != "text" && checked.Type != "i32" && checked.Type != "int" && checked.Type != "bool" && checked.Type != "number" && checked.Type != "any" {
-				reject(context.Program, context.Function.Path, context.Function.Source, checked.Start, checked.End, "AX102", "interpolation placeholder requires text, i32, int, or bool; got " + checked.Type, "checker")
+			if formatted {
+				node.Operands[index] = checkFormatted(context, operand, checked, spec)
+			} else if checked.Type == "stdlib.text.Cell" {
+				node.Operands[index] = formatCall(operand, spec, "placeholderCell", [] BodyNode{ operand, textArgument(" "), intArgument(0), intArgument(0)})
+			} else if checked.Type != "text" && checked.Type != "i32" && checked.Type != "int" && checked.Type != "i64" && checked.Type != "byte" && checked.Type != "bool" && checked.Type != "number" && checked.Type != "any" {
+				reject(context.Program, context.Function.Path, context.Function.Source, checked.Start, checked.End, "AX102", "interpolation placeholder requires text, i32, int, i64, byte, bool or text.Cell; got " + checked.Type, "checker")
 			}
 		}
 		return ExpressionInfo{ Type: "text", Start: token.Start, End: node.End}

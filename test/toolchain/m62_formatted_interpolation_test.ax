@@ -1,5 +1,6 @@
 module m62FormattedInterpolation
 use std.test
+use std.text
 use fixture_support
 
 // Each fixture prints lines whose expected bytes are in NAME.out next to it.
@@ -55,4 +56,147 @@ fn TestM62Case6209FormatTextBoolAndChar() {
 fn TestM62Case6210NoFailure() {
 	fixture_support.Stage("m62-formatted-interpolation", "m62")
 	matches("6210-limits")
+}
+
+fn TestM62Case6211CTable() {
+	fixture_support.Stage("m62-formatted-interpolation", "m62")
+	matches("6211-c-table")
+}
+
+fn TestM62Cases6212And6222IntegerSpecs() {
+	fixture_support.Stage("m62-formatted-interpolation", "m62")
+	matches("6212-integer-specs")
+}
+
+fn TestM62Cases6213And6222TextSpecs() {
+	fixture_support.Stage("m62-formatted-interpolation", "m62")
+	matches("6213-text-specs")
+}
+
+fn TestM62Case6214BoolCharAndCell() {
+	fixture_support.Stage("m62-formatted-interpolation", "m62")
+	matches("6214-bool-char-cell")
+}
+
+fn TestM62Case6215DynamicWidthAndPrecision() {
+	fixture_support.Stage("m62-formatted-interpolation", "m62")
+	matches("6215-dynamic")
+}
+
+fn TestM62Case6216WhereTheSpecStarts() {
+	fixture_support.Stage("m62-formatted-interpolation", "m62")
+	matches("6216-separators")
+}
+
+fn TestM62Case6217PlainPlaceholders() {
+	fixture_support.Stage("m62-formatted-interpolation", "m62")
+	matches("6217-plain")
+}
+
+// checkRow writes a program with one declaration and one placeholder and
+// requires the AX102 message.
+fn checkRow(index int, declaration text, placeholder text, message text) {
+	let name text = "row" + text.FormatInt(index) + ".ax"
+	fixture_support.WriteText(name, "module main\nuse std.cli\n\nfn main() -> i32 {\n\t" + declaration + "\n\tlet w text = \"x\"\n\tcli.Out($\"" + placeholder + "\\n\")\n\treturn 0\n}\n")
+	let result test.CommandResult = fixture_support.Run([] text { "check", name}, 1)
+	fixture_support.RequireText(result.Stderr, message)
+}
+
+fn TestM62Case6218TypeDiagnostics() {
+	let declarations[] text = [] text { "let s text = \"a\"", "let x int = 1", "let s text = \"a\"", "let s text = \"a\"", "let s text = \"a\"", "let x int = 1", "let v any = 1", "let ok bool = true"}
+	let placeholders[] text = [] text { "${s:x}", "${x:c}", "${s:+}", "${s:#}", "${s:05}", "${x:.3}", "${v:5}", "${ok:.2}"}
+	let messages[] text = [] text { "AX102: format type x needs an integer; got text", "AX102: format type c needs a byte; got int", "AX102: + needs a number; got text", "AX102: # needs a number; got text", "AX102: 0 needs a number; got text", "AX102: precision applies to text; got int", "AX102: format spec needs text, bool, text.Cell or an integer; got any", "AX102: precision applies to text; got bool"}
+	for index := 0; index < len(placeholders); index ++ { checkRow(index, declarations[index], placeholders[index], messages[index])}
+	fixture_support.WriteText("enum.ax", "module main\nuse std.cli\n\ntype Color enum {\n\tRed\n}\n\nfn main() -> i32 {\n\tlet c Color = Color.Red\n\tcli.Out($\"${c:5}\\n\")\n\treturn 0\n}\n")
+	let rejected test.CommandResult = fixture_support.Run([] text { "check", "enum.ax"}, 1)
+	fixture_support.RequireText(rejected.Stderr, "AX102: format spec needs text, bool, text.Cell or an integer; got Color")
+}
+
+fn TestM62Case6219GrammarDiagnostics() {
+	let grammar text = "AX102: format spec: expected [[fill]align][+][#][0][width][.precision][type]"
+	let placeholders[] text = [] text { "${x:}", "${x:x08}", "${x:<+>5}", "${x:z}", "${x:256}", "${x:-}", "${x: }", "${x:#}", "${x:#5}", "${x:<05}", "${x:*>05}", "${x:{w}}", "${x:{a.b}}", "${x:{f()}}", "${x:008}", "${x:.}"}
+	let messages[] text = [] text { "AX102: empty format spec", grammar, grammar, "AX102: unknown format type z; use x, X, o, b or c", "AX102: format width must be 1 through 255", "AX102: only + is a format sign", "AX102: only + is a format sign", "AX102: # needs x, X, o or b", "AX102: # needs x, X, o or b", "AX102: 0 can't be combined with fill or align", "AX102: 0 can't be combined with fill or align", "AX102: dynamic width must name an int or i32 binding", "AX102: dynamic width must name an int or i32 binding", "AX102: dynamic width must name an int or i32 binding", grammar, grammar}
+	for index := 0; index < len(placeholders); index ++ { checkRow(index, "let x int = 1", placeholders[index], messages[index])}
+	checkRow(20, "let s text = \"a\"", "${s:.256}", "AX102: format precision must be 0 through 255")
+	checkRow(21, "let b byte = 1", "${b:+c}", "AX102: c takes no sign, #, 0 or precision")
+	checkRow(22, "let s text = \"a\"", "${s:.{w}}", "AX102: dynamic precision must name an int or i32 binding")
+}
+
+fn TestM62Case6220DiagnosticSpans() {
+	fixture_support.WriteText("span.ax", "module main\nuse std.cli\nfn main() -> i32 {\n\tlet s text = \"a\"\n\tcli.Out($\"${s:x}\\n\")\n\treturn 0\n}\n")
+	let rich[] text = [] text { "AXIOM_DIAGNOSTIC_FORMAT=json-v1"}
+	let checked test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "check", "span.ax"}, Environment: rich})
+	let built test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "build", "-o", "span.axb", "span.ax"}, Environment: rich})
+	fixture_support.Require(checked.ExitStatus == 1 && checked.Stderr == built.Stderr, "span: check and build diagnostics differ")
+	fixture_support.RequireText(checked.Stderr, "\"primary\":{\"path\":\"span.ax\",\"start\":76,\"end\":77}")
+	fixture_support.WriteText("inner.ax", "module main\nuse std.cli\nfn main() -> i32 {\n\tlet s text = \"a\"\n\tcli.Out($\"${s * 2:x}\\n\")\n\treturn 0\n}\n")
+	let inner test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "check", "inner.ax"}, Environment: rich})
+	fixture_support.Require(inner.ExitStatus == 1 && ! raw.TextContains(inner.Stderr, "format"), "an error in the expression must point into the expression:\n" + inner.Stderr)
+}
+
+fn TestM62Case6221ImplicitStdText() {
+	fixture_support.Stage("m62-formatted-interpolation", "m62")
+	matches("6221-no-import")
+	matches("6221-alias")
+	fixture_support.Run([] text { "build", "-o", "local.axb", "m62/6221-local-text"}, 0)
+	let local test.CommandResult = fixture_support.Run([] text { "run", "local.axb"}, 0)
+	fixture_support.Require(local.Stdout == fixture_support.ReadFixtureText("m62/6221-local-text.out"), "6221 local text module output")
+}
+
+fn TestM62Case6223FormatterKeepsSpecs() {
+	fixture_support.Stage("m62-formatted-interpolation", "m62")
+	let names[] text = [] text { "6211-c-table", "6212-integer-specs", "6213-text-specs", "6214-bool-char-cell", "6215-dynamic", "6216-separators", "6217-plain"}
+	for index := 0; index < len(names); index ++ {
+		let path text = "m62/" + names[index] + ".ax"
+		let formatted test.CommandResult = fixture_support.Run([] text { "fmt", "--stdout", path}, 0)
+		fixture_support.Require(formatted.Stdout == fixture_support.ReadFixtureText(path), names[index] + ": axiom fmt changed the file")
+		fixture_support.Run([] text { "fmt", "--check", path}, 0)
+	}
+}
+
+fn TestM62Case6224PrefixHint() {
+	fixture_support.WriteText("hint.ax", "module main\nuse std.cli\nfn main() -> i32 {\n\tlet x int = 255\n\tcli.Out(\"${x:08x}\\n\")\n\treturn 0\n}\n")
+	let hinted test.CommandResult = fixture_support.Run([] text { "build", "-o", "hint.axb", "hint.ax"}, 0)
+	fixture_support.RequireText(hinted.Stderr, "hint.ax:5:10: advice.interpolation-prefix")
+	let quiet test.CommandResult = fixture_support.Run([] text { "build", "--hints", "off", "-o", "quiet.axb", "hint.ax"}, 0)
+	fixture_support.Require(quiet.Stderr == "", "hints off still printed advice")
+}
+
+fn TestM62Case6228ScannerMessages() {
+	let sources[] text = [] text { "$\"${x:08x\"", "$\"${x:08x", "$\"${:x}\"", "$\"${x:{w\""}
+	let messages[] text = [] text { "physical line break in interpolated literal", "physical line break in interpolated literal", "empty interpolation placeholder", "physical line break in interpolated literal"}
+	for index := 0; index < len(sources); index ++ {
+		let name text = "scan" + text.FormatInt(index) + ".ax"
+		fixture_support.WriteText(name, "module main\nfn main() -> i32 {\n\tlet x int = 1\n\tlet v text = " + sources[index] + "\n\treturn 0\n}\n")
+		let result test.CommandResult = fixture_support.Run([] text { "check", name}, 1)
+		fixture_support.RequireText(result.Stderr, "AX101: " + messages[index])
+	}
+	fixture_support.WriteText("scan-end.ax", "module main\nfn main() -> i32 {\n\tlet x int = 1\n\tlet v text = $\"${x:08x")
+	let unterminated test.CommandResult = fixture_support.Run([] text { "check", "scan-end.ax"}, 1)
+	fixture_support.RequireText(unterminated.Stderr, "AX101: unterminated interpolation placeholder")
+}
+
+// The literals in 6225-literals.txt end where the lexer and the formatter's
+// InterpolatedEnd say; the extension's unit test reads the same table.
+fn TestM62Case6225OneScanner() {
+	fixture_support.Stage("m62-formatted-interpolation", "m62")
+	let table text = fixture_support.ReadFixtureText("m62/6225-literals.txt")
+	let lines, status = text.Split(table, "\n", 64)
+	fixture_support.Require(status == text.EditStatus.Ok, "6225: table")
+	var program text = "module main\nuse std.cli\n\nfn main() -> i32 {\n\tlet x int = 255\n\tlet w int = 4\n\tlet s text = \"s\"\n\tlet items[] int = [] int { 1, 2, 3}\n\tlet counts map[text] int = map[text] int { \"a:b\": 5}\n"
+	var count int = 0
+	for index := 0; index < len(lines); index ++ {
+		if lines[index] != "" {
+			program += "\tcli.Out(" + lines[index] + " + \"\\n\")\n"
+			count ++
+		}
+	}
+	program += "\tcli.Exit(0)\n\treturn 0\n}\n"
+	fixture_support.Require(count >= 15, "6225: too few literals")
+	fixture_support.WriteText("scanner.ax", program)
+	let formatted test.CommandResult = fixture_support.Run([] text { "fmt", "--stdout", "scanner.ax"}, 0)
+	fixture_support.Require(formatted.Stdout == program, "6225: axiom fmt moved a literal boundary:\n" + formatted.Stdout)
+	fixture_support.Run([] text { "build", "-o", "scanner.axb", "scanner.ax"}, 0)
+	let result test.CommandResult = fixture_support.Run([] text { "run", "scanner.axb"}, 0)
+	fixture_support.Require(result.Stdout == fixture_support.ReadFixtureText("m62/6225-literals.out"), "6225: output\n" + result.Stdout)
 }

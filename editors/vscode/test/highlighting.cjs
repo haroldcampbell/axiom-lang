@@ -94,7 +94,15 @@ async function main() {
   check("if quote", "len", "support.function.builtin.axiom");
   check("return Twice!", "Twice!", "entity.name.function.macro.axiom");
   check("return Twice!", "|>", "keyword.operator.axiom");
-  console.log("32 highlighting checks passed");
+  check("let mask", "0xff_ff", "constant.numeric.integer.axiom");
+  check("let shown", "mask ", "string.interpolated.axiom");
+  check("let shown", "${", "punctuation.section.embedded.begin.axiom");
+  check("let shown", ":#010x", "constant.other.placeholder.axiom");
+  check("let shown", "len", "support.function.builtin.axiom");
+  check("let shown", ":4", "constant.other.placeholder.axiom");
+  check("let shown", '"<3', "constant.other.placeholder.axiom");
+  check("let shown", "width", "variable.other.axiom");
+  console.log("40 highlighting checks passed");
 }
 
 main().catch((error) => {
