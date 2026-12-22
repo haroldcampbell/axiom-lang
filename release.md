@@ -4,6 +4,20 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M63 · Integer bit patterns
+
+- New pure-Axiom `std.bits` converts `i32` and `i64` values to and from fixed
+  big- or little-endian byte arrays while preserving the exact
+  two's-complement pattern.
+- `UnsignedI32` returns the pattern as `0..4294967295` in an `i64`;
+  `FromUnsignedI32` returns `(0, false)` outside that range.
+- `OnesI32`/`OnesI64`, `LeadingZerosI32`/`LeadingZerosI64`, and
+  `TrailingZerosI32`/`TrailingZerosI64` count within the fixed width. Both
+  zero counts return the full width for zero.
+- The module needs no capability and adds no source syntax. Number formatting
+  stays in `std.text` (`${value:08x}` since M62); M63 adds no `Hex*`,
+  `Format*`, wrapping, checked, or saturating function.
+
 ## M62 · Formatted interpolation
 
 - A placeholder in `$"..."` may end with `:spec`:
