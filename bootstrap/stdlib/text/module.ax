@@ -295,24 +295,28 @@ fn radixOf(base Base) -> int {
 	return 10
 }
 
-// magnitudeDigits writes the digits of |value| without negating value, so
-// the minimum i64 needs no special case.
-fn magnitudeDigits(value i64, radix int, upper bool) -> text {
-	if value == 0 { return "0"}
+// writeMagnitude writes the digits of |value| so they end at end and
+// returns where they start. It works on the negative side, so the minimum
+// needs no negation, in int arithmetic, which cannot overflow here.
+fn writeMagnitude(buffer[] byte, end int, value i64, radix int, upper bool) -> int {
 	var digitSet text = "0123456789abcdef"
 	if upper { digitSet = "0123456789ABCDEF"}
-	var rest i64 = value
+	var rest int = int(value)
 	if rest > 0 { rest =-rest}
-	let divisor i64 = i64(radix)
-	let buffer[] byte = make([] byte, 64)
-	var at int = 64
-	for rest != 0 {
-		let digit int = int(-(rest % divisor))
-		rest = rest / divisor
+	var at int = end
+	for {
+		let quotient int = rest / radix
 		at --
-		buffer[at] = digitSet[digit]
+		buffer[at] = digitSet[quotient * radix - rest]
+		rest = quotient
+		if rest == 0 { break}
 	}
-	return text(buffer[at:])
+	return at
+}
+
+fn magnitudeDigits(value i64, radix int, upper bool) -> text {
+	let buffer[] byte = make([] byte, 64)
+	return text(buffer[writeMagnitude(buffer, 64, value, radix, upper):])
 }
 
 fn FormatI64Base(value i64, base Base) -> text {
@@ -536,12 +540,20 @@ fn FormatNumber(value i64, spec Spec) -> text {
 		prefix = "0x"
 	}
 	if ! spec.Prefix{ prefix = ""}
-	let digits text = magnitudeDigits(value, radix, spec.Style == Style.UpperHex)
-	if spec.Zero{
-		let used int = len(sign) + len(prefix) + len(digits)
-		return sign + prefix + repeated("0", clampWidth(spec.Width) - used) + digits
+	// One buffer: digits from the end, then zeros, prefix and sign.
+	var width int = 0
+	if spec.Zero{ width = clampWidth(spec.Width)}
+	let size int = 67 + width
+	let buffer[] byte = make([] byte, size)
+	var at int = writeMagnitude(buffer, size, value, radix, spec.Style == Style.UpperHex)
+	for size - at + len(prefix) + len(sign) < width {
+		at --
+		buffer[at] = '0'
 	}
-	let body text = sign + prefix + digits
+	at = at - len(prefix) - len(sign)
+	writeText(buffer, writeText(buffer, at, sign), prefix)
+	let body text = text(buffer[at:])
+	if spec.Zero{ return body}
 	return padMeasured(body, len(body), spec.Width, spec.Fill, alignOr(spec.Align, Align.Right))
 }
 
