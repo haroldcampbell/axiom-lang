@@ -4,6 +4,29 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M62 · Formatted interpolation
+
+- A placeholder in `$"..."` may end with `:spec`:
+  `[[fill]align][+][#][0][width][.precision][type]`, with `x X o b c`
+  types and `{name}` for a width or precision from an `int` or `i32`
+  binding. The spec starts at the first `:` outside brackets and literals.
+  Mistakes are `AX102` at the spec: an empty spec, misordered parts, an
+  unknown type, a width or precision above 255, a `-` or space sign, a bare
+  `#`, `0` with fill or align, precision on a number, a spec on `any` or an
+  enum, and a `{name}` that isn't an `int` or `i32` binding.
+- A formatted placeholder lowers to a call into `std.text`, which the
+  compiler loads even if the file doesn't import it. Programs without a
+  spec build to the same bytes as before.
+- Placeholders accept `i64`, `byte` (printed as a number) and `text.Cell`.
+- `std.text` adds `Base`, `ParseIntStatus`, `Align`, `Style`, `Spec`,
+  `Cell`, `FormatIntBase`, `FormatI64Base`, `ParseIntBase`,
+  `ParseIntLiteral`, `ScalarCount`, `PadLeft`, `PadRight`, `PadCenter`,
+  `FormatNumber`, `FormatText`, `FormatCell` and `FormatBool`. None stops
+  the program; widths are clamped to 0 through 255.
+- The `$`-prefix build advice also fires for `"${x:08x}"`.
+- VS Code extension 0.5.0 highlights placeholders, format specs and
+  `0x`/`0o`/`0b`/`_` literals.
+
 ## M34 S06 · A try needs catch or finally
 
 - `try { ... }` with no `catch` or `finally` is now
