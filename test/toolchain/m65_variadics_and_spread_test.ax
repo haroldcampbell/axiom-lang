@@ -1,0 +1,304 @@
+module m65VariadicsAndSpread
+use std.test
+use std.text
+use fixture_support
+
+// M65: variadic parameters and spread in calls, literals and append. Each
+// output fixture prints lines whose expected bytes are in NAME.out next to
+// it; the values are checked by hand against the M65 spec.
+
+fn matches(name text) {
+	fixture_support.Run([] text { "build", "-o", name + ".axb", "m65/" + name + ".ax"}, 0)
+	let result test.CommandResult = fixture_support.Run([] text { "run", name + ".axb"}, 0)
+	let expected text = fixture_support.ReadFixtureText("m65/" + name + ".out")
+	fixture_support.Require(result.Stdout == expected && result.Stderr == "", name + ": output differs from " + name + ".out:\n" + result.Stdout)
+}
+
+fn stage() { fixture_support.Stage("m65-variadics-and-spread", "m65")}
+
+fn TestM65Cases6501To6503And6508LiteralSpread() {
+	stage()
+	matches("6501-literal-spread")
+}
+
+fn TestM65Case6504EmptyAndNil() {
+	stage()
+	matches("6504-empty-and-nil")
+}
+
+fn TestM65Cases6505To6506And6511Storage() {
+	stage()
+	matches("6505-storage")
+}
+
+fn TestM65Case6507Order() {
+	stage()
+	matches("6507-order")
+}
+
+fn TestM65Cases6521To6522And6528Calls() {
+	stage()
+	matches("6521-variadic-calls")
+}
+
+fn TestM65Cases6524To6525And6527CalleeStorage() {
+	stage()
+	matches("6524-callee-storage")
+}
+
+fn TestM65Case6526Order() {
+	stage()
+	matches("6526-order")
+}
+
+fn TestM65Case6529Generics() {
+	stage()
+	matches("6529-generics")
+}
+
+fn TestM65Case6532MacroTemplate() {
+	stage()
+	matches("6532-macro")
+}
+
+// program places one statement in main after the shared declarations.
+fn program(statement text) -> text {
+	return "module main\n\nfn Sum(values ...i32) -> int { return len(values) }\n\nfn Pair(a i32, rest ...i32) -> int { return len(rest) }\n\n" +
+	"fn Plain(values []i32) -> int { return len(values) }\n\nfn Rows(rows ...[2]i32) -> int { return len(rows) }\n\nfn Log(values ...any) -> int { return len(values) }\n\n" +
+	"type Point struct {\n\tX i32\n}\n\nfn main() -> i32 {\n\tlet s []i32 = []i32{1}\n\tlet w []i64 = []i64{1}\n\tlet a [2]i32 = [2]i32{1, 2}\n" +
+	"\tlet m [3][2]i32 = [3][2]i32{a, a, a}\n\tlet t text = \"ab\"\n\tvar x any = 1\n\tlet b [][]i32 = [][]i32{s}\n\t" + statement + "\n\treturn 0\n}\n"
+}
+
+// rejectRow requires the diagnostic from check, and the same diagnostic
+// from build, in text and json-v1 (case 6547).
+fn rejectRow(index int, source text, message text) {
+	let name text = "row" + text.FormatInt(index) + ".ax"
+	fixture_support.WriteText(name, source)
+	let checked test.CommandResult = fixture_support.Run([] text { "check", name}, 1)
+	fixture_support.RequireText(checked.Stderr, message)
+	let built test.CommandResult = fixture_support.Run([] text { "build", "-o", "row" + text.FormatInt(index) + ".axb", name}, 1)
+	fixture_support.Require(built.Stderr == checked.Stderr, name + ": check and build diagnostics differ")
+	let rich[] text = [] text { "AXIOM_DIAGNOSTIC_FORMAT=json-v1"}
+	let richCheck test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "check", name}, Environment: rich})
+	let richBuild test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "build", "-o", "rich" + text.FormatInt(index) + ".axb", name}, Environment: rich})
+	fixture_support.Require(richCheck.ExitStatus == 1 && richCheck.Stderr == richBuild.Stderr, name + ": json-v1 check and build differ")
+	let colon int = text.Index(message, ": ")
+	fixture_support.RequireText(richCheck.Stderr, message[colon + 2: colon + 2 + 12])
+}
+
+fn acceptRow(index int, statement text) {
+	let name text = "ok" + text.FormatInt(index) + ".ax"
+	fixture_support.WriteText(name, program(statement))
+	fixture_support.Run([] text { "check", name}, 0)
+}
+
+fn TestM65Case6509SpreadDiagnostics() {
+	let statements[] text = [] text {
+		"let r = []i32{w...}", "let r = []byte{t...}", "let r = []i32{x...}", "let r = [3]i32{0, s...}", "let r = [5]i32{0, a...}",
+		"let r = []i32{b...}", "let r = map[text]i32{s...}", "let r = Point{s...}", "let r Result<int, text> = Ok(s...)", "let r = append(s...)",
+		"let r = len(s...)", "let r = copy(s, s...)", "let r = []i32(s...)", "let r = []i32{...}",
+	}
+	let anywhere text = "AX102: ... spreads only a call's variadic arguments, append's elements or a slice or array literal's elements"
+	let messages[] text = [] text {
+		"AX102: ... needs a [N]i32 or []i32; got []i64", "AX102: ... needs a [N]byte or []byte; got text; convert with []byte(value)",
+		"AX102: ... needs a typed array or slice; got any", "AX102: a spread in [3]i32 needs a fixed array, whose length is known; got []i32",
+		"AX102: array literal [5]i32 needs exactly 5 elements, found 3", "AX102: ... needs a [N]i32 or []i32; got [][]i32", anywhere, anywhere, anywhere,
+		"AX102: append's first argument is the slice it grows and cannot be spread", "AX102: ... needs a variadic parameter; len has none",
+		"AX102: ... needs a variadic parameter; copy has none", "AX102: ... needs a variadic parameter; the conversion has none", "AX101: expected expression",
+	}
+	for index := 0; index < len(statements); index ++ { rejectRow(index, program(statements[index]), messages[index])}
+}
+
+fn TestM65Cases6522To6525And6528CallDiagnostics() {
+	let hint text = "; write ... after it to pass its elements"
+	let statements[] text = [] text {
+		"let r = Sum(s)", "let r = Sum(a)", "let r = Rows(m)", "let r = Sum(w...)", "let r = Pair(s...)", "let r = Pair()", "let r = Plain(s...)",
+		"let f fn([]i32) -> int = Sum", "let f fn(...i32) -> int = Plain", "let r = s |> Sum",
+		"let f = fn(a ...i32, b i32) -> int { return 0 }", "let r = Log(s...)",
+	}
+	let messages[] text = [] text {
+		"AX102: cannot use []i32 as i32 argument" + hint, "AX102: cannot use [2]i32 as i32 argument" + hint, "AX102: cannot use [3][2]i32 as [2]i32 argument" + hint,
+		"AX102: ... needs a [N]i32 or []i32; got []i64", "AX102: ... can only fill the variadic parameter; argument 1 is fixed",
+		"AX102: wrong argument count: Pair needs at least 1", "AX102: ... needs a variadic parameter; Plain has none",
+		"AX102: cannot use fn(...i32)->(int) as fn([]i32)->(int)", "AX102: cannot use fn([]i32)->(int) as fn(...i32)->(int)",
+		"AX102: cannot use []i32 as i32 argument" + hint, "AX101: variadic parameter a must be the last parameter",
+		"AX102: ... needs a [N]any or []any; got []i32",
+	}
+	for index := 0; index < len(statements); index ++ { rejectRow(20 + index, program(statements[index]), messages[index])}
+	let accepted[] text = [] text { "let r = Log(s)", "let r = Rows(m...)", "let f fn(...i32) -> int = Sum", "let r = Sum(1, s..., 2, a...)"}
+	for index := 0; index < len(accepted); index ++ { acceptRow(index, accepted[index])}
+}
+
+fn TestM65Case6523DeclarationDiagnostics() {
+	let main text = "\n\nfn main() -> i32 { return 0 }\n"
+	let declarations[] text = [] text {
+		"fn Bad(values ...i32, last i32) -> int { return 0 }", "fn Bad(a ...i32, b ...i32) -> int { return 0 }",
+		"type F = fn(...i32, i32) -> int", "macro Bad(values ...i32) -> i32 {\n\treturn quote! { 0 }\n}",
+	}
+	let messages[] text = [] text {
+		"AX101: variadic parameter values must be the last parameter", "AX101: variadic parameter a must be the last parameter",
+		"AX101: only the last parameter of a function type can be variadic", "AX101: a macro parameter cannot be variadic",
+	}
+	for index := 0; index < len(declarations); index ++ { rejectRow(40 + index, "module main\n\n" + declarations[index] + main, messages[index])}
+}
+
+fn TestM65Case6509SpreadSpan() {
+	// The diagnostic spans the spread's operand and its ...: "w..." starts
+	// at the w.
+	let source text = program("let r = Sum(w...)")
+	fixture_support.WriteText("span.ax", source)
+	let rich[] text = [] text { "AXIOM_DIAGNOSTIC_FORMAT=json-v1"}
+	let checked test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "check", "span.ax"}, Environment: rich})
+	let start int = text.Index(source, "w...)")
+	fixture_support.RequireText(checked.Stderr, "\"primary\":{\"path\":\"span.ax\",\"start\":" + text.FormatInt(start) + ",\"end\":" + text.FormatInt(start + 4) + "}")
+}
+
+fn TestM65Case6530ModulesAndPackages() {
+	fixture_support.Require(raw.MkdirAll("app/helpers", 493), "app/helpers")
+	fixture_support.WriteText("app/helpers/module.ax", "module helpers\n\nfn Join(sep text, parts ...text) -> text {\n\tvar out text = \"\"\n\tfor i := 0; i < len(parts); i++ {\n\t\tif i > 0 { out = out + sep }\n\t\tout = out + parts[i]\n\t}\n\treturn out\n}\n")
+	fixture_support.WriteText("app/main.ax", "module main\nuse std.cli\nuse helpers\n\nfn main() -> i32 {\n\tlet words []text = []text{\"b\", \"c\"}\n\tcli.Out(helpers.Join(\"-\", \"a\", words...) + \"\\n\")\n\treturn 0\n}\n")
+	fixture_support.Run([] text { "build", "-o", "modules.axb", "app/main.ax"}, 0)
+	fixture_support.Require(fixture_support.Run([] text { "run", "modules.axb"}, 0).Stdout == "a-b-c\n0\n", "6530: module call")
+	fixture_support.Require(raw.MkdirAll("joins/src", 493) && raw.MkdirAll("user/src", 493), "6530: package folders")
+	fixture_support.WriteText("joins/axiom.json", "{\n  \"schema\": 1,\n  \"package\": \"example.com/joins\",\n  \"release\": \"1.0.0\",\n  \"source\": \"src\",\n  \"dependencies\": {},\n  \"apiViews\": {}\n}\n")
+	fixture_support.WriteText("joins/src/module.ax", "module joins\n\nfn Count(parts ...text) -> i32 { return i32(len(parts)) }\n")
+	fixture_support.WriteText("user/axiom.json", "{\n  \"schema\": 1,\n  \"package\": \"example.com/user\",\n  \"release\": \"1.0.0\",\n  \"source\": \"src\",\n  \"dependencies\": {\"joins\": { \"path\": \"../joins\" }},\n  \"apiViews\": {}\n}\n")
+	fixture_support.WriteText("user/src/main.ax", "module main\nfrom joins use joins\n\nfn main() -> i32 {\n\tlet more []text = []text{\"b\", \"c\"}\n\treturn joins.Count(\"a\", more...) + joins.Count()\n}\n")
+	fixture_support.Run([] text { "build", "-o", "package.axb", "user"}, 0)
+	fixture_support.Require(fixture_support.Run([] text { "run", "package.axb"}, 0).Stdout == "3\n", "6530: package call")
+}
+
+// instructions are a function's instructions from axiom inspect, without
+// spans, with calls to main.Plain and main.Sum named F.
+fn instructions(listing text, name text) -> [] text {
+	let lines, status = text.Split(listing, "\n", 65536)
+	fixture_support.Require(status == text.EditStatus.Ok, "split disassembly")
+	var result[] text = [] text {}
+	var inside bool = false
+	for index := 0; index < len(lines); index ++ {
+		let line text = lines[index]
+		if text.HasPrefix(line, "function ") {
+			inside = text.HasSuffix(text.Trim(line[: text.Index(line, " params")]), " main." + name)
+			continue
+		}
+		if ! inside || ! text.HasPrefix(line, "  ") || text.HasPrefix(line, "  refs") { continue}
+		var code text = line
+		let span int = text.Index(code, "6510-lowering.ax:")
+		if span >= 0 { code = code[: span]}
+		code = text.Trim(code)
+		let plain, plainStatus = text.Replace(code, "main.Plain", "F", 4096)
+		let sum, sumStatus = text.Replace(plain, "main.Sum", "F", 4096)
+		result = append(result, sum)
+	}
+	return result
+}
+
+fn joined(values[] text) -> text {
+	var out text = ""
+	for index := 0; index < len(values); index ++ { out = out + values[index] + "\n"}
+	return out
+}
+
+fn TestM65Cases6510And6531Lowering() {
+	stage()
+	fixture_support.Run([] text { "build", "-o", "lowering.axb", "m65/6510-lowering.ax"}, 0)
+	let listing text = fixture_support.Run([] text { "inspect", "lowering.axb"}, 0).Stdout
+	fixture_support.Require(text.HasPrefix(listing, "ABF v3 generation 4,"), "6531: the ABF generation changed")
+	let literal text = joined(instructions(listing, "literalCall"))
+	let variadic text = joined(instructions(listing, "variadicCall"))
+	fixture_support.Require(len(literal) > 0 && literal == variadic, "6531: Sum(1, 2, 3) differs from Plain([]i32{1, 2, 3}):\n" + literal + "--\n" + variadic)
+	let leading text = joined(instructions(listing, "leadingSpread"))
+	fixture_support.Require(text.Contains(leading, "ACLONE") && ! text.Contains(leading, "APPEND") && ! text.Contains(leading, "JMP"), "6510: a leading spread is one ACLONE:\n" + leading)
+	let later text = joined(instructions(listing, "laterSpread"))
+	fixture_support.Require(text.Contains(later, "JLE") && text.Contains(later, "ALD") && text.Contains(later, "APPEND") && text.Contains(later, "JMP") && ! text.Contains(later, "ACLONE"), "6510: a later spread appends in a loop:\n" + later)
+}
+
+fn TestM65Case6532IncrementalReuse() {
+	fixture_support.Require(raw.MkdirAll("again/src", 493), "6532: package folder")
+	fixture_support.WriteText("again/axiom.json", "{\n  \"schema\": 1,\n  \"package\": \"example.com/again\",\n  \"release\": \"1.0.0\",\n  \"source\": \"src\",\n  \"dependencies\": {},\n  \"apiViews\": {}\n}\n")
+	fixture_support.WriteText("again/src/main.ax", "module main\n\nfn Sum(values ...i32) -> i32 { return i32(len(values)) }\n\nfn main() -> i32 {\n\tlet more []i32 = []i32{2, 3}\n\treturn Sum(1, more...)\n}\n")
+	fixture_support.Run([] text { "build", "-o", "first.axb", "again"}, 0)
+	fixture_support.Run([] text { "build", "-o", "second.axb", "again"}, 0)
+	fixture_support.EqualFiles("first.axb", "second.axb")
+	fixture_support.Require(fixture_support.Run([] text { "run", "second.axb"}, 0).Stdout == "3\n", "6532: reused build")
+}
+
+fn TestM65Case6534EntryPoints() {
+	fixture_support.WriteText("entry.ax", "module main\n\nfn main(args ...text) -> i32 { return 0 }\n")
+	fixture_support.RequireText(fixture_support.Run([] text { "build", "-o", "entry.axb", "entry.ax"}, 1).Stderr, "AX102: expected fn main() -> i32")
+	fixture_support.WriteText("entry_test.ax", "module entry\nuse std.test\n\nfn TestVariadic(values ...i32) {\n}\n")
+	fixture_support.RequireText(fixture_support.Run([] text { "test", "entry_test.ax"}, 2).Stderr, "AX102: a test must take no parameters and return no results")
+}
+
+fn TestM65Case6541Formatter() {
+	fixture_support.WriteText("loose.ax", "module main\n\ntype F = fn( ...i32)->int\n\nfn g(f fn( ...i32)->int, xs   ...i32) -> int { return f(xs ...) + len([]i32{xs ... , 1}) }\n\nfn main() -> i32 { return 0 }\n")
+	let formatted text = fixture_support.Run([] text { "fmt", "--stdout", "loose.ax"}, 0).Stdout
+	let expected text = "module main\n\ntype F = fn(...i32) -> int\n\nfn g(f fn(...i32) -> int, xs ...i32) -> int { return f(xs...) + len([] i32 { xs..., 1})}\n\nfn main() -> i32 { return 0}\n"
+	fixture_support.Require(formatted == expected, "6541: formatted:\n" + formatted)
+	fixture_support.WriteText("tight.ax", formatted)
+	fixture_support.Run([] text { "fmt", "--check", "tight.ax"}, 0)
+	stage()
+	let names[] text = [] text { "6501-literal-spread", "6504-empty-and-nil", "6505-storage", "6507-order", "6510-lowering", "6521-variadic-calls", "6524-callee-storage", "6526-order", "6529-generics", "6532-macro"}
+	for index := 0; index < len(names); index ++ { fixture_support.Run([] text { "fmt", "--check", "m65/" + names[index] + ".ax"}, 0)}
+}
+
+fn library(root text, parameter text) {
+	fixture_support.Require(raw.MkdirAll(root, 493), root)
+	fixture_support.WriteText(root + "/axiom.json", "{\n  \"apiViews\": {\n    \"1\": [\"vari.*\"]\n  },\n  \"dependencies\": {},\n  \"package\": \"example.com/vari\",\n  \"release\": \"0.1.0\",\n  \"schema\": 1\n}\n")
+	fixture_support.WriteText(root + "/module.ax", "module vari\n\nfn Sum(values ...i32) -> int { return len(values)}\n\nfn Plain(values " + parameter + "i32) -> int { return len(values)}\n")
+}
+
+fn TestM65Case6542APIView() {
+	library("lib", "[]")
+	let emitted text = fixture_support.Run([] text { "api", "emit", "--view", "1", "lib"}, 0).Stdout
+	fixture_support.RequireText(emitted, "\"function\",\"Sum\"],\"kind\":\"function\",\"signature\":{\"params\":[\"...I32\"]")
+	fixture_support.RequireText(emitted, "\"function\",\"Plain\"],\"kind\":\"function\",\"signature\":{\"params\":[\"[]I32\"]")
+	fixture_support.WriteText("baseline.json", emitted)
+	let digest text = raw.Hex(raw.SHA256(fixture_support.ReadBytes("baseline.json")))
+	fixture_support.Run([] text { "api", "check", "--baseline", "baseline.json", "--digest", digest, "lib"}, 0)
+	library("lib", "...")
+	fixture_support.RequireText(fixture_support.Run([] text { "api", "check", "--baseline", "baseline.json", "--digest", digest, "lib"}, 1).Stdout, "\"status\":\"incompatible\"")
+}
+
+fn TestM65Case6543SemanticSnapshot() {
+	fixture_support.Require(raw.MkdirAll("snap/src", 493), "snap")
+	fixture_support.WriteText("snap/axiom.json", "{\n  \"schema\": 1,\n  \"package\": \"example.com/snap\",\n  \"release\": \"1.0.0\",\n  \"source\": \"src\",\n  \"dependencies\": {},\n  \"apiViews\": {}\n}\n")
+	fixture_support.WriteText("snap/src/main.ax", "module main\n\nfn Sum(values ...i32) -> int { return len(values)}\n\nfn main() -> i32 { return i32(Sum(1))}\n")
+	let snapshot text = fixture_support.Run([] text { "inspect", "--workspace", "snap", "--format", "json"}, 0).Stdout
+	fixture_support.RequireText(snapshot, "\"parameters\":[\"...i32\"]")
+}
+
+fn cost(function text) -> text {
+	let report text = fixture_support.Run([] text { "cost", "m65/6544-cost.ax", "main." + function, "--size", "buf"}, 0).Stdout
+	return fixture_support.JSONTextField(report, "class")
+}
+
+fn TestM65Case6544Cost() {
+	stage()
+	let functions[] text = [] text { "ByPlain", "ByLiteral", "ByScalars", "ByFixed", "BySpread", "ByOther", "ByWalk"}
+	let classes[] text = [] text { "constant", "constant", "constant", "constant", "linear", "unknown", "linear"}
+	for index := 0; index < len(functions); index ++ {
+		let class text = cost(functions[index])
+		fixture_support.Require(class == classes[index], "6544: " + functions[index] + " is " + class + ", expected " + classes[index])
+	}
+	let literal text = fixture_support.Run([] text { "cost", "m65/6544-cost.ax", "main.ByLiteral"}, 0).Stdout
+	let scalars text = fixture_support.Run([] text { "cost", "m65/6544-cost.ax", "main.ByScalars"}, 0).Stdout
+	fixture_support.RequireText(literal, "\"constant\":12,")
+	fixture_support.RequireText(scalars, "\"constant\":12,")
+	fixture_support.RequireText(fixture_support.Run([] text { "cost", "m65/6544-cost.ax", "main.ByOther", "--size", "buf"}, 0).Stdout, "spread of a slice other than the size parameter")
+}
+
+fn complexity(index int, body text) -> text {
+	let name text = "complexity" + text.FormatInt(index) + ".ax"
+	fixture_support.WriteText(name, "module main\n\n@complexity(\"constant\") {\n\tfn Sum(values ...i32) -> int { return len(values) }\n\tfn Use(buf []i32) -> int { " + body + " }\n}\n\n" +
+	"@complexity(\"linear\") {\n\tfn Once(buf []i32) -> int { return Sum(buf...) }\n}\n\nfn main() -> i32 { return 0 }\n")
+	return name
+}
+
+fn TestM65Case6545Complexity() {
+	fixture_support.Run([] text { "check", complexity(0, "let f [2]i32 = [2]i32{1, 2}; return Sum(1, 2) + Sum(f...)")}, 0)
+	fixture_support.RequireText(fixture_support.Run([] text { "check", complexity(1, "return Sum(buf...)")}, 1).Stderr, "AX107: complexity constant rejects loop")
+	fixture_support.RequireText(fixture_support.Run([] text { "check", complexity(2, "let r []i32 = []i32{buf...}; return len(r)")}, 1).Stderr, "AX107: complexity constant rejects loop")
+	fixture_support.WriteText("nested.ax", "module main\n\n@complexity(\"linear\") {\n\tfn Sum(values ...i32) -> int { return len(values) }\n\tfn Loop(buf []i32) -> int {\n\t\tvar n int = 0\n\t\tfor i := 0; i < 3; i++ { n += Sum(buf...) }\n\t\treturn n\n\t}\n}\n\nfn main() -> i32 { return 0 }\n")
+	fixture_support.RequireText(fixture_support.Run([] text { "check", "nested.ax"}, 1).Stderr, "AX107: complexity linear rejects nested loop")
+}

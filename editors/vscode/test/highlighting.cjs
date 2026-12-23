@@ -95,6 +95,10 @@ async function main() {
   check("return Twice!", "Twice!", "entity.name.function.macro.axiom");
   check("return Twice!", "|>", "keyword.operator.axiom");
   check("let mask", "0xff_ff", "constant.numeric.integer.axiom");
+  check("fn total", "...", "keyword.operator.axiom");
+  check("fn total", "i32", "support.type.primitive.axiom");
+  check("let each", "...", "keyword.operator.axiom");
+  check("return len([] i32", "...", "keyword.operator.axiom");
   check("let shown", "mask ", "string.interpolated.axiom");
   check("let shown", "${", "punctuation.section.embedded.begin.axiom");
   check("let shown", ":#010x", "constant.other.placeholder.axiom");
@@ -102,7 +106,7 @@ async function main() {
   check("let shown", ":4", "constant.other.placeholder.axiom");
   check("let shown", '"<3', "constant.other.placeholder.axiom");
   check("let shown", "width", "variable.other.axiom");
-  console.log("40 highlighting checks passed");
+  console.log("44 highlighting checks passed");
 }
 
 main().catch((error) => {

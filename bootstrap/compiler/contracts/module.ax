@@ -166,6 +166,61 @@ fn loopCount(node frontend.BodyNode, sizeBinding text) -> (int, bool) {
 	return 0, false
 }
 
+// literalCost prices a slice or array literal (M65): 1, plus 1 and the
+// expression for each listed element, plus N for a [N]T spread and a
+// linear term for a spread of the size parameter. Any other slice spread
+// has no proved bound.
+fn literalCost(analysis Analysis, function frontend.FunctionInfo, node frontend.BodyNode, sizeBinding text, depth int) -> Bound{
+	var work Bound = Bound{ C: 1, Site: node}
+	let elements[] frontend.BodyNode = node.Operands[1].Operands
+	for index := 0; index < len(elements) && len(work.Reason) == 0; index ++ {
+		let element frontend.BodyNode = elements[index]
+		if element.Kind == "spread" {
+			work = add(work, spreadCost(analysis, function, element, sizeBinding, depth), node)
+		} else {
+			work = add(add(work, Bound{ C: 1, Site: node}, node), analyzeNode(analysis, function, element, sizeBinding, depth), node)
+		}
+	}
+	return work
+}
+
+fn spreadCost(analysis Analysis, function frontend.FunctionInfo, spread frontend.BodyNode, sizeBinding text, depth int) -> Bound{
+	let source frontend.BodyNode = spread.Operands[0]
+	let operand Bound = analyzeNode(analysis, function, source, sizeBinding, depth)
+	let length int = arrayLength(source.Checked.Type)
+	if length >= 0 { return add(operand, Bound{ C: length, Site: spread}, spread)}
+	if len(sizeBinding) > 0 && source.Checked.Binding == sizeBinding { return add(operand, Bound{ L: 1, Site: spread}, spread)}
+	return unknown(spread, "spread of a slice other than the size parameter")
+}
+
+// arrayLength is N for a [N]T type, else -1.
+fn arrayLength(type text) -> int {
+	if len(type) < 3 || type[0] != '[' || type[1] < '0' || type[1] > '9' { return-1}
+	var length int = 0
+	for index := 1; index < len(type); index ++ {
+		if type[index] == ']' { return length}
+		if type[index] < '0' || type[index] > '9' { return-1}
+		length = length * 10 + int(type[index] - '0')
+	}
+	return-1
+}
+
+// sizedArgument reports an argument whose length is the caller's size:
+// the size binding itself, or a packed variadic literal whose only spread
+// is the size binding (M65).
+fn sizedArgument(argument frontend.BodyNode, callerSize text) -> bool {
+	if argument.Checked.Binding == callerSize { return true}
+	if argument.Kind != "composite" || argument.Declared.Kind != "slice" { return false}
+	let elements[] frontend.BodyNode = argument.Operands[1].Operands
+	var sized int = 0
+	for index := 0; index < len(elements); index ++ {
+		if elements[index].Kind != "spread" { continue}
+		if elements[index].Operands[0].Checked.Binding != callerSize { return false}
+		sized ++
+	}
+	return sized == 1
+}
+
 fn analyzeNode(analysis Analysis, function frontend.FunctionInfo, node frontend.BodyNode, sizeBinding text, depth int) -> Bound{
 	let kind text = node.Kind
 	if kind == "call" { return analyzeCall(analysis, function, node, sizeBinding, depth)}
@@ -204,6 +259,7 @@ fn analyzeNode(analysis Analysis, function frontend.FunctionInfo, node frontend.
 		}
 		return work
 	}
+	if kind == "composite" && node.Declared.Kind == "slice" { return literalCost(analysis, function, node, sizeBinding, depth)}
 	if kind == "binary" {
 		for index := 0; index < len(node.Operands); index ++ {
 			if ! scalar(node.Operands[index].Checked.Type) {
@@ -247,7 +303,7 @@ fn analyzeCall(analysis Analysis, function frontend.FunctionInfo, node frontend.
 	var calleeSize text = ""
 	for index := 0; index < len(callee.Params) && index + 1 < len(node.Operands); index ++ {
 		let formal frontend.ParameterInfo = callee.Params[index]
-		if len(callerSize) > 0 && node.Operands[index + 1].Checked.Binding == callerSize && prefix(formal.Type, "[]") {
+		if len(callerSize) > 0 && sizedArgument(node.Operands[index + 1], callerSize) && prefix(formal.Type, "[]") {
 			if len(callee.CostSize) == 0 || callee.CostSize == formal.Name{ calleeSize = formal.Name}
 		}
 	}
