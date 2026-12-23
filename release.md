@@ -4,6 +4,17 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## Idea 59 · Stage-0 qualification
+
+- `axiom qualify release` builds generation 1 with a stage-0 compiler and
+  linker: the seed's runner runs the seed compiler to build the new
+  compiler, which then builds generation 1. A change to the artifact format
+  is now qualified straight from the existing seed, with no bridge release
+  and no seed refresh.
+- `axiom qualify plan` shows the two new stages, `compiler-g0` and
+  `linker-g0`. Each release does one more compile, a few seconds.
+- No change to the language, the runner or the artifact format.
+
 ## M64 · Adapter tracing
 
 - The opt-in runtime scope trace (`AXIOM_SCOPE_TRACE_CONFIG`) now covers
