@@ -1,0 +1,42 @@
+module m67SlicePermissions
+use std.test
+use fixture_support
+
+fn accepts(source text) {
+	fixture_support.WriteText("main.ax", "module main\n" + source)
+	fixture_support.Run([] text { "check", "main.ax"}, 0)
+}
+
+fn rejects(source text, message text) {
+	fixture_support.WriteText("main.ax", "module main\n" + source)
+	let outcome test.CommandResult = fixture_support.Run([] text { "check", "main.ax"}, 1)
+	fixture_support.RequireText(outcome.Stderr, message)
+}
+
+fn TestM67Case6711SlicePermissionSyntax() {
+	fixture_support.Stage("m67-read-only-slice-parameters/6711-syntax/main.ax", "source.ax")
+	fixture_support.Run([] text { "fmt", "--check", "source.ax"}, 0)
+	fixture_support.Run([] text { "build", "-o", "source.axb", "source.ax"}, 0)
+	fixture_support.Run([] text { "run", "source.axb"}, 0)
+	rejects("fn F(values mut i32) {}\n", "mut requires a slice parameter")
+	rejects("fn F(values mut mut []i32) {}\n", "expected identifier")
+	rejects("fn F(values mut ...i32) {}\n", "nonvariadic slice parameter")
+	rejects("macro F(values mut []i32) -> i32 { return 1 }\n", "nonvariadic slice parameter")
+	rejects("fn F() -> mut []i32 { return []i32{} }\n", "expected identifier")
+	rejects("fn F() { let values mut []i32 = []i32{} }\n", "expected identifier")
+	rejects("type Values struct { data mut []i32 }\n", "expected identifier")
+	rejects("type Values = mut []i32\n", "expected identifier")
+}
+
+fn TestM67Case6712InvariantFunctionPermissions() {
+	accepts("type Callback = fn(mut []i32)\nfn Write(values mut []i32) {}\nfn Apply(f Callback, values mut []i32) { f(mut values) }\nfn Check() { let values = []i32{0}; Apply(Write, mut values) }\n")
+	rejects("fn Writer(values mut []i32) {}\nfn Check() { let reader fn([]i32) = Writer }\n", "fn(mut []i32)")
+	rejects("fn Reader(values []i32) {}\nfn Check() { let writer fn(mut []i32) = Reader }\n", "fn(mut []i32)")
+}
+
+fn TestM67Case6713SliceWriteGrants() {
+	accepts("fn W(values mut []i32) {}\nfn Check() { let choices = []fn(mut []i32){W}; choices[0](mut []i32{0}) }\n")
+	rejects("fn W(values mut []i32) {}\nfn Check() { W([]i32{0}) }\n", "pass the argument with mut")
+	rejects("fn R(values []i32) {}\nfn Check() { R(mut []i32{0}) }\n", "remove mut")
+	rejects("fn Check() { len(mut []i32{0}) }\n", "remove mut")
+}

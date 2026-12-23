@@ -29,7 +29,14 @@ async function main() {
   });
   const grammar = await registry.loadGrammar(contribution.scopeName);
   assert.equal(contribution.scopeName, "source.axiom");
-  const lines = readFileSync(path.join(__dirname, "highlighting.ax"), "utf8").split("\n");
+  const lines = [
+    ...readFileSync(path.join(__dirname, "highlighting.ax"), "utf8").split("\n"),
+    "fn write(values mut []i32) { values[0] = 42 }",
+    "fn forward(values mut []i32) {",
+    "  let callback fn(mut []i32) = write",
+    "  callback(mut values)",
+    "}"
+  ];
   let state = INITIAL;
   const tokens = lines.map((line) => {
     const result = grammar.tokenizeLine(line, state);
@@ -99,6 +106,9 @@ async function main() {
   check("fn total", "i32", "support.type.primitive.axiom");
   check("let each", "...", "keyword.operator.axiom");
   check("return len([] i32", "...", "keyword.operator.axiom");
+  check("fn write", "mut", "storage.modifier.axiom");
+  check("let callback", "mut", "storage.modifier.axiom");
+  check("callback(mut", "mut", "storage.modifier.axiom");
   check("let shown", "mask ", "string.interpolated.axiom");
   check("let shown", "${", "punctuation.section.embedded.begin.axiom");
   check("let shown", ":#010x", "constant.other.placeholder.axiom");
@@ -106,7 +116,7 @@ async function main() {
   check("let shown", ":4", "constant.other.placeholder.axiom");
   check("let shown", '"<3', "constant.other.placeholder.axiom");
   check("let shown", "width", "variable.other.axiom");
-  console.log("44 highlighting checks passed");
+  console.log("47 highlighting checks passed");
 }
 
 main().catch((error) => {
