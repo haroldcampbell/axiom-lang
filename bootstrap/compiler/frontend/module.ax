@@ -39,6 +39,9 @@ type ParameterInfo struct {
 	Start int
 	End int
 	TypeEnd int
+	// Variadic: declared name ...T, the final parameter; Type is []T
+	// (M65 prototype).
+	Variadic bool
 }
 
 type TypeParameterInfo struct {
@@ -346,6 +349,9 @@ type ExpressionInfo struct {
 	EnumTag text
 	IntegerParameter text
 	IntegerBindings[] IntegerBinding
+	// Spread: a call argument or literal element written value...; Type is
+	// the spread collection's (M65 prototype).
+	Spread bool
 }
 
 type IntegerBinding struct {
@@ -2075,13 +2081,14 @@ fn declarationFunction(cursor Cursor, path text, source text, module text) -> Fu
 		let parameterStart int = cursor.Token.Start
 		let parameter text = identifier(cursor)
 		let parameterEnd int = previousEnd(cursor)
-		let parameterType text = parseType(cursor)
+		let parameterType, variadic = readParameterType(cursor)
 		if names[parameter]{ fail(cursor, parameterStart, parameterEnd, "duplicate parameter " + parameter)}
 		names[parameter] = true
-		params = append(params, ParameterInfo{ Name: parameter, Type: parameterType, SourceType: parameterType, Start: parameterStart, End: parameterEnd, TypeEnd: previousEnd(cursor)})
+		params = append(params, ParameterInfo{ Name: parameter, Type: parameterType, SourceType: parameterType, Start: parameterStart, End: parameterEnd, TypeEnd: previousEnd(cursor), Variadic: variadic})
 		if cursor.Token.Value == "," { advance(cursor)} else { break}
 	}
 	expect(cursor, ")")
+	checkVariadicParameters(cursor, params, macroDeclaration)
 	var results[] text = [] text {}
 	var resultStart int = 0
 	var resultEnd int = 0
@@ -2120,6 +2127,45 @@ fn parseType(cursor Cursor) -> text {
 	return parseTypeSyntax(cursor).Canonical
 }
 
+// readParameterType reads a parameter's type: T, or ...T for a variadic
+// parameter, whose binding has type []T (M65 prototype).
+fn readParameterType(cursor Cursor) -> (text, bool) {
+	if cursor.Token.Value != "..." { return parseType(cursor), false}
+	advance(cursor)
+	return "[]" + parseType(cursor), true
+}
+
+// checkVariadicParameters allows one variadic parameter, the last, and
+// none in a macro (M65 prototype).
+fn checkVariadicParameters(cursor Cursor, params[] ParameterInfo, macroDeclaration bool) {
+	for index := 0; index < len(params); index ++ {
+		let parameter ParameterInfo = params[index]
+		if ! parameter.Variadic{ continue}
+		if macroDeclaration { fail(cursor, parameter.Start, parameter.TypeEnd, "a macro parameter cannot be variadic")}
+		if index != len(params) - 1 { fail(cursor, parameter.Start, parameter.TypeEnd, "variadic parameter " + parameter.Name + " must be the last parameter")}
+	}
+}
+
+// readFunctionTypeParameter reads one parameter of a function type:
+// T, or ...T for a variadic one, spelled ...T in the canonical type.
+fn readFunctionTypeParameter(cursor Cursor) -> text {
+	if cursor.Token.Value != "..." { return parseType(cursor)}
+	advance(cursor)
+	return "..." + parseType(cursor)
+}
+
+fn checkVariadicTypeParameters(cursor Cursor, params[] text) {
+	for index := 0; index + 1 < len(params); index ++ {
+		if hasPrefix(params[index], "...") { fail(cursor, cursor.Token.Start, cursor.Token.End, "only the last parameter of a function type can be variadic")}
+	}
+}
+
+// variadicElement is T for a variadic parameter type ...T, else "".
+fn variadicElement(value text) -> text {
+	if hasPrefix(value, "...") { return value[3:]}
+	return ""
+}
+
 fn parseTypeSyntax(cursor Cursor) -> TypeSyntax{
 	if cursor.Token.Value == "*" {
 		advance(cursor)
@@ -2153,10 +2199,11 @@ fn parseTypeSyntax(cursor Cursor) -> TypeSyntax{
 		expect(cursor, "(")
 		var params[] text = [] text {}
 		for cursor.Token.Value != ")" && cursor.Token.Value != "eof" && ! cursor.Failed{
-			params = append(params, parseType(cursor))
+			params = append(params, readFunctionTypeParameter(cursor))
 			if cursor.Token.Value == "," { advance(cursor)} else { break}
 		}
 		expect(cursor, ")")
+		checkVariadicTypeParameters(cursor, params)
 		var results[] text = [] text {}
 		if cursor.Token.Value == "->" {
 			advance(cursor)
@@ -2479,7 +2526,11 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 			pos ++
 			var symbol text = singles[currentByte]
 			var precedence int = precedences[currentByte]
-			if pos < length && classes[source[pos]] == 0 && joinsSymbol(currentByte, source[pos]) {
+			if currentByte == '.' && ellipsisAt(source, start) {
+				pos = start + 3
+				symbol = "..."
+				precedence = 0
+			} else if pos < length && classes[source[pos]] == 0 && joinsSymbol(currentByte, source[pos]) {
 				pos ++
 				symbol = source[start: pos]
 				precedence = lexPrecedence(currentByte, symbol)
@@ -2514,6 +2565,14 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 	}
 	tokens = append(tokens, FrontToken{ Kind: "eof", Value: "eof", Start: length, End: length})
 	return tokens, true, 0, 0, ""
+}
+
+// ellipsisAt reports "..." at pos, one token: a variadic parameter's
+// marker or a spread (M65 prototype).
+fn EllipsisAt(source text, pos int) -> bool { return ellipsisAt(source, pos)}
+
+fn ellipsisAt(source text, pos int) -> bool {
+	return pos + 2 < len(source) && source[pos] == '.' && source[pos + 1] == '.' && source[pos + 2] == '.'
 }
 
 fn joinsSymbol(first byte, next byte) -> bool {
@@ -3485,6 +3544,28 @@ fn readExpressions(parser BodyParser) -> [] BodyNode{
 	return values
 }
 
+// readArguments reads a call's arguments, each of which can end with
+// ... to spread a collection (M65 prototype).
+fn readArguments(parser BodyParser) -> [] BodyNode{
+	let cursor Cursor = parser.Cursor
+	var values[] BodyNode = [] BodyNode{ readSpread(parser, readExpression(parser, 1))}
+	for cursor.Token.Value == "," && ! cursor.Failed{
+		advance(cursor)
+		values = append(values, readSpread(parser, readExpression(parser, 1)))
+	}
+	return values
+}
+
+// readSpread wraps value in a spread node when ... follows it. The spread
+// applies to the whole argument or element, so it has no precedence.
+fn readSpread(parser BodyParser, value BodyNode) -> BodyNode{
+	let cursor Cursor = parser.Cursor
+	if cursor.Token.Value != "..." { return value}
+	let token FrontToken = cursor.Token
+	advance(cursor)
+	return BodyNode{ Kind: "spread", Token: token, End: token.End, Operands: [] BodyNode{ value}}
+}
+
 fn readExpression(parser BodyParser, minimum int) -> BodyNode{
 	var input BodyNode = readBinaryExpression(parser, minimum)
 	if minimum != 1 { return input}
@@ -3690,7 +3771,7 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode{
 			advance(cursor)
 			var args[] BodyNode = [] BodyNode{ node}
 			if cursor.Token.Value != ")" {
-				let expressions[] BodyNode = readExpressions(parser)
+				let expressions[] BodyNode = readArguments(parser)
 				for index := 0; index < len(expressions); index ++ { args = append(args, expressions[index])}
 			}
 			expect(cursor, ")")
@@ -3755,11 +3836,12 @@ fn readFunctionLiteral(parser BodyParser, token FrontToken) -> BodyNode{
 	for cursor.Token.Value != ")" && cursor.Token.Value != "eof" && ! cursor.Failed{
 		let name FrontToken = cursor.Token
 		identifier(cursor)
-		let paramType text = parseType(cursor)
-		params = append(params, ParameterInfo{ Name: name.Value, Type: paramType, Start: name.Start, End: name.End})
+		let paramType, variadic = readParameterType(cursor)
+		params = append(params, ParameterInfo{ Name: name.Value, Type: paramType, Start: name.Start, End: name.End, Variadic: variadic})
 		if cursor.Token.Value == "," { advance(cursor)} else { break}
 	}
 	expect(cursor, ")")
+	checkVariadicParameters(cursor, params, false)
 	var results[] text = [] text {}
 	if cursor.Token.Value == "->" { advance(cursor); results = append(results, parseType(cursor))}
 	let body BodyNode = readFunctionBody(parser)
@@ -3772,7 +3854,7 @@ fn readComposite(parser BodyParser, token FrontToken, typeEnd int, declared Type
 	expect(cursor, "{")
 	var items[] BodyNode = [] BodyNode{}
 	for cursor.Token.Value != "}" && cursor.Token.Value != "eof" && ! cursor.Failed{
-		let first BodyNode = readExpression(parser, 1)
+		let first BodyNode = readSpread(parser, readExpression(parser, 1))
 		if cursor.Token.Value == ":" {
 			let colon FrontToken = cursor.Token
 			advance(cursor)
@@ -5247,8 +5329,8 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		context.Callee = outerCallee
 		// A parameter's type is a literal expression argument's context.
 		var parameters[] text = [] text {}
-		if hasPrefix(callable.Type, "fn(") && literalArgument(node.Operands[1:]) { parameters = callSignature(context.Program, callable.Type).Expected}
-		let arguments[] ExpressionInfo = checkExpressionsAs(context, node.Operands[1:], parameters)
+		if hasPrefix(callable.Type, "fn(") && literalArgument(node.Operands[1:]) { parameters = argumentContexts(callSignature(context.Program, callable.Type).Expected, len(node.Operands) - 1)}
+		let arguments[] ExpressionInfo = checkArgumentsAs(context, node.Operands[1:], parameters)
 		if ! checkNamedCall(context, named, callable) {
 			return ExpressionInfo{ Type: "any", Start: callable.Start, End: node.End}
 		}
@@ -5285,7 +5367,14 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			if target == "i32" && len(argument.WideLiteral) == 0 && node.FixedCast == 0 { node.FixedCast = 32}
 			node.IntegerConversion = node.FixedCast > 0
 		}
-		return callExpression(context, callable, node.Operands[1:], arguments, callable.Start, node.End)
+		let called ExpressionInfo = callExpression(context, callable, node.Operands[1:], arguments, callable.Start, node.End)
+		packVariadicCall(context, node, callable)
+		return called
+	}
+	if node.Kind == "spread" {
+		reject(context.Program, context.Function.Path, context.Function.Source, node.Operands[0].Token.Start, node.End, "AX102",
+		"... spreads only a call's variadic arguments, append's elements or a slice or array literal's elements", "checker")
+		return checkSpread(context, node, "")
 	}
 	if node.Kind == "select" {
 		let resolved ExpressionInfo = checkSelect(context, node)
@@ -5334,6 +5423,7 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		// An array literal has exactly N elements, and array and slice
 		// literals take no keys (M55-EQ-05).
 		let isMap bool = hasPrefix(node.Declared.Canonical, "map[")
+		if ! isMap && hasSpread(elements) { return checkSpreadLiteral(context, node, elements)}
 		if node.Declared.Kind == "slice" && node.Declared.Length >= 0 && len(elements) != node.Declared.Length{
 			reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102",
 			"array literal " + node.Declared.Canonical + " needs exactly " + raw.Decimal(node.Declared.Length) + " elements, found " + raw.Decimal(len(elements)), "checker")
@@ -5355,6 +5445,219 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		return ExpressionInfo{ Type: node.Declared.Canonical, Start: token.Start, End: node.End}
 	}
 	return ExpressionInfo{ Type: "any", Start: token.Start, End: node.End}
+}
+
+// M65 prototype: variadic calls and collection-literal spread.
+//
+// A variadic call F(a, b, xs...) to fn F(first T0, rest ...T) is checked
+// as F(a, []T{b, xs...}): its variadic arguments are written as the
+// elements of a []T literal, and packVariadicCall rewrites the call so.
+
+fn hasSpread(nodes[] BodyNode) -> bool {
+	for index := 0; index < len(nodes); index ++ { if nodes[index].Kind == "spread" { return true}}
+	return false
+}
+
+// checkSpread checks a spread's collection; wanted is the element type it
+// must supply, or "" when unknown.
+fn checkSpread(context SemanticContext, node BodyNode, wanted text) -> ExpressionInfo{
+	var checked ExpressionInfo = checkExpression(context, node.Operands[0])
+	checked.Spread = true
+	checked.End = node.End
+	node.Checked = checked
+	return checked
+}
+
+// checkArgumentsAs is checkExpressionsAs for call arguments, any of which
+// can be a spread.
+fn checkArgumentsAs(context SemanticContext, nodes[] BodyNode, wanted[] text) -> [] ExpressionInfo{
+	var values[] ExpressionInfo = [] ExpressionInfo{}
+	for index := 0; index < len(nodes); index ++ {
+		var type text = ""
+		if index < len(wanted) { type = wanted[index]}
+		if nodes[index].Kind == "spread" { values = append(values, checkSpread(context, nodes[index], type))
+		} else { values = append(values, checkExpressionAs(context, nodes[index], type))}
+	}
+	return values
+}
+
+// argumentContexts gives each of count arguments its parameter's type; a
+// variadic ...T gives T to each argument from its position on.
+fn argumentContexts(expected[] text, count int) -> [] text {
+	if len(expected) == 0 || ! hasPrefix(expected[len(expected) - 1], "...") { return expected}
+	var contexts[] text = [] text {}
+	for index := 0; index < count; index ++ {
+		if index < len(expected) - 1 { contexts = append(contexts, expected[index])
+		} else { contexts = append(contexts, expected[len(expected) - 1][3:])}
+	}
+	return contexts
+}
+
+// spreadAccepted refuses a spread argument unless the callee is variadic
+// or append. A spread in a variadic call is checked by
+// checkVariadicArguments.
+fn spreadAccepted(context SemanticContext, callable ExpressionInfo, arguments[] ExpressionInfo) -> bool {
+	for index := 0; index < len(arguments); index ++ {
+		if ! arguments[index].Spread{ continue}
+		if callable.Type == "builtin:append" && index > 0 { continue}
+		if hasPrefix(callable.Type, "fn(") {
+			let expected[] text = callSignature(context.Program, callable.Type).Expected
+			if len(expected) > 0 && hasPrefix(expected[len(expected) - 1], "...") { continue}
+		}
+		var message text = "... needs a variadic parameter; " + callableName(callable) + " has none"
+		if callable.Type == "builtin:append" { message = "append's first argument is the slice it grows and cannot be spread"}
+		reject(context.Program, context.Function.Path, context.Function.Source, arguments[index].Start, arguments[index].End, "AX102", message, "checker")
+		return false
+	}
+	return true
+}
+
+fn callableName(callable ExpressionInfo) -> text {
+	if hasPrefix(callable.Type, "builtin:") { return callable.Type[8:]}
+	if hasPrefix(callable.Type, "type:") { return "the conversion"}
+	if len(callable.Name) > 0 { return finalName(callable.Name)}
+	return "the function"
+}
+
+// checkVariadicArguments checks a call to fn(P0, ..., ...T): the fixed
+// parameters as usual, then each remaining argument as an element of T
+// or a spread of a [N]T or []T.
+fn checkVariadicArguments(context SemanticContext, callable ExpressionInfo, expected[] text, nodes[] BodyNode, arguments[] ExpressionInfo) {
+	let fixed int = len(expected) - 1
+	let element text = expected[fixed][3:]
+	if len(arguments) < fixed {
+		reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "wrong argument count: " + callableName(callable) + " needs at least " + raw.Decimal(fixed), "checker")
+	}
+	for index := 0; index < len(arguments) && len(arguments) >= fixed && ! context.Program.Failed; index ++ {
+		let actual ExpressionInfo = arguments[index]
+		if index < fixed {
+			if actual.Spread{
+				reject(context.Program, context.Function.Path, context.Function.Source, actual.Start, actual.End, "AX102", "... can only fill the variadic parameter; argument " + raw.Decimal(index + 1) + " is fixed", "checker")
+			} else if ! checkAssignment(context, expected[index], nodes, index, actual) {
+				rejectType(context, actual, "cannot use " + actual.Type + " as " + expected[index] + " argument", diagnostics.Detail{ Kind: "type.argument", Expected: expected[index], Actual: actual.Type, Argument: index + 1})
+			}
+			continue
+		}
+		if actual.Spread{
+			checkSpreadSource(context, element, actual, "variadic")
+		} else if ! checkAssignment(context, element, nodes, index, actual) {
+			var message text = "cannot use " + actual.Type + " as " + element + " argument"
+			if spreadable(actual.Type, element) && element != "any" && element != "interface" { message += "; write ... after it to pass its elements"}
+			rejectType(context, actual, message, diagnostics.Detail{ Kind: "type.argument", Expected: element, Actual: actual.Type, Argument: index + 1})
+		}
+	}
+}
+
+// spreadable reports a [N]T or []T whose element type is exactly T.
+fn spreadable(source text, element text) -> bool {
+	if ! hasPrefix(source, "[") { return false}
+	return normalizeType(indexedType(source)) == normalizeType(element)
+}
+
+// checkSpreadSource checks that a spread supplies elements of exactly the
+// type wanted: no conversion is applied to spread elements.
+fn checkSpreadSource(context SemanticContext, wanted text, actual ExpressionInfo, where text) -> bool {
+	if spreadable(actual.Type, wanted) { return true}
+	var message text = "... needs a [N]" + wanted + " or []" + wanted + "; got " + actual.Type
+	if actual.Type == "any" || actual.Type == "interface" { message = "... needs a typed array or slice; got " + actual.Type}
+	if actual.Type == "text" && wanted == "byte" { message += "; convert with []byte(value)"}
+	reject(context.Program, context.Function.Path, context.Function.Source, actual.Start, actual.End, "AX102", message, "checker")
+	return false
+}
+
+// checkSpreadLiteral checks a slice or array literal with at least one
+// spread element. A fixed array's length must be known from the types:
+// its spreads must be fixed arrays, and the elements must add up to N.
+fn checkSpreadLiteral(context SemanticContext, node BodyNode, elements[] BodyNode) -> ExpressionInfo{
+	let token FrontToken = node.Token
+	let wanted text = indexedType(node.Declared.Canonical)
+	let fixedLength bool = node.Declared.Kind == "slice" && node.Declared.Length >= 0
+	if node.Declared.Kind != "slice" {
+		reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102", "... spreads into a slice or array literal; " + node.Declared.Canonical + " is not one", "checker")
+		return ExpressionInfo{ Type: node.Declared.Canonical, Start: token.Start, End: node.End}
+	}
+	var count int = 0
+	for index := 0; index < len(elements) && ! context.Program.Failed; index ++ {
+		let element BodyNode = elements[index]
+		if element.Kind == "keyed" {
+			reject(context.Program, context.Function.Path, context.Function.Source, element.Operands[0].Token.Start, element.End, "AX102", "array and slice literal elements take no keys", "checker")
+			continue
+		}
+		if element.Kind != "spread" {
+			checkFixedElement(context, element, wanted)
+			count ++
+			continue
+		}
+		let checked ExpressionInfo = checkSpread(context, element, wanted)
+		if ! checkSpreadSource(context, wanted, checked, "literal") { continue}
+		if fixedLength {
+			let length int = staticArrayLength(checked.Type)
+			if length < 0 {
+				reject(context.Program, context.Function.Path, context.Function.Source, checked.Start, checked.End, "AX102",
+				"a spread in " + node.Declared.Canonical + " needs a fixed array, whose length is known; got " + checked.Type, "checker")
+			}
+			count += length
+		}
+	}
+	if fixedLength && ! context.Program.Failed && count != node.Declared.Length{
+		reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102",
+		"array literal " + node.Declared.Canonical + " needs exactly " + raw.Decimal(node.Declared.Length) + " elements, found " + raw.Decimal(count), "checker")
+	}
+	return ExpressionInfo{ Type: node.Declared.Canonical, Start: token.Start, End: node.End}
+}
+
+// staticArrayLength is N for a [N]T type, else -1.
+fn staticArrayLength(type text) -> int {
+	let close int = fixedArrayLength(type)
+	if close == 0 { return-1}
+	return decimal(type[1: close - 1])
+}
+
+// inferVariadicArguments infers type arguments from each argument: a
+// variadic []T parameter matches each later argument with T, and a spread
+// argument with its element type.
+fn inferVariadicArguments(params[] ParameterInfo, arguments[] ExpressionInfo, parameters map[text] bool, bindings map[text] text) {
+	let variadic bool = len(params) > 0 && params[len(params) - 1].Variadic
+	for index := 0; index < len(arguments) && (index < len(params) || variadic); index ++ {
+		var at int = index
+		if at >= len(params) { at = len(params) - 1}
+		let parameter ParameterInfo = params[at]
+		var pattern text = parameter.Type
+		var actual text = arguments[index].Type
+		if parameter.Variadic{
+			pattern = pattern[2:]
+			if arguments[index].Spread{ actual = indexedType(actual)}
+		}
+		inferGenericType(pattern, actual, parameters, bindings)
+	}
+}
+
+// packVariadicCall rewrites a checked call to a variadic function: its
+// variadic arguments become one []T literal argument, which the emitter
+// builds like any other literal.
+fn packVariadicCall(context SemanticContext, node BodyNode, callable ExpressionInfo) -> bool {
+	if context.Program.Failed || ! hasPrefix(callable.Type, "fn(") { return false}
+	let expected[] text = callSignature(context.Program, callable.Type).Expected
+	if len(expected) > 0 && hasPrefix(expected[len(expected) - 1], "...") && len(node.Operands) >= len(expected) { packArguments(node, expected); return true}
+	return false
+}
+
+fn packArguments(node BodyNode, expected[] text) {
+	let fixed int = len(expected) - 1
+	let sliceType text = "[]" + expected[fixed][3:]
+	var items[] BodyNode = [] BodyNode{}
+	for index := fixed + 1; index < len(node.Operands); index ++ { items = append(items, node.Operands[index])}
+	var token FrontToken = node.Token
+	if len(items) > 0 { token = items[0].Token}
+	let declared TypeSyntax = TypeSyntax{ Kind: "slice", Canonical: sliceType, Length: - 1}
+	let checked ExpressionInfo = ExpressionInfo{ Type: sliceType, Start: token.Start, End: node.End}
+	let pack BodyNode = BodyNode{ Kind: "composite", Token: token, End: node.End, Declared: declared, Checked: checked, Operands: [] BodyNode{
+			BodyNode{ Kind: "type", Token: token, End: token.End, Declared: declared, Checked: ExpressionInfo{ Type: "type:" + sliceType}},
+			BodyNode{ Kind: "elements", Token: token, Operands: items},
+		}}
+	var operands[] BodyNode = [] BodyNode{}
+	for index := 0; index <= fixed; index ++ { operands = append(operands, node.Operands[index])}
+	node.Operands = append(operands, pack)
 }
 
 fn checkFixedElement(context SemanticContext, node BodyNode, wanted text) {
@@ -5527,8 +5830,8 @@ fn checkFunctionLiteral(context SemanticContext, node BodyNode) -> ExpressionInf
 	var paramTypes[] text = [] text {}
 	for index := 0; index < len(node.Params); index ++ {
 		node.Params[index].Type = expandDeclaredType(context.Program, context.Unit, node.Params[index].Type, context.Function.TypeParameters, node.Params[index].Start, node.Params[index].End)
-		paramTypes = append(paramTypes, node.Params[index].Type)
 	}
+	paramTypes = parameterTypes(node.Params)
 	for index := 0; index < len(node.Results); index ++ {
 		node.Results[index] = expandDeclaredType(context.Program, context.Unit, node.Results[index], context.Function.TypeParameters, node.Token.Start, node.End)
 	}
@@ -5723,6 +6026,7 @@ fn inferGenericType(pattern text, actual text, parameters map[text] bool, bindin
 		return assignable(bindings[pattern], concrete) && assignable(concrete, bindings[pattern])
 	}
 	if hasPrefix(pattern, "*") && hasPrefix(actual, "*") { return inferGenericType(pattern[1:], actual[1:], parameters, bindings)}
+	if hasPrefix(pattern, "...") && hasPrefix(actual, "...") { return inferGenericType(pattern[3:], actual[3:], parameters, bindings)}
 	if hasPrefix(pattern, "[]") && hasPrefix(actual, "[]") { return inferGenericType(pattern[2:], actual[2:], parameters, bindings)}
 	if hasPrefix(pattern, "[") && hasPrefix(actual, "[") {
 		let patternElement text = indexedType(pattern)
@@ -5753,6 +6057,7 @@ fn inferGenericType(pattern text, actual text, parameters map[text] bool, bindin
 fn substituteGenericType(value text, bindings map[text] text) -> text {
 	if bindings[value] != "" { return bindings[value]}
 	if hasPrefix(value, "*") { return "*" + substituteGenericType(value[1:], bindings)}
+	if hasPrefix(value, "...") { return "..." + substituteGenericType(value[3:], bindings)}
 	if hasPrefix(value, "[]") { return "[]" + substituteGenericType(value[2:], bindings)}
 	if hasPrefix(value, "[") {
 		var close int = 1
@@ -5810,11 +6115,7 @@ fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, e
 			bindings[declared.TypeParameters[index].Name] = expandDeclaredType(context.Program, context.Unit, explicit[index], context.Function.TypeParameters, callable.Start, callable.End)
 		}
 	} else {
-		var count int = len(arguments)
-		if len(declared.Params) < count { count = len(declared.Params)}
-		for index := 0; index < count; index ++ {
-			inferGenericType(declared.Params[index].Type, arguments[index].Type, parameters, bindings)
-		}
+		inferVariadicArguments(declared.Params, arguments, parameters, bindings)
 	}
 	var integers[] IntegerBinding = [] IntegerBinding{}
 	let declaredUnitIndex int = context.Program.UnitByPath[declared.Path] - 1
@@ -5850,6 +6151,7 @@ fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, e
 }
 
 fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] BodyNode, arguments[] ExpressionInfo, start int, end int) -> ExpressionInfo{
+	if ! spreadAccepted(context, callable, arguments) { return ExpressionInfo{ Type: "any", Start: start, End: end}}
 	if callable.Type == "builtin:len" || callable.Type == "builtin:copy" { return ExpressionInfo{ Type: "int", Start: start, End: end}}
 	if callable.Type == "builtin:cap" {
 		if len(arguments) != 1 || ! hasPrefix(arguments[0].Type, "[") && arguments[0].Type != "any" {
@@ -5874,7 +6176,9 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] Body
 		if len(arguments) == 0 { return ExpressionInfo{ Type: "any", Start: start, End: end}}
 		let element text = indexedType(arguments[0].Type)
 		for index := 1; index < len(arguments) && element != ""; index ++ {
-			if ! checkAssignment(context, element, nodes, index, arguments[index]) {
+			if arguments[index].Spread{
+				checkSpreadSource(context, element, arguments[index], "append")
+			} else if ! checkAssignment(context, element, nodes, index, arguments[index]) {
 				reject(context.Program, context.Function.Path, context.Function.Source, arguments[index].Start, arguments[index].End, "AX102", "append requires an element of type " + sourceName(context.Unit, element), "checker")
 			}
 		}
@@ -5904,7 +6208,9 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] Body
 	if hasPrefix(callable.Type, "fn(") {
 		let signature CallSignature = callSignature(context.Program, callable.Type)
 		let expected[] text = signature.Expected
-		if len(arguments) != len(expected) {
+		if len(expected) > 0 && hasPrefix(expected[len(expected) - 1], "...") {
+			checkVariadicArguments(context, callable, expected, nodes, arguments)
+		} else if len(arguments) != len(expected) {
 			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "wrong argument count", "checker")
 		} else {
 			for index := 0; index < len(arguments); index ++ {
@@ -6243,9 +6549,19 @@ fn rejectPackageView(program FrontProgram, unit UnitInfo, declarationPath text, 
 }
 
 fn signatureType(function FunctionInfo) -> text {
-	var params[] text = [] text {}
-	for index := 0; index < len(function.Params); index ++ { params = append(params, function.Params[index].Type)}
-	return functionType(params, function.Results)
+	return functionType(parameterTypes(function.Params), function.Results)
+}
+
+// parameterTypes are the parameters' types as a function type spells
+// them: a variadic []T is ...T (M65 prototype).
+fn parameterTypes(params[] ParameterInfo) -> [] text {
+	var types[] text = [] text {}
+	for index := 0; index < len(params); index ++ {
+		var type text = params[index].Type
+		if params[index].Variadic && hasPrefix(type, "[]") { type = "..." + type[2:]}
+		types = append(types, type)
+	}
+	return types
 }
 
 fn expandDeclaredType(program FrontProgram, unit UnitInfo, value text, parameters[] TypeParameterInfo, start int, end int) -> text {
@@ -6265,6 +6581,7 @@ fn expandDeclaredType(program FrontProgram, unit UnitInfo, value text, parameter
 fn expandTypeValue(program FrontProgram, unit UnitInfo, value text, bindings map[text] text, active map[text] bool, start int, end int) -> text {
 	if bindings[value] != "" { return bindings[value]}
 	if hasPrefix(value, "*") { return "*" + expandTypeValue(program, unit, value[1:], bindings, active, start, end)}
+	if hasPrefix(value, "...") { return "..." + expandTypeValue(program, unit, value[3:], bindings, active, start, end)}
 	if hasPrefix(value, "[") {
 		var close int = 1
 		for close < len(value) && value[close] != ']' { close ++}

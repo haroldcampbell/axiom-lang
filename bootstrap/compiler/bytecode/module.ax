@@ -1237,6 +1237,7 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	let kind text = typeKind(node.Checked.Type)
 	if kind != "bytes" && kind != "words" || len(node.EnumDefaults) > 0 { return fail(e, node.Token.Start, "composite " + node.Checked.Type + " in " + e.Module)}
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
+	if spreadElements(elements) { return spreadComposite(e, node, elements, target)}
 	let element text = anyElements(e, node.Checked.Type)
 	let array int = temp(e)
 	let length int = temp(e)
@@ -1251,6 +1252,78 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 		emit(e, 29, array, position, value)
 	}
 	emit(e, 3, target, array, 0)
+	return true
+}
+
+// M65 prototype: spread elements. A literal with a spread is built in
+// order into a new slice: a leading spread is copied whole (ACLONE), and
+// every later element is appended (APPEND), a spread's elements in a loop
+// that reads its length once. Each spread is read when it is reached, so
+// a later element that grows a spread slice does not change what it gave.
+
+fn spreadElements(elements[] frontend.BodyNode) -> bool {
+	for index := 0; index < len(elements); index ++ { if elements[index].Kind == "spread" { return true}}
+	return false
+}
+
+fn spreadComposite(e Emitter, node frontend.BodyNode, elements[] frontend.BodyNode, target int) -> bool {
+	let saved int = e.Next
+	let element text = anyElements(e, node.Checked.Type)
+	let array int = temp(e)
+	var start int = 0
+	if elements[0].Kind == "spread" {
+		let source frontend.BodyNode = elements[0].Operands[0]
+		let value, ok = operand(e, source)
+		if ! ok { return false}
+		emit(e, 114, array, value, 1 + arrayDepth(elementType(node.Checked.Type)))
+		// A nil slice gives no elements; the result is still a new slice.
+		let skip int = emit(e, 103, array, 0, 0)
+		let zero int = temp(e)
+		loadInteger(e, zero, 0)
+		emit(e, 26, array, zero, elementSize(node.Checked.Type))
+		patch(e, skip, here(e))
+		start = 1
+	} else {
+		let zero int = temp(e)
+		loadInteger(e, zero, 0)
+		emit(e, 26, array, zero, elementSize(node.Checked.Type))
+	}
+	for index := start; index < len(elements); index ++ {
+		if elements[index].Kind == "spread" {
+			if ! appendSpread(e, array, elements[index], node.Checked.Type) { return false}
+			continue
+		}
+		let value, ok = intoElement(e, elements[index], element, node.Checked.Type)
+		if ! ok { return false}
+		emit(e, 47, array, value, 0)
+	}
+	emit(e, 3, target, array, 0)
+	e.Next = saved
+	return true
+}
+
+// appendSpread appends each element of a spread's collection to array.
+// Its length is read once, so append(xs, xs...) doubles xs. A fixed
+// array element is copied (arrays are values).
+fn appendSpread(e Emitter, array int, spread frontend.BodyNode, container text) -> bool {
+	let saved int = e.Next
+	let source, ok = operand(e, spread.Operands[0])
+	if ! ok { return false}
+	let length int = temp(e)
+	let position int = temp(e)
+	let item int = temp(e)
+	emit(e, 27, length, source, 0)
+	loadInteger(e, position, 0)
+	let depth int = arrayDepth(elementType(container))
+	let top int = here(e)
+	let exit int = emit(e, 101, length, position, 0)
+	emit(e, 28, item, source, position)
+	if depth > 0 { emit(e, 114, item, item, depth)}
+	emit(e, 47, array, item, 0)
+	emit(e, 32, position, position, 1)
+	emitTarget(e, 15, 0, top)
+	patch(e, exit, here(e))
+	e.Next = saved
 	return true
 }
 
@@ -3159,6 +3232,10 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		if ! ok { return 0, true, false}
 		let element text = anyElements(e, arguments[0].Checked.Type)
 		for index := 1; index < len(arguments); index ++ {
+			if arguments[index].Kind == "spread" {
+				if ! appendSpread(e, array, arguments[index], arguments[0].Checked.Type) { return 0, true, false}
+				continue
+			}
 			let value, valued = intoElement(e, arguments[index], element, arguments[0].Checked.Type)
 			if ! valued { return 0, true, false}
 			emit(e, 47, array, value, 0)
@@ -3801,6 +3878,8 @@ fn valueCall(e Emitter, node frontend.BodyNode, callee frontend.BodyNode, argume
 	for index := 0; index < len(arguments); index ++ {
 		var wanted text = ""
 		if index < len(params) { wanted = params[index]}
+		// A variadic ...T receives its packed []T (M65 prototype).
+		if len(wanted) > 3 && wanted[: 3] == "..." { wanted = "[]" + wanted[3:]}
 		if ! intoAs(e, arguments[index], wanted, base + index) { return 0, 0, false}
 	}
 	emit(e, 65, function, base, len(arguments))
