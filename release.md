@@ -4,6 +4,15 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M38 S03 · Unresolved value names
+
+- `axiom check` and `axiom build` report `AX102: unresolved name NAME` at
+  an unknown value name, including in interpolation and on the left of an
+  assignment. Both exit 1 and the rejected build publishes no artifact.
+- For a qualified value name, the diagnostic identifies the first unresolved
+  component. Existing missing-call, standard-library member, and macro
+  template diagnostics keep their wording.
+
 ## M63 · Integer bit patterns
 
 - New pure-Axiom `std.bits` converts `i32` and `i64` values to and from fixed

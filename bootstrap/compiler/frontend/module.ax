@@ -412,8 +412,8 @@ type SemanticContext struct {
 	Lambda int
 	SyntaxLimit int
 	Template bool
-	// Callee is set while a call's callee is checked; checkNamedCall
-	// reports unresolved callees itself (M38).
+	// Callee is set for a name or qualified name in call position.
+	// checkNamedCall owns the diagnostic for that lookup (M38 S01).
 	Callee bool
 	MacroDepth int
 	QuoteDepth int
@@ -4315,7 +4315,18 @@ fn checkLoop(context SemanticContext, node BodyNode) {
 
 fn checkSimpleStatement(context SemanticContext, node BodyNode) {
 	if node.Kind == "assign" {
-		let left[] ExpressionInfo = checkExpressions(context, node.Operands[0].Operands)
+		let targets[] BodyNode = node.Operands[0].Operands
+		var left[] ExpressionInfo = [] ExpressionInfo{}
+		if node.Token.Value == ":=" {
+			for index := 0; index < len(targets); index ++ {
+				let target BodyNode = targets[index]
+				if target.Kind == "name" && findBinding(context, target.Token.Value) < 0 {
+					// Cost analysis uses the checked start to identify the loop binding.
+					target.Checked = ExpressionInfo{ Type: "any", Name: target.Token.Value, Start: target.Token.Start, End: target.End}
+					left = append(left, target.Checked)
+				} else { left = append(left, checkExpression(context, target))}
+			}
+		} else { left = checkExpressions(context, targets)}
 		var wanted[] text = [] text {}
 		for index := 0; node.Token.Value != ":=" && index < len(left); index ++ { wanted = append(wanted, left[index].Type)}
 		let right[] ExpressionInfo = fitUnknown(expandExpressions(checkAssignmentExpressions(context, node.Operands[1].Operands, len(left), wanted)), len(left))
@@ -5229,7 +5240,9 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			if context.Template || len(matches) == 0 { return checkSplice(context, node)}
 		}
 		let outerCallee bool = context.Callee
-		context.Callee = true
+		var target BodyNode = named
+		for target.Kind == "parentheses" { target = target.Operands[0]}
+		context.Callee = qualifiedBodyName(target) != ""
 		var callable ExpressionInfo = checkExpression(context, node.Operands[0])
 		context.Callee = outerCallee
 		// A parameter's type is a literal expression argument's context.
@@ -5364,10 +5377,7 @@ fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] Body
 		var item ExpressionInfo
 		var valueNode BodyNode = element
 		if element.Kind == "keyed" {
-			checkExpression(context, element.Operands[0])
-			// A record key is a field label even when an imported package exposes
-			// a function with the same spelling. Never lower it as that function.
-			element.Operands[0].StaticName = ""
+			// A record key is a field label. Only the value is an expression.
 			name = element.Operands[0].Token.Value
 			wanted = recordField(context.Program, context.Unit, node.Declared.Canonical, name)
 			valueNode = element.Operands[1]
@@ -5507,7 +5517,7 @@ fn checkSelect(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	var first BodyNode = node
 	for first.Kind == "select" && first.SeparatorEnd == first.Token.Start{ first = first.Operands[0]}
 	if first.Kind == "name" && first.Token.Value != "true" && first.Token.Value != "false" && findBinding(context, first.Token.Value) < 0 {
-		return resolveDeclaration(context, qualifiedBodyName(node), first.Token.Start, node.End)
+		return resolveDeclaration(context, qualifiedBodyName(node), first.Token.Start, node.End,-1)
 	}
 	let base ExpressionInfo = checkExpression(context, node.Operands[0])
 	return selectExpression(context, base, node.Token.Value, node.Token.Start, node.Token.End)
@@ -5550,7 +5560,7 @@ fn checkFunctionLiteral(context SemanticContext, node BodyNode) -> ExpressionInf
 fn resolveName(context SemanticContext, name text, start int, end int) -> ExpressionInfo{
 	let bindingIndex int = findBinding(context, name)
 	if bindingIndex >= 0 { return bindingExpression(context, bindingIndex, name, start, end)}
-	return resolveDeclaration(context, name, start, end)
+	return resolveDeclaration(context, name, start, end,-1)
 }
 
 fn bindingExpression(context SemanticContext, index int, name text, start int, end int) -> ExpressionInfo{
@@ -5561,7 +5571,7 @@ fn bindingExpression(context SemanticContext, index int, name text, start int, e
 	return ExpressionInfo{ Type: binding.Type, Name: name, Start: start, End: end, Assignable: true, Mutable: binding.Mutable, Binding: raw.Decimal(binding.Start)}
 }
 
-fn resolveDeclaration(context SemanticContext, name text, start int, end int) -> ExpressionInfo{
+fn resolveDeclaration(context SemanticContext, name text, start int, end int, fieldStart int) -> ExpressionInfo{
 	if name == "len" { return ExpressionInfo{ Type: "builtin:len", Name: name, Start: start, End: end}}
 	if name == "append" { return ExpressionInfo{ Type: "builtin:append", Name: name, Start: start, End: end}}
 	if name == "make" { return ExpressionInfo{ Type: "builtin:make", Name: name, Start: start, End: end}}
@@ -5649,7 +5659,30 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 	if name == "cap" || name == "copy" || name == "new" {
 		return ExpressionInfo{ Type: "builtin:" + name, Name: name, Start: start, End: end}
 	}
+	// nil is a value literal. Keep its existing permissive type.
+	if name == "nil" { return ExpressionInfo{ Type: "any", Name: name, Start: start, End: end}}
+	if ! context.Callee && ! context.Program.Failed{
+		if fieldStart >= 0 {
+			reject(context.Program, context.Function.Path, context.Function.Source, fieldStart, end, "AX102", "unresolved name " + finalName(name), "checker")
+		} else {
+			let unresolved text = unresolvedValuePrefix(context, name)
+			reject(context.Program, context.Function.Path, context.Function.Source, start, start + len(unresolved), "AX102", "unresolved name " + unresolved, "checker")
+		}
+	}
 	return ExpressionInfo{ Type: "any", Name: name, Start: start, End: end}
+}
+
+fn unresolvedValuePrefix(context SemanticContext, name text) -> text {
+	// A module may have a dotted name. Find the longest available qualifier,
+	// then include the first component that could not be resolved.
+	var unresolved text = name
+	for index := len(name) - 1; index >= 0; index -- {
+		if name[index] == '.' {
+			if availableModuleQualifier(context.Program, context.Unit, name[: index]) { return unresolved}
+			unresolved = name[: index]
+		}
+	}
+	return unresolved
 }
 
 // stdImportNamed reports whether the unit imports a standard-library module
@@ -5919,7 +5952,7 @@ fn checkNamedCall(context SemanticContext, callee BodyNode, callable ExpressionI
 		if ! unresolved || intrinsics.KnownCall(name) { return true}
 		return rejectCall(context, first.Start, callee.End, "unresolved qualified call " + name)
 	}
-	if ! availableCallQualifier(program, unit, prefix) {
+	if ! availableModuleQualifier(program, unit, prefix) {
 		return rejectCall(context, first.Start, first.End, "unresolved call qualifier " + first.Value)
 	}
 	if ! unresolved {
@@ -5943,7 +5976,7 @@ fn rejectCall(context SemanticContext, start int, end int, message text) -> bool
 	return false
 }
 
-fn availableCallQualifier(program FrontProgram, unit UnitInfo, prefix text) -> bool {
+fn availableModuleQualifier(program FrontProgram, unit UnitInfo, prefix text) -> bool {
 	if prefix == unit.Module{ return true}
 	for index := 0; index < len(unit.Imports); index ++ {
 		if resolvesImportQualifier(program, unit.Imports[index], prefix) { return true}
@@ -5982,7 +6015,7 @@ fn selectExpression(context SemanticContext, base ExpressionInfo, field text, st
 	}
 	let fieldType text = recordField(context.Program, context.Unit, base.Type, field)
 	if fieldType != "" { return ExpressionInfo{ Type: fieldType, Name: base.Name + "." + field, Start: base.Start, End: end, Assignable: true, Mutable: true}}
-	return resolveName(context, base.Name + "." + field, base.Start, end)
+	return resolveDeclaration(context, base.Name + "." + field, base.Start, end, start)
 }
 
 fn binaryExpression(context SemanticContext, left ExpressionInfo, operator FrontToken, right ExpressionInfo, bothDynamic bool) -> ExpressionInfo{
