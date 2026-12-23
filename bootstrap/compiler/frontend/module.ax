@@ -229,6 +229,11 @@ type DirectReference struct {
 	TargetModule text
 	TargetName text
 	Callback bool
+	// A callback reference also names the function whose body passes the
+	// argument. The scope gate follows it from there, so a callback handed to
+	// a standard-library function or a function in another file is checked.
+	HolderModule text
+	HolderName text
 }
 
 type PackageEdge struct {
@@ -5403,6 +5408,7 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 						CallerModule: prefixName(callable.Binding), CallerName: finalName(callable.Binding),
 						Path: context.Function.Path, Start: argument.Start, End: argument.End,
 						TargetModule: prefixName(argument.Binding), TargetName: finalName(argument.Binding), Callback: true,
+						HolderModule: context.Function.Module, HolderName: context.Function.Name,
 					})
 				}
 			}
@@ -7451,7 +7457,10 @@ fn checkScopeFunction(program FrontProgram, function FunctionInfo, scan ScopeSca
 	for index := 0; index < len(program.References); index ++ {
 		if ! scopeStep(scan, len(path)) { break}
 		let reference DirectReference = program.References[index]
-		if reference.CallerModule != function.Module || reference.CallerName != function.Name || reference.Path != function.Path{ continue}
+		if reference.Path != function.Path{ continue}
+		let calls bool = reference.CallerModule == function.Module && reference.CallerName == function.Name
+		let passes bool = reference.Callback && reference.HolderModule == function.Module && reference.HolderName == function.Name
+		if ! calls && ! passes { continue}
 		var target FunctionInfo
 		var found bool = false
 		let candidates[] FunctionInfo = program.Functions[reference.TargetName]

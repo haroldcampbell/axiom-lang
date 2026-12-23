@@ -1,0 +1,46 @@
+module scopeGateCallbacks
+use std.test
+
+fn require(condition bool, message text) {
+	if ! condition { raw.TestFail(message)}
+}
+
+fn run(args[] text, expected i32) -> test.CommandResult{
+	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: args, Environment: [] text {}})
+	require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+	"expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) +
+	"\nstdout: " + result.Stdout + "\nstderr: " + result.Stderr)
+	return result
+}
+
+// 6801: a callback passed to a standard-library function is checked.
+fn TestM68Case6801StandardLibraryCallback() {
+	test.Assert(test.StageFixture("m68-scope-gate-callbacks", "m68"))
+	let denied test.CommandResult = run([] text { "check", "m68/6801-std-callback.ax"}, 1)
+	require(raw.TextContains(denied.Stderr, "AX106: scope gate rejects filesystem"), denied.Stderr)
+	require(raw.TextContains(denied.Stderr, "main.record -> stdlib.fs.Append"), denied.Stderr)
+}
+
+// 6802: a callback passed to a function in another file is checked. The
+// test writes the package because the formatter checks one file at a time and
+// cannot resolve apply in main.ax on its own.
+fn TestM68Case6802CrossFileCallback() {
+	test.Assert(raw.MkdirAll("m68-cross-file/src", 493))
+	test.Assert(raw.AtomicWrite("m68-cross-file/axiom.json", [] byte(
+	"{\"schema\":1,\"package\":\"example.axiom/m68_cross_file\",\"release\":\"1.0.0\",\"source\":\"src\",\"apiViews\":{},\"dependencies\":{}}\n")))
+	test.Assert(raw.AtomicWrite("m68-cross-file/src/apply.ax", [] byte("module main\n\nfn apply(callback fn()) {\n\tcallback()\n}\n")))
+	test.Assert(raw.AtomicWrite("m68-cross-file/src/main.ax", [] byte(
+	"module main\nuse std.fs\n\nfn record() {\n\tfs.Append(\"m68.log\", []byte(\"x\"))\n}\n\n" +
+	"@rejected_scopes(\"filesystem\") {\n\tfn Audited() {\n\t\tapply(record)\n\t}\n}\n\n" +
+	"fn main() -> i32 {\n\tAudited()\n\treturn 0\n}\n")))
+	let denied test.CommandResult = run([] text { "check", "m68-cross-file"}, 1)
+	require(raw.TextContains(denied.Stderr, "AX106: scope gate rejects filesystem"), denied.Stderr)
+	require(raw.TextContains(denied.Stderr, "main.Audited -> main.apply -> main.record -> stdlib.fs.Append"), denied.Stderr)
+}
+
+// 6803: a callback without the rejected scope still builds and runs.
+fn TestM68Case6803PureCallback() {
+	test.Assert(test.StageFixture("m68-scope-gate-callbacks", "m68"))
+	run([] text { "build", "-o", "sum.axb", "m68/6803-pure-callback.ax"}, 0)
+	test.Assert(run([] text { "run", "sum.axb"}, 0).Stdout == "42\n")
+}
