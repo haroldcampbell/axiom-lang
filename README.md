@@ -175,7 +175,10 @@ default back, run `sh scripts/local-release.sh activate <id>`.
 ### Refresh the bootstrap seed
 
 Refresh the tracked seed when it can no longer build the current sources,
-or to adopt a new qualified baseline. Use the distribution that
+or to adopt a new qualified baseline. A change of artifact format doesn't
+need a refresh: `axiom qualify release` builds generation 1 with a stage-0
+compiler and linker made by the seed, so the seed's runner only runs
+artifacts in its own format. Use the distribution that
 `axiom qualify release` staged in its evidence:
 
 ```sh
