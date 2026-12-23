@@ -4,6 +4,25 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M64 · Adapter tracing
+
+- The opt-in runtime scope trace (`AXIOM_SCOPE_TRACE_CONFIG`) now covers
+  every standard-library adapter the compiler classifies, not only
+  `store.Read`. `scopes` accepts any of `store`, `network`, `filesystem`,
+  `database`, `process`, `process.exec`, `host` and `crypto.random`.
+- Each classified call records an `operation.attempt` and an
+  `operation.result` (`completed`, `denied` or `error`, with a public
+  status where the adapter has one). Nested adapters are recorded
+  separately, and `std.http.Fetch` records both `network` and
+  `process.exec`. No argument, path, URL, payload or returned value enters
+  the trace. The trace schema is now version 2.
+- The compiler owns the adapter inventory and writes it to a new section
+  of the artifact, so ABF v3 moves to generation 5. `axiom inspect` lists
+  it. A generation 5 runner rejects generation 4 artifacts with the usual
+  rebuild message, so rebuild existing artifacts.
+- No new syntax, authority or effect. With tracing off, calls do no extra
+  work. Native trace hooks and other platforms come later.
+
 ## M65 · Variadics and spread
 
 - A final parameter written `values ...T` accepts zero or more `T` values.
