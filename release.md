@@ -4,6 +4,23 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M65 · Variadics and spread
+
+- A final parameter written `values ...T` accepts zero or more `T` values.
+  Inside the function it is a `[]T`. Function types spell it
+  `fn(...T) -> R`, a different type from `fn([]T) -> R`.
+- `xs...` passes every element of an array or slice `xs` as variadic
+  arguments, and adds them to a slice or array literal or to `append`'s
+  elements. Any number of spreads can appear in any position, with exact
+  element types. A fixed-array literal spreads only fixed arrays.
+- A call or literal with spreads always builds new, non-`nil` storage, in
+  order, reading each spread once. Fixed-array elements are copied; slices,
+  maps and records inside stay shared. No new instruction and no ABF change.
+- `axiom fmt`, `axiom api emit` and `check` (`...I32`), `inspect
+  --workspace`, `axiom cost` (slice and array literals and spreads are
+  priced) and `@complexity` (a slice spread counts as a loop) understand the
+  new forms. The VS Code grammar highlights `...`.
+
 ## M38 S03 · Unresolved value names
 
 - `axiom check` and `axiom build` report `AX102: unresolved name NAME` at
