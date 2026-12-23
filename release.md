@@ -4,6 +4,19 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M68 · Scope gate checks passed callbacks
+
+- A function passed by name, as in `collections.ForEach(values, save)`,
+  now counts as called by the function that passes it. Earlier releases
+  didn't check callbacks given to standard-library functions or to
+  functions in another file, so a group that rejects a scope could still
+  reach it through one.
+- A build that relied on that gap now fails with AX106. The call chain
+  names the passing function, for example
+  `main.Audited -> stdlib.collections.ForEach -> main.record -> stdlib.fs.Append`.
+  No program in the repository relied on it, and every existing scope
+  diagnostic is unchanged.
+
 ## M67 · Slice write grant syntax
 
 - A function can mark a slice parameter it writes to with `mut`:
