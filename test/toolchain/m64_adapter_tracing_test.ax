@@ -1,0 +1,210 @@
+module m64AdapterTracing
+use std.test
+use fixture_support
+
+fn member(source text, wanted text) -> text {
+	let fields, ok = raw.JSONObject(source)
+	fixture_support.Require(ok, "invalid JSON object: " + source)
+	for index := 0; index + 1 < len(fields); index += 2 {
+		if fields[index] == wanted { return fields[index + 1]}
+	}
+	raw.TestFail("missing JSON field " + wanted)
+	return ""
+}
+
+fn hasMember(source text, wanted text) -> bool {
+	let fields, ok = raw.JSONObject(source)
+	fixture_support.Require(ok, "invalid JSON object: " + source)
+	for index := 0; index + 1 < len(fields); index += 2 {
+		if fields[index] == wanted { return true}
+	}
+	return false
+}
+
+fn stringMember(source text, wanted text) -> text {
+	let value, ok = raw.JSONString(member(source, wanted))
+	fixture_support.Require(ok, "expected string field " + wanted)
+	return value
+}
+
+fn integerMember(source text, wanted text) -> int {
+	let value, ok = raw.JSONInt(member(source, wanted))
+	fixture_support.Require(ok, "expected integer field " + wanted)
+	return value
+}
+
+fn stage() {
+	fixture_support.Stage("m64-adapter-tracing", "m64")
+}
+
+fn build(source text, artifact text) {
+	fixture_support.Run([] text { "build", "-o", artifact, source}, 0)
+}
+
+fn config(path text, scopes text, maximum int, output text) {
+	fixture_support.WriteText(path, "{\"roots\":[\"main.Root\"],\"scopes\":" + scopes +
+	",\"maxEvents\":" + raw.Decimal(maximum) + ",\"output\":\"" + output + "\"}")
+}
+
+fn traced(artifact text, configuration text) -> test.CommandResult{
+	return test.RunAxiomWith(test.Command{ Args: [] text { "run", artifact},
+		Environment: [] text { "AXIOM_SCOPE_TRACE_CONFIG=" + configuration}})
+}
+
+fn expectedInventory() -> [] text {
+	return[] text {
+		"stdlib.store.Read store", "stdlib.store.Write store",
+		"stdlib.http.Cancelled network", "stdlib.http.MetricsJSON network", "stdlib.http.Wait network",
+		"stdlib.http.Serve network", "stdlib.http.Fetch network", "stdlib.http.Fetch process.exec",
+		"stdlib.fs.ReadBytes filesystem", "stdlib.fs.ReadText filesystem", "stdlib.fs.Open filesystem",
+		"stdlib.fs.Close filesystem", "stdlib.fs.Metadata filesystem", "stdlib.fs.ResolvePath filesystem",
+		"stdlib.fs.SetMode filesystem", "stdlib.fs.ListTree filesystem", "stdlib.fs.MakeDirectories filesystem",
+		"stdlib.fs.WithTempDir filesystem", "stdlib.fs.Remove filesystem", "stdlib.fs.Rename filesystem",
+		"stdlib.fs.Publish filesystem", "stdlib.fs.Append filesystem", "stdlib.fs.Copy filesystem",
+		"stdlib.io.Read filesystem", "stdlib.io.Write filesystem", "stdlib.path.Join filesystem",
+		"stdlib.path.Dir filesystem", "stdlib.path.WithTemp filesystem", "stdlib.path.Base filesystem",
+		"stdlib.hash.SHA256File filesystem", "stdlib.sqlite.Open database", "stdlib.sqlite.Close database",
+		"stdlib.sqlite.Exec database", "stdlib.sqlite.QueryText database", "stdlib.sqlite.Stats database",
+		"stdlib.python.Call process", "stdlib.process.Start process.exec", "stdlib.process.Poll process.exec",
+		"stdlib.process.Wait process.exec", "stdlib.process.Cancel process.exec", "stdlib.process.Run process.exec",
+		"stdlib.process.RunControlled process.exec", "stdlib.host.Call host", "stdlib.host.Stats host",
+		"stdlib.crypto.Random crypto.random",
+	}
+}
+
+// Cases 6401-6403 and 6407-6412: generation 5 exposes the complete,
+// compiler-owned inventory and bounded public result descriptors.
+fn TestM64AdapterMetadataInventory() {
+	stage()
+	build("m64/inventory.ax", "inventory.axb")
+	let inspected test.CommandResult = fixture_support.Run([] text { "inspect", "inventory.axb"}, 0)
+	fixture_support.RequireText(inspected.Stdout, "ABF v3 generation 5")
+	fixture_support.RequireText(inspected.Stdout, "adapters 45")
+	let expected[] text = expectedInventory()
+	fixture_support.Require(len(expected) == 45, "inventory case must name 45 function/scope pairs")
+	for index := 0; index < len(expected); index ++ {
+		fixture_support.RequireText(inspected.Stdout, "  " + expected[index] + " result ")
+	}
+	fixture_support.RequireText(inspected.Stdout, "stdlib.process.Start process.exec result 1 depth 2 denied 1")
+	fixture_support.RequireText(inspected.Stdout, "stdlib.http.Fetch network result 0 depth 1 denied 2")
+	fixture_support.RequireText(inspected.Stdout, "stdlib.http.Fetch process.exec result 0 depth 1 denied 2")
+}
+
+// Cases 6404-6406: schema-v2 pairs preserve M27's region and store shape,
+// use canonical multi-effect order, observe only declared tags, and leak no
+// fixture payload.
+fn TestM64TraceSchemaAndMatrix() {
+	stage()
+	build("m64/inventory.ax", "inventory.axb")
+	config("all.json", "[\"crypto.random\",\"host\",\"process.exec\",\"process\",\"database\",\"filesystem\",\"network\",\"store\"]", 256, "trace.json")
+	let plain test.CommandResult = fixture_support.Run([] text { "run", "inventory.axb"}, 0)
+	let run test.CommandResult = traced("inventory.axb", "all.json")
+	fixture_support.Require(run.Outcome == test.CommandOutcome.Exited && run.ExitStatus == 0,
+	"traced inventory failed: " + run.Stdout + run.Stderr)
+	fixture_support.Require(run.Stdout == plain.Stdout && run.Stderr == plain.Stderr, "trace changed program output")
+	let report text = fixture_support.ReadFixtureText("trace.json")
+	fixture_support.Require(integerMember(report, "schemaVersion") == 2, "wrong trace schema")
+	fixture_support.Require(member(report, "complete") == "true" && integerMember(report, "dropped") == 0, "incomplete trace")
+	let events, parsed = raw.JSONArray(member(report, "events"))
+	fixture_support.Require(parsed && len(events) == 100, "expected 49 operation pairs and one region pair")
+	var attempts map[int] text = make(map[int] text)
+	var attemptCount int = 0
+	var resultCount int = 0
+	var withoutStatus int = 0
+	var previous int = 0
+	var fetchScope int = 0
+	for index := 0; index < len(events); index ++ {
+		let elapsed int = integerMember(events[index], "elapsedNS")
+		fixture_support.Require(elapsed >= previous, "elapsed time moved backward")
+		previous = elapsed
+		let event text = stringMember(events[index], "event")
+		if event == "operation.attempt" {
+			attemptCount ++
+			let id int = integerMember(events[index], "attemptId")
+			let operation text = stringMember(events[index], "operation")
+			let scope text = stringMember(events[index], "scope")
+			attempts[id] = operation + "\x00" + scope
+			if operation == "stdlib.http.Fetch" {
+				fetchScope ++
+				if fetchScope == 1 { fixture_support.Require(scope == "network", "Fetch network must be first")}
+				if fetchScope == 2 { fixture_support.Require(scope == "process.exec", "Fetch process.exec must be second")}
+			}
+		} else if event == "operation.result" {
+			resultCount ++
+			let id int = integerMember(events[index], "attemptId")
+			let paired, found = attempts[id]
+			fixture_support.Require(found && paired == stringMember(events[index], "operation") + "\x00" + stringMember(events[index], "scope"),
+			"operation result did not match its attempt")
+			if ! hasMember(events[index], "status") { withoutStatus ++}
+		}
+	}
+	fixture_support.Require(attemptCount == 49 && resultCount == 49 && fetchScope == 2, "wrong operation pairing")
+	fixture_support.Require(withoutStatus == 13, "status must appear only for described public tags")
+	fixture_support.RequireText(report, "\"operation\":\"store.Read\"")
+	fixture_support.RequireText(report, "\"outcome\":\"denied\"")
+	fixture_support.RequireText(report, "[\"main.Root\",\"stdlib.fs.ReadText\",\"stdlib.fs.ReadBytes\"]")
+	let forbidden[] text = [] text { "m64-private", "private-store-value", "private-payload", "private sql", "private-stdin"}
+	for index := 0; index < len(forbidden); index ++ {
+		fixture_support.Require(!raw.TextContains(report, forbidden[index]), "trace leaked " + forbidden[index])
+	}
+}
+
+// Case 6404: empty selection remains valid; unknown and duplicate scopes
+// reject before user execution. Capacity still keeps M27's prefix contract.
+fn TestM64TraceConfigurationAndCapacity() {
+	stage()
+	build("m64/inventory.ax", "inventory.axb")
+	config("empty.json", "[]", 8, "empty-trace.json")
+	let empty test.CommandResult = traced("inventory.axb", "empty.json")
+	fixture_support.Require(empty.ExitStatus == 0 && empty.Stdout == "42\n", "empty scope trace failed")
+	let emptyReport text = fixture_support.ReadFixtureText("empty-trace.json")
+	fixture_support.Require(!raw.TextContains(emptyReport, "operation.attempt"), "empty scopes recorded an operation")
+	config("unknown.json", "[\"unknown\"]", 8, "unknown-trace.json")
+	let unknown test.CommandResult = traced("inventory.axb", "unknown.json")
+	fixture_support.Require(unknown.ExitStatus == 2 && unknown.Stdout == "" && ! test.WorkspaceExists("unknown-trace.json"), "unknown scope executed user code")
+	config("duplicate.json", "[\"store\",\"store\"]", 8, "duplicate-trace.json")
+	let duplicate test.CommandResult = traced("inventory.axb", "duplicate.json")
+	fixture_support.Require(duplicate.ExitStatus == 2 && duplicate.Stdout == "" && ! test.WorkspaceExists("duplicate-trace.json"), "duplicate scope executed user code")
+	config("limited.json", "[\"store\"]", 2, "limited-trace.json")
+	let limited test.CommandResult = traced("inventory.axb", "limited.json")
+	fixture_support.Require(limited.ExitStatus == 0 && limited.Stdout == "42\n", "limited trace changed execution")
+	let limitedReport text = fixture_support.ReadFixtureText("limited-trace.json")
+	fixture_support.Require(member(limitedReport, "complete") == "false" && integerMember(limitedReport, "dropped") > 0,
+	"limited trace did not report a dropped suffix")
+}
+
+fn u32(bytes[] byte, at int) -> int {
+	return int(bytes[at]) | int(bytes[at + 1]) << 8 | int(bytes[at + 2]) << 16 | int(bytes[at + 3]) << 24
+}
+
+fn resealed(bytes[] byte) -> [] byte {
+	var result[] byte = bytes
+	let digest[] byte = raw.SHA256(result[52:])
+	for index := 0; index < 32; index ++ { result[20 + index] = digest[index]}
+	return result
+}
+
+// Cases 6402, 6403 and 6406: a malformed descriptor is rejected at load,
+// and an adapter unwound by a runner error still gets one error result.
+fn TestM64MalformedMetadataAndErrorResult() {
+	stage()
+	build("m64/inventory.ax", "inventory.axb")
+	var bytes[] byte = fixture_support.ReadBytes("inventory.axb")
+	let adapterOffset int = 52 + u32(bytes, 52 + 20 + 10 * 16 + 4)
+	bytes[adapterOffset + 4] = 9
+	fixture_support.WriteText("malformed.axb", text(resealed(bytes)))
+	let malformed test.CommandResult = fixture_support.Run([] text { "run", "malformed.axb"}, 2)
+	fixture_support.RequireText(malformed.Stderr, "invalid ABF v3 adapter table")
+	bytes = fixture_support.ReadBytes("inventory.axb")
+	for index := 0; index < 4; index ++ { bytes[adapterOffset + 24 + index] = 255}
+	fixture_support.WriteText("denial.axb", text(resealed(bytes)))
+	let denial test.CommandResult = fixture_support.Run([] text { "run", "denial.axb"}, 2)
+	fixture_support.RequireText(denial.Stderr, "invalid ABF v3 adapter table")
+	build("m64/error.ax", "error.axb")
+	config("error.json", "[\"filesystem\"]", 16, "error-trace.json")
+	let failed test.CommandResult = traced("error.axb", "error.json")
+	fixture_support.Require(failed.ExitStatus == 2, "error fixture unexpectedly succeeded")
+	let report text = fixture_support.ReadFixtureText("error-trace.json")
+	fixture_support.RequireText(report, "\"operation\":\"stdlib.fs.WithTempDir\"")
+	fixture_support.RequireText(report, "\"outcome\":\"error\"")
+}

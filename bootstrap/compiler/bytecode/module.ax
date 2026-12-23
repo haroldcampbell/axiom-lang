@@ -31,6 +31,11 @@ use compiler.intrinsics
 //                frame slot (bit k of word j is slot 32j + k), set when the
 //                slot can hold a reference; the collector traces only
 //                those (M55-MEM-01)
+//  11 adapters:  28 bytes per classified function/scope pair: u32 function,
+//                u16 scope, u16 result (65535 none), u16 field depth,
+//                u16 field 0, u16 type 0, u16 field 1, u16 type 1,
+//                u16 flags (1 has denial), two u16 reserved, i32 denial tag.
+//                Type references are section-3 indexes plus one.
 //
 // Instructions (registers are frame slots; T is a 32-bit target in b, c):
 //    0 HALT              1 LI a, imm32        2 LK a, int[k]      3 MOV a, b
@@ -169,10 +174,10 @@ use compiler.intrinsics
 // section holds doubles; one would store IEEE-754 bit patterns like ints.
 // Generation 2 added the section table, the types, host-call and names
 // sections, and MOVE and DROP; generation 3 the fused compare-and-branch
-// instructions; generation 4 the reference maps. A runner refuses other
-// generations.
+// instructions; generation 4 the reference maps; generation 5 the adapter
+// trace metadata. A runner refuses other generations.
 
-fn Generation() -> int { return 4}
+fn Generation() -> int { return 5}
 
 // OpNames names each instruction by its number ("-" is unused).
 fn OpNames() -> [] text {
@@ -228,6 +233,19 @@ type HostEntry struct {
 	Name int
 	Arguments int
 	Codes[] int
+}
+
+type AdapterRecord struct {
+	Function int
+	Scope int
+	Result int
+	Depth int
+	Field0 int
+	Type0 int
+	Field1 int
+	Type1 int
+	Flags int
+	Denied int
 }
 
 type Emitter struct {
@@ -385,7 +403,9 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		emitFunction(e, e.Order[next])
 		if e.Failed{ return "", false, e.Message}
 	}
-	return encode(e, entryIndex), true, ""
+	let output text = encode(e, entryIndex)
+	if e.Failed{ return "", false, e.Message}
+	return output, true, ""
 }
 
 // macroDeclaration finds the macro of a module whose body holds a template
@@ -4097,12 +4117,80 @@ fn hostResults(host int) -> int {
 	return 0
 }
 
+fn adapterScopeCode(scope text) -> int {
+	if scope == "store" { return 1}
+	if scope == "network" { return 2}
+	if scope == "filesystem" { return 3}
+	if scope == "database" { return 4}
+	if scope == "process" { return 5}
+	if scope == "process.exec" { return 6}
+	if scope == "host" { return 7}
+	if scope == "crypto.random" { return 8}
+	return 0
+}
+
+fn adapterScopeName(scope int) -> text {
+	if scope == 1 { return "store"}
+	if scope == 2 { return "network"}
+	if scope == 3 { return "filesystem"}
+	if scope == 4 { return "database"}
+	if scope == 5 { return "process"}
+	if scope == 6 { return "process.exec"}
+	if scope == 7 { return "host"}
+	if scope == 8 { return "crypto.random"}
+	return "?"
+}
+
+fn adapterTypeReference(e Emitter, name text, at int) -> int {
+	let position int = record(e, name)
+	if position < 0 {
+		fail(e, at, "adapter result record " + name)
+		return 0
+	}
+	return typeReference(e, position)
+}
+
+fn adapterRecords(e Emitter) -> [] AdapterRecord{
+	var records[] AdapterRecord = [] AdapterRecord{}
+	for index := 0; index < len(e.Order); index ++ {
+		let function frontend.FunctionInfo = e.All[e.Order[index]]
+		let traces[] frontend.AdapterTraceInfo = frontend.AdapterTraces(e.Program, function)
+		for traceIndex := 0; traceIndex < len(traces); traceIndex ++ {
+			let trace frontend.AdapterTraceInfo = traces[traceIndex]
+			let scope int = adapterScopeCode(trace.Scope)
+			if scope == 0 { fail(e, function.NameStart, "adapter trace scope " + trace.Scope); continue}
+			var result int = 65535
+			var field0 int = 65535
+			var field1 int = 65535
+			var type0 int = 0
+			var type1 int = 0
+			var flags int = 0
+			if trace.Result >= 0 {
+				result = trace.Result
+				if trace.Depth >= 1 {
+					field0 = trace.Field0
+					type0 = adapterTypeReference(e, trace.Type0, function.NameStart)
+				}
+				if trace.Depth >= 2 {
+					field1 = trace.Field1
+					type1 = adapterTypeReference(e, trace.Type1, function.NameStart)
+				}
+				if trace.HasDenied{ flags = 1}
+			}
+			records = append(records, AdapterRecord{ Function: index, Scope: scope, Result: result, Depth: trace.Depth,
+				Field0: field0, Type0: type0, Field1: field1, Type1: type1, Flags: flags, Denied: trace.Denied})
+		}
+	}
+	return records
+}
+
 // Sections, in this order (Sections lists their ids).
 fn Sections() -> [] text {
-	return[] text { "texts", "ints", "types", "functions", "code", "hosts", "files", "spans", "names", "refs"}
+	return[] text { "texts", "ints", "types", "functions", "code", "hosts", "files", "spans", "names", "refs", "adapters"}
 }
 
 fn encode(e Emitter, entry int) -> text {
+	let adapters[] AdapterRecord = adapterRecords(e)
 	var names[] int = [] int {}
 	for index := 0; index < len(e.Order); index ++ {
 		names = append(names, textConstant(e, e.AllModules[e.Order[index]] + "." + e.All[e.Order[index]].Name))
@@ -4116,7 +4204,7 @@ fn encode(e Emitter, entry int) -> text {
 		for field := 0; field < len(info.Fields); field ++ { textConstant(e, info.Fields[field].Name)}
 	}
 	let counts[] int = [] int { len(e.Texts), len(e.Ints), len(e.TypeTable), len(e.Order), e.Count, len(e.Hosts),
-		len(e.Files), len(e.Spans) / 4, len(names), len(e.Refs)}
+		len(e.Files), len(e.Spans) / 4, len(names), len(e.Refs), len(adapters)}
 	// The section table is written with zero offsets and sizes, then each
 	// section is appended in place and its row filled in.
 	var bytes[] byte = [] byte {}
@@ -4177,6 +4265,22 @@ fn encode(e Emitter, entry int) -> text {
 	start = section(bytes, 9, start)
 	for index := 0; index < len(e.Refs); index ++ { bytes = put32(bytes, e.Refs[index])}
 	start = section(bytes, 10, start)
+	for index := 0; index < len(adapters); index ++ {
+		let adapter AdapterRecord = adapters[index]
+		bytes = put32(bytes, adapter.Function)
+		bytes = put16(bytes, adapter.Scope)
+		bytes = put16(bytes, adapter.Result)
+		bytes = put16(bytes, adapter.Depth)
+		bytes = put16(bytes, adapter.Field0)
+		bytes = put16(bytes, adapter.Type0)
+		bytes = put16(bytes, adapter.Field1)
+		bytes = put16(bytes, adapter.Type1)
+		bytes = put16(bytes, adapter.Flags)
+		bytes = put16(bytes, 0)
+		bytes = put16(bytes, 0)
+		bytes = put32(bytes, adapter.Denied)
+	}
+	start = section(bytes, 11, start)
 	return text(bytes)
 }
 
@@ -4237,6 +4341,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		expected += u32(p, row + 8)
 	}
 	if expected != len(p) { return "", false, "truncated ABF v3 payload"}
+	if sizes[10] != counts[10] * 28 { return "", false, "invalid ABF v3 adapter table"}
 	// texts
 	var texts[] text = [] text {}
 	var at int = offsets[0]
@@ -4271,6 +4376,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 	out = add(out, "\n")
 	// types
 	var types[] text = [] text {}
+	var typeFields[] int = [] int {}
 	at = offsets[2]
 	if counts[2] > 0 { out = add(out, "\ntypes\n")}
 	for index := 0; index < counts[2]; index ++ {
@@ -4285,7 +4391,57 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		}
 		out = add(out, line + "}\n")
 		types = append(types, name)
+		typeFields = append(typeFields, fields)
 		at = at + 8 + fields * 4
+	}
+	// classified adapter trace metadata
+	var previousFunction int =-1
+	var previousScope int = 0
+	at = offsets[10]
+	if counts[10] > 0 { out = add(out, "\nadapters\n")}
+	for index := 0; index < counts[10]; index ++ {
+		let row int = at + index * 28
+		let function int = u32(p, row)
+		let scope int = u16(p, row + 4)
+		let result int = u16(p, row + 6)
+		let depth int = u16(p, row + 8)
+		let field0 int = u16(p, row + 10)
+		let type0 int = u16(p, row + 12)
+		let field1 int = u16(p, row + 14)
+		let type1 int = u16(p, row + 16)
+		let flags int = u16(p, row + 18)
+		if function >= functions || scope < 1 || scope > 8 || function < previousFunction ||
+		function == previousFunction && scope <= previousScope || flags > 1 || u16(p, row + 20) != 0 || u16(p, row + 22) != 0 {
+			return "", false, "invalid ABF v3 adapter table"
+		}
+		if flags == 1 && u32(p, row + 24) > 65535 { return "", false, "invalid ABF v3 adapter table"}
+		if result == 65535 {
+			if depth != 0 || field0 != 65535 || type0 != 0 || field1 != 65535 || type1 != 0 || flags != 0 || u32(p, row + 24) != 0 {
+				return "", false, "invalid ABF v3 adapter table"
+			}
+		} else {
+			let functionRecord int = offsets[3] + function * 16
+			if result >= u16(p, functionRecord + 10) || depth > 2 { return "", false, "invalid ABF v3 adapter table"}
+			if depth == 0 && (field0 != 65535 || type0 != 0 || field1 != 65535 || type1 != 0) {
+				return "", false, "invalid ABF v3 adapter table"
+			}
+			if depth >= 1 && (type0 < 1 || type0 > len(typeFields) || field0 >= typeFields[type0 - 1]) {
+				return "", false, "invalid ABF v3 adapter table"
+			}
+			if depth == 1 && (field1 != 65535 || type1 != 0) { return "", false, "invalid ABF v3 adapter table"}
+			if depth == 2 && (type1 < 1 || type1 > len(typeFields) || field1 >= typeFields[type1 - 1]) {
+				return "", false, "invalid ABF v3 adapter table"
+			}
+		}
+		var line text = "  " + names[function] + " " + adapterScopeName(scope)
+		if result == 65535 { line += " result none"
+		} else {
+			line += " result " + text(result) + " depth " + text(depth)
+			if flags == 1 { line += " denied " + text(u32(p, row + 24))}
+		}
+		out = add(out, line + "\n")
+		previousFunction = function
+		previousScope = scope
 	}
 	// host-call table
 	var hosts[] text = [] text {}

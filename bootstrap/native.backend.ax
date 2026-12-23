@@ -5,7 +5,7 @@ use native.arm64
 use native.macho
 use native.listing
 
-// The native backend lowers an ABF v3 artifact (generation 4, see
+// The native backend lowers an ABF v3 artifact (generation 5, see
 // compiler/bytecode) of a native-subset program to an AArch64 Mach-O
 // executable. It builds the runner and the release verifier's native
 // probes. Only ABF v3 is read (M55 I2).
@@ -1661,16 +1661,16 @@ fn decodeArtifact(data[] byte) -> (Program, bool) {
 	let payload[] byte = data[52:]
 	let digest[] byte = raw.SHA256(payload)
 	for index := 0; index < len(digest); index ++ { if digest[index] != data[20 + index]{ return reject("artifact digest differs from its header")}}
-	if length < 20 + 10 * 16 || payload[0] != 'A' || payload[1] != 'B' || payload[2] != 'F' || payload[3] != '3' { return reject("invalid ABF v3 payload")}
-	if u32(payload, 4) != 4 { return reject("artifact from compiler generation " + raw.Decimal(u32(payload, 4)) + "; rebuild it with this axiom")}
-	if u32(payload, 16) != 10 { return reject("invalid ABF v3 section table")}
+	if length < 20 + 11 * 16 || payload[0] != 'A' || payload[1] != 'B' || payload[2] != 'F' || payload[3] != '3' { return reject("invalid ABF v3 payload")}
+	if u32(payload, 4) != 5 { return reject("artifact from compiler generation " + raw.Decimal(u32(payload, 4)) + "; rebuild it with this axiom")}
+	if u32(payload, 16) != 11 { return reject("invalid ABF v3 section table")}
 	var offsets[] int = [] int {}
 	var sizes[] int = [] int {}
 	var counts[] int = [] int {}
-	// Section 10, the reference maps, is the VM collector's; native frames
-	// keep the native subset's tagged words and are not collected.
-	var expected int = 20 + 10 * 16
-	for index := 0; index < 10; index ++ {
+	// Section 10, the reference maps, is the VM collector's; section 11 is
+	// runner trace metadata. Native lowering needs neither.
+	var expected int = 20 + 11 * 16
+	for index := 0; index < 11; index ++ {
 		let row int = 20 + index * 16
 		if u32(payload, row) != index + 1 || u32(payload, row + 4) != expected { return reject("invalid ABF v3 section table")}
 		offsets = append(offsets, expected)
@@ -1679,7 +1679,8 @@ fn decodeArtifact(data[] byte) -> (Program, bool) {
 		expected = expected + u32(payload, row + 8)
 	}
 	if expected != length { return reject("truncated ABF v3 payload")}
-	if sizes[1] != counts[1] * 8 || sizes[3] != counts[3] * 16 || sizes[4] != counts[4] * 8 || sizes[8] != counts[8] * 4 || counts[8] != counts[3]{
+	if sizes[1] != counts[1] * 8 || sizes[3] != counts[3] * 16 || sizes[4] != counts[4] * 8 || sizes[8] != counts[8] * 4 ||
+	sizes[10] != counts[10] * 28 || counts[8] != counts[3]{
 		return reject("invalid ABF v3 section table")
 	}
 	var program Program = Program{ Payload: payload, Entry: u32(payload, 12), Texts: [] text {}, Ints: [] int {}, First: [] int {},

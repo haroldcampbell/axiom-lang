@@ -118,6 +118,23 @@ type FunctionInfo struct {
 	CompatibilityMessage text
 }
 
+// AdapterTraceInfo is the runtime-observable part of one compiler scope
+// classification. Result identifies a returned enum tag directly or through
+// at most two record fields; -1 means the adapter has no status/outcome tag.
+// Record types use their checked nominal identities so the bytecode emitter
+// can turn them into validated ABF type references.
+type AdapterTraceInfo struct {
+	Scope text
+	Result int
+	Depth int
+	Type0 text
+	Field0 int
+	Type1 text
+	Field1 int
+	Denied int
+	HasDenied bool
+}
+
 type FieldInfo struct {
 	Name text
 	Type text
@@ -7333,13 +7350,12 @@ fn checkScopeFunction(program FrontProgram, function FunctionInfo, scan ScopeSca
 	if finalName(function.Module) == "ffi" && standardScopeModule(function) {
 		return scopeFinding(program, scan, path, incoming, callerSource, "unknown.native", "unclassifiedBoundary")
 	}
-	if finalName(function.Module) == "http" && function.Name == "Fetch" && standardScopeModule(function) {
-		if ! scopeFinding(program, scan, path, incoming, callerSource, "network", "") { return false}
-		return scopeFinding(program, scan, path, incoming, callerSource, "process.exec", "")
-	}
-	let effect text = functionScopeEffect(function)
-	if effect != "" {
-		return scopeFinding(program, scan, path, incoming, callerSource, effect, "")
+	let effects[] text = functionScopeEffects(function)
+	if len(effects) > 0 {
+		for index := 0; index < len(effects); index ++ {
+			if ! scopeFinding(program, scan, path, incoming, callerSource, effects[index], "") { return false}
+		}
+		return true
 	}
 	if standardScopeModule(function) { return true}
 	if ! checkScopeBody(program, function, function.Body, scan, path) { return false}
@@ -7363,6 +7379,7 @@ fn checkScopeFunction(program FrontProgram, function FunctionInfo, scan ScopeSca
 fn standardScopeModule(function FunctionInfo) -> bool {
 	if hasPrefix(function.Path, "std.") { return true}
 	if contains(function.Path, "/src/stdlib/") { return true}
+	if contains(function.Path, "/bootstrap/stdlib/") { return true}
 	return false
 }
 
@@ -7383,6 +7400,99 @@ fn functionScopeEffect(function FunctionInfo) -> text {
 		return "memory.allocate"
 	}
 	return ""
+}
+
+// functionScopeEffects is the single ordered classification used by static
+// scope traversal and adapter trace metadata. Fetch is the one existing
+// adapter with two effects.
+fn functionScopeEffects(function FunctionInfo) -> [] text {
+	if finalName(function.Module) == "http" && function.Name == "Fetch" && standardScopeModule(function) {
+		return[] text { "network", "process.exec"}
+	}
+	let effect text = functionScopeEffect(function)
+	if effect == "" { return[] text {}}
+	return[] text { effect}
+}
+
+fn adapterTraceScope(scope text) -> bool {
+	return scope == "store" || scope == "network" || scope == "filesystem" || scope == "database" ||
+	scope == "process" || scope == "process.exec" || scope == "host" || scope == "crypto.random"
+}
+
+fn adapterDenied(enumeration EnumInfo) -> (int, bool) {
+	for index := 0; index < len(enumeration.Variants); index ++ {
+		if enumeration.Variants[index].Name == "Denied" { return index, true}
+	}
+	return 0, false
+}
+
+fn directAdapterResult(program FrontProgram, typeName text) -> AdapterTraceInfo{
+	if ! hasPrefix(typeName, "enum:") { return AdapterTraceInfo{ Result: - 1, Field0: - 1, Field1: - 1}}
+	let enumeration EnumInfo = program.Enums[typeName]
+	if enumeration.Name == "" { return AdapterTraceInfo{ Result: - 1, Field0: - 1, Field1: - 1}}
+	let denied, hasDenied = adapterDenied(enumeration)
+	return AdapterTraceInfo{ Result: 0, Depth: 0, Field0: - 1, Field1: - 1, Denied: denied, HasDenied: hasDenied}
+}
+
+// adapterResult observes a public Status or Outcome enum, directly or in the
+// Result field of a returned observation. It deliberately does not infer a
+// status from bool, integer or payload fields.
+fn adapterResult(program FrontProgram, typeName text) -> AdapterTraceInfo{
+	let direct AdapterTraceInfo = directAdapterResult(program, typeName)
+	if direct.Result >= 0 { return direct}
+	let record RecordInfo = program.RecordDecls[typeName]
+	if record.Name == "" { return AdapterTraceInfo{ Result: - 1, Field0: - 1, Field1: - 1}}
+	for index := 0; index < len(record.Fields); index ++ {
+		let field FieldInfo = record.Fields[index]
+		if field.Name != "Status" && field.Name != "Outcome" { continue}
+		let observed AdapterTraceInfo = directAdapterResult(program, field.Type)
+		if observed.Result >= 0 {
+			observed.Depth = 1
+			observed.Type0 = typeName
+			observed.Field0 = index
+			return observed
+		}
+	}
+	for index := 0; index < len(record.Fields); index ++ {
+		let field FieldInfo = record.Fields[index]
+		if field.Name != "Result" { continue}
+		let nested AdapterTraceInfo = adapterResult(program, field.Type)
+		if nested.Result >= 0 && nested.Depth == 1 {
+			nested.Depth = 2
+			nested.Type1 = nested.Type0
+			nested.Field1 = nested.Field0
+			nested.Type0 = typeName
+			nested.Field0 = index
+			return nested
+		}
+	}
+	return AdapterTraceInfo{ Result: - 1, Field0: - 1, Field1: - 1}
+}
+
+// AdapterTraces reports the exported standard-library adapter boundaries that
+// the runtime may observe. Classification remains compiler-owned; consumers
+// receive effects and result shapes, never module-name rules.
+fn AdapterTraces(program FrontProgram, function FunctionInfo) -> [] AdapterTraceInfo{
+	var traces[] AdapterTraceInfo = [] AdapterTraceInfo{}
+	if ! function.Public || ! standardScopeModule(function) { return traces}
+	let effects[] text = functionScopeEffects(function)
+	var result AdapterTraceInfo = AdapterTraceInfo{ Result: - 1, Field0: - 1, Field1: - 1}
+	for index := 0; index < len(function.Results); index ++ {
+		let candidate AdapterTraceInfo = adapterResult(program, function.Results[index])
+		if candidate.Result >= 0 {
+			result = candidate
+			result.Result = index
+			break
+		}
+	}
+	for index := 0; index < len(effects); index ++ {
+		if adapterTraceScope(effects[index]) {
+			traces = append(traces, AdapterTraceInfo{ Scope: effects[index], Result: result.Result, Depth: result.Depth,
+				Type0: result.Type0, Field0: result.Field0, Type1: result.Type1, Field1: result.Field1,
+				Denied: result.Denied, HasDenied: result.HasDenied})
+		}
+	}
+	return traces
 }
 
 fn checkScopeBody(program FrontProgram, function FunctionInfo, node BodyNode, scan ScopeScan, path[] ScopeEdge) -> bool {
