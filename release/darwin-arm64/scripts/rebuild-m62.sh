@@ -50,12 +50,15 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 printf 'input-runner %s\ninput-compiler %s\n' "$(file_hash "$runner")" "$(file_hash "$compiler")" >> "$trace"
-# The native backend lowers only ABF v3 (M55), which the input compiler may
-# predate, so a compiler built from this checkout builds the runner payload.
-"$runner" run "$compiler" -- build -o "$scratch/backend-r0.axb" "$root/bootstrap/native.backend.ax"
-"$runner" run "$compiler" -- build -o "$scratch/compiler-r0.axb" "$root/bootstrap/compiler.ax"
-"$runner" run "$scratch/compiler-r0.axb" -- build -o "$scratch/runner-r0.axb" "$root/bootstrap/native.runner.ax"
-"$runner" run "$scratch/backend-r0.axb" -- build -o "$scratch/r1" "$scratch/runner-r0.axb"
+# The retained compiler may emit the preceding generation. Build one stage-0
+# backend and compiler that its runner can execute, then use that compiler to
+# emit generation-current G1 payloads before switching to the new runner.
+"$runner" run "$compiler" -- build -o "$scratch/backend-stage0.axb" "$root/bootstrap/native.backend.ax"
+"$runner" run "$compiler" -- build -o "$scratch/compiler-stage0.axb" "$root/bootstrap/compiler.ax"
+"$runner" run "$scratch/compiler-stage0.axb" -- build -o "$scratch/backend-g1.axb" "$root/bootstrap/native.backend.ax"
+"$runner" run "$scratch/compiler-stage0.axb" -- build -o "$scratch/compiler-g1.axb" "$root/bootstrap/compiler.ax"
+"$runner" run "$scratch/compiler-stage0.axb" -- build -o "$scratch/runner-g1.axb" "$root/bootstrap/native.runner.ax"
+"$runner" run "$scratch/backend-stage0.axb" -- build -o "$scratch/r1" "$scratch/runner-g1.axb"
 
 observed=0
 "$scratch/r1" --native-self-test || observed=$?
@@ -67,24 +70,25 @@ if [ "$mode" = runner ]; then
   exit 0
 fi
 
-"$scratch/r1" run "$compiler" -- build -o "$scratch/backend-r1.axb" "$root/bootstrap/native.backend.ax"
-"$scratch/r1" run "$scratch/compiler-r0.axb" -- build -o "$scratch/runner-r1.axb" "$root/bootstrap/native.runner.ax"
-cmp "$scratch/backend-r0.axb" "$scratch/backend-r1.axb"
-cmp "$scratch/runner-r0.axb" "$scratch/runner-r1.axb"
-"$scratch/r1" run "$scratch/backend-r1.axb" -- build -o "$scratch/r2" "$scratch/runner-r1.axb"
+"$scratch/r1" run "$scratch/compiler-g1.axb" -- build -o "$scratch/backend-g2.axb" "$root/bootstrap/native.backend.ax"
+"$scratch/r1" run "$scratch/compiler-g1.axb" -- build -o "$scratch/compiler-g2.axb" "$root/bootstrap/compiler.ax"
+"$scratch/r1" run "$scratch/compiler-g2.axb" -- build -o "$scratch/runner-g2.axb" "$root/bootstrap/native.runner.ax"
+cmp "$scratch/backend-g1.axb" "$scratch/backend-g2.axb"
+cmp "$scratch/compiler-g1.axb" "$scratch/compiler-g2.axb"
+cmp "$scratch/runner-g1.axb" "$scratch/runner-g2.axb"
+"$scratch/r1" run "$scratch/backend-g2.axb" -- build -o "$scratch/r2" "$scratch/runner-g2.axb"
 cmp "$scratch/r1" "$scratch/r2"
 
 r1_hash=$(file_hash "$scratch/r1")
 printf 'backend-payload %s\nrunner-payload %s\nr1 %s\nr2 %s\n' \
-  "$(file_hash "$scratch/backend-r1.axb")" "$(file_hash "$scratch/runner-r1.axb")" "$r1_hash" "$(file_hash "$scratch/r2")" >> "$trace"
+	"$(file_hash "$scratch/backend-g2.axb")" "$(file_hash "$scratch/runner-g2.axb")" "$r1_hash" "$(file_hash "$scratch/r2")" >> "$trace"
 if [ "$mode" = native ]; then
   cp "$scratch/r1" "$output/axiom"
   echo 'verified native self-rebuild (R1 and R2)'
   exit 0
 fi
-"$scratch/r1" run "$compiler" -- build -o "$scratch/c1.axb" "$root/bootstrap/compiler.ax"
-printf 'portable-builder %s\n' "$(file_hash "$scratch/c1.axb")" >> "$trace"
-AXIOM_RUNNER="$scratch/r1" AXIOM_BUILDER="$scratch/c1.axb" AXIOM_EXPECTED_RUNNER_SHA256="$r1_hash" \
+printf 'portable-builder %s\n' "$(file_hash "$scratch/compiler-g1.axb")" >> "$trace"
+AXIOM_RUNNER="$scratch/r1" AXIOM_BUILDER="$scratch/compiler-g1.axb" AXIOM_EXPECTED_RUNNER_SHA256="$r1_hash" \
   "$root/scripts/rebuild-m61.sh" "$scratch/portable"
 cp -R "$scratch/portable/." "$output/"
 cp "$scratch/r1" "$output/axiom"

@@ -152,8 +152,8 @@ fn ValidateExports(packageData package.PackageData, exports[] text) -> (bool, te
 }
 
 fn annotateExceptions(packageData package.PackageData, symbols[] Symbol) {
-	let root text = raw.PathJoin(packageData.Root, packageData.Manifest.Source)
-	let files, listed = raw.ListTree(root)
+	let root text = raw.PathClean(raw.PathJoin(packageData.Root, packageData.Manifest.Source))
+	let files, listed = sourceFiles(packageData)
 	if listed {
 		var enabled bool = false
 		for index := 0; index < len(files); index ++ {
@@ -189,11 +189,40 @@ fn annotateExceptions(packageData package.PackageData, symbols[] Symbol) {
 	}
 }
 
-fn symbolsFor(packageData package.PackageData, exports[] text) -> ([] Symbol, bool, text) {
-	let sourceRoot text = raw.PathJoin(packageData.Root, packageData.Manifest.Source)
-	var files[] text = [] text {}
-	var ok bool = false
-	files, ok = raw.ListTree(sourceRoot)
+// expandExports replaces each MODULE.* with the module's public declarations.
+fn expandExports(listed[] text, modules[] text, paths[] text, sources[] text) -> ([] text, text) {
+	var result[] text = [] text {}
+	for index := 0; index < len(listed); index ++ {
+		if ! text.HasSuffix(listed[index], ".*") {
+			result = append(result, listed[index])
+			continue
+		}
+		let module text = listed[index][: len(listed[index]) - 2]
+		let before int = len(result)
+		for item := 0; item < len(sources); item ++ {
+			if modules[item] != module { continue}
+			let names, diagnostic = frontend.PublishedNames(paths[item], sources[item])
+			if diagnostic != "" { return result, paths[item] + ": " + diagnostic}
+			for name := 0; name < len(names); name ++ {
+				let full text = module + "." + names[name]
+				if ! collections.ContainsText(result, full) { result = append(result, full)}
+			}
+		}
+		if len(result) == before { return result, listed[index] + " exports nothing, because module " + module + " has no public declarations"}
+	}
+	return raw.SortText(result), ""
+}
+
+// sourceFiles lists the package's files, as the package reader does.
+fn sourceFiles(packageData package.PackageData) -> ([] text, bool) {
+	let manifest package.Manifest = packageData.Manifest
+	let files, ok, _ = common.PackageFiles(packageData.Root, manifest.Source, manifest.Test, manifest.Build)
+	return files, ok
+}
+
+fn symbolsFor(packageData package.PackageData, listed[] text) -> ([] Symbol, bool, text) {
+	let sourceRoot text = raw.PathClean(raw.PathJoin(packageData.Root, packageData.Manifest.Source))
+	var files, ok = sourceFiles(packageData)
 	if ! ok { return[] Symbol{}, false, "could not inspect package source"}
 	var sources[] text = [] text {}
 	var modules[] text = [] text {}
@@ -207,6 +236,8 @@ fn symbolsFor(packageData package.PackageData, exports[] text) -> ([] Symbol, bo
 		modules = append(modules, declaredModule(source))
 		paths = append(paths, files[index])
 	}
+	let exports, problem = expandExports(listed, modules, paths, sources)
+	if problem != "" { return[] Symbol{}, false, problem}
 	let parsed map[int][] frontend.FunctionInfo = make(map[int][] frontend.FunctionInfo)
 	let parsedConstraints map[int][] frontend.ConstraintInfo = make(map[int][] frontend.ConstraintInfo)
 	let parsedSources map[int] bool = make(map[int] bool)
@@ -261,10 +292,14 @@ constraints[] frontend.ConstraintInfo) -> (Symbol, bool, text) {
 		var parameters[] text = [] text {}
 		for index := 0; index < len(declared.Params); index ++ {
 			var normalized text = declared.Params[index].Type
+			// A variadic ...T is a different call shape from []T (M65).
+			let variadic bool = declared.Params[index].Variadic && text.HasPrefix(normalized, "[]")
+			if variadic { normalized = normalized[2:]}
 			var ok bool = true
 			var message text = ""
 			if ! collections.ContainsText(genericNames, normalized) { normalized, ok, message = signatureType(normalized, moduleName, packageName, visible)}
 			if ! ok { return Symbol{}, false, message}
+			if variadic { normalized = "..." + normalized}
 			parameters = append(parameters, normalized)
 		}
 		var results[] text = [] text {}

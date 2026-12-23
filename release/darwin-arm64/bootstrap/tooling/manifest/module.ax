@@ -102,7 +102,8 @@ fn Command(args[] text) -> int {
 
 fn commandSyntax(action text, operation text) -> Syntax{
 	if action == "show" || action == "validate" { return Syntax{ Words: 0}}
-	if action == "set" { return Syntax{ Words: 0, Flags: [] text { "--package", "--release"}}}
+	if action == "set" { return Syntax{ Words: 0, Flags: [] text { "--package", "--release", "--source", "--test", "--build"}}}
+	if action == "unset" { return Syntax{ Words: 1}}
 	if action == "dependency" {
 		if operation == "add" || operation == "set" { return Syntax{ Words: 1, Flags: [] text { "--package", "--release", "--api"}}}
 		if operation == "rename" { return Syntax{ Words: 2}}
@@ -168,8 +169,22 @@ fn parseOptions(args[] text, syntax Syntax) -> (Options, bool) {
 
 fn edit(path text, fields[] text, action text, operation text, options Options) -> ([] text, int) {
 	if action == "set" {
-		if ! hasRequestEdit(options) { return fields, usage()}
-		return setRequest(fields, options), 0
+		var updated[] text = setRequest(fields, options)
+		let folders[] text = [] text { "source", "test", "build"}
+		var changed bool = hasRequestEdit(options)
+		for index := 0; index < len(folders); index ++ {
+			let value text = options.Flags["--" + folders[index]]
+			if value == "" { continue}
+			updated = manifestjson.Put(updated, folders[index], json.Quote(value))
+			changed = true
+		}
+		if ! changed { return fields, usage()}
+		return updated, 0
+	}
+	if action == "unset" {
+		let key text = options.Words[0]
+		if key != "source" && key != "test" && key != "build" { return fields, reject(path, "unset takes source, test or build, not " + key)}
+		return manifestjson.Put(fields, key, ""), 0
 	}
 	if action == "extension" { return editExtension(path, fields, operation, options)}
 	if action == "dependency" { return editDependency(path, fields, operation, options)}
@@ -285,9 +300,15 @@ fn editView(path text, fields[] text, operation text, options Options) -> ([] te
 		let current, ok = json.StringArray(previous)
 		let symbol text = options.Words[1]
 		let contains bool = collections.ContainsText(current, symbol)
+		let wildcard text = package.CoveringExport(current, symbol)
+		if wildcard != "" && operation == "add-export" { return fields, reject(path, "API view " + name + " already exports " + symbol + " through " + wildcard)}
+		if wildcard != "" { return fields, reject(path, "API view " + name + " exports " + symbol + " through " + wildcard + "; to leave it out, list the other names instead")}
 		if operation == "add-export" {
 			if contains { return fields, reject(path, "API view " + name + " already exports " + symbol)}
-			exports = append(current, symbol)
+			for index := 0; index < len(current); index ++ {
+				if package.CoveringExport([] text { symbol}, current[index]) == "" { exports = append(exports, current[index])}
+			}
+			exports = append(exports, symbol)
 		} else {
 			if ! contains { return fields, reject(path, "API view " + name + " does not export " + symbol)}
 			for index := 0; index < len(current); index ++ {
@@ -349,8 +370,9 @@ fn reject(path text, message text) -> int {
 }
 
 fn Help() -> text {
-	return "axiom pkg manifest show|validate|set|dependency|extension|view [OPTIONS]\n" +
+	return "axiom pkg manifest show|validate|set|unset|dependency|extension|view [OPTIONS]\n" +
 	"  show [--format pretty|json] | validate | set [--package ID] [--release VERSION]\n" +
+	"  set [--source .|src] [--test FOLDER] [--build FOLDER] | unset source|test|build\n" +
 	"  dependency add ALIAS --package ID --release VERSION --api VIEW\n" +
 	"  dependency set ALIAS [--package ID] [--release VERSION] [--api VIEW]\n" +
 	"  dependency rename OLD NEW | dependency remove ALIAS\n" +
@@ -366,7 +388,8 @@ fn CommandHelp(route[] text) -> text {
 		return help.Menu("pkg manifest", "Inspect or edit a package manifest.", [] help.Detail{
 			help.Row("show", "Print canonical manifest data."),
 			help.Row("validate", "Validate the manifest and its API exports."),
-			help.Row("set", "Change the package name or release."),
+			help.Row("set", "Change the package name, release, or source, test or build folder."),
+			help.Row("unset", "Remove the source, test or build folder."),
 			help.Row("dependency", "Add, edit, rename, or remove a dependency request."),
 			help.Row("extension", "Set or remove an x- extension field."),
 			help.Row("view", "Create, replace, edit, or remove an API view."),
@@ -419,9 +442,17 @@ fn CommandHelp(route[] text) -> text {
 	let packageID help.Detail = help.Row("--package ID", "Set the package identity in namespace/name form.")
 	let release help.Detail = help.Row("--release VERSION", "Set the exact package release, using three decimal components.")
 	if action == "set" {
-		usageTail = " [--package ID] [--release VERSION]"
+		usageTail = " [--package ID] [--release VERSION] [--source .|src] [--test FOLDER] [--build FOLDER]"
 		purpose = "Change package metadata. Specify at least one field."
-		parameters = [] help.Detail{ packageID, release}
+		parameters = [] help.Detail{ packageID, release,
+			help.Row("--source .|src", "Keep the source next to axiom.json (the default) or in src/."),
+			help.Row("--test FOLDER", "Folder of tests, relative to the package root. axiom test reads it, and it is not part of the package."),
+			help.Row("--build FOLDER", "Folder for the default build output, out.axb, relative to the package root."),
+		}
+	} else if action == "unset" {
+		usageTail = " source|test|build"
+		purpose = "Remove the source, test or build field. Without source, the source is next to axiom.json."
+		parameters = [] help.Detail{ help.Row("source|test|build", "Field to remove.")}
 	} else {
 		let operation text = route[1]
 		usageTail = " " + operation
@@ -467,12 +498,12 @@ fn CommandHelp(route[] text) -> text {
 				usageTail += " (--export QUALIFIED_NAME ... | --empty)"
 				purpose = "Set the full set of exports for this API view. Create requires an unused label. Replace requires an existing view."
 				parameters = append(parameters,
-				help.Row("--export QUALIFIED_NAME", "Name a public declaration to export. Repeat for each export."),
+				help.Row("--export QUALIFIED_NAME", "Name a public declaration, or 'MODULE.*' for all of a module's. Repeat for each export."),
 				help.Row("--empty", "Use an empty export list. Choose this instead of --export."))
 			} else if operation == "add-export" || operation == "remove-export" {
 				usageTail += " QUALIFIED_NAME"
 				purpose = "Update one public declaration's membership in an existing view."
-				parameters = append(parameters, help.Row("QUALIFIED_NAME", "Module-qualified declaration name, for example answer.Answer."))
+				parameters = append(parameters, help.Row("QUALIFIED_NAME", "Module-qualified declaration name, for example answer.Answer, or 'answer.*'."))
 			} else { purpose = "Remove an existing API view."}
 		}
 	}

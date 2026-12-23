@@ -29,6 +29,77 @@ fn DigestText(value text) -> text {
 	return raw.Hex(raw.SHA256([] byte(value)))
 }
 
+// PackageFiles lists a package's files, relative to its source root. With
+// source "src" they are every file under src/, as before M61. With source "."
+// they are the .ax files under the package root, except in folders whose names
+// start with ".", which are never modules, the test and build folders named in axiom.json, and folders
+// that hold their own axiom.json, which are other packages. A symlink is
+// rejected where a file would be included.
+fn PackageFiles(root text, source text, test text, build text) -> ([] text, bool, text) {
+	let sourceRoot text = raw.PathClean(raw.PathJoin(root, source))
+	if source != "." {
+		let files, listed = raw.ListTree(sourceRoot)
+		if ! listed { return[] text {}, false, "symlink or unreadable source rejected: " + sourceRoot}
+		var kept[] text = [] text {}
+		for index := 0; index < len(files); index ++ {
+			let relative text = source + "/" + files[index]
+			if excludedFolder(relative, test) || excludedFolder(relative, build) { continue}
+			kept = append(kept, files[index])
+		}
+		return kept, true, ""
+	}
+	var files[] text = [] text {}
+	var problem text = ""
+	files, problem = sourceTree(sourceRoot, "", test, build, files, 0)
+	if problem != "" { return[] text {}, false, problem}
+	return files, true, ""
+}
+
+fn excludedFolder(relative text, folder text) -> bool {
+	return folder != "" && (relative == folder || text.HasPrefix(relative, folder + "/"))
+}
+
+fn sourceTree(root text, folder text, test text, build text, files[] text, depth int) -> ([] text, text) {
+	if depth > 64 { return files, "source folders are nested more than 64 deep at " + folder}
+	let directory text = raw.PathClean(raw.PathJoin(root, folder))
+	let names, listed = raw.ListDirectory(directory)
+	if ! listed { return files, "unreadable source folder: " + directory}
+	let sorted[] text = raw.SortText(names)
+	var result[] text = files
+	for index := 0; index < len(sorted); index ++ {
+		let name text = sorted[index]
+		// A name that starts with "." is never a module: skip editor copies,
+		// .git and .axiom.
+		if name == "" || name[0] == '.' { continue}
+		var relative text = name
+		if folder != "" { relative = folder + "/" + name}
+		let full text = raw.PathJoin(directory, name)
+		let kind text = raw.PathKind(full)
+		if kind == "symlink" {
+			if text.HasSuffix(name, ".ax") || raw.IsDir(full) && ! excludedFolder(relative, test) && ! excludedFolder(relative, build) {
+				return result, "symlink rejected in package source: " + relative
+			}
+			continue
+		}
+		if kind == "directory" {
+			if excludedFolder(relative, test) || excludedFolder(relative, build) { continue}
+			if raw.IsRegular(raw.PathJoin(full, "axiom.json")) { continue}
+			var problem text = ""
+			result, problem = sourceTree(root, relative, test, build, result, depth + 1)
+			if problem != "" { return result, problem}
+		} else if kind == "file" && text.HasSuffix(name, ".ax") {
+			result = append(result, relative)
+		}
+	}
+	return result, ""
+}
+
+// SourcePath is a source file's path relative to the package root.
+fn SourcePath(source text, file text) -> text {
+	if source == "." { return file}
+	return source + "/" + file
+}
+
 // ModuleForFile names the module that owns a source file, given relative to
 // the source root. A hyphen in a folder name is an underscore in the module.
 fn ModuleForFile(file text) -> (text, bool) {

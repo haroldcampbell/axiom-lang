@@ -3824,24 +3824,24 @@ fn callbackFailed(vm int, message int, exception int) -> bool {
 	return false
 }
 
-// Scope traces (M27). AXIOM_SCOPE_TRACE_CONFIG names a JSON file: the
-// functions whose calls are regions (roots), whether to record store.Read
-// (scopes), the most events and the output file.
+// Scope traces (M27, generalized by M64). AXIOM_SCOPE_TRACE_CONFIG names a
+// JSON file: roots, selected classified scopes, the most events and output.
 //
 // The state is a kept block: 0 event capacity, 1 count, 2 dropped, 4 start
-// time, 5 last region or attempt, 6 region, 7 its depth, 8 store.Read's
-// index + 1, 9 root count, 10 and 11 the protection counters; from byte 96
-// the 64 roots, from 608 the 1024 call frames of 4 words, from 33376 the
-// events of 24 words, then traceExtra's words.
-fn traceFrame(state int, depth int) -> int { return native.PointerAdd(state, 608 + depth * 32)}
-fn traceEvent(state int, index int) -> int { return native.PointerAdd(state, 33376 + index * 192)}
+// time, 5 last region or attempt, 6 region, 7 its depth, 8 selected-scope
+// bitset, 9 root count, 10 and 11 the protection counters; from byte 96 the
+// 64 roots, from 608 the 1024 call frames of 20 words, from byte 164448 the
+// events of 26 words, then traceExtra's words. A frame holds the function,
+// region state, attempt count, and up to eight (attempt, adapter row) pairs.
+fn traceFrame(state int, depth int) -> int { return native.PointerAdd(state, 608 + depth * 160)}
+fn traceEvent(state int, index int) -> int { return native.PointerAdd(state, 164448 + index * 208)}
 
 fn traceIncrement(state int, slot int) -> int {
 	vmSet(state, slot, vmGet(state, slot) + 1)
 	return vmGet(state, slot)
 }
 
-fn traceRecord(state int, kind int, id int, parent int, function int, status int, depth int) {
+fn traceRecord(state int, kind int, id int, parent int, function int, status int, depth int, scope int, flags int, denied int) {
 	let count int = vmGet(state, 1)
 	if count >= vmGet(state, 0) { traceIncrement(state, 2)
 	} else {
@@ -3857,11 +3857,14 @@ fn traceRecord(state int, kind int, id int, parent int, function int, status int
 			for index := 0; index < 16 && first + index <= depth; index ++ { vmSet(record, 7 + index, vmGet(traceFrame(state, first + index), 0))}
 			vmSet(record, 6, depth - first + 1)
 		}
+		vmSet(record, 23, scope)
+		vmSet(record, 24, flags)
+		vmSet(record, 25, denied)
 		vmSet(state, 1, count + 1)
 	}
 }
 
-fn traceEnter(state int, function int, depth int) {
+fn traceEnter(vm int, state int, function int, depth int) {
 	let frame int = traceFrame(state, depth)
 	let parent int = vmGet(state, 6)
 	vmSet(frame, 0, function)
@@ -3874,31 +3877,81 @@ fn traceEnter(state int, function int, depth int) {
 			let region int = traceIncrement(state, 5)
 			vmSet(state, 6, region)
 			vmSet(state, 7, depth)
-			traceRecord(state, 1, region, parent, function, 0, depth)
+			traceRecord(state, 1, region, parent, function, 0, depth, 0, 0, 0)
 			index = roots
 		}
 	}
 	let region int = vmGet(state, 6)
-	if region > 0 && vmGet(state, 8) == function {
-		let attempt int = traceIncrement(state, 5)
-		vmSet(frame, 3, attempt)
-		traceRecord(state, 3, attempt, region, function, 0, depth)
+	if region > 0 {
+		let table int = vmPointer(vm, 64)
+		let count int = vmGet(vm, 65)
+		for index := 0; index < count; index ++ {
+			let row int = native.PointerAdd(table, index * 28)
+			let owner int = vmU32(row) + 1
+			if owner > function { index = count
+			} else if owner == function {
+				let scope int = native.LoadU16(native.PointerAdd(row, 4))
+				if vmGet(state, 8) & (1 << (scope - 1)) != 0 {
+					let attempts int = vmGet(frame, 3)
+					if attempts < 8 {
+						let attempt int = traceIncrement(state, 5)
+						vmSet(frame, 4 + attempts * 2, attempt)
+						vmSet(frame, 5 + attempts * 2, index + 1)
+						vmSet(frame, 3, attempts + 1)
+						traceRecord(state, 3, attempt, region, function, 0, depth, scope,
+						native.LoadU16(native.PointerAdd(row, 18)), vmU32(native.PointerAdd(row, 24)))
+					}
+				}
+			}
+		}
 	}
 }
 
-// traceFinish records a frame's leave: the store.Read result (status, -1
-// for an error) when the frame is an attempt, and the region's completion
-// when the frame is a root.
-fn traceFinish(state int, function int, depth int, status int, success bool) {
+// traceRecordStatus follows one validated record step. Enum tags are
+// nonnegative, so -1 can report an unavailable or malformed result object.
+fn traceRecordStatus(record int, typeReference int, field int) -> int {
+	if record == native.Null() { return-1}
+	if native.LoadU64(native.PointerAdd(record,-16)) & 15 != 4 || vmGet(record, 0) != typeReference { return-1}
+	return vmGet(record, field + 1)
+}
+
+fn traceAdapterStatus(base int, row int) -> int {
+	let result int = native.LoadU16(native.PointerAdd(row, 6))
+	let depth int = native.LoadU16(native.PointerAdd(row, 8))
+	if result == 65535 || base == native.Null() { return-1}
+	if depth == 0 { return vmGet(base, result)}
+	let first int = vmPointer(base, result)
+	if depth == 1 {
+		return traceRecordStatus(first, native.LoadU16(native.PointerAdd(row, 12)), native.LoadU16(native.PointerAdd(row, 10)))
+	}
+	if first == native.Null() || native.LoadU64(native.PointerAdd(first,-16)) & 15 != 4 ||
+	vmGet(first, 0) != native.LoadU16(native.PointerAdd(row, 12)) { return-1}
+	return traceRecordStatus(vmPointer(first, native.LoadU16(native.PointerAdd(row, 10)) + 1),
+	native.LoadU16(native.PointerAdd(row, 16)), native.LoadU16(native.PointerAdd(row, 14)))
+}
+
+// traceFinish records all selected adapter results followed by a root's
+// completion. Metadata flag 1 identifies a denial tag; event flag 2 says a
+// status was safely observed and flag 4 says the call returned normally.
+fn traceFinish(vm int, state int, function int, depth int, base int, success bool) {
 	let frame int = traceFrame(state, depth)
 	let region int = vmGet(state, 6)
 	let parent int = vmGet(frame, 1)
-	let attempt int = vmGet(frame, 3)
-	if attempt > 0 { traceRecord(state, 4, attempt, region, function, status, depth)}
+	for index := 0; index < vmGet(frame, 3); index ++ {
+		let attempt int = vmGet(frame, 4 + index * 2)
+		let row int = native.PointerAdd(vmPointer(vm, 64), (vmGet(frame, 5 + index * 2) - 1) * 28)
+		var status int =-1
+		if success { status = traceAdapterStatus(base, row)}
+		var flags int = native.LoadU16(native.PointerAdd(row, 18))
+		if status >= 0 { flags = flags | 2}
+		if success { flags = flags | 4}
+		traceRecord(state, 4, attempt, region, function, status, depth,
+		native.LoadU16(native.PointerAdd(row, 4)), flags, vmU32(native.PointerAdd(row, 24)))
+	}
 	if region != parent {
 		var outcome int = 0
 		if ! success { outcome = 1}
-		traceRecord(state, 2, region, parent, function, outcome, depth)
+		traceRecord(state, 2, region, parent, function, outcome, depth, 0, 0, 0)
 		vmSet(state, 6, parent)
 		vmSet(state, 7, vmGet(frame, 2))
 	}
@@ -3913,6 +3966,30 @@ fn traceExtra(state int, slot int) -> int { return native.PointerAdd(traceEvent(
 fn traceLookup(vm int, name int) -> int {
 	for index := 0; index < vmGet(vm, 4); index ++ { if vmTextEqual(vmFunctionName(vm, index), name) == 1 { return index + 1}}
 	return 0
+}
+
+fn traceScopeCode(scope int) -> int {
+	if vmTextIs(scope, "store") { return 1}
+	if vmTextIs(scope, "network") { return 2}
+	if vmTextIs(scope, "filesystem") { return 3}
+	if vmTextIs(scope, "database") { return 4}
+	if vmTextIs(scope, "process") { return 5}
+	if vmTextIs(scope, "process.exec") { return 6}
+	if vmTextIs(scope, "host") { return 7}
+	if vmTextIs(scope, "crypto.random") { return 8}
+	return 0
+}
+
+fn traceScopeText(scope int) -> int {
+	if scope == 1 { return textOf("store")}
+	if scope == 2 { return textOf("network")}
+	if scope == 3 { return textOf("filesystem")}
+	if scope == 4 { return textOf("database")}
+	if scope == 5 { return textOf("process")}
+	if scope == 6 { return textOf("process.exec")}
+	if scope == 7 { return textOf("host")}
+	if scope == 8 { return textOf("crypto.random")}
+	return textOf("")
 }
 
 // traceConfiguration reads the four settings, or returns Null.
@@ -3933,10 +4010,16 @@ fn prepareTrace(vm int, settings int) -> int {
 	if ! parseInteger(most, number) { return native.Null()}
 	let maximum int = vmGet(number, 0)
 	let count int = vmLength(roots)
-	if count < 1 || count > 64 || maximum < 1 || maximum > 4096 || vmLength(scopes) > 1 { return native.Null()}
-	if vmLength(scopes) == 1 { if ! vmTextIs(arrayAt(scopes, 0), "store") { return native.Null()}}
-	let state int = sys.Allocate(33408 + maximum * 192)
+	if count < 1 || count > 64 || maximum < 1 || maximum > 4096 || vmLength(scopes) > 8 { return native.Null()}
+	var scopeMask int = 0
+	for index := 0; index < vmLength(scopes); index ++ {
+		let scope int = traceScopeCode(arrayAt(scopes, index))
+		if scope == 0 || scopeMask & (1 << (scope - 1)) != 0 { return native.Null()}
+		scopeMask = scopeMask | (1 << (scope - 1))
+	}
+	let state int = sys.Allocate(164480 + maximum * 208)
 	vmSet(state, 0, maximum)
+	vmSet(state, 8, scopeMask)
 	vmSet(state, 9, count)
 	for index := 0; index < count; index ++ {
 		let function int = traceLookup(vm, arrayAt(roots, index))
@@ -3947,10 +4030,6 @@ fn prepareTrace(vm int, settings int) -> int {
 			return native.Null()
 		}
 		vmSet(state, 12 + index, function)
-	}
-	if vmLength(scopes) == 1 {
-		vmSet(state, 8, traceLookup(vm, textOf("stdlib.store.Read")))
-		if vmGet(state, 8) == 0 { vmSet(state, 8, traceLookup(vm, textOf("store.Read")))}
 	}
 	return state
 }
@@ -3986,6 +4065,12 @@ fn traceWord(line int, name any, value int) {
 	bufferValue(line, jsonQuote(value))
 }
 
+fn traceOperationName(vm int, function int) -> int {
+	let name int = vmFunctionName(vm, function - 1)
+	if vmTextIs(name, "stdlib.store.Read") || vmTextIs(name, "store.Read") { return textOf("store.Read")}
+	return name
+}
+
 fn traceEventLine(vm int, line int, event int) {
 	let kind int = vmGet(event, 0)
 	let status int = vmGet(event, 5)
@@ -4013,11 +4098,12 @@ fn traceEventLine(vm int, line int, event int) {
 		bufferWith(line, "]")
 		traceNumber(line, "elapsedNS", vmGet(event, 1))
 		if kind == 3 { traceWord(line, "event", textOf("operation.attempt"))} else { traceWord(line, "event", textOf("operation.result"))}
-		traceWord(line, "operation", textOf("store.Read"))
+		traceWord(line, "operation", traceOperationName(vm, vmGet(event, 4)))
 		if kind == 4 {
 			var outcome int = textOf("completed")
-			if status == 1 { outcome = textOf("denied")}
-			if status < 0 { outcome = textOf("error")}
+			let flags int = vmGet(event, 24)
+			if flags & 4 == 0 { outcome = textOf("error")
+			} else if flags & 3 == 3 && status == vmGet(event, 25) { outcome = textOf("denied")}
 			traceWord(line, "outcome", outcome)
 		}
 		if length > 16 {
@@ -4025,8 +4111,8 @@ fn traceEventLine(vm int, line int, event int) {
 			bufferWith(line, "true")
 		}
 		traceNumber(line, "regionId", vmGet(event, 3))
-		traceWord(line, "scope", textOf("store"))
-		if kind == 4 && status >= 0 { traceNumber(line, "status", status)}
+		traceWord(line, "scope", traceScopeText(vmGet(event, 23)))
+		if kind == 4 && vmGet(event, 24) & 2 != 0 { traceNumber(line, "status", status)}
 	}
 	bufferWith(line, "}")
 }
@@ -4046,7 +4132,7 @@ fn exportTrace(vm int, program int, state int, file int) -> bool {
 		traceEventLine(vm, line, traceEvent(state, index))
 	}
 	bufferWith(line, "]")
-	traceNumber(line, "schemaVersion", 1)
+	traceNumber(line, "schemaVersion", 2)
 	traceNumber(line, "suppressedCallDrains", vmGet(state, 10))
 	bufferWith(line, "}")
 	let written bool = writeAll(file, vmPointer(line, 2), vmGet(line, 0)) == vmGet(line, 0)
@@ -4116,9 +4202,9 @@ fn writeFailureDetail(detail int) {
 // 11 result count, 12 result, 16 reference maps; 23-31 are the M23
 // deadline state (see vmCheckpoint). A call record is [return pc,
 // caller base, deadline the callee owns, 1 when the callee is a defer
-// thunk].
+// thunk]. Slots 64 and 65 hold the generation-5 adapter table and count.
 
-fn vmGeneration() -> int { return 4}
+fn vmGeneration() -> int { return 5}
 fn vmAllocate(bytes int) -> int { return sys.Allocate(bytes + 8)}
 
 // vmFree frees a block from vmAllocate.
@@ -5007,9 +5093,9 @@ fn vmNewText(length int) -> int {
 // vmLoad validates a payload and returns the VM state, or Null with the
 // reason in native global 10. The payload is "ABF3", generation, host set,
 // entry, section count and a section table (id, offset, bytes, count);
-// the ten sections follow back to back in id order (see
+// the eleven sections follow back to back in id order (see
 // compiler/bytecode: texts, ints, types, functions, code, hosts, files,
-// spans, names, refs).
+// spans, names, refs, adapters).
 fn vmLoad(payload int, length int) -> int {
 	let outer int = vmHeap()
 	let vm int = vmLoadPayload(payload, length)
@@ -5020,14 +5106,16 @@ fn vmLoadPayload(payload int, length int) -> int {
 	if length < 20 { return rejectArtifact("truncated ABF v3 payload")}
 	if ! sys.Equal(payload, "ABF3", 4) { return rejectArtifact("invalid ABF v3 payload")}
 	let generation int = vmU32(native.PointerAdd(payload, 4))
-	if generation != vmGeneration() {
+	if generation != vmGeneration() && generation != 4 {
 		return rejectArtifactText(textWith(vmConcat(textOf("artifact from compiler generation "), vmDecimal(generation)), " cannot run on this runner; rebuild it with this axiom"))
 	}
 	let entry int = vmU32(native.PointerAdd(payload, 12))
-	if vmU32(native.PointerAdd(payload, 16)) != 10 { return rejectArtifact("invalid ABF v3 section table")}
-	if length < 20 + 10 * 16 { return rejectArtifact("truncated ABF v3 section table")}
-	var expected int = 20 + 10 * 16
-	for index := 0; index < 10; index ++ {
+	var sections int = 11
+	if generation == 4 { sections = 10}
+	if vmU32(native.PointerAdd(payload, 16)) != sections { return rejectArtifact("invalid ABF v3 section table")}
+	if length < 20 + sections * 16 { return rejectArtifact("truncated ABF v3 section table")}
+	var expected int = 20 + sections * 16
+	for index := 0; index < sections; index ++ {
 		let row int = native.PointerAdd(payload, 20 + index * 16)
 		if vmU32(row) != index + 1 { return rejectArtifact("invalid ABF v3 section table")}
 		if vmU32(native.PointerAdd(row, 4)) != expected { return rejectArtifact("invalid ABF v3 section table")}
@@ -5044,7 +5132,8 @@ fn vmLoadPayload(payload int, length int) -> int {
 	let instructions int = vmSectionCount(payload, 5)
 	let hosts int = vmSectionCount(payload, 6)
 	if vmSectionCount(payload, 9) != functions { return rejectArtifact("invalid ABF v3 names")}
-	let vm int = vmAllocate(64 * 8)
+	if generation != 4 && ! vmAdaptersValid(payload, functions) { return rejectArtifact("invalid ABF v3 adapter table")}
+	let vm int = vmAllocate(66 * 8)
 	vmHeapInit(vm)
 	let textTable int = vmAllocate(texts * 8)
 	var at int = vmSectionOffset(payload, 1)
@@ -5101,6 +5190,13 @@ fn vmLoadPayload(payload int, length int) -> int {
 	vmSetPointer(vm, 34, hostTable)
 	vmSetPointer(vm, 35, names)
 	vmSetPointer(vm, 16, native.PointerAdd(payload, vmSectionOffset(payload, 10)))
+	if generation == 4 {
+		vmSetPointer(vm, 64, payload)
+		vmSet(vm, 65, 0)
+	} else {
+		vmSetPointer(vm, 64, native.PointerAdd(payload, vmSectionOffset(payload, 11)))
+		vmSet(vm, 65, vmSectionCount(payload, 11))
+	}
 	return vm
 }
 
@@ -5112,6 +5208,7 @@ fn vmSectionWidth(id int) -> int {
 	if id == 8 { return 16}
 	if id == 9 { return 4}
 	if id == 10 { return 4}
+	if id == 11 { return 28}
 	return 0
 }
 
@@ -5120,6 +5217,61 @@ fn vmSectionOffset(payload int, id int) -> int { return vmU32(native.PointerAdd(
 fn vmSectionBytes(payload int, id int) -> int { return vmU32(native.PointerAdd(payload, 20 + (id - 1) * 16 + 8))}
 
 fn vmSectionCount(payload int, id int) -> int { return vmU32(native.PointerAdd(payload, 20 + (id - 1) * 16 + 12))}
+
+// vmTypeFields returns a generation-5 type's field count, or -1 when the
+// one-based reference does not name a complete type record.
+fn vmTypeFields(payload int, reference int) -> int {
+	if reference < 1 || reference > vmSectionCount(payload, 3) { return-1}
+	var at int = vmSectionOffset(payload, 3)
+	let end int = at + vmSectionBytes(payload, 3)
+	for index := 1; index <= vmSectionCount(payload, 3); index ++ {
+		if at + 8 > end { return-1}
+		let fields int = vmU32(native.PointerAdd(payload, at + 4))
+		if fields >(end - at - 8) / 4 { return-1}
+		if index == reference { return fields}
+		at = at + 8 + fields * 4
+	}
+	return-1
+}
+
+// vmAdaptersValid validates compiler-owned adapter classifications and their
+// result descriptors once, before tracing can use them at function entry.
+fn vmAdaptersValid(payload int, functions int) -> bool {
+	let table int = native.PointerAdd(payload, vmSectionOffset(payload, 11))
+	let count int = vmSectionCount(payload, 11)
+	let functionTable int = native.PointerAdd(payload, vmSectionOffset(payload, 4))
+	var previousFunction int =-1
+	var previousScope int = 0
+	for index := 0; index < count; index ++ {
+		let row int = native.PointerAdd(table, index * 28)
+		let function int = vmU32(row)
+		let scope int = native.LoadU16(native.PointerAdd(row, 4))
+		let result int = native.LoadU16(native.PointerAdd(row, 6))
+		let depth int = native.LoadU16(native.PointerAdd(row, 8))
+		let field0 int = native.LoadU16(native.PointerAdd(row, 10))
+		let type0 int = native.LoadU16(native.PointerAdd(row, 12))
+		let field1 int = native.LoadU16(native.PointerAdd(row, 14))
+		let type1 int = native.LoadU16(native.PointerAdd(row, 16))
+		let flags int = native.LoadU16(native.PointerAdd(row, 18))
+		if function >= functions || scope < 1 || scope > 8 || function < previousFunction ||
+		(function == previousFunction && scope <= previousScope) || flags > 1 ||
+		native.LoadU16(native.PointerAdd(row, 20)) != 0 || native.LoadU16(native.PointerAdd(row, 22)) != 0 { return false}
+		if flags == 1 && vmU32(native.PointerAdd(row, 24)) > 65535 { return false}
+		if result == 65535 {
+			if depth != 0 || field0 != 65535 || type0 != 0 || field1 != 65535 || type1 != 0 || flags != 0 || vmU32(native.PointerAdd(row, 24)) != 0 { return false}
+		} else {
+			let functionRecord int = native.PointerAdd(functionTable, function * 16)
+			if result >= native.LoadU16(native.PointerAdd(functionRecord, 10)) || depth > 2 { return false}
+			if depth == 0 && (field0 != 65535 || type0 != 0 || field1 != 65535 || type1 != 0) { return false}
+			if depth >= 1 && (vmTypeFields(payload, type0) < 0 || field0 >= vmTypeFields(payload, type0)) { return false}
+			if depth == 1 && (field1 != 65535 || type1 != 0) { return false}
+			if depth == 2 && (vmTypeFields(payload, type1) < 0 || field1 >= vmTypeFields(payload, type1)) { return false}
+		}
+		previousFunction = function
+		previousScope = scope
+	}
+	return true
+}
 
 // vmLoadHosts prepares the host-call table: per entry its number
 // (hostNumber), the argument count, the record result count and the codes,
@@ -6142,23 +6294,19 @@ fn vmTraceEnter(vm int, index int) {
 		let start int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
 		if native.LoadU16(native.PointerAdd(vmPointer(vm, 0), start * 8)) == 95 { native.StoreU64(traceExtra(state, 2), depth + 1)}
 	}
-	if depth < 1024 { traceEnter(state, index + 1, depth)}
+	if depth < 1024 { traceEnter(vm, state, index + 1, depth)}
 	native.StoreU64(traceExtra(state, 1), depth + 1)
 }
 
 // vmTraceLeave leaves the innermost traced frame. On a return, base holds
-// the result; a store.Read result's Status is its second field.
+// the results described by the generation-5 adapter table.
 fn vmTraceLeave(vm int, base int, success bool) {
 	let state int = vmPointer(vm, 32)
 	let depth int = vmGet(traceExtra(state, 1), 0) - 1
 	native.StoreU64(traceExtra(state, 1), depth)
 	if depth < 1024 {
 		let frame int = traceFrame(state, depth)
-		var status int =-1
-		if success {
-			if native.LoadU64(native.PointerAdd(frame, 24)) > 0 { status = vmGet(vmPointer(base, 0), 2)}
-		}
-		traceFinish(state, vmGet(frame, 0), depth, status, success)
+		traceFinish(vm, state, vmGet(frame, 0), depth, base, success)
 	}
 	if vmGet(traceExtra(state, 2), 0) == depth + 1 {
 		native.StoreU64(traceExtra(state, 2), 0)
@@ -7007,10 +7155,12 @@ fn runCommandLine() -> int {
 		}
 	}
 	if command("qualify") { qualifyManifestCapabilities()}
-	// The compiler checks and inspects one file itself; the toolchain has
-	// every other command, and checks a package folder.
+	// The compiler inspects one file and runs the scope forms of check; the
+	// toolchain has every other command. It checks a folder, a file in the
+	// package it belongs to, and reads axiom check --hints.
 	var compiler bool = command("check") || count == 3 && command("inspect")
-	if count == 3 && command("check") { if fileKind(textOf(native.Arg(2)), true) == 2 { compiler = false}}
+	if count == 3 && command("check") { compiler = false}
+	if command("check") { for index := 2; index < count; index ++ { if sys.SameString(native.Arg(index), "--hints") { compiler = false}}}
 	var payload int = native.Null()
 	if compiler { payload = sidecarPath("compiler.axb")} else { payload = sidecarPath("toolchain.axb")}
 	if payload == native.Null() { return versionFail("payload: compiler/toolchain sidecar unavailable\n")}

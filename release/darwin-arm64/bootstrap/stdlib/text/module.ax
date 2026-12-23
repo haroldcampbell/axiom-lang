@@ -237,3 +237,380 @@ fn LastIndexByte(value text, needle byte) -> int {
 	}
 	return-1
 }
+
+// Bases, parsing and padding (M62 S01). The functions below never stop the
+// program: each input outside their range has a defined result.
+
+type Base enum {
+	Decimal
+	Binary
+	Octal
+	Hex
+}
+
+type ParseIntStatus enum {
+	InvalidSyntax
+	OutOfRange
+	Ok
+}
+
+type Align enum {
+	Auto
+	Left
+	Right
+	Center
+}
+
+type Style enum {
+	Decimal
+	Binary
+	Octal
+	Hex
+	UpperHex
+	Char
+}
+
+// Cell is text plus the width a library measured for it.
+type Cell struct {
+	Text text
+	Width int
+}
+
+type Spec struct {
+	Fill text
+	Align Align
+	Plus bool
+	Prefix bool
+	Zero bool
+	Width int
+	Truncate bool
+	Precision int
+	Style Style
+}
+
+fn radixOf(base Base) -> int {
+	if base == Base.Binary{ return 2}
+	if base == Base.Octal{ return 8}
+	if base == Base.Hex{ return 16}
+	return 10
+}
+
+// writeMagnitude writes the digits of |value| so they end at end and
+// returns where they start. It works on the negative side, so the minimum
+// needs no negation, in int arithmetic, which cannot overflow here.
+fn writeMagnitude(buffer[] byte, end int, value i64, radix int, upper bool) -> int {
+	var digitSet text = "0123456789abcdef"
+	if upper { digitSet = "0123456789ABCDEF"}
+	var rest int = int(value)
+	if rest > 0 { rest =-rest}
+	var at int = end
+	for {
+		let quotient int = rest / radix
+		at --
+		buffer[at] = digitSet[quotient * radix - rest]
+		rest = quotient
+		if rest == 0 { break}
+	}
+	return at
+}
+
+fn magnitudeDigits(value i64, radix int, upper bool) -> text {
+	let buffer[] byte = make([] byte, 64)
+	return text(buffer[writeMagnitude(buffer, 64, value, radix, upper):])
+}
+
+fn FormatI64Base(value i64, base Base) -> text {
+	if base == Base.Decimal{ return FormatI64(value)}
+	let digits text = magnitudeDigits(value, radixOf(base), false)
+	if value < 0 { return "-" + digits}
+	return digits
+}
+
+fn FormatIntBase(value int, base Base) -> text { return FormatI64Base(i64(value), base)}
+
+fn digitValue(value byte) -> int {
+	if value >= '0' && value <= '9' { return int(value - '0')}
+	if value >= 'a' && value <= 'z' { return int(value - 'a') + 10}
+	if value >= 'A' && value <= 'Z' { return int(value - 'A') + 10}
+	return 99
+}
+
+// accumulate reads digits from start, skipping '_' (already validated),
+// on the negative side so the minimum int is reachable.
+fn accumulate(value text, start int, radix int, negative bool) -> (int, ParseIntStatus) {
+	let minimum int =-9223372036854775807 - 1
+	var total int = 0
+	for index := start; index < len(value); index ++ {
+		if value[index] != '_' {
+			let digit int = digitValue(value[index])
+			if total < (minimum + digit) / radix { return 0, ParseIntStatus.OutOfRange}
+			total = total * radix - digit
+		}
+	}
+	if negative { return total, ParseIntStatus.Ok}
+	if total == minimum { return 0, ParseIntStatus.OutOfRange}
+	return-total, ParseIntStatus.Ok
+}
+
+fn signLength(value text) -> int {
+	if len(value) > 0 && (value[0] == '-' || value[0] == '+') { return 1}
+	return 0
+}
+
+fn ParseIntBase(value text, base Base) -> (int, ParseIntStatus) {
+	let radix int = radixOf(base)
+	let start int = signLength(value)
+	if start == len(value) { return 0, ParseIntStatus.InvalidSyntax}
+	for index := start; index < len(value); index ++ {
+		if digitValue(value[index]) >= radix { return 0, ParseIntStatus.InvalidSyntax}
+	}
+	return accumulate(value, start, radix, start == 1 && value[0] == '-')
+}
+
+// ParseIntLiteral accepts an optional sign and the integer literal syntax:
+// 0x, 0o or 0b in either case, single '_' between digits or after the
+// prefix, and no leading zero on a decimal.
+fn ParseIntLiteral(value text) -> (int, ParseIntStatus) {
+	let signed int = signLength(value)
+	var start int = signed
+	var radix int = 10
+	var afterPrefix bool = false
+	if start + 1 < len(value) && value[start] == '0' {
+		let marker byte = value[start + 1]
+		if marker == 'x' || marker == 'X' { radix = 16}
+		if marker == 'o' || marker == 'O' { radix = 8}
+		if marker == 'b' || marker == 'B' { radix = 2}
+		if radix == 10 { return 0, ParseIntStatus.InvalidSyntax}
+		start += 2
+		afterPrefix = true
+	}
+	var digits int = 0
+	var previousUnderscore bool = afterPrefix
+	for index := start; index < len(value); index ++ {
+		if value[index] == '_' {
+			if previousUnderscore && !(afterPrefix && index == start) { return 0, ParseIntStatus.InvalidSyntax}
+			if digits == 0 && ! afterPrefix { return 0, ParseIntStatus.InvalidSyntax}
+			if index > start && value[index - 1] == '_' { return 0, ParseIntStatus.InvalidSyntax}
+			previousUnderscore = true
+		} else {
+			if digitValue(value[index]) >= radix { return 0, ParseIntStatus.InvalidSyntax}
+			digits ++
+			previousUnderscore = false
+		}
+	}
+	if digits == 0 || previousUnderscore { return 0, ParseIntStatus.InvalidSyntax}
+	return accumulate(value, start, radix, signed == 1 && value[0] == '-')
+}
+
+// scalarLength is the byte length of the valid UTF-8 sequence at at, or 0.
+fn scalarLength(value text, at int) -> int {
+	let lead int = int(value[at])
+	if lead < 128 { return 1}
+	var size int = 0
+	var low int = 128
+	var high int = 191
+	if lead >= 194 && lead <= 223 { size = 2}
+	if lead >= 224 && lead <= 239 { size = 3}
+	if lead >= 240 && lead <= 244 { size = 4}
+	if size == 0 || at + size > len(value) { return 0}
+	if lead == 224 { low = 160}
+	if lead == 237 { high = 159}
+	if lead == 240 { low = 144}
+	if lead == 244 { high = 143}
+	let second int = int(value[at + 1])
+	if second < low || second > high { return 0}
+	for index := at + 2; index < at + size; index ++ {
+		if value[index] < 128 || value[index] > 191 { return 0}
+	}
+	return size
+}
+
+// scalarEnd is the byte offset after the next scalar value, or after one
+// byte of an invalid sequence.
+fn scalarEnd(value text, at int) -> int {
+	let size int = scalarLength(value, at)
+	if size == 0 { return at + 1}
+	return at + size
+}
+
+fn ScalarCount(value text) -> int {
+	var count int = 0
+	var at int = 0
+	for at < len(value) {
+		at = scalarEnd(value, at)
+		count ++
+	}
+	return count
+}
+
+fn clampWidth(width int) -> int {
+	if width < 0 { return 0}
+	if width > 255 { return 255}
+	return width
+}
+
+fn fillOf(fill text) -> text {
+	if fill == "" { return " "}
+	return fill[: scalarEnd(fill, 0)]
+}
+
+fn repeated(piece text, count int) -> text {
+	if count <= 0 { return ""}
+	let output[] byte = make([] byte, len(piece) * count)
+	var at int = 0
+	for index := 0; index < count; index ++ { at = writeText(output, at, piece)}
+	return text(output)
+}
+
+fn padMeasured(value text, measured int, width int, fill text, align Align) -> text {
+	let missing int = clampWidth(width) - measured
+	if missing <= 0 { return value}
+	let piece text = fillOf(fill)
+	if align == Align.Left{ return value + repeated(piece, missing)}
+	if align == Align.Center{ return repeated(piece, missing / 2) + value + repeated(piece, missing - missing / 2)}
+	return repeated(piece, missing) + value
+}
+
+fn PadLeft(value text, width int, fill text) -> text {
+	return padMeasured(value, ScalarCount(value), width, fill, Align.Right)
+}
+
+fn PadRight(value text, width int, fill text) -> text {
+	return padMeasured(value, ScalarCount(value), width, fill, Align.Left)
+}
+
+fn PadCenter(value text, width int, fill text) -> text {
+	return padMeasured(value, ScalarCount(value), width, fill, Align.Center)
+}
+
+fn alignOr(align Align, fallback Align) -> Align{
+	if align == Align.Auto{ return fallback}
+	return align
+}
+
+// scalarText encodes a Unicode scalar value as UTF-8, or U+FFFD for a
+// value that names none.
+fn scalarText(value i64) -> text {
+	if value < 0 || value > 1114111 || (value >= 55296 && value <= 57343) { return "\xef\xbf\xbd"}
+	let code int = int(value)
+	if code < 128 {
+		let one[] byte = make([] byte, 1)
+		one[0] = byte(code)
+		return text(one)
+	}
+	if code < 2048 {
+		let two[] byte = make([] byte, 2)
+		two[0] = byte(192 + code / 64)
+		two[1] = byte(128 + code % 64)
+		return text(two)
+	}
+	if code < 65536 {
+		let three[] byte = make([] byte, 3)
+		three[0] = byte(224 + code / 4096)
+		three[1] = byte(128 + code / 64 % 64)
+		three[2] = byte(128 + code % 64)
+		return text(three)
+	}
+	let four[] byte = make([] byte, 4)
+	four[0] = byte(240 + code / 262144)
+	four[1] = byte(128 + code / 4096 % 64)
+	four[2] = byte(128 + code / 64 % 64)
+	four[3] = byte(128 + code % 64)
+	return text(four)
+}
+
+fn FormatNumber(value i64, spec Spec) -> text {
+	if spec.Style == Style.Char{
+		return padMeasured(scalarText(value), 1, spec.Width, spec.Fill, alignOr(spec.Align, Align.Left))
+	}
+	var sign text = ""
+	if value < 0 {
+		sign = "-"
+	} else if spec.Plus{ sign = "+"}
+	var radix int = 10
+	var prefix text = ""
+	if spec.Style == Style.Binary{
+		radix = 2
+		prefix = "0b"
+	} else if spec.Style == Style.Octal{
+		radix = 8
+		prefix = "0o"
+	} else if spec.Style == Style.Hex || spec.Style == Style.UpperHex{
+		radix = 16
+		prefix = "0x"
+	}
+	if ! spec.Prefix{ prefix = ""}
+	// One buffer: digits from the end, then zeros, prefix and sign.
+	var width int = 0
+	if spec.Zero{ width = clampWidth(spec.Width)}
+	let size int = 67 + width
+	let buffer[] byte = make([] byte, size)
+	var at int = writeMagnitude(buffer, size, value, radix, spec.Style == Style.UpperHex)
+	for size - at + len(prefix) + len(sign) < width {
+		at --
+		buffer[at] = '0'
+	}
+	at = at - len(prefix) - len(sign)
+	writeText(buffer, writeText(buffer, at, sign), prefix)
+	let body text = text(buffer[at:])
+	if spec.Zero{ return body}
+	return padMeasured(body, len(body), spec.Width, spec.Fill, alignOr(spec.Align, Align.Right))
+}
+
+fn FormatText(value text, spec Spec) -> text {
+	var kept text = value
+	if spec.Truncate{
+		let limit int = clampWidth(spec.Precision)
+		var at int = 0
+		for count := 0; count < limit && at < len(value); count ++ { at = scalarEnd(value, at)}
+		kept = value[: at]
+	}
+	return padMeasured(kept, ScalarCount(kept), spec.Width, spec.Fill, alignOr(spec.Align, Align.Left))
+}
+
+fn FormatCell(value Cell, spec Spec) -> text {
+	var measured int = value.Width
+	if measured < 0 { measured = 0}
+	return padMeasured(value.Text, measured, spec.Width, spec.Fill, alignOr(spec.Align, Align.Left))
+}
+
+fn FormatBool(value bool) -> text {
+	if value { return "true"}
+	return "false"
+}
+
+// Entry points for formatted placeholders (M62-FMT-07). The compiler passes
+// the spec as constants. align: 0 Auto, 1 Left, 2 Right, 3 Center. flags:
+// 1 '+', 2 '#', 4 '0', 8 a precision. style: the Style members in order.
+fn specOf(fill text, align int, flags int, width int, precision int, style int) -> Spec{
+	var spec Spec = Spec{ Fill: fill, Width: width, Precision: precision}
+	if align == 1 { spec.Align = Align.Left}
+	if align == 2 { spec.Align = Align.Right}
+	if align == 3 { spec.Align = Align.Center}
+	spec.Plus = flags & 1 != 0
+	spec.Prefix = flags & 2 != 0
+	spec.Zero = flags & 4 != 0
+	spec.Truncate = flags & 8 != 0
+	if style == 1 { spec.Style = Style.Binary}
+	if style == 2 { spec.Style = Style.Octal}
+	if style == 3 { spec.Style = Style.Hex}
+	if style == 4 { spec.Style = Style.UpperHex}
+	if style == 5 { spec.Style = Style.Char}
+	return spec
+}
+
+fn placeholderNumber(value i64, fill text, align int, flags int, width int, style int) -> text {
+	return FormatNumber(value, specOf(fill, align, flags, width, 0, style))
+}
+
+fn placeholderText(value text, fill text, align int, flags int, width int, precision int) -> text {
+	return FormatText(value, specOf(fill, align, flags, width, precision, 0))
+}
+
+fn placeholderBool(value bool, fill text, align int, width int) -> text {
+	return FormatText(FormatBool(value), specOf(fill, align, 0, width, 0, 0))
+}
+
+fn placeholderCell(value Cell, fill text, align int, width int) -> text {
+	return FormatCell(value, specOf(fill, align, 0, width, 0, 0))
+}

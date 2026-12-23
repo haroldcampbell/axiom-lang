@@ -31,6 +31,11 @@ use compiler.intrinsics
 //                frame slot (bit k of word j is slot 32j + k), set when the
 //                slot can hold a reference; the collector traces only
 //                those (M55-MEM-01)
+//  11 adapters:  28 bytes per classified function/scope pair: u32 function,
+//                u16 scope, u16 result (65535 none), u16 field depth,
+//                u16 field 0, u16 type 0, u16 field 1, u16 type 1,
+//                u16 flags (1 has denial), two u16 reserved, i32 denial tag.
+//                Type references are section-3 indexes plus one.
 //
 // Instructions (registers are frame slots; T is a 32-bit target in b, c):
 //    0 HALT              1 LI a, imm32        2 LK a, int[k]      3 MOV a, b
@@ -169,10 +174,10 @@ use compiler.intrinsics
 // section holds doubles; one would store IEEE-754 bit patterns like ints.
 // Generation 2 added the section table, the types, host-call and names
 // sections, and MOVE and DROP; generation 3 the fused compare-and-branch
-// instructions; generation 4 the reference maps. A runner refuses other
-// generations.
+// instructions; generation 4 the reference maps; generation 5 the adapter
+// trace metadata. A runner refuses other generations.
 
-fn Generation() -> int { return 4}
+fn Generation() -> int { return 5}
 
 // OpNames names each instruction by its number ("-" is unused).
 fn OpNames() -> [] text {
@@ -228,6 +233,19 @@ type HostEntry struct {
 	Name int
 	Arguments int
 	Codes[] int
+}
+
+type AdapterRecord struct {
+	Function int
+	Scope int
+	Result int
+	Depth int
+	Field0 int
+	Type0 int
+	Field1 int
+	Type1 int
+	Flags int
+	Denied int
 }
 
 type Emitter struct {
@@ -313,32 +331,11 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 	for op := 0; op < opCount; op ++ { e.Fails = append(e.Fails, CanFail(op))}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit frontend.UnitInfo = program.Units[unitIndex]
-		// A package instance runs under its own module spelling
-		// (versioned__p1); its functions look records up by that name.
-		// The plain spelling belongs to the package that isn't separated.
-		let runtime text = frontend.RuntimeModule(program, unit.Path, unit.Module)
-		let separate bool = runtime != unit.Module
 		for index := 0; index < len(unit.Records); index ++ {
 			let record frontend.RecordInfo = unit.Records[index]
-			let position int = len(e.Records)
+			e.RecordKeys[frontend.NominalTypeKey(program, record.Path, record.Module, record.Name)] = len(e.Records)
 			e.Records = append(e.Records, record)
 			e.RecordModules = append(e.RecordModules, unit.Module)
-			let plain, plainTaken = e.RecordKeys[unit.Module + "." + record.Name]
-			if ! separate || ! plainTaken { e.RecordKeys[unit.Module + "." + record.Name] = position}
-			if separate {
-				e.RecordKeys[runtime + "." + record.Name] = position
-				e.RecordKeys[frontend.NominalTypeKey(program, record.Path, record.Module, record.Name)] = position
-			}
-			var last int = 0
-			for at := 0; at < len(unit.Module); at ++ {
-				if unit.Module[at] == '.' { last = at + 1}
-			}
-			let short text = unit.Module[last:] + "." + record.Name
-			let existing, taken = e.RecordKeys[short]
-			if ! taken { e.RecordKeys[short] = position}
-			let bare, seen = e.RecordKeys["#" + record.Name]
-			if ! seen { e.RecordKeys["#" + record.Name] = position
-			} else if bare != position { e.RecordKeys["#" + record.Name] =-2}
 		}
 		for index := 0; index < len(unit.Functions); index ++ {
 			let function frontend.FunctionInfo = unit.Functions[index]
@@ -406,7 +403,9 @@ fn Emit(program frontend.FrontProgram, entryModule text, entryName text) -> (tex
 		emitFunction(e, e.Order[next])
 		if e.Failed{ return "", false, e.Message}
 	}
-	return encode(e, entryIndex), true, ""
+	let output text = encode(e, entryIndex)
+	if e.Failed{ return "", false, e.Message}
+	return output, true, ""
 }
 
 // macroDeclaration finds the macro of a module whose body holds a template
@@ -857,15 +856,15 @@ fn writesReference(op int) -> bool {
 // descriptor text is "scope field,token field|scope|message".
 fn requirePrologue(e Emitter, function frontend.FunctionInfo) -> bool {
 	if len(function.RequiredScopes) == 0 { return true}
-	let scopeField int = fieldSlot(e, "authority.Capability", "Scope")
-	let tokenField int = fieldSlot(e, "authority.Capability", "Token")
-	if scopeField < 0 || tokenField < 0 { return fail(e, function.NameStart, "authorization on " + function.Name)}
 	for index := 0; index < len(function.RequiredScopes); index ++ {
 		var parameter int =-1
 		for candidate := 0; candidate < len(function.Params); candidate ++ {
 			if function.Params[candidate].Name == function.RequiredParameters[index]{ parameter = candidate}
 		}
 		if parameter < 0 { return fail(e, function.NameStart, "authorization on " + function.Name)}
+		let scopeField int = fieldSlot(e, function.Params[parameter].Type, "Scope")
+		let tokenField int = fieldSlot(e, function.Params[parameter].Type, "Token")
+		if scopeField < 0 || tokenField < 0 { return fail(e, function.NameStart, "authorization on " + function.Name)}
 		let scope text = function.RequiredScopes[index]
 		let message text = "authorization denied entering " + function.Name + " requiring scope " + scope
 		emitTarget(e, 94, parameter, textConstant(e, text(scopeField) + "," + text(tokenField) + "|" + scope + "|" + message))
@@ -1150,35 +1149,11 @@ fn slice(e Emitter, node frontend.BodyNode, target int) -> bool {
 	return true
 }
 
-// record returns the record declared for a checked type, or -1.
+// record returns the record declared for a checked type, or -1. The checker
+// writes every record type as frontend.NominalTypeKey does.
 fn record(e Emitter, type text) -> int {
-	if len(type) == 0 { return-1}
-	var segment int = 0
-	for at := 0; at < len(e.Module); at ++ {
-		if e.Module[at] == '.' { segment = at + 1}
-	}
-	var candidates[] text = [] text { type, e.Module + "." + type, e.Module[segment:] + "." + type, "main." + type}
-	// A locked package's type is spelled "package@release:module.Name".
-	for at := len(type) - 1; at >= 0; at -- {
-		if type[at] == ':' {
-			candidates = append(candidates, type[at + 1:])
-			break
-		}
-	}
-	for index := 0; index < len(candidates); index ++ {
-		let position, found = e.RecordKeys[candidates[index]]
-		if found { return position}
-	}
-	// Only a plain, possibly qualified, name may fall back to its last
-	// segment: never a slice, map or function type that mentions a record.
-	var last int = 0
-	for at := 0; at < len(type); at ++ {
-		let character byte = type[at]
-		if character == '.' { last = at + 1
-		} else if ! (character == '_' || character >= '0' && character <= '9' || character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z') { return-1}
-	}
-	let bare, named = e.RecordKeys["#" + type[last:]]
-	if named && bare >= 0 { return bare}
+	let position, found = e.RecordKeys[type]
+	if found { return position}
 	return-1
 }
 
@@ -1282,6 +1257,7 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	let kind text = typeKind(node.Checked.Type)
 	if kind != "bytes" && kind != "words" || len(node.EnumDefaults) > 0 { return fail(e, node.Token.Start, "composite " + node.Checked.Type + " in " + e.Module)}
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
+	if spreadElements(elements) { return spreadComposite(e, node, elements, target)}
 	let element text = anyElements(e, node.Checked.Type)
 	let array int = temp(e)
 	let length int = temp(e)
@@ -1296,6 +1272,78 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 		emit(e, 29, array, position, value)
 	}
 	emit(e, 3, target, array, 0)
+	return true
+}
+
+// M65 prototype: spread elements. A literal with a spread is built in
+// order into a new slice: a leading spread is copied whole (ACLONE), and
+// every later element is appended (APPEND), a spread's elements in a loop
+// that reads its length once. Each spread is read when it is reached, so
+// a later element that grows a spread slice does not change what it gave.
+
+fn spreadElements(elements[] frontend.BodyNode) -> bool {
+	for index := 0; index < len(elements); index ++ { if elements[index].Kind == "spread" { return true}}
+	return false
+}
+
+fn spreadComposite(e Emitter, node frontend.BodyNode, elements[] frontend.BodyNode, target int) -> bool {
+	let saved int = e.Next
+	let element text = anyElements(e, node.Checked.Type)
+	let array int = temp(e)
+	var start int = 0
+	if elements[0].Kind == "spread" {
+		let source frontend.BodyNode = elements[0].Operands[0]
+		let value, ok = operand(e, source)
+		if ! ok { return false}
+		emit(e, 114, array, value, 1 + arrayDepth(elementType(node.Checked.Type)))
+		// A nil slice gives no elements; the result is still a new slice.
+		let skip int = emit(e, 103, array, 0, 0)
+		let zero int = temp(e)
+		loadInteger(e, zero, 0)
+		emit(e, 26, array, zero, elementSize(node.Checked.Type))
+		patch(e, skip, here(e))
+		start = 1
+	} else {
+		let zero int = temp(e)
+		loadInteger(e, zero, 0)
+		emit(e, 26, array, zero, elementSize(node.Checked.Type))
+	}
+	for index := start; index < len(elements); index ++ {
+		if elements[index].Kind == "spread" {
+			if ! appendSpread(e, array, elements[index], node.Checked.Type) { return false}
+			continue
+		}
+		let value, ok = intoElement(e, elements[index], element, node.Checked.Type)
+		if ! ok { return false}
+		emit(e, 47, array, value, 0)
+	}
+	emit(e, 3, target, array, 0)
+	e.Next = saved
+	return true
+}
+
+// appendSpread appends each element of a spread's collection to array.
+// Its length is read once, so append(xs, xs...) doubles xs. A fixed
+// array element is copied (arrays are values).
+fn appendSpread(e Emitter, array int, spread frontend.BodyNode, container text) -> bool {
+	let saved int = e.Next
+	let source, ok = operand(e, spread.Operands[0])
+	if ! ok { return false}
+	let length int = temp(e)
+	let position int = temp(e)
+	let item int = temp(e)
+	emit(e, 27, length, source, 0)
+	loadInteger(e, position, 0)
+	let depth int = arrayDepth(elementType(container))
+	let top int = here(e)
+	let exit int = emit(e, 101, length, position, 0)
+	emit(e, 28, item, source, position)
+	if depth > 0 { emit(e, 114, item, item, depth)}
+	emit(e, 47, array, item, 0)
+	emit(e, 32, position, position, 1)
+	emitTarget(e, 15, 0, top)
+	patch(e, exit, here(e))
+	e.Next = saved
 	return true
 }
 
@@ -3204,6 +3252,10 @@ fn builtinCall(e Emitter, node frontend.BodyNode, target int) -> (int, bool, boo
 		if ! ok { return 0, true, false}
 		let element text = anyElements(e, arguments[0].Checked.Type)
 		for index := 1; index < len(arguments); index ++ {
+			if arguments[index].Kind == "spread" {
+				if ! appendSpread(e, array, arguments[index], arguments[0].Checked.Type) { return 0, true, false}
+				continue
+			}
 			let value, valued = intoElement(e, arguments[index], element, arguments[0].Checked.Type)
 			if ! valued { return 0, true, false}
 			emit(e, 47, array, value, 0)
@@ -3355,7 +3407,7 @@ fn isSplice(node frontend.BodyNode) -> bool {
 // quoted builds the std.syntax Node a quote! expression evaluates to: kind, spelling, checked type, span, children and
 // operators.
 fn quoted(e Emitter, node frontend.BodyNode, target int) -> bool {
-	let position int = record(e, "syntax.Node")
+	let position int = record(e, "stdlib.syntax.Node")
 	if position < 0 { return fail(e, node.Token.Start, "quote without std.syntax")}
 	let info frontend.RecordInfo = e.Records[position]
 	let saved int = e.Next
@@ -3544,8 +3596,8 @@ fn HostResults(name text) -> [] text {
 		"ReadText": "text,bool", "TempDir": "text,bool", "TempFile": "text,bool",
 		"FileSHA256": "[]byte,int", "FileMetadata": "int,int,bool,int", "ListTreeBounded": "[]text,int", "TextParseI64": "i64,bool", "RunExecutable": "text,i32",
 		"CheckI64Constant": "text,text", "ArtifactTestCall": "text,text,int",
-		"ForeignInvoke": "ForeignResult", "ForeignResourceCounts": "ResourceStats", "SQLiteResourceCounts": "ResourceStats",
-		"SQLiteStatementQueryText": "PrimitiveQueryResult", "ProcessInvoke": "ProcessResult", "CInvoke": "Result",
+		"ForeignInvoke": "stdlib.host.ForeignResult", "ForeignResourceCounts": "stdlib.host.ResourceStats", "SQLiteResourceCounts": "stdlib.sqlite.ResourceStats",
+		"SQLiteStatementQueryText": "stdlib.sqlite.PrimitiveQueryResult", "ProcessInvoke": "stdlib.python.ProcessResult", "CInvoke": "stdlib.ffi.Result",
 		"ProcessStart": "int,text,int,int,int,[]byte,[]byte,[]int", "ProcessPoll": "int,text,int,int,int,[]byte,[]byte,[]int",
 		"ProcessWait": "int,text,int,int,int,[]byte,[]byte,[]int", "ProcessCancel": "int,text,int,int,int,[]byte,[]byte,[]int"}
 	let joined, found = table[name]
@@ -3604,7 +3656,8 @@ fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] fronten
 	var resultCodes[] int = [] int {}
 	for index := 0; index < len(results); index ++ {
 		var code int = recordArgument(e, results[index])
-		if code > 0 { records = true}
+		if code > 0 { records = true
+		} else if len(results[index]) > 7 && results[index][: 7] == "stdlib." { return 0, 0, fail(e, node.Token.Start, "raw." + name + " without " + results[index])}
 		resultCodes = append(resultCodes, code)
 	}
 	if records {
@@ -3845,6 +3898,8 @@ fn valueCall(e Emitter, node frontend.BodyNode, callee frontend.BodyNode, argume
 	for index := 0; index < len(arguments); index ++ {
 		var wanted text = ""
 		if index < len(params) { wanted = params[index]}
+		// A variadic ...T receives its packed []T (M65 prototype).
+		if len(wanted) > 3 && wanted[: 3] == "..." { wanted = "[]" + wanted[3:]}
 		if ! intoAs(e, arguments[index], wanted, base + index) { return 0, 0, false}
 	}
 	emit(e, 65, function, base, len(arguments))
@@ -4062,12 +4117,80 @@ fn hostResults(host int) -> int {
 	return 0
 }
 
+fn adapterScopeCode(scope text) -> int {
+	if scope == "store" { return 1}
+	if scope == "network" { return 2}
+	if scope == "filesystem" { return 3}
+	if scope == "database" { return 4}
+	if scope == "process" { return 5}
+	if scope == "process.exec" { return 6}
+	if scope == "host" { return 7}
+	if scope == "crypto.random" { return 8}
+	return 0
+}
+
+fn adapterScopeName(scope int) -> text {
+	if scope == 1 { return "store"}
+	if scope == 2 { return "network"}
+	if scope == 3 { return "filesystem"}
+	if scope == 4 { return "database"}
+	if scope == 5 { return "process"}
+	if scope == 6 { return "process.exec"}
+	if scope == 7 { return "host"}
+	if scope == 8 { return "crypto.random"}
+	return "?"
+}
+
+fn adapterTypeReference(e Emitter, name text, at int) -> int {
+	let position int = record(e, name)
+	if position < 0 {
+		fail(e, at, "adapter result record " + name)
+		return 0
+	}
+	return typeReference(e, position)
+}
+
+fn adapterRecords(e Emitter) -> [] AdapterRecord{
+	var records[] AdapterRecord = [] AdapterRecord{}
+	for index := 0; index < len(e.Order); index ++ {
+		let function frontend.FunctionInfo = e.All[e.Order[index]]
+		let traces[] frontend.AdapterTraceInfo = frontend.AdapterTraces(e.Program, function)
+		for traceIndex := 0; traceIndex < len(traces); traceIndex ++ {
+			let trace frontend.AdapterTraceInfo = traces[traceIndex]
+			let scope int = adapterScopeCode(trace.Scope)
+			if scope == 0 { fail(e, function.NameStart, "adapter trace scope " + trace.Scope); continue}
+			var result int = 65535
+			var field0 int = 65535
+			var field1 int = 65535
+			var type0 int = 0
+			var type1 int = 0
+			var flags int = 0
+			if trace.Result >= 0 {
+				result = trace.Result
+				if trace.Depth >= 1 {
+					field0 = trace.Field0
+					type0 = adapterTypeReference(e, trace.Type0, function.NameStart)
+				}
+				if trace.Depth >= 2 {
+					field1 = trace.Field1
+					type1 = adapterTypeReference(e, trace.Type1, function.NameStart)
+				}
+				if trace.HasDenied{ flags = 1}
+			}
+			records = append(records, AdapterRecord{ Function: index, Scope: scope, Result: result, Depth: trace.Depth,
+				Field0: field0, Type0: type0, Field1: field1, Type1: type1, Flags: flags, Denied: trace.Denied})
+		}
+	}
+	return records
+}
+
 // Sections, in this order (Sections lists their ids).
 fn Sections() -> [] text {
-	return[] text { "texts", "ints", "types", "functions", "code", "hosts", "files", "spans", "names", "refs"}
+	return[] text { "texts", "ints", "types", "functions", "code", "hosts", "files", "spans", "names", "refs", "adapters"}
 }
 
 fn encode(e Emitter, entry int) -> text {
+	let adapters[] AdapterRecord = adapterRecords(e)
 	var names[] int = [] int {}
 	for index := 0; index < len(e.Order); index ++ {
 		names = append(names, textConstant(e, e.AllModules[e.Order[index]] + "." + e.All[e.Order[index]].Name))
@@ -4081,7 +4204,7 @@ fn encode(e Emitter, entry int) -> text {
 		for field := 0; field < len(info.Fields); field ++ { textConstant(e, info.Fields[field].Name)}
 	}
 	let counts[] int = [] int { len(e.Texts), len(e.Ints), len(e.TypeTable), len(e.Order), e.Count, len(e.Hosts),
-		len(e.Files), len(e.Spans) / 4, len(names), len(e.Refs)}
+		len(e.Files), len(e.Spans) / 4, len(names), len(e.Refs), len(adapters)}
 	// The section table is written with zero offsets and sizes, then each
 	// section is appended in place and its row filled in.
 	var bytes[] byte = [] byte {}
@@ -4142,6 +4265,22 @@ fn encode(e Emitter, entry int) -> text {
 	start = section(bytes, 9, start)
 	for index := 0; index < len(e.Refs); index ++ { bytes = put32(bytes, e.Refs[index])}
 	start = section(bytes, 10, start)
+	for index := 0; index < len(adapters); index ++ {
+		let adapter AdapterRecord = adapters[index]
+		bytes = put32(bytes, adapter.Function)
+		bytes = put16(bytes, adapter.Scope)
+		bytes = put16(bytes, adapter.Result)
+		bytes = put16(bytes, adapter.Depth)
+		bytes = put16(bytes, adapter.Field0)
+		bytes = put16(bytes, adapter.Type0)
+		bytes = put16(bytes, adapter.Field1)
+		bytes = put16(bytes, adapter.Type1)
+		bytes = put16(bytes, adapter.Flags)
+		bytes = put16(bytes, 0)
+		bytes = put16(bytes, 0)
+		bytes = put32(bytes, adapter.Denied)
+	}
+	start = section(bytes, 11, start)
 	return text(bytes)
 }
 
@@ -4202,6 +4341,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		expected += u32(p, row + 8)
 	}
 	if expected != len(p) { return "", false, "truncated ABF v3 payload"}
+	if sizes[10] != counts[10] * 28 { return "", false, "invalid ABF v3 adapter table"}
 	// texts
 	var texts[] text = [] text {}
 	var at int = offsets[0]
@@ -4236,6 +4376,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 	out = add(out, "\n")
 	// types
 	var types[] text = [] text {}
+	var typeFields[] int = [] int {}
 	at = offsets[2]
 	if counts[2] > 0 { out = add(out, "\ntypes\n")}
 	for index := 0; index < counts[2]; index ++ {
@@ -4250,7 +4391,57 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		}
 		out = add(out, line + "}\n")
 		types = append(types, name)
+		typeFields = append(typeFields, fields)
 		at = at + 8 + fields * 4
+	}
+	// classified adapter trace metadata
+	var previousFunction int =-1
+	var previousScope int = 0
+	at = offsets[10]
+	if counts[10] > 0 { out = add(out, "\nadapters\n")}
+	for index := 0; index < counts[10]; index ++ {
+		let row int = at + index * 28
+		let function int = u32(p, row)
+		let scope int = u16(p, row + 4)
+		let result int = u16(p, row + 6)
+		let depth int = u16(p, row + 8)
+		let field0 int = u16(p, row + 10)
+		let type0 int = u16(p, row + 12)
+		let field1 int = u16(p, row + 14)
+		let type1 int = u16(p, row + 16)
+		let flags int = u16(p, row + 18)
+		if function >= functions || scope < 1 || scope > 8 || function < previousFunction ||
+		function == previousFunction && scope <= previousScope || flags > 1 || u16(p, row + 20) != 0 || u16(p, row + 22) != 0 {
+			return "", false, "invalid ABF v3 adapter table"
+		}
+		if flags == 1 && u32(p, row + 24) > 65535 { return "", false, "invalid ABF v3 adapter table"}
+		if result == 65535 {
+			if depth != 0 || field0 != 65535 || type0 != 0 || field1 != 65535 || type1 != 0 || flags != 0 || u32(p, row + 24) != 0 {
+				return "", false, "invalid ABF v3 adapter table"
+			}
+		} else {
+			let functionRecord int = offsets[3] + function * 16
+			if result >= u16(p, functionRecord + 10) || depth > 2 { return "", false, "invalid ABF v3 adapter table"}
+			if depth == 0 && (field0 != 65535 || type0 != 0 || field1 != 65535 || type1 != 0) {
+				return "", false, "invalid ABF v3 adapter table"
+			}
+			if depth >= 1 && (type0 < 1 || type0 > len(typeFields) || field0 >= typeFields[type0 - 1]) {
+				return "", false, "invalid ABF v3 adapter table"
+			}
+			if depth == 1 && (field1 != 65535 || type1 != 0) { return "", false, "invalid ABF v3 adapter table"}
+			if depth == 2 && (type1 < 1 || type1 > len(typeFields) || field1 >= typeFields[type1 - 1]) {
+				return "", false, "invalid ABF v3 adapter table"
+			}
+		}
+		var line text = "  " + names[function] + " " + adapterScopeName(scope)
+		if result == 65535 { line += " result none"
+		} else {
+			line += " result " + text(result) + " depth " + text(depth)
+			if flags == 1 { line += " denied " + text(u32(p, row + 24))}
+		}
+		out = add(out, line + "\n")
+		previousFunction = function
+		previousScope = scope
 	}
 	// host-call table
 	var hosts[] text = [] text {}

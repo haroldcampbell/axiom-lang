@@ -25,6 +25,11 @@ type ImportInfo struct {
 	From text
 	FromStart int
 	FromEnd int
+	// Group numbers the from line an import is written in, from 0, or is -1
+	// for use. GroupStart and GroupEnd span its "from KEY".
+	Group int
+	GroupStart int
+	GroupEnd int
 }
 
 type ParameterInfo struct {
@@ -34,6 +39,9 @@ type ParameterInfo struct {
 	Start int
 	End int
 	TypeEnd int
+	// Variadic: declared name ...T, the final parameter; Type is []T
+	// (M65 prototype).
+	Variadic bool
 }
 
 type TypeParameterInfo struct {
@@ -110,6 +118,23 @@ type FunctionInfo struct {
 	CompatibilityMessage text
 }
 
+// AdapterTraceInfo is the runtime-observable part of one compiler scope
+// classification. Result identifies a returned enum tag directly or through
+// at most two record fields; -1 means the adapter has no status/outcome tag.
+// Record types use their checked nominal identities so the bytecode emitter
+// can turn them into validated ABF type references.
+type AdapterTraceInfo struct {
+	Scope text
+	Result int
+	Depth int
+	Type0 text
+	Field0 int
+	Type1 text
+	Field1 int
+	Denied int
+	HasDenied bool
+}
+
 type FieldInfo struct {
 	Name text
 	Type text
@@ -164,6 +189,9 @@ type UnitInfo struct {
 	MaximumNesting int
 	Entry bool
 	Checked bool
+	// ImportAdvice is advice about the import lines: a repeated from line,
+	// or a module imported twice. A build with hints reports it.
+	ImportAdvice[] diagnostics.Advisory
 }
 
 // The token slice is read-only after lexing. Each root still gets its own
@@ -220,12 +248,14 @@ type PackagePolicy struct {
 	Exports[] text
 	Edges[] PackageEdge
 	Files[] text
+	// RootModule is the module that the files in the source root declare:
+	// main, the package's root module, or "" when there are none.
+	RootModule text
 	LocalStandard bool
 }
 
 type FrontProgram struct {
 	SharedModules map[int] bool
-	RenamedImports bool
 	BuildHints bool
 	DeclarationsReady bool
 	CallSignatures map[text] CallSignature
@@ -255,7 +285,6 @@ type FrontProgram struct {
 	ActiveMacros map[text] bool
 	Expansions[] MacroExpansion
 	References[] DirectReference
-	Fields map[text] text
 	Parents map[text][] int
 	Sources map[text] ModuleSource
 	SourceKnown map[text] bool
@@ -337,6 +366,9 @@ type ExpressionInfo struct {
 	EnumTag text
 	IntegerParameter text
 	IntegerBindings[] IntegerBinding
+	// Spread: a call argument or literal element written value...; Type is
+	// the spread collection's (M65 prototype).
+	Spread bool
 }
 
 type IntegerBinding struct {
@@ -403,8 +435,8 @@ type SemanticContext struct {
 	Lambda int
 	SyntaxLimit int
 	Template bool
-	// Callee is set while a call's callee is checked; checkNamedCall
-	// reports unresolved callees itself (M38).
+	// Callee is set for a name or qualified name in call position.
+	// checkNamedCall owns the diagnostic for that lookup (M38 S01).
 	Callee bool
 	MacroDepth int
 	QuoteDepth int
@@ -466,7 +498,7 @@ fn newProgram() -> FrontProgram{
 		Constraints: make(map[text] ConstraintInfo), ConstraintNames: make(map[text] bool),
 		Enums: make(map[text] EnumInfo), EnumNames: make(map[text] bool), EnumCount: 0,
 		MacroCount: 0, MacroWork: 0, Expansions: [] MacroExpansion{}, References: [] DirectReference{}, ActiveMacros: make(map[text] bool),
-		Fields: make(map[text] text), Parents: make(map[text][] int),
+		Parents: make(map[text][] int),
 		Sources: make(map[text] ModuleSource), SourceKnown: make(map[text] bool),
 		Directories: make(map[text] DirectoryIndex), DirectoryKnown: make(map[text] bool),
 		PackagePolicies: [] PackagePolicy{},
@@ -663,21 +695,45 @@ fn validatePackageLayouts(program FrontProgram) -> bool {
 				reject(program, candidate, "", 0, 0, "AX104", "unavailable module source", "resolver")
 				return false
 			}
-			var expected text = "main"
-			let directory text = raw.PathDir(member)
-			if directory != "" && directory != "." { expected = moduleForDirectory(directory)}
 			let declared text = packageModuleHeader(body.Text)
-			if declared == expected { continue}
+			if declared == PackageFileModule(member, declared, policy.Package) { continue}
 			var shown text = declared
 			if shown == "" { shown = "<missing>"}
-			var expectedDirectory text = packageNamespaceDirectory(policy.SourceRoot, declared)
-			if declared == "" || declared == "main" { expectedDirectory = policy.SourceRoot}
 			reject(program, candidate, body.Text, 0, tokenEnd(body.Text, 0), "AX104", "module layout mismatch: declared " + shown +
-			"; expected " + expected + "; expected directory " + expectedDirectory, "resolver")
+			"; expected " + PackageLayoutExpectation(member, policy.Package) + "; expected directory " +
+			PackageModuleDirectory(policy.SourceRoot, declared, policy.Package), "resolver")
 			return false
 		}
 	}
 	return true
+}
+
+// PackageFileModule names the module that owns a package source file, given
+// relative to the source root. A file in a folder belongs to the module that
+// the folder names. A file in the source root belongs to main, or to the
+// package's root module when its header declares that: the name part of the
+// package identity, so example.com/tools has root module tools.
+fn PackageFileModule(member text, declared text, identity text) -> text {
+	let directory text = raw.PathDir(member)
+	if directory != "" && directory != "." { return moduleForDirectory(directory)}
+	if declared != "" && declared == packageBase(identity) { return declared}
+	return "main"
+}
+
+// PackageLayoutExpectation says which modules a file in that place can
+// declare, for a layout message.
+fn PackageLayoutExpectation(member text, identity text) -> text {
+	let directory text = raw.PathDir(member)
+	if directory != "" && directory != "." { return moduleForDirectory(directory)}
+	let root text = packageBase(identity)
+	if root == "" || root == "main" { return "main"}
+	return "main or " + root
+}
+
+// PackageModuleDirectory is the folder that holds a module of a package.
+fn PackageModuleDirectory(sourceRoot text, module text, identity text) -> text {
+	if module == "" || module == "main" || module == packageBase(identity) { return sourceRoot}
+	return packageNamespaceDirectory(sourceRoot, module)
 }
 
 fn moduleForDirectory(directory text) -> text {
@@ -801,19 +857,45 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 		return false
 	}
 	var imports[] ImportInfo = [] ImportInfo{}
-	var aliases map[text] bool = make(map[text] bool)
-	for cursor.Token.Value == "use" {
-		advance(cursor)
-		let imported ImportInfo = parseImport(cursor)
-		if cursor.Failed{
-			rejectCursor(program, clean, source, cursor, "parser")
+	var importAdvice[] diagnostics.Advisory = [] diagnostics.Advisory{}
+	let parsedImports ImportList = parseImportList(cursor, source)
+	if cursor.Failed{
+		rejectCursor(program, clean, source, cursor, "parser")
+		return false
+	}
+	if parsedImports.Code != "" {
+		reject(program, clean, source, parsedImports.Start, parsedImports.End, parsedImports.Code, parsedImports.Message, "resolver")
+		return false
+	}
+	let aliases map[text] int = make(map[text] int)
+	let groups map[text] int = make(map[text] int)
+	for index := 0; index < len(parsedImports.Imports); index ++ {
+		let imported ImportInfo = parsedImports.Imports[index]
+		if imported.Group >= 0 {
+			let first, seen = groups[imported.From]
+			if ! seen {
+				groups[imported.From] = imported.Group
+			} else if first != imported.Group && (index == 0 || parsedImports.Imports[index - 1].Group != imported.Group) {
+				importAdvice = append(importAdvice, diagnostics.Advisory{ Path: clean, Source: source, Start: imported.GroupStart, End: imported.GroupEnd,
+					Kind: "repeated-from", Message: "second \"from " + imported.From + "\" in this file; axiom fmt merges them"})
+			}
+		}
+		let previous, named = aliases[imported.Alias]
+		if named {
+			let other ImportInfo = imports[previous]
+			if other.Name == imported.Name && other.From == imported.From && imported.From != "" {
+				importAdvice = append(importAdvice, diagnostics.Advisory{ Path: clean, Source: source, Start: imported.Start, End: imported.End,
+					Kind: "repeated-from", Message: imported.Name + " is already imported from " + imported.From + "; axiom fmt removes the copy"})
+				continue
+			}
+			var message text = "invalid or duplicate import"
+			if other.Name != imported.Name{
+				message += ": " + imported.Alias + " already names " + other.Name + "; write: " + imported.Name + " as NAME"
+			}
+			reject(program, clean, source, imported.Start, imported.End, "AX103", message, "resolver")
 			return false
 		}
-		if aliases[imported.Alias]{
-			reject(program, clean, source, imported.Start, imported.End, "AX103", "invalid or duplicate import", "resolver")
-			return false
-		}
-		aliases[imported.Alias] = true
+		aliases[imported.Alias] = len(imports)
 		imports = append(imports, imported)
 	}
 	var functions[] FunctionInfo = [] FunctionInfo{}
@@ -909,14 +991,129 @@ fn loadUnit(program FrontProgram, clean text, source text, requireEntry bool, en
 		return false
 	}
 	let unitIndex int = len(program.Units)
-	program.Units = append(program.Units, UnitInfo{ Path: clean, Source: source, Module: module, Imports: imports, Functions: functions, Records: records, Aliases: typeAliases, Constraints: constraints, Enums: enums, Tokens: tokens, MaximumNesting: cursor.MaximumNesting, Entry: entry})
+	program.Units = append(program.Units, UnitInfo{ Path: clean, Source: source, Module: module, Imports: imports, ImportAdvice: importAdvice, Functions: functions, Records: records, Aliases: typeAliases, Constraints: constraints, Enums: enums, Tokens: tokens, MaximumNesting: cursor.MaximumNesting, Entry: entry})
 	program.UnitByPath[clean] = unitIndex + 1
 	if program.Profile{ program.ParseMillis += raw.MonotonicMillis() - start}
 	return true
 }
 
-// parseImport reads MODULE [as NAME] [from KEY]. The words as and from are
-// ordinary identifiers everywhere else.
+type ImportList struct {
+	Imports[] ImportInfo
+	// A failure that isn't a parse error: its code, span and message.
+	Code text
+	Start int
+	End int
+	Message text
+}
+
+// parseImportList reads the import lines after the module header:
+//
+//	use MODULE [as NAME]
+//	from KEY use ITEM
+//	from KEY use { ITEM, ITEM, ... }
+//
+// ITEM is MODULE [as NAME]. A list can span lines and end with a comma. The
+// words from, use and as start an import only here; they are ordinary
+// identifiers everywhere else.
+fn parseImportList(cursor Cursor, source text) -> ImportList{
+	let list ImportList = ImportList{ Imports: [] ImportInfo{}}
+	var group int = 0
+	for ! cursor.Failed{
+		if cursor.Token.Value == "use" {
+			let lineStart int = cursor.Token.Start
+			advance(cursor)
+			let imported ImportInfo = parseImport(cursor)
+			if cursor.Failed{ return list}
+			if cursor.Token.Value == "from" && ! contains(source[previousEnd(cursor): cursor.Token.Start], "\n") {
+				// The M59 form, on one line: use MODULE [as NAME] from KEY.
+				advance(cursor)
+				let key text = importWord(cursor, "expected a dependency name from axiom.json after from")
+				if cursor.Failed{ return list}
+				var written text = "from " + key + " use " + imported.Name
+				if imported.Renamed{ written += " as " + imported.Alias}
+				fail(cursor, lineStart, previousEnd(cursor), "an import from a dependency starts with from; write: " + written)
+				return list
+			}
+			imported.Group =-1
+			list.Imports = append(list.Imports, imported)
+		} else if cursor.Token.Value == "from" && cursor.Pos + 1 < len(cursor.Tokens) && cursor.Tokens[cursor.Pos + 1].Class == "string" {
+			// A path belongs in axiom.json; the source names its key.
+			advance(cursor)
+			fail(cursor, cursor.Token.Start, cursor.Token.End, "expected a dependency name from axiom.json after from")
+			return list
+		} else if cursor.Token.Value == "from" && cursor.Pos + 1 < len(cursor.Tokens) && cursor.Tokens[cursor.Pos + 1].Class == "identifier" {
+			let groupStart int = cursor.Token.Start
+			advance(cursor)
+			let keyStart int = cursor.Token.Start
+			let key text = importWord(cursor, "expected a dependency name from axiom.json after from")
+			var rest text = ""
+			for ! cursor.Failed && cursor.Token.Value == "." {
+				advance(cursor)
+				rest += importWord(cursor, "expected a name after .") + "."
+			}
+			let keyEnd int = previousEnd(cursor)
+			if cursor.Failed{ return list}
+			if cursor.Token.Value != "use" {
+				fail(cursor, cursor.Token.Start, cursor.Token.End, "expected use after from " + key)
+				return list
+			}
+			advance(cursor)
+			var items[] ImportInfo = [] ImportInfo{}
+			if cursor.Token.Value == "{" {
+				let open FrontToken = cursor.Token
+				advance(cursor)
+				for ! cursor.Failed && cursor.Token.Value != "}" {
+					items = append(items, parseImport(cursor))
+					if cursor.Token.Value == "," {
+						advance(cursor)
+					} else if cursor.Token.Value != "}" {
+						fail(cursor, cursor.Token.Start, cursor.Token.End, "expected , or } in the import list")
+					}
+				}
+				if cursor.Failed{ return list}
+				if len(items) == 0 {
+					fail(cursor, open.Start, cursor.Token.End, "an import list names at least one module")
+					return list
+				}
+				advance(cursor)
+			} else {
+				items = append(items, parseImport(cursor))
+				if cursor.Failed{ return list}
+			}
+			if rest != "" {
+				// from auth.web use tokens means from auth use web.tokens.
+				var written text = "from " + key + " use "
+				if len(items) > 1 { written += "{ "}
+				for index := 0; index < len(items); index ++ {
+					if index > 0 { written += ", "}
+					written += rest + items[index].Name
+					if items[index].Renamed{ written += " as " + items[index].Alias}
+				}
+				if len(items) > 1 { written += " }"}
+				list.Code = "AX104"
+				list.Start = keyStart
+				list.End = keyEnd
+				list.Message = "from names a dependency in axiom.json; write: " + written
+				return list
+			}
+			for index := 0; index < len(items); index ++ {
+				items[index].From = key
+				items[index].FromStart = keyStart
+				items[index].FromEnd = keyEnd
+				items[index].Group = group
+				items[index].GroupStart = groupStart
+				items[index].GroupEnd = keyEnd
+				list.Imports = append(list.Imports, items[index])
+			}
+			group ++
+		} else {
+			break
+		}
+	}
+	return list
+}
+
+// parseImport reads MODULE [as NAME].
 fn parseImport(cursor Cursor) -> ImportInfo{
 	let start int = cursor.Token.Start
 	let name text = qualified(cursor)
@@ -925,12 +1122,6 @@ fn parseImport(cursor Cursor) -> ImportInfo{
 		advance(cursor)
 		imported.Alias = importWord(cursor, "expected a local name after as")
 		imported.Renamed = true
-	}
-	if ! cursor.Failed && cursor.Token.Value == "from" {
-		advance(cursor)
-		imported.FromStart = cursor.Token.Start
-		imported.From = importWord(cursor, "expected a dependency name from axiom.json after from")
-		imported.FromEnd = previousEnd(cursor)
 	}
 	return imported
 }
@@ -954,12 +1145,7 @@ fn PackageImports(source text) -> [] ImportInfo{
 	let cursor Cursor = newCursor(tokens, 0, 0, 0)
 	if ! expect(cursor, "module") { return imports}
 	let module text = qualified(cursor)
-	for ! cursor.Failed && cursor.Token.Value == "use" {
-		advance(cursor)
-		let imported ImportInfo = parseImport(cursor)
-		if ! cursor.Failed{ imports = append(imports, imported)}
-	}
-	return imports
+	return parseImportList(cursor, source).Imports
 }
 
 fn loadImports(program FrontProgram, unitIndex int) -> bool {
@@ -1004,11 +1190,20 @@ fn loadImports(program FrontProgram, unitIndex int) -> bool {
 			let written text = dependencyImport(program, imports[importIndex], owner)
 			if written != "" {
 				let key text = firstName(dependency)
+				// A file that already imports from the dependency adds the
+				// module to that import instead of starting another.
+				var advice text = "write: " + written
+				for other := 0; other < len(imports); other ++ {
+					if imports[other].From == key {
+						advice = "add " + written[len("from " + key + " use "):] + " to the import from " + key
+						break
+					}
+				}
 				if ! program.Failed{
-					program.FailureDetail = diagnostics.Detail{ Kind: "resolver.dependency-import", Hint: "write: " + written}
+					program.FailureDetail = diagnostics.Detail{ Kind: "resolver.dependency-import", Hint: advice}
 				}
 				reject(program, clean, source, imports[importIndex].Start, imports[importIndex].End, "AX104", "\"" + key +
-				"\" is a dependency in axiom.json; write: " + written, "resolver")
+				"\" is a dependency in axiom.json; " + advice, "resolver")
 				return false
 			}
 			reject(program, clean, source, imports[importIndex].Start, imports[importIndex].End, "AX104", "missing or invalid module " + dependency, "resolver")
@@ -1025,8 +1220,68 @@ fn loadImports(program FrontProgram, unitIndex int) -> bool {
 		if len(parents) == 0 { parents = [] int {}}
 		program.Parents[resolved] = append(parents, unitIndex)
 	}
+	if unit.Module != "stdlib.text" && unit.Module != "std.text" && TokensFormat(unit.Tokens) {
+		if ! loadFormatting(program, unitIndex, owner) { return false}
+	}
 	program.EmitOrder = append(program.EmitOrder, unitIndex)
 	return true
+}
+
+// loadFormatting loads std.text for a unit with a formatted placeholder,
+// which lowers to calls into it. The unit gains no import or name
+// (M62-FMT-08).
+fn loadFormatting(program FrontProgram, unitIndex int, owner int) -> bool {
+	let clean text = program.Units[unitIndex].Path
+	var dependencyPath text = ""
+	var dependencySource text = ""
+	var found bool = false
+	if owner >= 0 && program.PackagePolicies[owner].LocalStandard{
+		var status int = 0
+		dependencyPath, dependencySource, status = resolvePackageFrom(program, program.PackagePolicies[owner], raw.PathDir(clean), "stdlib.text")
+		found = status == 0
+	} else { dependencyPath, dependencySource, found = driver.Standard("std.text")}
+	if ! found {
+		reject(program, clean, program.Units[unitIndex].Source, 0, 0, "AX104", "missing or invalid module std.text, needed by a format spec", "resolver")
+		return false
+	}
+	if ! Load(program, dependencyPath, dependencySource, false, false) { return false}
+	let resolved text = raw.PathClean(dependencyPath)
+	var parents[] int = program.Parents[resolved]
+	if len(parents) == 0 { parents = [] int {}}
+	program.Parents[resolved] = append(parents, unitIndex)
+	return true
+}
+
+// TokensFormat reports whether an interpolated literal among tokens, or
+// one nested in a placeholder, has a format spec.
+fn TokensFormat(tokens[] FrontToken) -> bool {
+	for index := 0; index < len(tokens); index ++ {
+		if tokens[index].Class == "interpolated" && literalFormats(tokens[index].Value) { return true}
+	}
+	return false
+}
+
+fn literalFormats(raw text) -> bool {
+	var at int = 2
+	for at < len(raw) - 1 {
+		if raw[at] == '\\' {
+			let next, ok = interpolationEscape(raw, at, len(raw) - 1)
+			if ! ok { return false}
+			at = next
+			continue
+		}
+		if raw[at] == '$' && at + 1 < len(raw) - 1 && raw[at + 1] == '{' {
+			let end, ok, failureStart, failureEnd, message, colon = scanPlaceholder(raw, at + 2, 1)
+			if ! ok { return false}
+			if colon >= 0 { return true}
+			let tokens, lexed, lexStart, lexEnd, lexMessage = lex(raw[at + 2: end - 1])
+			if lexed && TokensFormat(tokens) { return true}
+			at = end
+			continue
+		}
+		at ++
+	}
+	return false
 }
 
 fn resolve(program FrontProgram, input text, dependency text) -> (text, text, int) {
@@ -1037,11 +1292,14 @@ fn resolve(program FrontProgram, input text, dependency text) -> (text, text, in
 }
 
 fn resolvePackageFrom(program FrontProgram, policy PackagePolicy, directory text, dependency text) -> (text, text, int) {
-	let expectedDir text = packageNamespaceDirectory(policy.SourceRoot, dependency)
+	let expectedDir text = PackageModuleDirectory(policy.SourceRoot, dependency, policy.Package)
+	let rootModule bool = dependency != "main" && dependency == policy.RootModule
 	var first text = ""
 	for index := 0; index < len(policy.Files); index ++ {
 		let member text = policy.Files[index]
-		if ! hasSuffix(member, ".ax") || ! fileInModule(member, dependency) { continue}
+		if ! hasSuffix(member, ".ax") { continue}
+		let inRoot bool = raw.PathDir(member) == "" || raw.PathDir(member) == "."
+		if ! (rootModule && inRoot) && ! fileInModule(member, dependency) { continue}
 		let candidate text = raw.PathJoin(policy.SourceRoot, member)
 		let body ModuleSource = readModule(program, candidate)
 		if body.Status != 0 { return candidate, "", 2}
@@ -1153,6 +1411,10 @@ fn importableModules(policy PackagePolicy) -> [] text {
 		}
 		return modules
 	}
+	if policy.RootModule != "" && policy.RootModule != "main" {
+		modules = append(modules, policy.RootModule)
+		seen[policy.RootModule] = true
+	}
 	for index := 0; index < len(policy.Files); index ++ {
 		let directory text = raw.PathDir(policy.Files[index])
 		if ! hasSuffix(policy.Files[index], ".ax") || directory == "" || directory == "." { continue}
@@ -1174,7 +1436,10 @@ fn dependencyImport(program FrontProgram, imported ImportInfo, owner int) -> tex
 		if edge.Alias != key || edge.TargetRoot == "" { continue}
 		let target int = packagePolicyForPath(program, edge.TargetRoot)
 		if target < 0 { return ""}
-		var module text = packageBase(edge.TargetPackage) + imported.Name[len(key):]
+		// Module names inside a package are short: auth.web is web in auth,
+		// and the key alone names the package's root module.
+		var module text = packageBase(edge.TargetPackage)
+		if len(imported.Name) > len(key) { module = imported.Name[len(key) + 1:]}
 		let modules[] text = importableModules(program.PackagePolicies[target])
 		var known bool = false
 		for item := 0; item < len(modules); item ++ { if modules[item] == module { known = true}}
@@ -1182,9 +1447,9 @@ fn dependencyImport(program FrontProgram, imported ImportInfo, owner int) -> tex
 			if len(modules) == 0 { return ""}
 			module = modules[0]
 		}
-		var written text = "use " + module
+		var written text = "from " + key + " use " + module
 		if finalName(module) != imported.Alias{ written += " as " + imported.Alias}
-		return written + " from " + key
+		return written
 	}
 	return ""
 }
@@ -1705,6 +1970,27 @@ fn PublishedFunctions(path text, source text) -> ([] FunctionInfo, text) {
 	return program.Units[0].Functions, ""
 }
 
+// PublishedNames lists the public declarations that an API view can export.
+fn PublishedNames(path text, source text) -> ([] text, text) {
+	let program FrontProgram = newProgram()
+	var names[] text = [] text {}
+	if ! loadUnit(program, path, source, false, false) { return names, program.FailureMessage}
+	let unit UnitInfo = program.Units[0]
+	for index := 0; index < len(unit.Functions); index ++ {
+		if unit.Functions[index].Public && ! unit.Functions[index].Macro{ names = append(names, unit.Functions[index].Name)}
+	}
+	for index := 0; index < len(unit.Records); index ++ {
+		if unit.Records[index].Public{ names = append(names, unit.Records[index].Name)}
+	}
+	for index := 0; index < len(unit.Enums); index ++ {
+		if unit.Enums[index].Public{ names = append(names, unit.Enums[index].Name)}
+	}
+	for index := 0; index < len(unit.Constraints); index ++ {
+		if unit.Constraints[index].Public{ names = append(names, unit.Constraints[index].Name)}
+	}
+	return names, ""
+}
+
 fn PublishedConstraints(path text, source text) -> ([] ConstraintInfo, text) {
 	let program FrontProgram = newProgram()
 	if ! loadUnit(program, path, source, false, false) { return[] ConstraintInfo{}, program.FailureMessage}
@@ -1812,13 +2098,14 @@ fn declarationFunction(cursor Cursor, path text, source text, module text) -> Fu
 		let parameterStart int = cursor.Token.Start
 		let parameter text = identifier(cursor)
 		let parameterEnd int = previousEnd(cursor)
-		let parameterType text = parseType(cursor)
+		let parameterType, variadic = readParameterType(cursor)
 		if names[parameter]{ fail(cursor, parameterStart, parameterEnd, "duplicate parameter " + parameter)}
 		names[parameter] = true
-		params = append(params, ParameterInfo{ Name: parameter, Type: parameterType, SourceType: parameterType, Start: parameterStart, End: parameterEnd, TypeEnd: previousEnd(cursor)})
+		params = append(params, ParameterInfo{ Name: parameter, Type: parameterType, SourceType: parameterType, Start: parameterStart, End: parameterEnd, TypeEnd: previousEnd(cursor), Variadic: variadic})
 		if cursor.Token.Value == "," { advance(cursor)} else { break}
 	}
 	expect(cursor, ")")
+	checkVariadicParameters(cursor, params, macroDeclaration)
 	var results[] text = [] text {}
 	var resultStart int = 0
 	var resultEnd int = 0
@@ -1857,6 +2144,45 @@ fn parseType(cursor Cursor) -> text {
 	return parseTypeSyntax(cursor).Canonical
 }
 
+// readParameterType reads a parameter's type: T, or ...T for a variadic
+// parameter, whose binding has type []T (M65 prototype).
+fn readParameterType(cursor Cursor) -> (text, bool) {
+	if cursor.Token.Value != "..." { return parseType(cursor), false}
+	advance(cursor)
+	return "[]" + parseType(cursor), true
+}
+
+// checkVariadicParameters allows one variadic parameter, the last, and
+// none in a macro (M65 prototype).
+fn checkVariadicParameters(cursor Cursor, params[] ParameterInfo, macroDeclaration bool) {
+	for index := 0; index < len(params); index ++ {
+		let parameter ParameterInfo = params[index]
+		if ! parameter.Variadic{ continue}
+		if macroDeclaration { fail(cursor, parameter.Start, parameter.TypeEnd, "a macro parameter cannot be variadic")}
+		if index != len(params) - 1 { fail(cursor, parameter.Start, parameter.TypeEnd, "variadic parameter " + parameter.Name + " must be the last parameter")}
+	}
+}
+
+// readFunctionTypeParameter reads one parameter of a function type:
+// T, or ...T for a variadic one, spelled ...T in the canonical type.
+fn readFunctionTypeParameter(cursor Cursor) -> text {
+	if cursor.Token.Value != "..." { return parseType(cursor)}
+	advance(cursor)
+	return "..." + parseType(cursor)
+}
+
+fn checkVariadicTypeParameters(cursor Cursor, params[] text) {
+	for index := 0; index + 1 < len(params); index ++ {
+		if hasPrefix(params[index], "...") { fail(cursor, cursor.Token.Start, cursor.Token.End, "only the last parameter of a function type can be variadic")}
+	}
+}
+
+// variadicElement is T for a variadic parameter type ...T, else "".
+fn variadicElement(value text) -> text {
+	if hasPrefix(value, "...") { return value[3:]}
+	return ""
+}
+
 fn parseTypeSyntax(cursor Cursor) -> TypeSyntax{
 	if cursor.Token.Value == "*" {
 		advance(cursor)
@@ -1890,10 +2216,11 @@ fn parseTypeSyntax(cursor Cursor) -> TypeSyntax{
 		expect(cursor, "(")
 		var params[] text = [] text {}
 		for cursor.Token.Value != ")" && cursor.Token.Value != "eof" && ! cursor.Failed{
-			params = append(params, parseType(cursor))
+			params = append(params, readFunctionTypeParameter(cursor))
 			if cursor.Token.Value == "," { advance(cursor)} else { break}
 		}
 		expect(cursor, ")")
+		checkVariadicTypeParameters(cursor, params)
 		var results[] text = [] text {}
 		if cursor.Token.Value == "->" {
 			advance(cursor)
@@ -2010,19 +2337,29 @@ fn scanInterpolationQuoted(source text, start int) -> (int, bool) {
 }
 
 fn scanInterpolationPlaceholder(source text, start int, nesting int) -> (int, bool, int, int, text) {
+	let end, ok, failureStart, failureEnd, message, colon = scanPlaceholder(source, start, nesting)
+	return end, ok, failureStart, failureEnd, message
+}
+
+// scanPlaceholder finds the end of the placeholder whose expression starts
+// at start, and the offset of the ':' that starts its format spec, or -1
+// (M62-FMT-02): the first ':' outside brackets, quoted literals and
+// comments. In the spec only {name} nests; quotes, '/' and '$' are plain.
+fn scanPlaceholder(source text, start int, nesting int) -> (int, bool, int, int, text, int) {
 	var at int = start
 	var depth int = 1
+	var inner int = 0
 	for at < len(source) {
-		if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+		if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal",-1}
 		if source[at] == '$' && at + 1 < len(source) && source[at + 1] == '"' {
 			let end, ok, failureStart, failureEnd, message = scanInterpolation(source, at, nesting + 1)
-			if ! ok { return end, false, failureStart, failureEnd, message}
+			if ! ok { return end, false, failureStart, failureEnd, message,-1}
 			at = end
 			continue
 		}
 		if source[at] == '"' || source[at] == '\'' || source[at] == '`' {
 			let end, ok = scanInterpolationQuoted(source, at)
-			if ! ok { return end, false, at, end, "unterminated literal in interpolation placeholder"}
+			if ! ok { return end, false, at, end, "unterminated literal in interpolation placeholder",-1}
 			at = end
 			continue
 		}
@@ -2035,24 +2372,48 @@ fn scanInterpolationPlaceholder(source text, start int, nesting int) -> (int, bo
 			let commentStart int = at
 			at += 2
 			for at + 1 < len(source) && !(source[at] == '*' && source[at + 1] == '/') {
-				if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+				if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal",-1}
 				at ++
 			}
-			if at + 1 >= len(source) { return at, false, commentStart, len(source), "unterminated block comment in interpolation placeholder"}
+			if at + 1 >= len(source) { return at, false, commentStart, len(source), "unterminated block comment in interpolation placeholder",-1}
 			at += 2
 			continue
 		}
+		if source[at] == ':' && depth == 1 && inner == 0 {
+			let end, ok, failureStart, failureEnd, message = scanSpec(source, at + 1)
+			return end, ok, failureStart, failureEnd, message, at
+		}
+		if source[at] == '(' || source[at] == '[' { inner ++}
+		if(source[at] == ')' || source[at] == ']') && inner > 0 { inner --}
 		if source[at] == '{' {
 			depth ++
-			if depth + nesting > 256 { return at, false, at, at + 1, "nesting limit exceeds 256"}
+			if depth + nesting > 256 { return at, false, at, at + 1, "nesting limit exceeds 256",-1}
 		}
 		if source[at] == '}' {
 			depth --
-			if depth == 0 { return at + 1, true, 0, 0, ""}
+			if depth == 0 { return at + 1, true, 0, 0, "",-1}
 		}
 		at ++
 	}
-	return at, false, start - 2, start, "unterminated interpolation placeholder"
+	return at, false, start - 2, start, "unterminated interpolation placeholder",-1
+}
+
+// scanSpec finds the '}' that ends a format spec starting at start.
+fn scanSpec(source text, start int) -> (int, bool, int, int, text) {
+	var at int = start
+	for at < len(source) {
+		if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+		if source[at] == '}' { return at + 1, true, 0, 0, ""}
+		if source[at] == '{' {
+			at ++
+			for at < len(source) && source[at] != '}' {
+				if source[at] == '\n' || source[at] == '\r' { return at, false, at, at + 1, "physical line break in interpolated literal"}
+				at ++
+			}
+		}
+		if at < len(source) { at ++}
+	}
+	return at, false, start - 1, start, "unterminated interpolation placeholder"
 }
 
 fn scanInterpolation(source text, start int, nesting int) -> (int, bool, int, int, text) {
@@ -2182,7 +2543,11 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 			pos ++
 			var symbol text = singles[currentByte]
 			var precedence int = precedences[currentByte]
-			if pos < length && classes[source[pos]] == 0 && joinsSymbol(currentByte, source[pos]) {
+			if currentByte == '.' && ellipsisAt(source, start) {
+				pos = start + 3
+				symbol = "..."
+				precedence = 0
+			} else if pos < length && classes[source[pos]] == 0 && joinsSymbol(currentByte, source[pos]) {
 				pos ++
 				symbol = source[start: pos]
 				precedence = lexPrecedence(currentByte, symbol)
@@ -2217,6 +2582,14 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 	}
 	tokens = append(tokens, FrontToken{ Kind: "eof", Value: "eof", Start: length, End: length})
 	return tokens, true, 0, 0, ""
+}
+
+// ellipsisAt reports "..." at pos, one token: a variadic parameter's
+// marker or a spread (M65 prototype).
+fn EllipsisAt(source text, pos int) -> bool { return ellipsisAt(source, pos)}
+
+fn ellipsisAt(source text, pos int) -> bool {
+	return pos + 2 < len(source) && source[pos] == '.' && source[pos + 1] == '.' && source[pos + 2] == '.'
 }
 
 fn joinsSymbol(first byte, next byte) -> bool {
@@ -2281,6 +2654,12 @@ fn sharedModules(policies[] PackagePolicy) -> map[int] bool {
 		let previous, known = owners[identity]
 		if known { shared[previous] = true; shared[index] = true}
 		owners[identity] = index
+		let root text = policies[index].RootModule
+		if root != "" && root != "main" {
+			let owner, found = owners[root]
+			if found && owner != index { shared[owner] = true; shared[index] = true}
+			owners[root] = index
+		}
 		for item := 0; item < len(policies[index].Files); item ++ {
 			let directory text = raw.PathDir(policies[index].Files[item])
 			if ! hasSuffix(policies[index].Files[item], ".ax") || directory == "" || directory == "." { continue}
@@ -2300,10 +2679,8 @@ fn declarationFailure(program FrontProgram, quiet bool) -> int {
 
 fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, quiet bool) -> int {
 	var declarations map[text] bool = make(map[text] bool)
-	let recordPackages map[text] text = make(map[text] text)
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let unit UnitInfo = program.Units[unitIndex]
-		for index := 0; index < len(unit.Imports); index ++ { if unit.Imports[index].Renamed{ program.RenamedImports = true}}
 		for index := 0; index < len(unit.Aliases); index ++ {
 			let declared AliasInfo = unit.Aliases[index]
 			let key text = NominalTypeKey(program, declared.Path, declared.Module, declared.Name)
@@ -2351,9 +2728,9 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			program.EnumCount ++
 		}
 	}
-	// A local import name is replaced in every declared type, so all records
-	// must be known before the first parameter or field is read.
-	for unitIndex := 0; program.RenamedImports && unitIndex < len(program.Units); unitIndex ++ {
+	// Every declared type is written with its full name (NominalTypeKey), so
+	// all records must be known before the first parameter or field is read.
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		let records[] RecordInfo = program.Units[unitIndex].Records
 		for index := 0; index < len(records); index ++ {
 			let key text = NominalTypeKey(program, records[index].Path, records[index].Module, records[index].Name)
@@ -2371,31 +2748,11 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 				return declarationFailure(program, quiet)
 			}
 			declarations[key] = true
-			let policyIndex int = packagePolicyForPath(program, record.Path)
-			if policyIndex >= 0 {
-				// Record values are still told apart by module and name, so two
-				// packages can't both bring the same pair into one program.
-				let package text = program.PackagePolicies[policyIndex].Package
-				let other, shared = recordPackages[record.Module + "." + record.Name]
-				if shared && other != package {
-					reject(program, record.Path, unit.Source, record.NameStart, record.NameEnd, "AX102", other + " and " + package + " both declare " + record.Module + "." + record.Name + "; rename the type or its module in one of them", "resolver")
-					return declarationFailure(program, quiet)
-				}
-				recordPackages[record.Module + "." + record.Name] = package
-			}
-			program.Records[key] = true
-			program.Records[record.Module + "." + record.Name] = true
-			program.Records["." + finalName(record.Module) + "." + record.Name] = true
-			program.RecordDecls[key] = record
 			for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex ++ {
 				let field FieldInfo = record.Fields[fieldIndex]
-				let fieldKey text = record.Name + "." + field.Name
 				field.Type = expandDeclaredType(program, unit, field.Type, [] TypeParameterInfo{}, field.Start, field.End)
 				if program.EnumCount > 0 { field.Type = resolveEnumType(program, unit, field.Type, field.Start, field.End)}
 				record.Fields[fieldIndex].Type = field.Type
-				if program.Fields[fieldKey] == "" {
-					program.Fields[fieldKey] = field.Type
-				}
 			}
 			program.RecordDecls[key] = record
 		}
@@ -2544,8 +2901,9 @@ fn resolveTypeKey(program FrontProgram, unit UnitInfo, name text) -> text {
 			}
 		}
 	}
-	// The checker writes a renamed module's type with the module's own name.
-	if program.RenamedImports && program.RecordDecls[name].Name != "" { return name}
+	// The checker writes a type with its module's own name, which this file
+	// may not import, or may import under another name.
+	if program.RecordDecls[name].Name != "" { return name}
 	return ""
 }
 
@@ -2897,7 +3255,7 @@ fn readBody(parser BodyParser) -> BodyNode{
 fn readStatement(parser BodyParser) -> BodyNode{
 	let cursor Cursor = parser.Cursor
 	let token FrontToken = cursor.Token
-	if token.Value == "try" && tryStatementAhead(cursor) {
+	if token.Value == "try" && (tryStatementAhead(cursor) || bareTryAhead(parser)) {
 		parser.Program.HasExceptionSyntax = true
 		return readTryStatement(parser, token)
 	}
@@ -3053,6 +3411,15 @@ fn tryStatementAhead(cursor Cursor) -> bool {
 	(probe.Token.Value == "finally" && following.Value == "{")
 }
 
+// A try block with no catch or finally is still a try statement, so it
+// reports "try requires catch or finally". `try {` is a record literal
+// instead when a record named try is in scope.
+fn bareTryAhead(parser BodyParser) -> bool {
+	let cursor Cursor = parser.Cursor
+	return cursor.Pos + 1 < len(cursor.Tokens) && cursor.Tokens[cursor.Pos + 1].Value == "{" &&
+	! recordExists(parser.Program, parser.Unit, "try")
+}
+
 fn readTryStatement(parser BodyParser, token FrontToken) -> BodyNode{
 	let cursor Cursor = parser.Cursor
 	advance(cursor)
@@ -3192,6 +3559,28 @@ fn readExpressions(parser BodyParser) -> [] BodyNode{
 		values = append(values, readExpression(parser, 1))
 	}
 	return values
+}
+
+// readArguments reads a call's arguments, each of which can end with
+// ... to spread a collection (M65 prototype).
+fn readArguments(parser BodyParser) -> [] BodyNode{
+	let cursor Cursor = parser.Cursor
+	var values[] BodyNode = [] BodyNode{ readSpread(parser, readExpression(parser, 1))}
+	for cursor.Token.Value == "," && ! cursor.Failed{
+		advance(cursor)
+		values = append(values, readSpread(parser, readExpression(parser, 1)))
+	}
+	return values
+}
+
+// readSpread wraps value in a spread node when ... follows it. The spread
+// applies to the whole argument or element, so it has no precedence.
+fn readSpread(parser BodyParser, value BodyNode) -> BodyNode{
+	let cursor Cursor = parser.Cursor
+	if cursor.Token.Value != "..." { return value}
+	let token FrontToken = cursor.Token
+	advance(cursor)
+	return BodyNode{ Kind: "spread", Token: token, End: token.End, Operands: [] BodyNode{ value}}
 }
 
 fn readExpression(parser BodyParser, minimum int) -> BodyNode{
@@ -3347,12 +3736,19 @@ fn readInterpolated(parser BodyParser, token FrontToken) -> BodyNode{
 		if raw[at] == '$' && at + 1 < len(raw) - 1 && raw[at + 1] == '{' {
 			segments = append(segments, DecodeInterpolationSegment(raw[segmentStart: at]))
 			let expressionStart int = at + 2
-			let placeholderEnd, ok, failureStart, failureEnd, message = scanInterpolationPlaceholder(raw, expressionStart, 1)
+			let placeholderEnd, ok, failureStart, failureEnd, message, colon = scanPlaceholder(raw, expressionStart, 1)
 			if ! ok {
 				fail(cursor, token.Start + failureStart, token.Start + failureEnd, message)
 				break
 			}
-			operands = append(operands, readInterpolationExpression(parser, token, raw, expressionStart, placeholderEnd - 1))
+			if colon < 0 {
+				operands = append(operands, readInterpolationExpression(parser, token, raw, expressionStart, placeholderEnd - 1))
+			} else {
+				// The checker reads the spec (M62-FMT-01).
+				let expression BodyNode = readInterpolationExpression(parser, token, raw, expressionStart, colon)
+				let spec FrontToken = FrontToken{ Kind: "spec", Class: "spec", Value: raw[colon + 1: placeholderEnd - 1], Start: token.Start + colon + 1, End: token.Start + placeholderEnd - 1}
+				operands = append(operands, BodyNode{ Kind: "formatted", Token: spec, End: spec.End, Operands: [] BodyNode{ expression}})
+			}
 			at = placeholderEnd
 			segmentStart = at
 			continue
@@ -3392,7 +3788,7 @@ fn readPostfix(parser BodyParser, initial BodyNode) -> BodyNode{
 			advance(cursor)
 			var args[] BodyNode = [] BodyNode{ node}
 			if cursor.Token.Value != ")" {
-				let expressions[] BodyNode = readExpressions(parser)
+				let expressions[] BodyNode = readArguments(parser)
 				for index := 0; index < len(expressions); index ++ { args = append(args, expressions[index])}
 			}
 			expect(cursor, ")")
@@ -3457,11 +3853,12 @@ fn readFunctionLiteral(parser BodyParser, token FrontToken) -> BodyNode{
 	for cursor.Token.Value != ")" && cursor.Token.Value != "eof" && ! cursor.Failed{
 		let name FrontToken = cursor.Token
 		identifier(cursor)
-		let paramType text = parseType(cursor)
-		params = append(params, ParameterInfo{ Name: name.Value, Type: paramType, Start: name.Start, End: name.End})
+		let paramType, variadic = readParameterType(cursor)
+		params = append(params, ParameterInfo{ Name: name.Value, Type: paramType, Start: name.Start, End: name.End, Variadic: variadic})
 		if cursor.Token.Value == "," { advance(cursor)} else { break}
 	}
 	expect(cursor, ")")
+	checkVariadicParameters(cursor, params, false)
 	var results[] text = [] text {}
 	if cursor.Token.Value == "->" { advance(cursor); results = append(results, parseType(cursor))}
 	let body BodyNode = readFunctionBody(parser)
@@ -3474,7 +3871,7 @@ fn readComposite(parser BodyParser, token FrontToken, typeEnd int, declared Type
 	expect(cursor, "{")
 	var items[] BodyNode = [] BodyNode{}
 	for cursor.Token.Value != "}" && cursor.Token.Value != "eof" && ! cursor.Failed{
-		let first BodyNode = readExpression(parser, 1)
+		let first BodyNode = readSpread(parser, readExpression(parser, 1))
 		if cursor.Token.Value == ":" {
 			let colon FrontToken = cursor.Token
 			advance(cursor)
@@ -4017,7 +4414,18 @@ fn checkLoop(context SemanticContext, node BodyNode) {
 
 fn checkSimpleStatement(context SemanticContext, node BodyNode) {
 	if node.Kind == "assign" {
-		let left[] ExpressionInfo = checkExpressions(context, node.Operands[0].Operands)
+		let targets[] BodyNode = node.Operands[0].Operands
+		var left[] ExpressionInfo = [] ExpressionInfo{}
+		if node.Token.Value == ":=" {
+			for index := 0; index < len(targets); index ++ {
+				let target BodyNode = targets[index]
+				if target.Kind == "name" && findBinding(context, target.Token.Value) < 0 {
+					// Cost analysis uses the checked start to identify the loop binding.
+					target.Checked = ExpressionInfo{ Type: "any", Name: target.Token.Value, Start: target.Token.Start, End: target.End}
+					left = append(left, target.Checked)
+				} else { left = append(left, checkExpression(context, target))}
+			}
+		} else { left = checkExpressions(context, targets)}
 		var wanted[] text = [] text {}
 		for index := 0; node.Token.Value != ":=" && index < len(left); index ++ { wanted = append(wanted, left[index].Type)}
 		let right[] ExpressionInfo = fitUnknown(expandExpressions(checkAssignmentExpressions(context, node.Operands[1].Operands, len(left), wanted)), len(left))
@@ -4196,10 +4604,18 @@ fn interpolationHint(context SemanticContext, token FrontToken) -> bool {
 			let start int = index + 2
 			index = start
 			for index < len(value) && identifierByte(value[index]) { index ++}
-			if index == start || index >= len(value) || value[index] != '}' || digit(value[start]) { return false}
-			let binding int = findBinding(context, value[start: index])
+			let nameEnd int = index
+			if index < len(value) && value[index] == ':' {
+				// A spec the checker would accept as written (M62-FMT-09).
+				let specStart int = index + 1
+				for index < len(value) && value[index] != '}' && value[index] != '{' { index ++}
+				if index >= len(value) || value[index] != '}' || parseFormatSpec(value[specStart: index]).Problem != "" { return false}
+			}
+			if nameEnd == start || index >= len(value) || value[index] != '}' || digit(value[start]) { return false}
+			let binding int = findBinding(context, value[start: nameEnd])
 			if binding < 0 { return false}
 			let kind text = context.Bindings[binding].Type
+			// The M37 kinds: M37's fixtures record no advice for i64 (M62 divergence).
 			if kind != "text" && kind != "i32" && kind != "int" && kind != "bool" { return false}
 			found = true
 		}
@@ -4491,17 +4907,271 @@ fn checkEnumHelper(context SemanticContext, node BodyNode, helper text, args[] E
 	return result
 }
 
+// FormatSpec is a placeholder's format spec as written (M62-FMT-01).
+type FormatSpec struct {
+	Fill text
+	Align int
+	Plus bool
+	Alternate bool
+	Zero bool
+	Width int
+	WidthName text
+	HasPrecision bool
+	Precision int
+	PrecisionName text
+	Type byte
+	Problem text
+}
+
+fn specScalarLength(value text) -> int {
+	let lead byte = value[0]
+	var size int = 1
+	if lead >= 192 { size = 2}
+	if lead >= 224 { size = 3}
+	if lead >= 240 { size = 4}
+	if size > len(value) { size = len(value)}
+	return size
+}
+
+fn alignCode(value byte) -> int {
+	if value == '<' { return 1}
+	if value == '>' { return 2}
+	if value == '^' { return 3}
+	return 0
+}
+
+// specCount reads a count or a {name} at at. It returns the count, the
+// name, the offset after it and a problem.
+fn specCount(spec text, at int, what text, least int) -> (int, text, int, text) {
+	if at < len(spec) && spec[at] == '{' {
+		var close int = at + 1
+		for close < len(spec) && spec[close] != '}' { close ++}
+		let name text = spec[at + 1: close]
+		var plain bool = len(name) > 0 && !(name[0] >= '0' && name[0] <= '9')
+		for index := 0; index < len(name); index ++ {
+			let c byte = name[index]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { plain = false}
+		}
+		if ! plain { return 0, "", close + 1, "dynamic " + what + " must name an int or i32 binding"}
+		return 0, name, close + 1, ""
+	}
+	var end int = at
+	for end < len(spec) && spec[end] >= '0' && spec[end] <= '9' { end ++}
+	if end == at { return-1, "", at, ""}
+	if end - at > 1 && spec[at] == '0' { return 0, "", end, "format spec: expected [[fill]align][+][#][0][width][.precision][type]"}
+	if end - at > 3 { return 0, "", end, "format " + what + " must be " + raw.Decimal(least) + " through 255"}
+	var count int = 0
+	for index := at; index < end; index ++ { count = count * 10 + int(spec[index] - '0')}
+	if count < least || count > 255 { return 0, "", end, "format " + what + " must be " + raw.Decimal(least) + " through 255"}
+	return count, "", end, ""
+}
+
+fn parseFormatSpec(spec text) -> FormatSpec{
+	let grammar text = "format spec: expected [[fill]align][+][#][0][width][.precision][type]"
+	var result FormatSpec = FormatSpec{ Width: 0}
+	if len(spec) == 0 {
+		result.Problem = "empty format spec"
+		return result
+	}
+	var at int = 0
+	let first int = specScalarLength(spec)
+	if first < len(spec) && alignCode(spec[first]) > 0 {
+		result.Fill = spec[: first]
+		result.Align = alignCode(spec[first])
+		at = first + 1
+	} else if alignCode(spec[0]) > 0 {
+		result.Align = alignCode(spec[0])
+		at = 1
+	}
+	if result.Fill == "{" || result.Fill == "}" {
+		result.Problem = grammar
+		return result
+	}
+	if at < len(spec) && (spec[at] == '-' || spec[at] == ' ') {
+		result.Problem = "only + is a format sign"
+		return result
+	}
+	if at < len(spec) && spec[at] == '+' {
+		result.Plus = true
+		at ++
+	}
+	if at < len(spec) && spec[at] == '#' {
+		result.Alternate = true
+		at ++
+	}
+	if at < len(spec) && spec[at] == '0' {
+		result.Zero = true
+		at ++
+	}
+	let width, widthName, afterWidth, widthProblem = specCount(spec, at, "width", 1)
+	if widthProblem != "" {
+		result.Problem = widthProblem
+		return result
+	}
+	if width > 0 { result.Width = width}
+	result.WidthName = widthName
+	at = afterWidth
+	if at < len(spec) && spec[at] == '.' {
+		let precision, precisionName, afterPrecision, precisionProblem = specCount(spec, at + 1, "precision", 0)
+		if precisionProblem != "" {
+			result.Problem = precisionProblem
+			return result
+		}
+		if precision < 0 && precisionName == "" {
+			result.Problem = grammar
+			return result
+		}
+		result.HasPrecision = true
+		result.Precision = precision
+		result.PrecisionName = precisionName
+		at = afterPrecision
+	}
+	if at + 1 == len(spec) {
+		let letter byte = spec[at]
+		if letter == 'x' || letter == 'X' || letter == 'o' || letter == 'b' || letter == 'c' {
+			result.Type = letter
+			return result
+		}
+		if(letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z') {
+			result.Problem = "unknown format type " + spec[at:] + "; use x, X, o, b or c"
+			return result
+		}
+	}
+	if at != len(spec) { result.Problem = grammar}
+	return result
+}
+
+fn intArgument(value int) -> BodyNode{
+	let token FrontToken = FrontToken{ Kind: "number", Class: "number", Value: raw.Decimal(value)}
+	return BodyNode{ Kind: "literal", Token: token, Checked: ExpressionInfo{ Type: "int"}, ConstantInt: value, ConstantIntKnown: true}
+}
+
+fn textArgument(value text) -> BodyNode{
+	let digits text = "0123456789abcdef"
+	var quoted text = "\""
+	for index := 0; index < len(value); index ++ {
+		let b int = int(value[index])
+		quoted += "\\x" + digits[b / 16: b / 16 + 1] + digits[b % 16: b % 16 + 1]
+	}
+	quoted += "\""
+	let token FrontToken = FrontToken{ Kind: "string", Class: "string", Value: quoted}
+	return BodyNode{ Kind: "literal", Token: token, Checked: ExpressionInfo{ Type: "text"}}
+}
+
+// formatCall is a call to a std.text placeholder entry point, bound by its
+// full name so no name in the file can change it (M62-FMT-08).
+fn formatCall(operand BodyNode, spec FrontToken, function text, arguments[] BodyNode) -> BodyNode{
+	var at FrontToken = spec
+	if at.Kind == "" { at = operand.Token}
+	let callee BodyNode = BodyNode{ Kind: "name", Token: FrontToken{ Kind: "identifier", Class: "identifier", Value: function, Start: at.Start, End: at.End}, StaticName: "stdlib.text." + function}
+	var operands[] BodyNode = [] BodyNode{ callee}
+	for index := 0; index < len(arguments); index ++ { operands = append(operands, arguments[index])}
+	return BodyNode{ Kind: "call", Token: at, End: at.End, Operands: operands, Checked: ExpressionInfo{ Type: "text", Start: at.Start, End: at.End}}
+}
+
+// specName checks a dynamic width or precision name in the caller's scope.
+fn specName(context SemanticContext, spec FrontToken, name text, what text) -> (BodyNode, bool) {
+	if name == "" { return BodyNode{}, false}
+	let token FrontToken = FrontToken{ Kind: "identifier", Class: "identifier", Value: name, Start: spec.Start, End: spec.End}
+	let node BodyNode = BodyNode{ Kind: "name", Token: token, End: spec.End}
+	let failedBefore bool = context.Program.Failed
+	let checked ExpressionInfo = checkExpression(context, node)
+	if ! failedBefore && context.Program.Failed{ return node, true}
+	if checked.Type != "int" && checked.Type != "i32" {
+		reject(context.Program, context.Function.Path, context.Function.Source, spec.Start, spec.End, "AX102", "dynamic " + what + " must name an int or i32 binding", "checker")
+	}
+	return node, true
+}
+
+// specTypeName is a type as a format diagnostic names it: Color for
+// enum:main.Color, text.Cell for stdlib.text.Cell.
+fn specTypeName(name text) -> text {
+	var result text = name
+	if hasPrefix(result, "enum:") { result = result[5:]}
+	if hasPrefix(result, "main.") { result = result[5:]}
+	if hasPrefix(result, "stdlib.") { result = result[7:]}
+	return result
+}
+
+// checkFormatted checks a placeholder's spec against its value's type and
+// lowers it to one std.text call (M62-FMT-03, 06, 07).
+fn checkFormatted(context SemanticContext, operand BodyNode, checked ExpressionInfo, spec FrontToken) -> BodyNode{
+	let program FrontProgram = context.Program
+	let path text = context.Function.Path
+	let source text = context.Function.Source
+	let typeName text = specTypeName(checked.Type)
+	var kind text = ""
+	if typeName == "i32" || typeName == "int" || typeName == "i64" || typeName == "number" { kind = "integer"}
+	if typeName == "byte" { kind = "byte"}
+	if typeName == "text" { kind = "text"}
+	if typeName == "bool" { kind = "bool"}
+	if typeName == "text.Cell" { kind = "cell"}
+	let format FormatSpec = parseFormatSpec(spec.Value)
+	var problem text = format.Problem
+	if problem == "" && kind == "" { problem = "format spec needs text, bool, text.Cell or an integer; got " + typeName}
+	let number bool = kind == "integer" || kind == "byte"
+	if problem == "" && format.Type == 'c' && kind != "byte" { problem = "format type c needs a byte; got " + typeName}
+	if problem == "" && format.Type != 0 && format.Type != 'c' && ! number { problem = "format type " + spec.Value[len(spec.Value) - 1:] + " needs an integer; got " + typeName}
+	if problem == "" && ! number && format.Plus{ problem = "+ needs a number; got " + typeName}
+	if problem == "" && ! number && format.Alternate{ problem = "# needs a number; got " + typeName}
+	if problem == "" && ! number && format.Zero{ problem = "0 needs a number; got " + typeName}
+	if problem == "" && format.Type == 'c' && (format.Plus || format.Alternate || format.Zero || format.HasPrecision) { problem = "c takes no sign, #, 0 or precision"}
+	if problem == "" && format.HasPrecision && kind != "text" { problem = "precision applies to text; got " + typeName}
+	if problem == "" && format.Alternate && !(format.Type == 'x' || format.Type == 'X' || format.Type == 'o' || format.Type == 'b') { problem = "# needs x, X, o or b"}
+	if problem == "" && format.Zero && format.Align != 0 { problem = "0 can't be combined with fill or align"}
+	if problem != "" {
+		reject(program, path, source, spec.Start, spec.End, "AX102", problem, "checker")
+		return operand
+	}
+	var width BodyNode = intArgument(format.Width)
+	let widthNode, dynamicWidth = specName(context, spec, format.WidthName, "width")
+	if dynamicWidth { width = widthNode}
+	var fill text = format.Fill
+	if fill == "" { fill = " "}
+	if kind == "text" {
+		var precision BodyNode = intArgument(format.Precision)
+		let precisionNode, dynamicPrecision = specName(context, spec, format.PrecisionName, "precision")
+		if dynamicPrecision { precision = precisionNode}
+		var flags int = 0
+		if format.HasPrecision{ flags = 8}
+		return formatCall(operand, spec, "placeholderText", [] BodyNode{ operand, textArgument(fill), intArgument(format.Align), intArgument(flags), width, precision})
+	}
+	if kind == "bool" { return formatCall(operand, spec, "placeholderBool", [] BodyNode{ operand, textArgument(fill), intArgument(format.Align), width})}
+	if kind == "cell" { return formatCall(operand, spec, "placeholderCell", [] BodyNode{ operand, textArgument(fill), intArgument(format.Align), width})}
+	var flags int = 0
+	if format.Plus{ flags += 1}
+	if format.Alternate{ flags += 2}
+	if format.Zero{ flags += 4}
+	var style int = 0
+	if format.Type == 'b' { style = 1}
+	if format.Type == 'o' { style = 2}
+	if format.Type == 'x' { style = 3}
+	if format.Type == 'X' { style = 4}
+	if format.Type == 'c' { style = 5}
+	return formatCall(operand, spec, "placeholderNumber", [] BodyNode{ operand, textArgument(fill), intArgument(format.Align), intArgument(flags), width, intArgument(style)})
+}
+
 fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	let token FrontToken = node.Token
 	if node.Kind == "interpolation" {
 		for index := 0; index < len(node.Operands); index ++ {
-			let operand BodyNode = node.Operands[index]
+			var operand BodyNode = node.Operands[index]
+			var spec FrontToken = FrontToken{}
+			let formatted bool = operand.Kind == "formatted"
+			if formatted {
+				spec = operand.Token
+				operand = operand.Operands[0]
+			}
 			let propagationAllowed bool = context.PropagationAllowed
 			context.PropagationAllowed = false
 			let checked ExpressionInfo = checkExpression(context, operand)
 			context.PropagationAllowed = propagationAllowed
-			if checked.Type != "text" && checked.Type != "i32" && checked.Type != "int" && checked.Type != "bool" && checked.Type != "number" && checked.Type != "any" {
-				reject(context.Program, context.Function.Path, context.Function.Source, checked.Start, checked.End, "AX102", "interpolation placeholder requires text, i32, int, or bool; got " + checked.Type, "checker")
+			if formatted {
+				node.Operands[index] = checkFormatted(context, operand, checked, spec)
+			} else if checked.Type == "stdlib.text.Cell" {
+				node.Operands[index] = formatCall(operand, spec, "placeholderCell", [] BodyNode{ operand, textArgument(" "), intArgument(0), intArgument(0)})
+			} else if checked.Type != "text" && checked.Type != "i32" && checked.Type != "int" && checked.Type != "i64" && checked.Type != "byte" && checked.Type != "bool" && checked.Type != "number" && checked.Type != "any" {
+				reject(context.Program, context.Function.Path, context.Function.Source, checked.Start, checked.End, "AX102", "interpolation placeholder requires text, i32, int, i64, byte, bool or text.Cell; got " + checked.Type, "checker")
 			}
 		}
 		return ExpressionInfo{ Type: "text", Start: token.Start, End: node.End}
@@ -4546,7 +5216,7 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		context.QuoteDepth ++
 		checkExpression(context, node.Operands[0])
 		context.QuoteDepth --
-		return ExpressionInfo{ Type: "syntax.Node", Start: token.Start, End: node.End}
+		return ExpressionInfo{ Type: "stdlib.syntax.Node", Start: token.Start, End: node.End}
 	}
 	if node.Kind == "macro-call" { return checkMacroUse(context, node)}
 	if node.Kind == "literal" {
@@ -4669,13 +5339,15 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			if context.Template || len(matches) == 0 { return checkSplice(context, node)}
 		}
 		let outerCallee bool = context.Callee
-		context.Callee = true
+		var target BodyNode = named
+		for target.Kind == "parentheses" { target = target.Operands[0]}
+		context.Callee = qualifiedBodyName(target) != ""
 		var callable ExpressionInfo = checkExpression(context, node.Operands[0])
 		context.Callee = outerCallee
 		// A parameter's type is a literal expression argument's context.
 		var parameters[] text = [] text {}
-		if hasPrefix(callable.Type, "fn(") && literalArgument(node.Operands[1:]) { parameters = callSignature(context.Program, callable.Type).Expected}
-		let arguments[] ExpressionInfo = checkExpressionsAs(context, node.Operands[1:], parameters)
+		if hasPrefix(callable.Type, "fn(") && literalArgument(node.Operands[1:]) { parameters = argumentContexts(callSignature(context.Program, callable.Type).Expected, len(node.Operands) - 1)}
+		let arguments[] ExpressionInfo = checkArgumentsAs(context, node.Operands[1:], parameters)
 		if ! checkNamedCall(context, named, callable) {
 			return ExpressionInfo{ Type: "any", Start: callable.Start, End: node.End}
 		}
@@ -4712,7 +5384,14 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			if target == "i32" && len(argument.WideLiteral) == 0 && node.FixedCast == 0 { node.FixedCast = 32}
 			node.IntegerConversion = node.FixedCast > 0
 		}
-		return callExpression(context, callable, node.Operands[1:], arguments, callable.Start, node.End)
+		let called ExpressionInfo = callExpression(context, callable, node.Operands[1:], arguments, callable.Start, node.End)
+		packVariadicCall(context, node, callable)
+		return called
+	}
+	if node.Kind == "spread" {
+		reject(context.Program, context.Function.Path, context.Function.Source, node.Operands[0].Token.Start, node.End, "AX102",
+		"... spreads only a call's variadic arguments, append's elements or a slice or array literal's elements", "checker")
+		return checkSpread(context, node, "")
 	}
 	if node.Kind == "select" {
 		let resolved ExpressionInfo = checkSelect(context, node)
@@ -4761,6 +5440,7 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		// An array literal has exactly N elements, and array and slice
 		// literals take no keys (M55-EQ-05).
 		let isMap bool = hasPrefix(node.Declared.Canonical, "map[")
+		if ! isMap && hasSpread(elements) { return checkSpreadLiteral(context, node, elements)}
 		if node.Declared.Kind == "slice" && node.Declared.Length >= 0 && len(elements) != node.Declared.Length{
 			reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102",
 			"array literal " + node.Declared.Canonical + " needs exactly " + raw.Decimal(node.Declared.Length) + " elements, found " + raw.Decimal(len(elements)), "checker")
@@ -4784,10 +5464,223 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	return ExpressionInfo{ Type: "any", Start: token.Start, End: node.End}
 }
 
+// M65 prototype: variadic calls and collection-literal spread.
+//
+// A variadic call F(a, b, xs...) to fn F(first T0, rest ...T) is checked
+// as F(a, []T{b, xs...}): its variadic arguments are written as the
+// elements of a []T literal, and packVariadicCall rewrites the call so.
+
+fn hasSpread(nodes[] BodyNode) -> bool {
+	for index := 0; index < len(nodes); index ++ { if nodes[index].Kind == "spread" { return true}}
+	return false
+}
+
+// checkSpread checks a spread's collection; wanted is the element type it
+// must supply, or "" when unknown.
+fn checkSpread(context SemanticContext, node BodyNode, wanted text) -> ExpressionInfo{
+	var checked ExpressionInfo = checkExpression(context, node.Operands[0])
+	checked.Spread = true
+	checked.End = node.End
+	node.Checked = checked
+	return checked
+}
+
+// checkArgumentsAs is checkExpressionsAs for call arguments, any of which
+// can be a spread.
+fn checkArgumentsAs(context SemanticContext, nodes[] BodyNode, wanted[] text) -> [] ExpressionInfo{
+	var values[] ExpressionInfo = [] ExpressionInfo{}
+	for index := 0; index < len(nodes); index ++ {
+		var type text = ""
+		if index < len(wanted) { type = wanted[index]}
+		if nodes[index].Kind == "spread" { values = append(values, checkSpread(context, nodes[index], type))
+		} else { values = append(values, checkExpressionAs(context, nodes[index], type))}
+	}
+	return values
+}
+
+// argumentContexts gives each of count arguments its parameter's type; a
+// variadic ...T gives T to each argument from its position on.
+fn argumentContexts(expected[] text, count int) -> [] text {
+	if len(expected) == 0 || ! hasPrefix(expected[len(expected) - 1], "...") { return expected}
+	var contexts[] text = [] text {}
+	for index := 0; index < count; index ++ {
+		if index < len(expected) - 1 { contexts = append(contexts, expected[index])
+		} else { contexts = append(contexts, expected[len(expected) - 1][3:])}
+	}
+	return contexts
+}
+
+// spreadAccepted refuses a spread argument unless the callee is variadic
+// or append. A spread in a variadic call is checked by
+// checkVariadicArguments.
+fn spreadAccepted(context SemanticContext, callable ExpressionInfo, arguments[] ExpressionInfo) -> bool {
+	for index := 0; index < len(arguments); index ++ {
+		if ! arguments[index].Spread{ continue}
+		if callable.Type == "builtin:append" && index > 0 { continue}
+		if hasPrefix(callable.Type, "fn(") {
+			let expected[] text = callSignature(context.Program, callable.Type).Expected
+			if len(expected) > 0 && hasPrefix(expected[len(expected) - 1], "...") { continue}
+		}
+		var message text = "... needs a variadic parameter; " + callableName(callable) + " has none"
+		if callable.Type == "builtin:append" { message = "append's first argument is the slice it grows and cannot be spread"}
+		reject(context.Program, context.Function.Path, context.Function.Source, arguments[index].Start, arguments[index].End, "AX102", message, "checker")
+		return false
+	}
+	return true
+}
+
+fn callableName(callable ExpressionInfo) -> text {
+	if hasPrefix(callable.Type, "builtin:") { return callable.Type[8:]}
+	if hasPrefix(callable.Type, "type:") { return "the conversion"}
+	if len(callable.Name) > 0 { return finalName(callable.Name)}
+	return "the function"
+}
+
+// checkVariadicArguments checks a call to fn(P0, ..., ...T): the fixed
+// parameters as usual, then each remaining argument as an element of T
+// or a spread of a [N]T or []T.
+fn checkVariadicArguments(context SemanticContext, callable ExpressionInfo, expected[] text, nodes[] BodyNode, arguments[] ExpressionInfo) {
+	let fixed int = len(expected) - 1
+	let element text = expected[fixed][3:]
+	if len(arguments) < fixed {
+		reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "wrong argument count: " + callableName(callable) + " needs at least " + raw.Decimal(fixed), "checker")
+	}
+	for index := 0; index < len(arguments) && len(arguments) >= fixed && ! context.Program.Failed; index ++ {
+		let actual ExpressionInfo = arguments[index]
+		if index < fixed {
+			if actual.Spread{
+				reject(context.Program, context.Function.Path, context.Function.Source, actual.Start, actual.End, "AX102", "... can only fill the variadic parameter; argument " + raw.Decimal(index + 1) + " is fixed", "checker")
+			} else if ! checkAssignment(context, expected[index], nodes, index, actual) {
+				rejectType(context, actual, "cannot use " + actual.Type + " as " + expected[index] + " argument", diagnostics.Detail{ Kind: "type.argument", Expected: expected[index], Actual: actual.Type, Argument: index + 1})
+			}
+			continue
+		}
+		if actual.Spread{
+			checkSpreadSource(context, element, actual, "variadic")
+		} else if ! checkAssignment(context, element, nodes, index, actual) {
+			var message text = "cannot use " + actual.Type + " as " + element + " argument"
+			if spreadable(actual.Type, element) && element != "any" && element != "interface" { message += "; write ... after it to pass its elements"}
+			rejectType(context, actual, message, diagnostics.Detail{ Kind: "type.argument", Expected: element, Actual: actual.Type, Argument: index + 1})
+		}
+	}
+}
+
+// spreadable reports a [N]T or []T whose element type is exactly T.
+fn spreadable(source text, element text) -> bool {
+	if ! hasPrefix(source, "[") { return false}
+	return normalizeType(indexedType(source)) == normalizeType(element)
+}
+
+// checkSpreadSource checks that a spread supplies elements of exactly the
+// type wanted: no conversion is applied to spread elements.
+fn checkSpreadSource(context SemanticContext, wanted text, actual ExpressionInfo, where text) -> bool {
+	if spreadable(actual.Type, wanted) { return true}
+	var message text = "... needs a [N]" + wanted + " or []" + wanted + "; got " + actual.Type
+	if actual.Type == "any" || actual.Type == "interface" { message = "... needs a typed array or slice; got " + actual.Type}
+	if actual.Type == "text" && wanted == "byte" { message += "; convert with []byte(value)"}
+	reject(context.Program, context.Function.Path, context.Function.Source, actual.Start, actual.End, "AX102", message, "checker")
+	return false
+}
+
+// checkSpreadLiteral checks a slice or array literal with at least one
+// spread element. A fixed array's length must be known from the types:
+// its spreads must be fixed arrays, and the elements must add up to N.
+fn checkSpreadLiteral(context SemanticContext, node BodyNode, elements[] BodyNode) -> ExpressionInfo{
+	let token FrontToken = node.Token
+	let wanted text = indexedType(node.Declared.Canonical)
+	let fixedLength bool = node.Declared.Kind == "slice" && node.Declared.Length >= 0
+	if node.Declared.Kind != "slice" {
+		reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102", "... spreads into a slice or array literal; " + node.Declared.Canonical + " is not one", "checker")
+		return ExpressionInfo{ Type: node.Declared.Canonical, Start: token.Start, End: node.End}
+	}
+	var count int = 0
+	for index := 0; index < len(elements) && ! context.Program.Failed; index ++ {
+		let element BodyNode = elements[index]
+		if element.Kind == "keyed" {
+			reject(context.Program, context.Function.Path, context.Function.Source, element.Operands[0].Token.Start, element.End, "AX102", "array and slice literal elements take no keys", "checker")
+			continue
+		}
+		if element.Kind != "spread" {
+			checkFixedElement(context, element, wanted)
+			count ++
+			continue
+		}
+		let checked ExpressionInfo = checkSpread(context, element, wanted)
+		if ! checkSpreadSource(context, wanted, checked, "literal") { continue}
+		if fixedLength {
+			let length int = staticArrayLength(checked.Type)
+			if length < 0 {
+				reject(context.Program, context.Function.Path, context.Function.Source, checked.Start, checked.End, "AX102",
+				"a spread in " + node.Declared.Canonical + " needs a fixed array, whose length is known; got " + checked.Type, "checker")
+			}
+			count += length
+		}
+	}
+	if fixedLength && ! context.Program.Failed && count != node.Declared.Length{
+		reject(context.Program, context.Function.Path, context.Function.Source, token.Start, node.End, "AX102",
+		"array literal " + node.Declared.Canonical + " needs exactly " + raw.Decimal(node.Declared.Length) + " elements, found " + raw.Decimal(count), "checker")
+	}
+	return ExpressionInfo{ Type: node.Declared.Canonical, Start: token.Start, End: node.End}
+}
+
+// staticArrayLength is N for a [N]T type, else -1.
+fn staticArrayLength(type text) -> int {
+	let close int = fixedArrayLength(type)
+	if close == 0 { return-1}
+	return decimal(type[1: close - 1])
+}
+
+// inferVariadicArguments infers type arguments from each argument: a
+// variadic []T parameter matches each later argument with T, and a spread
+// argument with its element type.
+fn inferVariadicArguments(params[] ParameterInfo, arguments[] ExpressionInfo, parameters map[text] bool, bindings map[text] text) {
+	let variadic bool = len(params) > 0 && params[len(params) - 1].Variadic
+	for index := 0; index < len(arguments) && (index < len(params) || variadic); index ++ {
+		var at int = index
+		if at >= len(params) { at = len(params) - 1}
+		let parameter ParameterInfo = params[at]
+		var pattern text = parameter.Type
+		var actual text = arguments[index].Type
+		if parameter.Variadic{
+			pattern = pattern[2:]
+			if arguments[index].Spread{ actual = indexedType(actual)}
+		}
+		inferGenericType(pattern, actual, parameters, bindings)
+	}
+}
+
+// packVariadicCall rewrites a checked call to a variadic function: its
+// variadic arguments become one []T literal argument, which the emitter
+// builds like any other literal.
+fn packVariadicCall(context SemanticContext, node BodyNode, callable ExpressionInfo) -> bool {
+	if context.Program.Failed || ! hasPrefix(callable.Type, "fn(") { return false}
+	let expected[] text = callSignature(context.Program, callable.Type).Expected
+	if len(expected) > 0 && hasPrefix(expected[len(expected) - 1], "...") && len(node.Operands) >= len(expected) { packArguments(node, expected); return true}
+	return false
+}
+
+fn packArguments(node BodyNode, expected[] text) {
+	let fixed int = len(expected) - 1
+	let sliceType text = "[]" + expected[fixed][3:]
+	var items[] BodyNode = [] BodyNode{}
+	for index := fixed + 1; index < len(node.Operands); index ++ { items = append(items, node.Operands[index])}
+	var token FrontToken = node.Token
+	if len(items) > 0 { token = items[0].Token}
+	let declared TypeSyntax = TypeSyntax{ Kind: "slice", Canonical: sliceType, Length: - 1}
+	let checked ExpressionInfo = ExpressionInfo{ Type: sliceType, Start: token.Start, End: node.End}
+	let pack BodyNode = BodyNode{ Kind: "composite", Token: token, End: node.End, Declared: declared, Checked: checked, Operands: [] BodyNode{
+			BodyNode{ Kind: "type", Token: token, End: token.End, Declared: declared, Checked: ExpressionInfo{ Type: "type:" + sliceType}},
+			BodyNode{ Kind: "elements", Token: token, Operands: items},
+		}}
+	var operands[] BodyNode = [] BodyNode{}
+	for index := 0; index <= fixed; index ++ { operands = append(operands, node.Operands[index])}
+	node.Operands = append(operands, pack)
+}
+
 fn checkFixedElement(context SemanticContext, node BodyNode, wanted text) {
 	let got ExpressionInfo = checkExpressionAs(context, node, wanted)
-	if fixedWidth(wanted) > 0 && ! checkAssignment(context, wanted, [] BodyNode{ node}, 0, got) {
-		reject(context.Program, context.Function.Path, context.Function.Source, got.Start, got.End, "AX102", "collection element must have type " + wanted, "checker")
+	if ! checkAssignment(context, wanted, [] BodyNode{ node}, 0, got) {
+		reject(context.Program, context.Function.Path, context.Function.Source, got.Start, got.End, "AX102", "collection element must have type " + sourceName(context.Unit, wanted), "checker")
 	}
 }
 
@@ -4804,10 +5697,7 @@ fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] Body
 		var item ExpressionInfo
 		var valueNode BodyNode = element
 		if element.Kind == "keyed" {
-			checkExpression(context, element.Operands[0])
-			// A record key is a field label even when an imported package exposes
-			// a function with the same spelling. Never lower it as that function.
-			element.Operands[0].StaticName = ""
+			// A record key is a field label. Only the value is an expression.
 			name = element.Operands[0].Token.Value
 			wanted = recordField(context.Program, context.Unit, node.Declared.Canonical, name)
 			valueNode = element.Operands[1]
@@ -4817,10 +5707,15 @@ fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] Body
 		}
 		item = checkExpressionAs(context, valueNode, wanted)
 		if name != "" { initialized[name] = true}
-		if(hasPrefix(wanted, "enum:") || hasPrefix(item.Type, "enum:") || fixedWidth(wanted) > 0) &&
-		! checkAssignment(context, wanted, [] BodyNode{ valueNode}, 0, item) {
-			var message text = "enum field type mismatch"
-			if fixedWidth(wanted) > 0 { message = "field must have type " + wanted}
+		if wanted == "" && name != "" {
+			reject(context.Program, context.Function.Path, context.Function.Source, element.Token.Start, element.End, "AX102", sourceName(context.Unit, node.Declared.Canonical) + " has no field " + name, "checker")
+		} else if wanted == "" {
+			var plural text = "s"
+			if len(fields) == 1 { plural = ""}
+			reject(context.Program, context.Function.Path, context.Function.Source, item.Start, item.End, "AX102", sourceName(context.Unit, node.Declared.Canonical) + " has only " + raw.Decimal(len(fields)) + " field" + plural, "checker")
+		} else if ! checkAssignment(context, wanted, [] BodyNode{ valueNode}, 0, item) {
+			var message text = "field must have type " + sourceName(context.Unit, wanted)
+			if hasPrefix(wanted, "enum:") || hasPrefix(item.Type, "enum:") { message = "enum field type mismatch"}
 			reject(context.Program, context.Function.Path, context.Function.Source, item.Start, item.End, "AX102", message, "checker")
 		}
 	}
@@ -4833,7 +5728,7 @@ fn checkRecordEnumFields(context SemanticContext, node BodyNode, elements[] Body
 }
 
 fn checkTypeOperand(context SemanticContext, node BodyNode) {
-	if(context.Program.RenamedImports || len(context.Program.Aliases) + context.Program.EnumCount > 0) && (node.Declared.Kind == "map" || node.Declared.Kind == "slice") {
+	if node.Declared.Kind == "map" || node.Declared.Kind == "slice" {
 		let resolved text = expandDeclaredType(context.Program, context.Unit, node.Declared.Canonical, context.Function.TypeParameters, node.Token.Start, node.End)
 		if resolved != node.Declared.Canonical{
 			node.Declared.Canonical = resolved
@@ -4853,11 +5748,17 @@ fn checkTypeOperand(context SemanticContext, node BodyNode) {
 			if ! packageDeclarationVisible(context.Program, context.Unit.Path, declared.Path, declared.Module + "." + declared.Name) {
 				rejectPackageView(context.Program, context.Unit, declared.Path, declared.Module + "." + declared.Name, node.Token.Start, node.End)
 			}
-			// A local import name means nothing outside this file.
-			if context.Program.RenamedImports{ node.Declared.Canonical = key}
+			// A short or local name means nothing outside this file.
+			node.Declared.Canonical = key
 		}
 		resolveEnumType(context.Program, context.Unit, node.Declared.Canonical, node.Token.Start, node.End)
 	}
+}
+
+// sourceName is a type as this file writes it: without its own module's name.
+fn sourceName(unit UnitInfo, name text) -> text {
+	if prefixName(name) == unit.Module{ return finalName(name)}
+	return name
 }
 
 // refusedMapKey says why a map with keys of type key cannot be made, or "".
@@ -4873,7 +5774,7 @@ fn refusedMapKey(context SemanticContext, key text) -> text {
 	}
 	let declared text = typeKey(context.Program, context.Unit, key)
 	if key == "any" || hasPrefix(key, "*") || (declared != "" && context.Program.Records[declared]) {
-		return "map key must be text, bool, an integer or an enum, not " + key
+		return "map key must be text, bool, an integer or an enum, not " + sourceName(context.Unit, key)
 	}
 	return ""
 }
@@ -4936,7 +5837,7 @@ fn checkSelect(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	var first BodyNode = node
 	for first.Kind == "select" && first.SeparatorEnd == first.Token.Start{ first = first.Operands[0]}
 	if first.Kind == "name" && first.Token.Value != "true" && first.Token.Value != "false" && findBinding(context, first.Token.Value) < 0 {
-		return resolveDeclaration(context, qualifiedBodyName(node), first.Token.Start, node.End)
+		return resolveDeclaration(context, qualifiedBodyName(node), first.Token.Start, node.End,-1)
 	}
 	let base ExpressionInfo = checkExpression(context, node.Operands[0])
 	return selectExpression(context, base, node.Token.Value, node.Token.Start, node.Token.End)
@@ -4946,8 +5847,8 @@ fn checkFunctionLiteral(context SemanticContext, node BodyNode) -> ExpressionInf
 	var paramTypes[] text = [] text {}
 	for index := 0; index < len(node.Params); index ++ {
 		node.Params[index].Type = expandDeclaredType(context.Program, context.Unit, node.Params[index].Type, context.Function.TypeParameters, node.Params[index].Start, node.Params[index].End)
-		paramTypes = append(paramTypes, node.Params[index].Type)
 	}
+	paramTypes = parameterTypes(node.Params)
 	for index := 0; index < len(node.Results); index ++ {
 		node.Results[index] = expandDeclaredType(context.Program, context.Unit, node.Results[index], context.Function.TypeParameters, node.Token.Start, node.End)
 	}
@@ -4979,7 +5880,7 @@ fn checkFunctionLiteral(context SemanticContext, node BodyNode) -> ExpressionInf
 fn resolveName(context SemanticContext, name text, start int, end int) -> ExpressionInfo{
 	let bindingIndex int = findBinding(context, name)
 	if bindingIndex >= 0 { return bindingExpression(context, bindingIndex, name, start, end)}
-	return resolveDeclaration(context, name, start, end)
+	return resolveDeclaration(context, name, start, end,-1)
 }
 
 fn bindingExpression(context SemanticContext, index int, name text, start int, end int) -> ExpressionInfo{
@@ -4990,7 +5891,7 @@ fn bindingExpression(context SemanticContext, index int, name text, start int, e
 	return ExpressionInfo{ Type: binding.Type, Name: name, Start: start, End: end, Assignable: true, Mutable: binding.Mutable, Binding: raw.Decimal(binding.Start)}
 }
 
-fn resolveDeclaration(context SemanticContext, name text, start int, end int) -> ExpressionInfo{
+fn resolveDeclaration(context SemanticContext, name text, start int, end int, fieldStart int) -> ExpressionInfo{
 	if name == "len" { return ExpressionInfo{ Type: "builtin:len", Name: name, Start: start, End: end}}
 	if name == "append" { return ExpressionInfo{ Type: "builtin:append", Name: name, Start: start, End: end}}
 	if name == "make" { return ExpressionInfo{ Type: "builtin:make", Name: name, Start: start, End: end}}
@@ -5030,7 +5931,7 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 		if ! packageDeclarationVisible(context.Program, context.Unit.Path, declared.Path, declared.Module + "." + declared.Name) {
 			rejectPackageView(context.Program, context.Unit, declared.Path, declared.Module + "." + declared.Name, start, end)
 		}
-		return ExpressionInfo{ Type: "type:" + normalizeType(name), Name: name, Start: start, End: end}
+		return ExpressionInfo{ Type: "type:" + recordKey, Name: name, Start: start, End: end}
 	}
 	var matches[] FunctionInfo = functionMatches(context.Program, context.Unit, name)
 	if len(matches) > 1 {
@@ -5078,7 +5979,32 @@ fn resolveDeclaration(context SemanticContext, name text, start int, end int) ->
 	if name == "cap" || name == "copy" || name == "new" {
 		return ExpressionInfo{ Type: "builtin:" + name, Name: name, Start: start, End: end}
 	}
+	// nil is a value literal. Keep its existing permissive type.
+	if name == "nil" { return ExpressionInfo{ Type: "any", Name: name, Start: start, End: end}}
+	// A partial body may mistake the start of a malformed statement for
+	// part of an earlier expression. Preserve the parser's diagnostic.
+	if ! context.Callee && ! context.Program.Failed && context.SyntaxLimit > len(context.Function.Source) {
+		if fieldStart >= 0 {
+			reject(context.Program, context.Function.Path, context.Function.Source, fieldStart, end, "AX102", "unresolved name " + finalName(name), "checker")
+		} else {
+			let unresolved text = unresolvedValuePrefix(context, name)
+			reject(context.Program, context.Function.Path, context.Function.Source, start, start + len(unresolved), "AX102", "unresolved name " + unresolved, "checker")
+		}
+	}
 	return ExpressionInfo{ Type: "any", Name: name, Start: start, End: end}
+}
+
+fn unresolvedValuePrefix(context SemanticContext, name text) -> text {
+	// A module may have a dotted name. Find the longest available qualifier,
+	// then include the first component that could not be resolved.
+	var unresolved text = name
+	for index := len(name) - 1; index >= 0; index -- {
+		if name[index] == '.' {
+			if availableModuleQualifier(context.Program, context.Unit, name[: index]) { return unresolved}
+			unresolved = name[: index]
+		}
+	}
+	return unresolved
 }
 
 // stdImportNamed reports whether the unit imports a standard-library module
@@ -5117,6 +6043,7 @@ fn inferGenericType(pattern text, actual text, parameters map[text] bool, bindin
 		return assignable(bindings[pattern], concrete) && assignable(concrete, bindings[pattern])
 	}
 	if hasPrefix(pattern, "*") && hasPrefix(actual, "*") { return inferGenericType(pattern[1:], actual[1:], parameters, bindings)}
+	if hasPrefix(pattern, "...") && hasPrefix(actual, "...") { return inferGenericType(pattern[3:], actual[3:], parameters, bindings)}
 	if hasPrefix(pattern, "[]") && hasPrefix(actual, "[]") { return inferGenericType(pattern[2:], actual[2:], parameters, bindings)}
 	if hasPrefix(pattern, "[") && hasPrefix(actual, "[") {
 		let patternElement text = indexedType(pattern)
@@ -5147,6 +6074,7 @@ fn inferGenericType(pattern text, actual text, parameters map[text] bool, bindin
 fn substituteGenericType(value text, bindings map[text] text) -> text {
 	if bindings[value] != "" { return bindings[value]}
 	if hasPrefix(value, "*") { return "*" + substituteGenericType(value[1:], bindings)}
+	if hasPrefix(value, "...") { return "..." + substituteGenericType(value[3:], bindings)}
 	if hasPrefix(value, "[]") { return "[]" + substituteGenericType(value[2:], bindings)}
 	if hasPrefix(value, "[") {
 		var close int = 1
@@ -5204,11 +6132,7 @@ fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, e
 			bindings[declared.TypeParameters[index].Name] = expandDeclaredType(context.Program, context.Unit, explicit[index], context.Function.TypeParameters, callable.Start, callable.End)
 		}
 	} else {
-		var count int = len(arguments)
-		if len(declared.Params) < count { count = len(declared.Params)}
-		for index := 0; index < count; index ++ {
-			inferGenericType(declared.Params[index].Type, arguments[index].Type, parameters, bindings)
-		}
+		inferVariadicArguments(declared.Params, arguments, parameters, bindings)
 	}
 	var integers[] IntegerBinding = [] IntegerBinding{}
 	let declaredUnitIndex int = context.Program.UnitByPath[declared.Path] - 1
@@ -5244,6 +6168,7 @@ fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, e
 }
 
 fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] BodyNode, arguments[] ExpressionInfo, start int, end int) -> ExpressionInfo{
+	if ! spreadAccepted(context, callable, arguments) { return ExpressionInfo{ Type: "any", Start: start, End: end}}
 	if callable.Type == "builtin:len" || callable.Type == "builtin:copy" { return ExpressionInfo{ Type: "int", Start: start, End: end}}
 	if callable.Type == "builtin:cap" {
 		if len(arguments) != 1 || ! hasPrefix(arguments[0].Type, "[") && arguments[0].Type != "any" {
@@ -5267,11 +6192,11 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] Body
 	if callable.Type == "builtin:append" {
 		if len(arguments) == 0 { return ExpressionInfo{ Type: "any", Start: start, End: end}}
 		let element text = indexedType(arguments[0].Type)
-		if fixedWidth(element) > 0 {
-			for index := 1; index < len(arguments); index ++ {
-				if ! checkAssignment(context, element, nodes, index, arguments[index]) {
-					reject(context.Program, context.Function.Path, context.Function.Source, arguments[index].Start, arguments[index].End, "AX102", "append requires an element of type " + element, "checker")
-				}
+		for index := 1; index < len(arguments) && element != ""; index ++ {
+			if arguments[index].Spread{
+				checkSpreadSource(context, element, arguments[index], "append")
+			} else if ! checkAssignment(context, element, nodes, index, arguments[index]) {
+				reject(context.Program, context.Function.Path, context.Function.Source, arguments[index].Start, arguments[index].End, "AX102", "append requires an element of type " + sourceName(context.Unit, element), "checker")
 			}
 		}
 		return ExpressionInfo{ Type: arguments[0].Type, Start: start, End: end}
@@ -5300,7 +6225,9 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes[] Body
 	if hasPrefix(callable.Type, "fn(") {
 		let signature CallSignature = callSignature(context.Program, callable.Type)
 		let expected[] text = signature.Expected
-		if len(arguments) != len(expected) {
+		if len(expected) > 0 && hasPrefix(expected[len(expected) - 1], "...") {
+			checkVariadicArguments(context, callable, expected, nodes, arguments)
+		} else if len(arguments) != len(expected) {
 			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "wrong argument count", "checker")
 		} else {
 			for index := 0; index < len(arguments); index ++ {
@@ -5350,7 +6277,7 @@ fn checkNamedCall(context SemanticContext, callee BodyNode, callable ExpressionI
 		if ! unresolved || intrinsics.KnownCall(name) { return true}
 		return rejectCall(context, first.Start, callee.End, "unresolved qualified call " + name)
 	}
-	if ! availableCallQualifier(program, unit, prefix) {
+	if ! availableModuleQualifier(program, unit, prefix) {
 		return rejectCall(context, first.Start, first.End, "unresolved call qualifier " + first.Value)
 	}
 	if ! unresolved {
@@ -5374,7 +6301,7 @@ fn rejectCall(context SemanticContext, start int, end int, message text) -> bool
 	return false
 }
 
-fn availableCallQualifier(program FrontProgram, unit UnitInfo, prefix text) -> bool {
+fn availableModuleQualifier(program FrontProgram, unit UnitInfo, prefix text) -> bool {
 	if prefix == unit.Module{ return true}
 	for index := 0; index < len(unit.Imports); index ++ {
 		if resolvesImportQualifier(program, unit.Imports[index], prefix) { return true}
@@ -5413,7 +6340,7 @@ fn selectExpression(context SemanticContext, base ExpressionInfo, field text, st
 	}
 	let fieldType text = recordField(context.Program, context.Unit, base.Type, field)
 	if fieldType != "" { return ExpressionInfo{ Type: fieldType, Name: base.Name + "." + field, Start: base.Start, End: end, Assignable: true, Mutable: true}}
-	return resolveName(context, base.Name + "." + field, base.Start, end)
+	return resolveDeclaration(context, base.Name + "." + field, base.Start, end, start)
 }
 
 fn binaryExpression(context SemanticContext, left ExpressionInfo, operator FrontToken, right ExpressionInfo, bothDynamic bool) -> ExpressionInfo{
@@ -5614,8 +6541,17 @@ fn packageDeclarationVisible(program FrontProgram, callerPath text, declarationP
 	if caller < 0 || target < 0 || caller == target { return true}
 	let policy PackagePolicy = program.PackagePolicies[target]
 	if policy.API == "" { return true}
-	for index := 0; index < len(policy.Exports); index ++ {
-		if policy.Exports[index] == symbol { return true}
+	return ExportsSymbol(policy.Exports, symbol)
+}
+
+// ExportsSymbol reports whether a view exports a public declaration, by its
+// name or through MODULE.*.
+fn ExportsSymbol(exports[] text, symbol text) -> bool {
+	let name text = finalName(symbol)
+	let wildcard text = prefixName(symbol) + ".*"
+	let public bool = name != "" && name[0] >= 'A' && name[0] <= 'Z'
+	for index := 0; index < len(exports); index ++ {
+		if exports[index] == symbol || public && exports[index] == wildcard { return true}
 	}
 	return false
 }
@@ -5630,9 +6566,24 @@ fn rejectPackageView(program FrontProgram, unit UnitInfo, declarationPath text, 
 }
 
 fn signatureType(function FunctionInfo) -> text {
-	var params[] text = [] text {}
-	for index := 0; index < len(function.Params); index ++ { params = append(params, function.Params[index].Type)}
-	return functionType(params, function.Results)
+	return functionType(parameterTypes(function.Params), function.Results)
+}
+
+// ParameterSpelling is a parameter's type as a signature spells it: a
+// variadic parameter's []T is ...T (M65).
+fn ParameterSpelling(parameter ParameterInfo, type text) -> text {
+	if parameter.Variadic && hasPrefix(type, "[]") { return "..." + type[2:]}
+	return type
+}
+
+// parameterTypes are the parameters' types as a function type spells
+// them: a variadic []T is ...T (M65).
+fn parameterTypes(params[] ParameterInfo) -> [] text {
+	var types[] text = [] text {}
+	for index := 0; index < len(params); index ++ {
+		types = append(types, ParameterSpelling(params[index], params[index].Type))
+	}
+	return types
 }
 
 fn expandDeclaredType(program FrontProgram, unit UnitInfo, value text, parameters[] TypeParameterInfo, start int, end int) -> text {
@@ -5652,6 +6603,7 @@ fn expandDeclaredType(program FrontProgram, unit UnitInfo, value text, parameter
 fn expandTypeValue(program FrontProgram, unit UnitInfo, value text, bindings map[text] text, active map[text] bool, start int, end int) -> text {
 	if bindings[value] != "" { return bindings[value]}
 	if hasPrefix(value, "*") { return "*" + expandTypeValue(program, unit, value[1:], bindings, active, start, end)}
+	if hasPrefix(value, "...") { return "..." + expandTypeValue(program, unit, value[3:], bindings, active, start, end)}
 	if hasPrefix(value, "[") {
 		var close int = 1
 		for close < len(value) && value[close] != ']' { close ++}
@@ -5718,16 +6670,7 @@ fn expandTypeValue(program FrontProgram, unit UnitInfo, value text, bindings map
 
 fn resultPayloadType(program FrontProgram, unit UnitInfo, value text, start int, end int) -> text {
 	let key text = typeKey(program, unit, value)
-	if key != "" {
-		for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
-			let candidate UnitInfo = program.Units[unitIndex]
-			if candidate.Module == prefixName(key) {
-				for index := 0; index < len(candidate.Records); index ++ {
-					if candidate.Records[index].Name == finalName(key) { return key}
-				}
-			}
-		}
-	}
+	if key != "" && program.Records[key]{ return key}
 	return resolveEnumType(program, unit, value, start, end)
 }
 
@@ -5786,24 +6729,19 @@ fn splitTypeArguments(value text) -> [] text {
 
 fn recordExists(program FrontProgram, unit UnitInfo, name text) -> bool {
 	let key text = typeKey(program, unit, name)
-	if key != "" && program.Records[key]{ return true}
-	if contains(name, ".") { return program.Records["." + finalName(prefixName(name)) + "." + finalName(name)]}
-	return program.Records[unit.Module + "." + name]
+	return key != "" && program.Records[key]
 }
 
+// recordField is the type of a field of a record type, or "".
 fn recordField(program FrontProgram, unit UnitInfo, typeName text, field text) -> text {
-	if program.EnumCount > 0 {
-		var key text = typeName
-		if ! program.Records[key]{ key = typeKey(program, unit, typeName)}
-		if key != "" && program.Records[key]{
-			let record RecordInfo = program.RecordDecls[key]
-			for index := 0; index < len(record.Fields); index ++ {
-				if record.Fields[index].Name == field { return record.Fields[index].Type}
-			}
-			return ""
-		}
+	var key text = typeName
+	if ! program.Records[key]{ key = typeKey(program, unit, typeName)}
+	if key == "" || ! program.Records[key]{ return ""}
+	let record RecordInfo = program.RecordDecls[key]
+	for index := 0; index < len(record.Fields); index ++ {
+		if record.Fields[index].Name == field { return record.Fields[index].Type}
 	}
-	return program.Fields[finalName(typeName) + "." + field]
+	return ""
 }
 
 fn findBinding(context SemanticContext, name text) -> int {
@@ -5867,8 +6805,7 @@ fn assignable(wanted text, got text) -> bool {
 	if got == "interface" { return wanted == "any"}
 	if wanted == "any" || got == "any" { return true}
 	if hasPrefix(wanted, "[]") && hasPrefix(got, "[]") { return assignable(wanted[2:], got[2:])}
-	// An array's element type name resolves like any other (M55-EQ-05):
-	// [2]P is [2]main.P. The lengths must match.
+	// The lengths must match.
 	let wantedLength int = fixedArrayLength(wanted)
 	if wantedLength > 0 || fixedArrayLength(got) > 0 {
 		return wantedLength == fixedArrayLength(got) && assignable(wanted[wantedLength:], got[wantedLength:])
@@ -5887,7 +6824,6 @@ fn assignable(wanted text, got text) -> bool {
 		for index := 0; index < len(wantedResults); index ++ { if ! assignable(wantedResults[index], gotResults[index]) { return false}}
 		return true
 	}
-	if finalName(wanted) == finalName(got) { return true}
 	if wanted == "number" && numeric(got) { return true}
 	if got == "number" && numeric(wanted) { return true}
 	if wanted == "int" && (got == "i32" || got == "byte") { return true}
@@ -5908,7 +6844,7 @@ fn sliceConvertible(wanted text, got text) -> bool {
 	if got == "text" || normalizeType(got) == "text" { return element == "byte"}
 	if ! hasPrefix(got, "[") { return false}
 	let from text = normalizeType(indexedType(got))
-	return from == element || (finalName(from) == finalName(element) && ! primitive(from) && ! primitive(element))
+	return from == element
 }
 
 fn fixedWidth(value text) -> int {
@@ -6326,6 +7262,8 @@ fn complexityRank(value text) -> int {
 fn bodyLoopDepth(node BodyNode, depth int) -> int {
 	var current int = depth
 	if node.Kind == "for" || node.Kind == "for-condition" || node.Kind == "for-clause" { current ++}
+	// A spread of a slice copies a run-time number of elements (M65).
+	if node.Kind == "spread" && hasPrefix(node.Operands[0].Checked.Type, "[]") { current ++}
 	var maximum int = current
 	for index := 0; index < len(node.Operands); index ++ {
 		let child int = bodyLoopDepth(node.Operands[index], current)
@@ -6412,13 +7350,12 @@ fn checkScopeFunction(program FrontProgram, function FunctionInfo, scan ScopeSca
 	if finalName(function.Module) == "ffi" && standardScopeModule(function) {
 		return scopeFinding(program, scan, path, incoming, callerSource, "unknown.native", "unclassifiedBoundary")
 	}
-	if finalName(function.Module) == "http" && function.Name == "Fetch" && standardScopeModule(function) {
-		if ! scopeFinding(program, scan, path, incoming, callerSource, "network", "") { return false}
-		return scopeFinding(program, scan, path, incoming, callerSource, "process.exec", "")
-	}
-	let effect text = functionScopeEffect(function)
-	if effect != "" {
-		return scopeFinding(program, scan, path, incoming, callerSource, effect, "")
+	let effects[] text = functionScopeEffects(function)
+	if len(effects) > 0 {
+		for index := 0; index < len(effects); index ++ {
+			if ! scopeFinding(program, scan, path, incoming, callerSource, effects[index], "") { return false}
+		}
+		return true
 	}
 	if standardScopeModule(function) { return true}
 	if ! checkScopeBody(program, function, function.Body, scan, path) { return false}
@@ -6439,9 +7376,15 @@ fn checkScopeFunction(program FrontProgram, function FunctionInfo, scan ScopeSca
 	return true
 }
 
+// standardScopeModule reports whether a function comes from the standard
+// library. A relative path such as bootstrap/stdlib/fs/module.ax counts the
+// same as an absolute one, so the classification and the artifact don't
+// depend on how the input path is written.
 fn standardScopeModule(function FunctionInfo) -> bool {
 	if hasPrefix(function.Path, "std.") { return true}
-	if contains(function.Path, "/src/stdlib/") { return true}
+	let path text = "/" + function.Path
+	if contains(path, "/src/stdlib/") { return true}
+	if contains(path, "/bootstrap/stdlib/") { return true}
 	return false
 }
 
@@ -6462,6 +7405,99 @@ fn functionScopeEffect(function FunctionInfo) -> text {
 		return "memory.allocate"
 	}
 	return ""
+}
+
+// functionScopeEffects is the single ordered classification used by static
+// scope traversal and adapter trace metadata. Fetch is the one existing
+// adapter with two effects.
+fn functionScopeEffects(function FunctionInfo) -> [] text {
+	if finalName(function.Module) == "http" && function.Name == "Fetch" && standardScopeModule(function) {
+		return[] text { "network", "process.exec"}
+	}
+	let effect text = functionScopeEffect(function)
+	if effect == "" { return[] text {}}
+	return[] text { effect}
+}
+
+fn adapterTraceScope(scope text) -> bool {
+	return scope == "store" || scope == "network" || scope == "filesystem" || scope == "database" ||
+	scope == "process" || scope == "process.exec" || scope == "host" || scope == "crypto.random"
+}
+
+fn adapterDenied(enumeration EnumInfo) -> (int, bool) {
+	for index := 0; index < len(enumeration.Variants); index ++ {
+		if enumeration.Variants[index].Name == "Denied" { return index, true}
+	}
+	return 0, false
+}
+
+fn directAdapterResult(program FrontProgram, typeName text) -> AdapterTraceInfo{
+	if ! hasPrefix(typeName, "enum:") { return AdapterTraceInfo{ Result: - 1, Field0: - 1, Field1: - 1}}
+	let enumeration EnumInfo = program.Enums[typeName]
+	if enumeration.Name == "" { return AdapterTraceInfo{ Result: - 1, Field0: - 1, Field1: - 1}}
+	let denied, hasDenied = adapterDenied(enumeration)
+	return AdapterTraceInfo{ Result: 0, Depth: 0, Field0: - 1, Field1: - 1, Denied: denied, HasDenied: hasDenied}
+}
+
+// adapterResult observes a public Status or Outcome enum, directly or in the
+// Result field of a returned observation. It deliberately does not infer a
+// status from bool, integer or payload fields.
+fn adapterResult(program FrontProgram, typeName text) -> AdapterTraceInfo{
+	let direct AdapterTraceInfo = directAdapterResult(program, typeName)
+	if direct.Result >= 0 { return direct}
+	let record RecordInfo = program.RecordDecls[typeName]
+	if record.Name == "" { return AdapterTraceInfo{ Result: - 1, Field0: - 1, Field1: - 1}}
+	for index := 0; index < len(record.Fields); index ++ {
+		let field FieldInfo = record.Fields[index]
+		if field.Name != "Status" && field.Name != "Outcome" { continue}
+		let observed AdapterTraceInfo = directAdapterResult(program, field.Type)
+		if observed.Result >= 0 {
+			observed.Depth = 1
+			observed.Type0 = typeName
+			observed.Field0 = index
+			return observed
+		}
+	}
+	for index := 0; index < len(record.Fields); index ++ {
+		let field FieldInfo = record.Fields[index]
+		if field.Name != "Result" { continue}
+		let nested AdapterTraceInfo = adapterResult(program, field.Type)
+		if nested.Result >= 0 && nested.Depth == 1 {
+			nested.Depth = 2
+			nested.Type1 = nested.Type0
+			nested.Field1 = nested.Field0
+			nested.Type0 = typeName
+			nested.Field0 = index
+			return nested
+		}
+	}
+	return AdapterTraceInfo{ Result: - 1, Field0: - 1, Field1: - 1}
+}
+
+// AdapterTraces reports the exported standard-library adapter boundaries that
+// the runtime may observe. Classification remains compiler-owned; consumers
+// receive effects and result shapes, never module-name rules.
+fn AdapterTraces(program FrontProgram, function FunctionInfo) -> [] AdapterTraceInfo{
+	var traces[] AdapterTraceInfo = [] AdapterTraceInfo{}
+	if ! function.Public || ! standardScopeModule(function) { return traces}
+	let effects[] text = functionScopeEffects(function)
+	var result AdapterTraceInfo = AdapterTraceInfo{ Result: - 1, Field0: - 1, Field1: - 1}
+	for index := 0; index < len(function.Results); index ++ {
+		let candidate AdapterTraceInfo = adapterResult(program, function.Results[index])
+		if candidate.Result >= 0 {
+			result = candidate
+			result.Result = index
+			break
+		}
+	}
+	for index := 0; index < len(effects); index ++ {
+		if adapterTraceScope(effects[index]) {
+			traces = append(traces, AdapterTraceInfo{ Scope: effects[index], Result: result.Result, Depth: result.Depth,
+				Type0: result.Type0, Field0: result.Field0, Type1: result.Type1, Field1: result.Field1,
+				Denied: result.Denied, HasDenied: result.HasDenied})
+		}
+	}
+	return traces
 }
 
 fn checkScopeBody(program FrontProgram, function FunctionInfo, node BodyNode, scan ScopeScan, path[] ScopeEdge) -> bool {
