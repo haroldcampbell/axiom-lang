@@ -4,6 +4,24 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M67 · Slice write grant syntax
+
+- A function can mark a slice parameter it writes to with `mut`:
+  `fn write(values mut []i32)`. A caller passes the argument with `mut`
+  too: `write(mut values)`. A function type carries the mark, as in
+  `fn(mut []i32)`, and the checker compares it exactly, so a function
+  that writes can't stand in for one that only reads, or the reverse.
+- Leaving out `mut` where the parameter has it, or adding it where the
+  parameter doesn't, is a check error that says which to do. `mut` is
+  allowed only on a nonvariadic slice parameter of a function; anywhere
+  else (a return type, a variable, a record field, a macro argument or a
+  spread) it is rejected.
+- This release adds the syntax only. A plain slice parameter can still be
+  written to; M67's later slices make plain slice parameters read-only and
+  migrate the standard library.
+- `axiom fmt` formats `mut` as a word, and the VS Code extension (0.7.0)
+  highlights it.
+
 ## Idea 59 · Stage-0 qualification
 
 - `axiom qualify release` builds generation 1 with a stage-0 compiler and
