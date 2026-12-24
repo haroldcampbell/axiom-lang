@@ -1157,7 +1157,7 @@ fn inventory(program frontend.FrontProgram, root text, sourcePrefix text, option
 			}
 			var kind text = "function"
 			if declared.Macro{ kind = "macro"}
-			let location text = inventoryLocation(path, lines, declared.Start, declared.BodyEnd)
+			let location text = inventoryLocation(path, lines, declared.Start, declared.BodyEnd) + sliceParameterModes(declared)
 			values = append(values, inventorySymbol(unit.Module, declared.Name, kind, location))
 		}
 		if selection == "symbols" {
@@ -1182,6 +1182,20 @@ fn inventorySymbol(moduleName text, name text, kind text, location text) -> text
 	let record text = "{\"kind\":" + json.Quote(kind) + ",\"module\":" + json.Quote(moduleName) +
 	",\"name\":" + json.Quote(name) + location + "}"
 	return moduleName + "\x00" + name + "\x00" + kind + "@semantic-payload@" + record
+}
+
+fn sliceParameterModes(declared frontend.FunctionInfo) -> text {
+	var modes[] text = [] text {}
+	for index := 0; index < len(declared.Params); index ++ {
+		let parameter frontend.ParameterInfo = declared.Params[index]
+		if parameter.Variadic || ! text.HasPrefix(parameter.Type, "[]") { continue}
+		var mode text = "read"
+		if parameter.WritableSlice{ mode = "write"}
+		modes = append(modes, "{\"position\":" + raw.Decimal(index) + ",\"mode\":" + json.Quote(mode) +
+		",\"type\":" + json.Quote(parameter.Type) + "}")
+	}
+	if len(modes) == 0 { return ""}
+	return ",\"sliceParameterModes\":" + renderRawArray(modes)
 }
 
 fn inspectionLineStarts(source text) -> [] int {
@@ -1351,7 +1365,7 @@ fn declarationRecords(input SnapshotInput, program frontend.FrontProgram) -> [] 
 			let fingerprints text = functionFingerprints(program, unit, declared)
 			let record text = "{\"entry\":" + boolJSON(unit.Entry && declared.Name == "main") +
 			",\"fingerprints\":" + fingerprints + ",\"key\":" + key + ",\"parameters\":" + renderRawArray(parameters) +
-			",\"results\":" + renderRawArray(results) + ",\"signature\":" + signature +
+			",\"results\":" + renderRawArray(results) + ",\"signature\":" + signature + sliceParameterModes(declared) +
 			",\"span\":" + span(path, declared.NameStart, declared.NameEnd) +
 			",\"visibility\":" + json.Quote(visibility) + "}"
 			values = append(values, key + "\x00" + pad(declared.NameStart) + "@semantic-payload@" + record)

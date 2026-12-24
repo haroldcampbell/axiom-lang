@@ -524,7 +524,7 @@ fn MayUseExceptions(program frontend.FrontProgram) -> bool {
 	return false
 }
 
-fn exceptionUnion(left[] text, right[] text) -> [] text {
+fn exceptionUnion(left mut []text, right[] text) -> [] text {
 	var combined[] text = left
 	for index := 0; index < len(right); index ++ {
 		var seen bool = false
@@ -536,9 +536,9 @@ fn exceptionUnion(left[] text, right[] text) -> [] text {
 	return combined
 }
 
-fn callbackExceptions(scan ExceptionScan, target frontend.BodyNode, arguments[] frontend.BodyNode) -> [] text {
-	if target.Kind == "parentheses" { return callbackExceptions(scan, target.Operands[0], arguments)}
-	if target.Kind == "function" { return exceptionPaths(scan, target.Operands[0], [] text {})}
+fn callbackExceptions(scan ExceptionScan, target frontend.BodyNode, arguments mut []frontend.BodyNode) -> [] text {
+	if target.Kind == "parentheses" { return callbackExceptions(scan, target.Operands[0], mut arguments)}
+	if target.Kind == "function" { return exceptionPaths(scan, target.Operands[0], mut []text {})}
 	if target.Checked.Assignable{
 		let known, present = scan.Callbacks[target.Checked.Binding]
 		if present && ! target.Checked.Mutable{ return known}
@@ -566,28 +566,28 @@ fn callbackExceptions(scan ExceptionScan, target frontend.BodyNode, arguments[] 
 	for index := 0; index < len(arguments) && index < len(callee.Params); index ++ {
 		let parameter frontend.ParameterInfo = callee.Params[index]
 		if prefix(parameter.Type, "fn(") {
-			bound[raw.Decimal(parameter.Start)] = callbackExceptions(scan, arguments[index], [] frontend.BodyNode{})
+			bound[raw.Decimal(parameter.Start)] = callbackExceptions(scan, arguments[index], mut []frontend.BodyNode{})
 		}
 	}
 	scan.Callbacks = bound
-	let paths[] text = exceptionPaths(scan, callee.Body, [] text {})
+	let paths[] text = exceptionPaths(scan, callee.Body, mut []text {})
 	scan.Callbacks = caller
 	scan.Depth --
 	scan.Active[key] = false
 	return paths
 }
 
-fn exceptionPaths(scan ExceptionScan, node frontend.BodyNode, caught[] text) -> [] text {
+fn exceptionPaths(scan ExceptionScan, node frontend.BodyNode, caught mut []text) -> [] text {
 	scan.Remaining --
 	if scan.Remaining < 0 { return[] text { "?"}}
 	if node.Kind == "function" { return[] text {}}
 	if node.Kind == "try" {
-		var pending[] text = exceptionPaths(scan, node.Operands[0], caught)
+		var pending[] text = exceptionPaths(scan, node.Operands[0], mut caught)
 		var escapes[] text = [] text {}
 		for index := 1; index < len(node.Operands); index ++ {
 			let arm frontend.BodyNode = node.Operands[index]
 			if arm.Kind == "finally" {
-				escapes = exceptionUnion(escapes, exceptionPaths(scan, arm.Operands[0], caught))
+				escapes = exceptionUnion(mut escapes, exceptionPaths(scan, arm.Operands[0], mut caught))
 			} else {
 				var remaining[] text = [] text {}
 				var matched[] text = [] text {}
@@ -601,12 +601,12 @@ fn exceptionPaths(scan ExceptionScan, node frontend.BodyNode, caught[] text) -> 
 					}
 				}
 				if len(matched) > 0 {
-					escapes = exceptionUnion(escapes, exceptionPaths(scan, arm.Operands[0], matched))
+					escapes = exceptionUnion(mut escapes, exceptionPaths(scan, arm.Operands[0], mut matched))
 				}
 				pending = remaining
 			}
 		}
-		return exceptionUnion(escapes, pending)
+		return exceptionUnion(mut escapes, pending)
 	}
 	var result[] text = [] text {}
 	if node.Kind == "throw" {
@@ -618,11 +618,11 @@ fn exceptionPaths(scan ExceptionScan, node frontend.BodyNode, caught[] text) -> 
 		if target.Kind != "type" && ! intrinsic(node, target) &&
 		! prefix(target.Checked.Binding, "raw.") && ! prefix(target.Checked.Name, "raw.") &&
 		! prefix(target.Checked.Type, "builtin:") && ! prefix(target.Checked.Type, "type:") && len(node.EnumHelper) == 0 {
-			result = exceptionUnion(result, callbackExceptions(scan, target, node.Operands[1:]))
+			result = exceptionUnion(mut result, callbackExceptions(scan, target, mut node.Operands[1:]))
 		}
 	}
 	for index := 0; index < len(node.Operands); index ++ {
-		result = exceptionUnion(result, exceptionPaths(scan, node.Operands[index], caught))
+		result = exceptionUnion(mut result, exceptionPaths(scan, node.Operands[index], mut caught))
 		if scan.Remaining < 0 { return result}
 	}
 	return result
@@ -634,7 +634,7 @@ fn exceptionScan(program frontend.FrontProgram) -> ExceptionScan{
 
 fn Exceptions(program frontend.FrontProgram, function frontend.FunctionInfo) -> ([] text, bool) {
 	if function.Body.Kind == "" { return[] text {}, true}
-	let paths[] text = raw.SortText(exceptionPaths(exceptionScan(program), function.Body, [] text {}))
+	let paths[] text = raw.SortText(exceptionPaths(exceptionScan(program), function.Body, mut []text {}))
 	var types[] text = [] text {}
 	var unresolved bool = false
 	for index := 0; index < len(paths); index ++ {
@@ -685,7 +685,7 @@ fn checkExceptionBoundary(program frontend.FrontProgram, function frontend.Funct
 		if binding == "process.RunControlled" || binding == "stdlib.process.RunControlled" { callback = 4}
 		if callback > 0 && len(node.Operands) > callback {
 			let operand frontend.BodyNode = node.Operands[callback]
-			let paths[] text = callbackExceptions(exceptionScan(program), operand, [] frontend.BodyNode{})
+			let paths[] text = callbackExceptions(exceptionScan(program), operand, mut []frontend.BodyNode{})
 			if len(paths) > 0 {
 				return diagnostics.Report(function.Path, function.Source, operand.Token.Start, operand.End,
 				"AX102", "callback may let an exception escape " + binding + "; catch and translate it inside the callback", "checker")

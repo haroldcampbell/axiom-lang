@@ -1,0 +1,126 @@
+module failures
+use std.authority
+use std.process
+use std.test
+
+// Deliberately failing tests (M55 S02, checklist D3): axiom test must
+// report each failure with its exact text,
+// including the call chain ("TestChain: helper: check: Assert: ..."),
+// detailed index messages, a function literal's empty name,
+// no frame for a defer thunk, a deadline failing at its owner's caller,
+// and a failure inside a callback that a host function makes.
+
+fn check(value int) { test.Assert(value == 2)}
+
+fn helper(value int) { check(value)}
+
+fn TestChain() { helper(1)}
+
+fn index(values[] int, at int) -> int { return values[at]}
+
+fn TestIndex() {
+	let values[] int = [] int { 1}
+	test.Assert(index(values, 3) == 1)
+}
+
+fn TestLiteral() {
+	let run fn(int) -> int = fn(value int) -> int { return 10 / value}
+	test.Assert(run(0) == 1)
+}
+
+fn later(value int) { test.Assert(value == 0)}
+
+fn deferred() -> int {
+	defer later(1)
+	return 1
+}
+
+fn TestDefer() { test.Assert(deferred() == 1)}
+
+fn Pick<T>(values mut []T, at int) -> T{ return values[at]}
+
+fn TestGeneric() { test.Assert(Pick<int>(mut []int { 1}, 5) == 1)}
+
+fn TestSlice() {
+	let values[] int = [] int { 1, 2}
+	test.Assert(len(values[1: 5]) == 1)
+}
+
+fn TestDivide() {
+	var zero int = 0
+	test.Assert(5 / zero == 1)
+}
+
+fn TestOverflow() {
+	var big i32 = 2147483647
+	big = big + 1
+	test.Assert(big == 0)
+}
+
+fn TestMapMissing() {
+	let values map[text] int = map[text] int { "a": 1}
+	test.Assert(values["b"] == 0)
+}
+
+fn TestTextIndex() {
+	let word text = "ab"
+	test.Assert(word[5] == 0)
+}
+
+fn TestByteIndex() {
+	let data[] byte = [] byte { 1}
+	test.Assert(data[4] == 0)
+}
+
+fn TestNegative() {
+	let values[] int = [] int { 1}
+	var at int = 0
+	at = at - 1
+	test.Assert(values[at] == 0)
+}
+
+fn TestStore() {
+	var values[] int = [] int { 1}
+	values[3] = 2
+	test.Assert(len(values) == 1)
+}
+
+type Holder struct {
+	Count int
+}
+
+type Outer struct {
+	Inner Holder
+}
+
+macro Divide(input int) -> int {
+	return quote! { 10 / splice(input)}
+}
+
+fn TestMacro() {
+	var zero int = 0
+	test.Assert(Divide!(zero) == 1)
+}
+
+@deadline(milliseconds: 2)
+fn spin() -> int {
+	for {}
+	return 0
+}
+
+fn TestDeadline() { test.Assert(spin() == 0)}
+
+fn poll() -> bool {
+	let values[] int = [] int {}
+	return values[2] == 0
+}
+
+fn TestCallback() {
+	let grant, allowed = authority.Request("process.exec")
+	test.Assert(allowed)
+	let delay process.Request = process.Request{ Executable: "/bin/sleep", Directory: "/", Args: [] text { "10"},
+		Environment: [] text {}, TimeoutMS: 5000, Stdout: process.StreamMode.Discard, Stderr: process.StreamMode.Discard,
+		StdoutBytes: 0, StderrBytes: 0}
+	let result process.Result = process.RunControlled(grant, delay, [] byte {}, poll)
+	test.Assert(result.Outcome == process.Outcome.Cancelled)
+}

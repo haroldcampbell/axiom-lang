@@ -974,7 +974,7 @@ fn declare(e Emitter, node frontend.BodyNode) -> bool {
 		}
 		return true
 	}
-	return declareNames(e, node, node.Names, node.Operands, node.Declared.Canonical)
+	return declareNames(e, node, node.Names, mut node.Operands, node.Declared.Canonical)
 }
 
 // propagate lowers `let x = f()?`: a failed Result (or a false ok result of a
@@ -1050,10 +1050,10 @@ fn shortDeclare(e Emitter, node frontend.BodyNode) -> bool {
 		if left[index].Kind != "name" { return fail(e, left[index].Token.Start, "short declaration target")}
 		names = append(names, left[index].Token)
 	}
-	return declareNames(e, node, names, node.Operands[1].Operands, "")
+	return declareNames(e, node, names, mut node.Operands[1].Operands, "")
 }
 
-fn declareNames(e Emitter, node frontend.BodyNode, names[] frontend.FrontToken, values[] frontend.BodyNode, declared text) -> bool {
+fn declareNames(e Emitter, node frontend.BodyNode, names[] frontend.FrontToken, values mut []frontend.BodyNode, declared text) -> bool {
 	let base int = reserve(e, len(names))
 	let after int = e.Next
 	if len(values) == len(names) {
@@ -1085,7 +1085,7 @@ fn declareNames(e Emitter, node frontend.BodyNode, names[] frontend.FrontToken, 
 		if len(values) == len(names) && typeKind(values[index].Checked.Type) == "any" { type = known(e, values[index])}
 		if names[index].Value != "_" {
 			bindTyped(e, names[index].Value, base + index, type)
-			if declaredBox(e, declared, values, len(names), index) { markBox(e, base + index)}
+			if declaredBox(e, declared, mut values, len(names), index) { markBox(e, base + index)}
 			var held text = declared
 			if held == "" && len(values) == len(names) { held = values[index].Checked.Type}
 			e.Heap[base + index] = referenceType(e, held)
@@ -1257,7 +1257,7 @@ fn composite(e Emitter, node frontend.BodyNode, target int) -> bool {
 	let kind text = typeKind(node.Checked.Type)
 	if kind != "bytes" && kind != "words" || len(node.EnumDefaults) > 0 { return fail(e, node.Token.Start, "composite " + node.Checked.Type + " in " + e.Module)}
 	let elements[] frontend.BodyNode = node.Operands[1].Operands
-	if spreadElements(elements) { return spreadComposite(e, node, elements, target)}
+	if spreadElements(elements) { return spreadComposite(e, node, mut elements, target)}
 	let element text = anyElements(e, node.Checked.Type)
 	let array int = temp(e)
 	let length int = temp(e)
@@ -1286,7 +1286,7 @@ fn spreadElements(elements[] frontend.BodyNode) -> bool {
 	return false
 }
 
-fn spreadComposite(e Emitter, node frontend.BodyNode, elements[] frontend.BodyNode, target int) -> bool {
+fn spreadComposite(e Emitter, node frontend.BodyNode, elements mut []frontend.BodyNode, target int) -> bool {
 	let saved int = e.Next
 	let element text = anyElements(e, node.Checked.Type)
 	let array int = temp(e)
@@ -2220,7 +2220,7 @@ fn boxed(e Emitter, node frontend.BodyNode) -> bool {
 
 // declaredBox reports a declared name that holds a box: one declared any,
 // or one bound from a box or from an Axiom function's any result.
-fn declaredBox(e Emitter, declared text, values[] frontend.BodyNode, count int, index int) -> bool {
+fn declaredBox(e Emitter, declared text, values mut []frontend.BodyNode, count int, index int) -> bool {
 	if e.RawAny{ return false}
 	if declared != "" { return anyText(declared)}
 	if len(values) == count { return boxed(e, values[index])}
@@ -3472,12 +3472,12 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 	let arguments[] frontend.BodyNode = node.Operands[1:]
 	if callee.Kind == "select" && len(callee.Operands) == 1 && callee.Operands[0].Kind == "name" &&
 	callee.Operands[0].Token.Value == "native" && len(callee.StaticName) == 0 {
-		return nativeCall(e, node, callee.Token.Value, arguments)
+		return nativeCall(e, node, callee.Token.Value, mut arguments)
 	}
 	if callee.Kind == "select" && len(callee.Operands) == 1 && callee.Operands[0].Kind == "name" &&
 	callee.Operands[0].Token.Value == "raw" && len(callee.StaticName) == 0 {
 		let host int = hostFunction(callee.Token.Value)
-		if host == 0 { return genericHost(e, node, callee.Token.Value, arguments)}
+		if host == 0 { return genericHost(e, node, callee.Token.Value, mut arguments)}
 		var width int = len(arguments)
 		if hostResults(host) > width { width = hostResults(host)}
 		let base int = reserve(e, width + 1)
@@ -3489,10 +3489,10 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 		return base, hostResults(host), true
 	}
 	if callee.Kind == "name" && len(callee.StaticName) == 0 && lookup(e, callee.Token.Value) >= 0 {
-		return valueCall(e, node, callee, arguments)
+		return valueCall(e, node, callee, mut arguments)
 	}
 	let position int = resolve(e, callee)
-	if position < 0 && functionResults(known(e, callee)) >= 0 { return valueCall(e, node, callee, arguments)}
+	if position < 0 && functionResults(known(e, callee)) >= 0 { return valueCall(e, node, callee, mut arguments)}
 	if position < 0 {
 		return 0, 0, fail(e, callee.Token.Start, "call target " + callee.Kind + " " + callee.Token.Value +
 		" [" + callee.StaticName + "|" + callee.Checked.RuntimeBinding + "|" + callee.Checked.Binding + "]")
@@ -3515,7 +3515,7 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 		} else if ! storeAs(e, arguments[index], function.Params[index].Type, base + index) { return 0, 0, false}
 	}
 	for index := 0; index < len(widths); index ++ {
-		emitWidth(e, function, widths[index], callee, arguments, base + len(arguments) + index)
+		emitWidth(e, function, widths[index], callee, mut arguments, base + len(arguments) + index)
 	}
 	emit(e, 18, reference(e, position), base, len(arguments) + len(widths))
 	span(e, node.Token.Start)
@@ -3534,7 +3534,7 @@ fn call(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 // codes are 0 (an untyped machine word). Only the native backend gives it meaning; on the VM it
 // fails with "unknown host function native.Name", since native-subset programs are built for `linker.axb -- build`.
 // Its one result, if any, is in base.
-fn nativeCall(e Emitter, node frontend.BodyNode, name text, arguments[] frontend.BodyNode) -> (int, int, bool) {
+fn nativeCall(e Emitter, node frontend.BodyNode, name text, arguments mut []frontend.BodyNode) -> (int, int, bool) {
 	if ! intrinsics.KnownCall("native." + name) { return 0, 0, fail(e, node.Token.Start, "native." + name)}
 	var width int = len(arguments)
 	if width == 0 { width = 1}
@@ -3544,7 +3544,7 @@ fn nativeCall(e Emitter, node frontend.BodyNode, name text, arguments[] frontend
 	}
 	var codes[] int = [] int {}
 	for index := 0; index < len(arguments); index ++ { codes = append(codes, 0)}
-	emit(e, 108, hostEntry(e, "native." + name, len(arguments), codes), base, len(arguments))
+	emit(e, 108, hostEntry(e, "native." + name, len(arguments), mut codes), base, len(arguments))
 	span(e, node.Token.Start)
 	return base, 1, true
 }
@@ -3633,7 +3633,7 @@ fn hostArgument(type text) -> int {
 
 // genericHost calls a raw host function by name through the runner's host dispatch. Its result
 // count is dynamic (-1): callers use as many results as they bind.
-fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] frontend.BodyNode) -> (int, int, bool) {
+fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments mut []frontend.BodyNode) -> (int, int, bool) {
 	var codes[] int = [] int {}
 	for index := 0; index < len(arguments); index ++ {
 		let type text = known(e, arguments[index])
@@ -3664,7 +3664,7 @@ fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] fronten
 		if len(arguments) > 255 || len(results) > 255 { return 0, 0, fail(e, node.Token.Start, "raw." + name + " arity")}
 		for index := 0; index < len(resultCodes); index ++ { codes = append(codes, resultCodes[index])}
 	}
-	emit(e, 53, hostEntry(e, "raw." + name, len(arguments), codes), base, 0)
+	emit(e, 53, hostEntry(e, "raw." + name, len(arguments), mut codes), base, 0)
 	span(e, node.Token.Start)
 	return base,-1, true
 }
@@ -3672,7 +3672,7 @@ fn genericHost(e Emitter, node frontend.BodyNode, name text, arguments[] fronten
 // hostEntry is the host-call table index of a raw host function called
 // with these argument codes (then record result codes). Call sites with
 // the same name and codes share an entry.
-fn hostEntry(e Emitter, name text, arguments int, codes[] int) -> int {
+fn hostEntry(e Emitter, name text, arguments int, codes mut []int) -> int {
 	var key text = name + "|" + text(arguments)
 	for index := 0; index < len(codes); index ++ { key = key + "," + text(codes[index])}
 	let known, found = e.HostIndex[key]
@@ -3885,7 +3885,7 @@ fn runDefers(e Emitter, pending int) {
 
 // valueCall calls through a function value (CALLV). The VM appends the
 // value's captures after the arguments.
-fn valueCall(e Emitter, node frontend.BodyNode, callee frontend.BodyNode, arguments[] frontend.BodyNode) -> (int, int, bool) {
+fn valueCall(e Emitter, node frontend.BodyNode, callee frontend.BodyNode, arguments mut []frontend.BodyNode) -> (int, int, bool) {
 	var results int = functionResults(known(e, callee))
 	if results < 0 { return 0, 0, fail(e, callee.Token.Start, "call through " + callee.Checked.Type)}
 	let function, ok = operand(e, callee)
@@ -3954,7 +3954,7 @@ fn widthParameters(function frontend.FunctionInfo) -> [] text {
 // emitWidth loads the width a generic function's type parameter is called
 // with: from the checker's integer bindings, then explicit type arguments,
 // then the type of an argument declared with that parameter's type.
-fn emitWidth(e Emitter, function frontend.FunctionInfo, parameter text, callee frontend.BodyNode, arguments[] frontend.BodyNode, register int) -> bool {
+fn emitWidth(e Emitter, function frontend.FunctionInfo, parameter text, callee frontend.BodyNode, arguments mut []frontend.BodyNode, register int) -> bool {
 	let bindings[] frontend.IntegerBinding = callee.Checked.IntegerBindings
 	for index := 0; index < len(bindings); index ++ {
 		if bindings[index].Parameter == parameter { return loadWidth(e, bindings[index].Type, register)}
@@ -3995,7 +3995,7 @@ fn genericValue(e Emitter, node frontend.BodyNode, position int, target int) -> 
 	if len(widths) == 0 { return functionValue(e, position, target)}
 	let base int = reserve(e, len(widths))
 	for index := 0; index < len(widths); index ++ {
-		emitWidth(e, function, widths[index], node, [] frontend.BodyNode{}, base + index)
+		emitWidth(e, function, widths[index], node, mut []frontend.BodyNode{}, base + index)
 	}
 	emit(e, 64, target, reference(e, position), base)
 	return true
@@ -4016,7 +4016,7 @@ fn functionValue(e Emitter, position int, target int) -> bool {
 fn closure(e Emitter, node frontend.BodyNode, target int) -> bool {
 	var params map[text] bool = make(map[text] bool)
 	for index := 0; index < len(node.Params); index ++ { params[node.Params[index].Name] = true}
-	let captures[] text = collectCaptures(e, node.Operands[0], params, make(map[text] bool), [] text {})
+	let captures[] text = collectCaptures(e, node.Operands[0], params, make(map[text] bool), mut []text {})
 	let parent frontend.FunctionInfo = e.All[e.Current]
 	var parameters[] frontend.ParameterInfo = [] frontend.ParameterInfo{}
 	for index := 0; index < len(node.Params); index ++ { parameters = append(parameters, node.Params[index])}
@@ -4063,7 +4063,7 @@ fn parameterType(function frontend.FunctionInfo, name text) -> text {
 	return ""
 }
 
-fn collectCaptures(e Emitter, node frontend.BodyNode, params map[text] bool, seen map[text] bool, found[] text) -> [] text {
+fn collectCaptures(e Emitter, node frontend.BodyNode, params map[text] bool, seen map[text] bool, found mut []text) -> [] text {
 	var result[] text = found
 	if isSplice(node) {
 		if ! params[node.StaticName] && ! seen[node.StaticName] && lookup(e, node.StaticName) >= 0 {
@@ -4079,7 +4079,7 @@ fn collectCaptures(e Emitter, node frontend.BodyNode, params map[text] bool, see
 			result = append(result, name)
 		}
 	}
-	for index := 0; index < len(node.Operands); index ++ { result = collectCaptures(e, node.Operands[index], params, seen, result)}
+	for index := 0; index < len(node.Operands); index ++ { result = collectCaptures(e, node.Operands[index], params, seen, mut result)}
 	return result
 }
 
@@ -4209,107 +4209,107 @@ fn encode(e Emitter, entry int) -> text {
 	// section is appended in place and its row filled in.
 	var bytes[] byte = [] byte {}
 	bytes = append(bytes, 'A', 'B', 'F', '3')
-	bytes = put32(bytes, Generation())
-	bytes = put32(bytes, HostSet())
-	bytes = put32(bytes, entry)
-	bytes = put32(bytes, len(counts))
+	bytes = put32(mut bytes, Generation())
+	bytes = put32(mut bytes, HostSet())
+	bytes = put32(mut bytes, entry)
+	bytes = put32(mut bytes, len(counts))
 	for index := 0; index < len(counts); index ++ {
-		bytes = put32(bytes, index + 1)
-		bytes = put32(bytes, 0)
-		bytes = put32(bytes, 0)
-		bytes = put32(bytes, counts[index])
+		bytes = put32(mut bytes, index + 1)
+		bytes = put32(mut bytes, 0)
+		bytes = put32(mut bytes, 0)
+		bytes = put32(mut bytes, counts[index])
 	}
 	var start int = len(bytes)
-	for index := 0; index < len(e.Texts); index ++ { bytes = putText(bytes, e.Texts[index])}
-	start = section(bytes, 1, start)
+	for index := 0; index < len(e.Texts); index ++ { bytes = putText(mut bytes, e.Texts[index])}
+	start = section(mut bytes, 1, start)
 	for index := 0; index < len(e.Ints); index ++ {
-		bytes = put32(bytes, e.Ints[index] & 4294967295)
-		bytes = put32(bytes, (e.Ints[index] >> 32) & 4294967295)
+		bytes = put32(mut bytes, e.Ints[index] & 4294967295)
+		bytes = put32(mut bytes, (e.Ints[index] >> 32) & 4294967295)
 	}
-	start = section(bytes, 2, start)
+	start = section(mut bytes, 2, start)
 	for index := 0; index < len(e.TypeTable); index ++ {
 		let position int = e.TypeTable[index]
 		let info frontend.RecordInfo = e.Records[position]
-		bytes = put32(bytes, textConstant(e, e.RecordModules[position] + "." + info.Name))
-		bytes = put32(bytes, len(info.Fields))
-		for field := 0; field < len(info.Fields); field ++ { bytes = put32(bytes, textConstant(e, info.Fields[field].Name))}
+		bytes = put32(mut bytes, textConstant(e, e.RecordModules[position] + "." + info.Name))
+		bytes = put32(mut bytes, len(info.Fields))
+		for field := 0; field < len(info.Fields); field ++ { bytes = put32(mut bytes, textConstant(e, info.Fields[field].Name))}
 	}
-	start = section(bytes, 3, start)
+	start = section(mut bytes, 3, start)
 	for index := 0; index < len(e.Order); index ++ {
 		let function frontend.FunctionInfo = e.All[e.Order[index]]
 		let widths int = len(widthParameters(function))
-		bytes = put32(bytes, e.RefStarts[index])
-		bytes = put32(bytes, e.Starts[index])
-		bytes = put16(bytes, len(function.Params) + widths)
-		bytes = put16(bytes, len(function.Results))
-		bytes = put16(bytes, e.Frames[index])
-		bytes = put16(bytes, e.Captures[index] + widths)
+		bytes = put32(mut bytes, e.RefStarts[index])
+		bytes = put32(mut bytes, e.Starts[index])
+		bytes = put16(mut bytes, len(function.Params) + widths)
+		bytes = put16(mut bytes, len(function.Results))
+		bytes = put16(mut bytes, e.Frames[index])
+		bytes = put16(mut bytes, e.Captures[index] + widths)
 	}
-	start = section(bytes, 4, start)
-	for index := 0; index < e.Count * 4; index ++ { bytes = put16(bytes, e.Code[index])}
-	start = section(bytes, 5, start)
+	start = section(mut bytes, 4, start)
+	for index := 0; index < e.Count * 4; index ++ { bytes = put16(mut bytes, e.Code[index])}
+	start = section(mut bytes, 5, start)
 	for index := 0; index < len(e.Hosts); index ++ {
 		let host HostEntry = e.Hosts[index]
-		bytes = put32(bytes, host.Name)
-		bytes = put16(bytes, host.Arguments)
-		bytes = put16(bytes, len(host.Codes) - host.Arguments)
-		for slot := 0; slot < len(host.Codes); slot ++ { bytes = put16(bytes, host.Codes[slot])}
-		if len(host.Codes) % 2 == 1 { bytes = put16(bytes, 0)}
+		bytes = put32(mut bytes, host.Name)
+		bytes = put16(mut bytes, host.Arguments)
+		bytes = put16(mut bytes, len(host.Codes) - host.Arguments)
+		for slot := 0; slot < len(host.Codes); slot ++ { bytes = put16(mut bytes, host.Codes[slot])}
+		if len(host.Codes) % 2 == 1 { bytes = put16(mut bytes, 0)}
 	}
-	start = section(bytes, 6, start)
-	for index := 0; index < len(e.Files); index ++ { bytes = putText(bytes, e.Files[index])}
-	start = section(bytes, 7, start)
-	for index := 0; index < len(e.Spans); index ++ { bytes = put32(bytes, e.Spans[index])}
-	start = section(bytes, 8, start)
-	for index := 0; index < len(names); index ++ { bytes = put32(bytes, names[index])}
-	start = section(bytes, 9, start)
-	for index := 0; index < len(e.Refs); index ++ { bytes = put32(bytes, e.Refs[index])}
-	start = section(bytes, 10, start)
+	start = section(mut bytes, 6, start)
+	for index := 0; index < len(e.Files); index ++ { bytes = putText(mut bytes, e.Files[index])}
+	start = section(mut bytes, 7, start)
+	for index := 0; index < len(e.Spans); index ++ { bytes = put32(mut bytes, e.Spans[index])}
+	start = section(mut bytes, 8, start)
+	for index := 0; index < len(names); index ++ { bytes = put32(mut bytes, names[index])}
+	start = section(mut bytes, 9, start)
+	for index := 0; index < len(e.Refs); index ++ { bytes = put32(mut bytes, e.Refs[index])}
+	start = section(mut bytes, 10, start)
 	for index := 0; index < len(adapters); index ++ {
 		let adapter AdapterRecord = adapters[index]
-		bytes = put32(bytes, adapter.Function)
-		bytes = put16(bytes, adapter.Scope)
-		bytes = put16(bytes, adapter.Result)
-		bytes = put16(bytes, adapter.Depth)
-		bytes = put16(bytes, adapter.Field0)
-		bytes = put16(bytes, adapter.Type0)
-		bytes = put16(bytes, adapter.Field1)
-		bytes = put16(bytes, adapter.Type1)
-		bytes = put16(bytes, adapter.Flags)
-		bytes = put16(bytes, 0)
-		bytes = put16(bytes, 0)
-		bytes = put32(bytes, adapter.Denied)
+		bytes = put32(mut bytes, adapter.Function)
+		bytes = put16(mut bytes, adapter.Scope)
+		bytes = put16(mut bytes, adapter.Result)
+		bytes = put16(mut bytes, adapter.Depth)
+		bytes = put16(mut bytes, adapter.Field0)
+		bytes = put16(mut bytes, adapter.Type0)
+		bytes = put16(mut bytes, adapter.Field1)
+		bytes = put16(mut bytes, adapter.Type1)
+		bytes = put16(mut bytes, adapter.Flags)
+		bytes = put16(mut bytes, 0)
+		bytes = put16(mut bytes, 0)
+		bytes = put32(mut bytes, adapter.Denied)
 	}
-	start = section(bytes, 11, start)
+	start = section(mut bytes, 11, start)
 	return text(bytes)
 }
 
 // section fills in section id's row: it starts at start and ends at the
 // payload's current end, where the next section starts.
-fn section(bytes[] byte, id int, start int) -> int {
+fn section(bytes mut []byte, id int, start int) -> int {
 	let row int = 20 + (id - 1) * 16
-	set32(bytes, row + 4, start)
-	set32(bytes, row + 8, len(bytes) - start)
+	set32(mut bytes, row + 4, start)
+	set32(mut bytes, row + 8, len(bytes) - start)
 	return len(bytes)
 }
 
-fn set32(bytes[] byte, at int, value int) {
+fn set32(bytes mut []byte, at int, value int) {
 	bytes[at] = byte(value & 255)
 	bytes[at + 1] = byte((value >> 8) & 255)
 	bytes[at + 2] = byte((value >> 16) & 255)
 	bytes[at + 3] = byte((value >> 24) & 255)
 }
 
-fn put16(bytes[] byte, value int) -> [] byte {
+fn put16(bytes mut []byte, value int) -> [] byte {
 	return append(bytes, byte(value & 255), byte((value >> 8) & 255))
 }
 
-fn put32(bytes[] byte, value int) -> [] byte {
+fn put32(bytes mut []byte, value int) -> [] byte {
 	return append(bytes, byte(value & 255), byte((value >> 8) & 255), byte((value >> 16) & 255), byte((value >> 24) & 255))
 }
 
-fn putText(bytes[] byte, value text) -> [] byte {
-	var result[] byte = put32(bytes, len(value))
+fn putText(bytes mut []byte, value text) -> [] byte {
+	var result[] byte = put32(mut bytes, len(value))
 	for index := 0; index < len(value); index ++ { result = append(result, value[index])}
 	for len(result) % 4 != 0 { result = append(result, 0)}
 	return result
@@ -4366,19 +4366,19 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 	if counts[8] != functions { return "", false, "invalid ABF v3 names"}
 	var names[] text = [] text {}
 	for index := 0; index < functions; index ++ { names = append(names, textAt(texts, u32(p, offsets[8] + index * 4)))}
-	var out[] byte = add([] byte {}, "ABF v3 generation " + text(generation) + ", host set " + text(u32(p, 8)) + ", entry ")
+	var out[] byte = add(mut []byte {}, "ABF v3 generation " + text(generation) + ", host set " + text(u32(p, 8)) + ", entry ")
 	let entry int = u32(p, 12)
-	if entry == DriverEntry() { out = add(out, "by name (driver or tests)")
-	} else if entry < functions { out = add(out, names[entry])
+	if entry == DriverEntry() { out = add(mut out, "by name (driver or tests)")
+	} else if entry < functions { out = add(mut out, names[entry])
 	} else { return "", false, "invalid ABF v3 entry"}
-	out = add(out, "\nsections:")
-	for index := 0; index < count; index ++ { out = add(out, " " + Sections()[index] + " " + text(counts[index]))}
-	out = add(out, "\n")
+	out = add(mut out, "\nsections:")
+	for index := 0; index < count; index ++ { out = add(mut out, " " + Sections()[index] + " " + text(counts[index]))}
+	out = add(mut out, "\n")
 	// types
 	var types[] text = [] text {}
 	var typeFields[] int = [] int {}
 	at = offsets[2]
-	if counts[2] > 0 { out = add(out, "\ntypes\n")}
+	if counts[2] > 0 { out = add(mut out, "\ntypes\n")}
 	for index := 0; index < counts[2]; index ++ {
 		if at + 8 > offsets[2] + sizes[2]{ return "", false, "truncated ABF v3 types"}
 		let name text = textAt(texts, u32(p, at))
@@ -4389,7 +4389,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 			if field > 0 { line = line + ", "}
 			line = line + textAt(texts, u32(p, at + 8 + field * 4))
 		}
-		out = add(out, line + "}\n")
+		out = add(mut out, line + "}\n")
 		types = append(types, name)
 		typeFields = append(typeFields, fields)
 		at = at + 8 + fields * 4
@@ -4398,7 +4398,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 	var previousFunction int =-1
 	var previousScope int = 0
 	at = offsets[10]
-	if counts[10] > 0 { out = add(out, "\nadapters\n")}
+	if counts[10] > 0 { out = add(mut out, "\nadapters\n")}
 	for index := 0; index < counts[10]; index ++ {
 		let row int = at + index * 28
 		let function int = u32(p, row)
@@ -4439,14 +4439,14 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 			line += " result " + text(result) + " depth " + text(depth)
 			if flags == 1 { line += " denied " + text(u32(p, row + 24))}
 		}
-		out = add(out, line + "\n")
+		out = add(mut out, line + "\n")
 		previousFunction = function
 		previousScope = scope
 	}
 	// host-call table
 	var hosts[] text = [] text {}
 	at = offsets[5]
-	if counts[5] > 0 { out = add(out, "\nhosts\n")}
+	if counts[5] > 0 { out = add(mut out, "\nhosts\n")}
 	for index := 0; index < counts[5]; index ++ {
 		if at + 8 > offsets[5] + sizes[5]{ return "", false, "truncated ABF v3 host-call table"}
 		let name text = textAt(texts, u32(p, at))
@@ -4460,7 +4460,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 			} else if code > 0 { line = line + ", "}
 			line = line + hostCode(texts, u16(p, at + 8 + code * 2))
 		}
-		out = add(out, line + ")\n")
+		out = add(mut out, line + ")\n")
 		hosts = append(hosts, name)
 		at = at + 8 + (codes + codes % 2) * 2
 	}
@@ -4488,10 +4488,10 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		let function, begins = starts[pc]
 		if begins {
 			let record int = offsets[3] + (function - 1) * 16
-			out = add(out, "\nfunction " + text(function - 1) + " " + names[function - 1] + " params " + text(u16(p, record + 8)) +
+			out = add(mut out, "\nfunction " + text(function - 1) + " " + names[function - 1] + " params " + text(u16(p, record + 8)) +
 			" results " + text(u16(p, record + 10)) + " frame " + text(u16(p, record + 12)))
-			if u16(p, record + 14) > 0 { out = add(out, " captures " + text(u16(p, record + 14)))}
-			out = add(out, "\n  refs " + referenceSlots(p, offsets[9], counts[9], u32(p, record), u16(p, record + 12)) + "\n")
+			if u16(p, record + 14) > 0 { out = add(mut out, " captures " + text(u16(p, record + 14)))}
+			out = add(mut out, "\n  refs " + referenceSlots(p, offsets[9], counts[9], u32(p, record), u16(p, record + 12)) + "\n")
 			current = pc
 		}
 		let word int = offsets[4] + pc * 8
@@ -4501,7 +4501,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		var line text = padLeft(text(pc - current), 6) + "  " + pad(name, 9) + operands(op, u16(p, word + 2), u16(p, word + 4), u16(p, word + 6), pc, current, texts, p, offsets[1], counts[1], names, types, hosts)
 		let where, spanned = spans[pc]
 		if spanned { line = pad(line, 56) + "  " + where}
-		out = add(out, line + "\n")
+		out = add(mut out, line + "\n")
 	}
 	return text(out), true, ""
 }
@@ -4657,7 +4657,7 @@ fn signed16(value int) -> text {
 
 // add appends value's bytes: a listing grows by appending, not by
 // concatenating ever longer texts.
-fn add(out[] byte, value text) -> [] byte {
+fn add(out mut []byte, value text) -> [] byte {
 	var result[] byte = out
 	for index := 0; index < len(value); index ++ { result = append(result, value[index])}
 	return result

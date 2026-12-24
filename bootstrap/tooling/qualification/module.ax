@@ -116,7 +116,7 @@ fn recipeStages(graph qualificationrecipe.Graph) -> [] Stage{
 	return stages
 }
 
-fn configuredPlan(stages[] Stage, digest text, slots int, target text, config qualificationrecipe.Graph) -> text {
+fn configuredPlan(stages mut []Stage, digest text, slots int, target text, config qualificationrecipe.Graph) -> text {
 	var rows[] text = [] text {}
 	for index := 0; index < len(stages); index ++ { rows = append(rows, stageJSON(stages[index]))}
 	var targets[] text = [] text {}
@@ -138,13 +138,13 @@ fn recipePlan(root text, target text) -> (text, text) {
 	var stages[] Stage = recipeStages(graph)
 	if target != "" {
 		if len(graph.Targets[target]) == 0 { return "", "unknown qualification target " + target}
-		stages = stageClosure(stages, graph.Targets[target])
+		stages = stageClosure(mut stages, graph.Targets[target])
 	}
-	return visiblePlan(stages, recipe, target, graph)
+	return visiblePlan(mut stages, recipe, target, graph)
 }
 
-fn visiblePlan(stages[] Stage, recipe qualificationrecipe.Loaded, target text, graph qualificationrecipe.Graph) -> (text, text) {
-	return configuredPlan(stages, recipe.SHA256, graph.Slots, target, graph), ""
+fn visiblePlan(stages mut []Stage, recipe qualificationrecipe.Loaded, target text, graph qualificationrecipe.Graph) -> (text, text) {
+	return configuredPlan(mut stages, recipe.SHA256, graph.Slots, target, graph), ""
 }
 
 fn digestText(value text) -> text {
@@ -349,7 +349,7 @@ fn checkedPreflight(root text, runner text, evidence text, changed[] text) -> in
 	if readProblem != "" { return common.Operational("qualify", readProblem)}
 	let graph, graphProblem = qualificationrecipe.BuildGraph(recipe)
 	if graphProblem != "" { return common.Operational("qualify", graphProblem)}
-	let stages[] Stage = stageClosure(recipeStages(graph), graph.Targets["preflight"])
+	let stages[] Stage = stageClosure(mut recipeStages(graph), graph.Targets["preflight"])
 	if len(stages) != 1 || stages[0].Kind != "preflight" {
 		return common.Operational("qualify", "preflight target requires one installed verification action")
 	}
@@ -382,7 +382,7 @@ fn checkedPreflight(root text, runner text, evidence text, changed[] text) -> in
 			let target text = targets[targetIndex]
 			let args[] text = recipeSuiteArguments(root, recipeSuite, seed, target)
 			if len(args) == 0 { reason = "invalid inputs for focused suite " + suite; continue}
-			let result process.AsyncPrimitive = qualificationRun(token, runner, root, args, focus.TimeoutMS)
+			let result process.AsyncPrimitive = qualificationRun(token, runner, root, mut args, focus.TimeoutMS)
 			runs ++
 			let base text = raw.PathJoin(evidence, focus.EvidencePrefix + raw.Decimal(runs))
 			let stdout text = text(result.Stdout)
@@ -710,7 +710,7 @@ fn assembleBuild(run BuildRun, node Stage, logs text) -> process.AsyncPrimitive{
 	let hash, hashed = fileSHA256(runner, 16777216)
 	if ! hashed { return process.AsyncPrimitive{ State: 1, Outcome: 0, Status: 0, Stdout: [] byte {}, Stderr: [] byte {}, PeakRSSBytes: 0}}
 	let job BuildJob = buildJob(run, node)
-	let request process.Request = qualificationRequest(job.Executable, run.Source, job.Arguments, node.TimeoutMS)
+	let request process.Request = qualificationRequest(job.Executable, run.Source, mut job.Arguments, node.TimeoutMS)
 	request.Environment = compilerReuseEnvironment(run, node, logs)
 	request.Environment = append(request.Environment, "AXIOM_RUNNER=" + runner)
 	request.Environment = append(request.Environment, "AXIOM_BUILDER=" + compiler)
@@ -976,7 +976,7 @@ fn restorePackage(run BuildRun, node Stage, key text, logs text) -> int {
 	let staging text = artifact(run, "distribution.pending")
 	if ! raw.Mkdir(staging) { return-1}
 	let unpacked process.AsyncPrimitive = qualificationRun(run.Token, "/usr/bin/tar", run.Source,
-	[] text { "-xf", raw.PathJoin(path, "distribution.tar"), "-C", staging}, node.TimeoutMS)
+	mut []text { "-xf", raw.PathJoin(path, "distribution.tar"), "-C", staging}, node.TimeoutMS)
 	let treeSHA, hashed = treeIdentity(staging)
 	let cachedSHA, receipt = fs.ReadText(raw.PathJoin(path, "distribution.sha256"), 128)
 	if unpacked.Outcome != 3 || unpacked.Status != 0 || ! hashed || receipt != fs.ReadStatus.Ok ||
@@ -996,7 +996,7 @@ fn storePackage(run BuildRun, node Stage, key text, logs text, treeSHA text) -> 
 	let pending text = pendingCache(run, key, path)
 	if ! raw.Mkdir(pending) { return false}
 	let packed process.AsyncPrimitive = qualificationRun(run.Token, "/usr/bin/tar", run.Source,
-	[] text { "-cf", raw.PathJoin(pending, "distribution.tar"), "-C", artifact(run, "distribution"), "."}, node.TimeoutMS)
+	mut []text { "-cf", raw.PathJoin(pending, "distribution.tar"), "-C", artifact(run, "distribution"), "."}, node.TimeoutMS)
 	let saved bool = packed.Outcome == 3 && packed.Status == 0 &&
 	copyStageLogs(logs, pending) && publishText(raw.PathJoin(pending, "distribution.sha256"), treeSHA + "\n")
 	let manifest, valid = buildCacheInventory(packageArchiveNode(node), key, pending, pending)
@@ -1068,7 +1068,7 @@ fn startBuildStage(run BuildRun, node Stage) -> BuildWork{
 		if restored < 0 { result.Reason = "validated cache entry could not be restored"; return work}
 	}
 	let job BuildJob = buildJob(run, node)
-	let request process.Request = qualificationRequest(job.Executable, run.Source, job.Arguments, node.TimeoutMS)
+	let request process.Request = qualificationRequest(job.Executable, run.Source, mut job.Arguments, node.TimeoutMS)
 	request.Environment = compilerReuseEnvironment(run, node, logs)
 	work.Handle = process.Start(run.Token, request)
 	work.Active = work.Handle.State == 0
@@ -1076,7 +1076,7 @@ fn startBuildStage(run BuildRun, node Stage) -> BuildWork{
 }
 
 fn freeMemoryPercent(run BuildRun) -> int {
-	let sampled process.AsyncPrimitive = qualificationRun(run.Token, "/usr/bin/memory_pressure", run.Source, [] text { "-Q"}, 4000)
+	let sampled process.AsyncPrimitive = qualificationRun(run.Token, "/usr/bin/memory_pressure", run.Source, mut []text { "-Q"}, 4000)
 	if sampled.Outcome != 3 || sampled.Status != 0 { return 0}
 	let report text = text(sampled.Stdout)
 	let marker text = "free percentage: "
@@ -1218,7 +1218,7 @@ selection FixtureSelection) -> (map[text] text, text, bool) {
 	return roots, inventories, true
 }
 
-fn writeBuildReport(run BuildRun, generation text, results[] StageResult, failed text) -> bool {
+fn writeBuildReport(run BuildRun, generation text, results mut []StageResult, failed text) -> bool {
 	var rows[] text = [] text {}
 	for index := 0; index < len(results); index ++ { rows = append(rows, resultJSON(results[index]))}
 	let report text = "{\"schema\":2,\"planSHA256\":" + json.Quote(run.PlanSHA) + ",\"generation\":" + json.Quote(generation) +
@@ -1255,7 +1255,7 @@ config qualificationrecipe.Graph, nodes[] Stage, bindings map[text] text) -> (Bu
 	return run, digestText(completeInventory + runnerSHA + compilerSHA + run.Implementation), rOK && cOK && iOK
 }
 
-fn stageClosure(graph[] Stage, roots[] text) -> [] Stage{
+fn stageClosure(graph mut []Stage, roots[] text) -> [] Stage{
 	let selected map[text] bool = make(map[text] bool)
 	for index := 0; index < len(roots); index ++ { selected[roots[index]] = true}
 	for index := len(graph) - 1; index >= 0; index -- {
@@ -1332,10 +1332,10 @@ fn checkpointRecipeStages(execution RecipeExecution, report localrunner.Report) 
 			results = append(results, skipped)
 		}
 	}
-	return writeBuildReport(execution.Run, execution.Generation, results, report.FirstFailure)
+	return writeBuildReport(execution.Run, execution.Generation, mut results, report.FirstFailure)
 }
 
-fn executeRecipeSchedule(run BuildRun, generation text, nodes[] Stage, slots int) -> int {
+fn executeRecipeSchedule(run BuildRun, generation text, nodes mut []Stage, slots int) -> int {
 	let execution RecipeExecution = RecipeExecution{ Run: run, Generation: generation, Nodes: make(map[text] Stage),
 		Work: make(map[text] BuildWork), Results: make(map[text] StageResult), Terminal: make(map[text] bool)}
 	var jobs[] localrunner.Job = [] localrunner.Job{}
@@ -1351,7 +1351,7 @@ fn executeRecipeSchedule(run BuildRun, generation text, nodes[] Stage, slots int
 		jobs = append(jobs, job)
 		execution.Nodes[job.ID] = node
 	}
-	let plan, invalid = localrunner.PlanJobs(jobs, slots)
+	let plan, invalid = localrunner.PlanJobs(mut jobs, slots)
 	if invalid != "" { return common.Operational("qualify", invalid)}
 	let adapter localrunner.Adapter = localrunner.Adapter{
 		Admit: fn(job localrunner.Job, active int) -> bool { return admitRecipeStage(execution, job, active)},
@@ -1392,7 +1392,7 @@ target text, through text, fixtureBindings map[text] text) -> int {
 	let config, graphProblem = qualificationrecipe.BuildGraph(recipe)
 	if graphProblem != "" { return common.Operational("qualify", graphProblem)}
 	if len(config.Targets[target]) == 0 { return common.Operational("qualify", "unknown qualification target " + target)}
-	let closure[] Stage = stageClosure(recipeStages(config), config.Targets[target])
+	let closure[] Stage = stageClosure(mut recipeStages(config), config.Targets[target])
 	var all[] Stage = [] Stage{}
 	for index := 0; index < len(closure); index ++ {
 		if target != "release" || closure[index].Kind != "release" { all = append(all, closure[index])}
@@ -1401,7 +1401,7 @@ target text, through text, fixtureBindings map[text] text) -> int {
 	var selection text = target
 	if target == "release" { selection = "release-build"}
 	if through != "" {
-		selected = stageClosure(all, [] text { through})
+		selected = stageClosure(mut all, [] text { through})
 		selection += ":" + through
 		if len(selected) == 0 { return common.Operational("qualify", "unknown build stage: " + through)}
 	}
@@ -1432,7 +1432,7 @@ target text, through text, fixtureBindings map[text] text) -> int {
 	if ! emptyDirectory(evidence) { return common.Operational("qualify", "evidence directory must be empty")}
 	let run, sourceGeneration, ready = prepareBuild(root, effectiveSeed, evidence, cache,
 	raw.CapabilityToken("process.exec"), noCache, config, nodes, fixtureBindings)
-	let plan text = configuredPlan(selected, recipe.SHA256, config.Slots, selection, config)
+	let plan text = configuredPlan(mut selected, recipe.SHA256, config.Slots, selection, config)
 	let planSHA text = digestText(plan)
 	let generation text = digestText(sourceGeneration + "\n" + planSHA)
 	run.PlanSHA = planSHA
@@ -1452,7 +1452,7 @@ target text, through text, fixtureBindings map[text] text) -> int {
 			return common.Operational("qualify", "resume requires the same frozen source, seed, target, and executor")
 		}
 	}
-	return executeRecipeSchedule(run, generation, nodes, config.Slots)
+	return executeRecipeSchedule(run, generation, mut nodes, config.Slots)
 }
 
 fn treeIdentity(root text) -> (text, bool) {
@@ -1483,15 +1483,15 @@ fn releaseInputIdentity(root text, sourceSHA text, checkoutStock bool) -> (text,
 	return digestText(common.Join(inputs, "\n")), true
 }
 
-fn qualificationRequest(executable text, directory text, arguments[] text, timeout int) -> process.Request{
+fn qualificationRequest(executable text, directory text, arguments mut []text, timeout int) -> process.Request{
 	return process.Request{ Executable: executable, Directory: directory, Args: arguments,
 		Environment: [] text { "LC_ALL=C", "LANG=C", "COPYFILE_DISABLE=1"}, TimeoutMS: timeout,
 		Stdout: process.StreamMode.Capture, Stderr: process.StreamMode.Capture,
 		StdoutBytes: 1048576, StderrBytes: 1048576}
 }
 
-fn qualificationRun(token text, executable text, directory text, arguments[] text, timeout int) -> process.AsyncPrimitive{
-	let started process.AsyncPrimitive = process.Start(token, qualificationRequest(executable, directory, arguments, timeout))
+fn qualificationRun(token text, executable text, directory text, arguments mut []text, timeout int) -> process.AsyncPrimitive{
+	let started process.AsyncPrimitive = process.Start(token, qualificationRequest(executable, directory, mut arguments, timeout))
 	if started.State != 0 { return started}
 	return process.Wait(started)
 }
@@ -1525,7 +1525,7 @@ fn restoreReleaseBundle(token text, cache text, key text, source text, distribut
 	let staging text = raw.PathClean(evidence) + ".restore-" + raw.Decimal(raw.MonotonicMillis())
 	if ! raw.Mkdir(staging) { return false}
 	let extracted process.AsyncPrimitive = qualificationRun(token, "/usr/bin/tar", "/private/tmp",
-	[] text { "-xf", raw.PathJoin(root, "evidence.tar"), "-C", staging}, 120000)
+	mut []text { "-xf", raw.PathJoin(root, "evidence.tar"), "-C", staging}, 120000)
 	let marker, markerRead = fs.ReadText(raw.PathJoin(staging, "m47-qualification.json"), 1048576)
 	if extracted.Outcome == 3 && extracted.Status == 0 && markerRead == fs.ReadStatus.Ok &&
 	fieldValue(marker, "key") == json.Quote(key) && fieldValue(marker, "sourceSHA256") == json.Quote(source) &&
@@ -1544,7 +1544,7 @@ fn storeReleaseBundle(token text, cache text, key text, source text, distributio
 	if fs.MakeDirectories(pending) != fs.Status.Ok{ return false}
 	let archive text = raw.PathJoin(pending, "evidence.tar")
 	let packed process.AsyncPrimitive = qualificationRun(token, "/usr/bin/tar", "/private/tmp",
-	[] text { "-cf", archive, "-C", evidence, "."}, 120000)
+	mut []text { "-cf", archive, "-C", evidence, "."}, 120000)
 	if packed.Outcome != 3 || packed.Status != 0 { fs.SetMode(pending, 448); raw.RemoveAll(pending); return false}
 	let archiveSHA, hashed = fileSHA256(archive, 16777216)
 	if ! hashed { fs.SetMode(pending, 448); raw.RemoveAll(pending); return false}
@@ -1586,7 +1586,7 @@ fn QualifyRelease(root text, executable text, evidence text, cache text, noCache
 		arguments = append(arguments, "--archive", input.Archive, "--sha256", input.ArchiveSHA256)
 	}
 	if input.HandoffOnly{ arguments = append(arguments, "--handoff-only")}
-	let request process.Request = qualificationRequest(executable, root, arguments, 1800000)
+	let request process.Request = qualificationRequest(executable, root, mut arguments, 1800000)
 	request.Environment = append(request.Environment, "AXIOM_CAPABILITIES=process.exec")
 	if resume != "" { request.Environment = append(request.Environment, "AXIOM_VERIFY_RESUME=" + resume)}
 	// Test-file durations persist in the cache, so the next release starts
@@ -1648,8 +1648,8 @@ fn QualifyRelease(root text, executable text, evidence text, cache text, noCache
 }
 
 fn releasePreparation(token text, root text, evidence text, name text, executable text,
-arguments[] text, additions[] text) -> bool {
-	let request process.Request = qualificationRequest(executable, root, arguments, 120000)
+arguments mut []text, additions[] text) -> bool {
+	let request process.Request = qualificationRequest(executable, root, mut arguments, 120000)
 	for index := 0; index < len(additions); index ++ {
 		request.Environment = append(request.Environment, additions[index])
 	}
@@ -1691,7 +1691,7 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	if readProblem != "" { return common.Operational("qualify", readProblem)}
 	let graph, graphProblem = qualificationrecipe.BuildGraph(recipe)
 	if graphProblem != "" { return common.Operational("qualify", graphProblem)}
-	let selected[] Stage = stageClosure(recipeStages(graph), graph.Targets["release"])
+	let selected[] Stage = stageClosure(mut recipeStages(graph), graph.Targets["release"])
 	if len(selected) == 0 || selected[len(selected) - 1].Kind != "release" {
 		return common.Operational("qualify", "release target requires a verifier action")
 	}
@@ -1702,7 +1702,7 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	if ! emptyDirectory(evidence) {
 		return common.Operational("qualify", "evidence directory must be empty")
 	}
-	let plan, planProblem = visiblePlan(selected, recipe, "release", graph)
+	let plan, planProblem = visiblePlan(mut selected, recipe, "release", graph)
 	if planProblem != "" || ! publishText(raw.PathJoin(evidence, "workflow-plan.json"), plan) {
 		return common.Operational("qualify", "could not retain the release workflow plan")
 	}
@@ -1720,8 +1720,8 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	}
 	archived = append(archived, ".")
 	if fs.MakeDirectories(checkout) != fs.Status.Ok ||
-	! releasePreparation(token, root, evidence, "source-archive", "/usr/bin/tar", archived, [] text {}) ||
-	! releasePreparation(token, root, evidence, "source-unpack", "/usr/bin/tar", [] text { "-xf", archive, "-C", checkout}, [] text {}) {
+	! releasePreparation(token, root, evidence, "source-archive", "/usr/bin/tar", mut archived, [] text {}) ||
+	! releasePreparation(token, root, evidence, "source-unpack", "/usr/bin/tar", mut []text { "-xf", archive, "-C", checkout}, [] text {}) {
 		return common.Operational("qualify", "could not freeze the clean release source")
 	}
 	let frozen, frozenProblem = qualificationrecipe.Read(checkout)
@@ -1733,7 +1733,7 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 			return common.Operational("qualify", "preflight evidence does not match the frozen release source and test inputs")
 		}
 		if ! releasePreparation(token, checkout, evidence, "retain-preflight", "/bin/cp",
-		[] text { "-R", preflight, raw.PathJoin(evidence, "preflight")}, [] text {}) {
+		mut []text { "-R", preflight, raw.PathJoin(evidence, "preflight")}, [] text {}) {
 			return common.Operational("qualify", "could not retain focused preflight evidence")
 		}
 	}
@@ -1755,7 +1755,7 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 		}
 		priorBuild = raw.PathJoin(resume, "build")
 	}
-	let seedCheck SeedCheck = startSeedCheck(token, seed, cache, raw.PathJoin(evidence, "seed-check"), noCache, graph.Environment)
+	let seedCheck SeedCheck = startSeedCheck(token, seed, cache, raw.PathJoin(evidence, "seed-check"), noCache, mut graph.Environment)
 	let status int = runBuildGraph(checkout, seed, buildEvidence, cache, noCache, priorBuild, "release", "", make(map[text] text))
 	let seedResult text = finishSeedCheck(token, seedCheck)
 	if status != 0 { return status}
@@ -1767,7 +1767,7 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	let releaseParent text = raw.PathDir(stock)
 	if fs.MakeDirectories(releaseParent) != fs.Status.Ok ||
 	! releasePreparation(token, checkout, evidence, "stage-distribution", "/bin/cp",
-	[] text { "-R", distribution, stock}, [] text {}) {
+	mut []text { "-R", distribution, stock}, [] text {}) {
 		return common.Operational("qualify", "could not stage the graph distribution")
 	}
 	let stage0, read = fs.ReadBytes(raw.PathJoin(stock, releaseConfig.StageMetadata), 1048576)
@@ -1775,7 +1775,7 @@ fn runReleaseGraph(root text, seed text, evidence text, cache text, noCache bool
 	if read != fs.ReadStatus.Ok ||
 	fs.Publish(raw.PathJoin(checkout, releaseConfig.StageMetadata), stage0, true) != fs.Status.Ok ||
 	! releasePreparation(token, checkout, evidence, "package-distribution", "/bin/sh",
-	[] text { raw.PathJoin(checkout, releaseConfig.ArchiveScript), candidateArchive}, [] text {}) {
+	mut []text { raw.PathJoin(checkout, releaseConfig.ArchiveScript), candidateArchive}, [] text {}) {
 		return common.Operational("qualify", "could not package the graph distribution")
 	}
 	let archiveSHA, hashed = fileSHA256(candidateArchive, 16777216)
@@ -1837,7 +1837,7 @@ type SeedCheck struct {
 // keyed by that environment and the seed's artifacts and sources, so a
 // release reuses a passing record for the same seed (M54-FIX-04). It runs
 // beside the build graph.
-fn startSeedCheck(token text, seed text, cache text, work text, noCache bool, environment[] text) -> SeedCheck{
+fn startSeedCheck(token text, seed text, cache text, work text, noCache bool, environment mut []text) -> SeedCheck{
 	var check SeedCheck = SeedCheck{ Key: "", Seed: seed, Work: work, Record: "", Reused: false, Failed: true,
 		Handles: [] process.AsyncPrimitive{}, Names: [] text {}}
 	let runner, runnerOK = fileSHA256(raw.PathJoin(seed, "axiom"), 16777216)
@@ -1859,7 +1859,7 @@ fn startSeedCheck(token text, seed text, cache text, work text, noCache bool, en
 	let inputs[] text = [] text { "bootstrap/native.runner.ax", "bootstrap/native.backend.ax", "bootstrap/compiler.ax", "bootstrap/toolchain.ax"}
 	for index := 0; index < len(outputs); index ++ {
 		let request process.Request = qualificationRequest(raw.PathJoin(seed, "axiom"), seed,
-		[] text { "run", compilerPath, "--", "build", "-o", raw.PathJoin(work, outputs[index]), inputs[index]}, 900000)
+		mut []text { "run", compilerPath, "--", "build", "-o", raw.PathJoin(work, outputs[index]), inputs[index]}, 900000)
 		request.Environment = environment
 		let handle process.AsyncPrimitive = process.Start(token, request)
 		check.Handles = append(check.Handles, handle)
@@ -1889,7 +1889,7 @@ fn finishSeedCheck(token text, check SeedCheck) -> text {
 	}
 	if ! passed { return ""}
 	let linked process.AsyncPrimitive = qualificationRun(token, raw.PathJoin(check.Seed, "axiom"), check.Seed,
-	[] text { "run", raw.PathJoin(check.Work, "linker.axb"), "--", "build", "-o", raw.PathJoin(check.Work, "axiom"), raw.PathJoin(check.Work, "runner.axb")}, 900000)
+	mut []text { "run", raw.PathJoin(check.Work, "linker.axb"), "--", "build", "-o", raw.PathJoin(check.Work, "axiom"), raw.PathJoin(check.Work, "runner.axb")}, 900000)
 	if ! seedStep(check, "axiom", linked) { return ""}
 	let names[] text = [] text { "axiom", "compiler.axb", "toolchain.axb"}
 	for index := 0; index < len(names); index ++ {
@@ -1909,7 +1909,7 @@ fn rootHygiene(token text, root text, evidence text) -> text {
 	let advice text = ". Release from a clean export: git archive HEAD | tar -x -C EMPTY_DIR"
 	if raw.Exists(raw.PathJoin(root, ".git")) {
 		let status process.AsyncPrimitive = qualificationRun(token, "/usr/bin/git", root,
-		[] text { "-C", root, "status", "--porcelain", "--ignored", "--untracked-files=all"}, 60000)
+		mut []text { "-C", root, "status", "--porcelain", "--ignored", "--untracked-files=all"}, 60000)
 		if status.Outcome != 3 || status.Status != 0 { return "could not read git status for the release root"}
 		let lines[] text = splitLines(text(status.Stdout))
 		for index := 0; index < len(lines); index ++ {
@@ -2038,7 +2038,7 @@ fn qualifyChange(requestedRoot text, runner text, evidence text, cache text, cha
 	let cores int = localrunner.HostCores(token, root)
 	let report verify.Evidence = verify.Evidence{ Root: evidence, MemoryFloor: 25, Lanes: localrunner.AutoLanes(cores), Durations: durations, Resume: ""}
 	let began int = raw.MonotonicMillis()
-	let passed bool = verify.RunReleaseJobs(root, report, jobs, true) &&
+	let passed bool = verify.RunReleaseJobs(root, report, mut jobs, true) &&
 	verify.MergeRegressionEvidence(report, suite, files.ByPath) && verify.RecordDurations(report, files)
 	let elapsed int = raw.MonotonicMillis() - began
 	raw.RemoveAll(scratch)
@@ -2184,7 +2184,7 @@ fn processScenario(definition text, steps[] text, evidence text, token text) -> 
 				terminateScenario(ids, active, processes)
 				return "", "invalid conformance process start " + id
 			}
-			let started process.AsyncPrimitive = process.Start(token, qualificationRequest(executable, evidence, args, timeout))
+			let started process.AsyncPrimitive = process.Start(token, qualificationRequest(executable, evidence, mut args, timeout))
 			if started.State != 0 {
 				terminateScenario(ids, active, processes)
 				return "", "could not start conformance process " + id
@@ -2252,13 +2252,13 @@ fn graphScenario(definition text, steps[] text, evidence text, token text) -> (t
 			Action: localrunner.Action{ Kind: localrunner.ActionKind.LocalTool, Binding: "fixture",
 				Executable: caseText(step, "executable"), Arguments: args}, AcceptedExit: [] int { 0}, TimeoutMS: timeout})
 	}
-	let plan, invalid = localrunner.PlanJobs(jobs, slots)
+	let plan, invalid = localrunner.PlanJobs(mut jobs, slots)
 	if invalid != "" { return "", invalid}
 	let adapter localrunner.Adapter = localrunner.Adapter{
 		Admit: fn(job localrunner.Job, active int) -> bool { return true},
 		Start: fn(job localrunner.Job) -> localrunner.Launch{
 			let child process.AsyncPrimitive = process.Start(token, qualificationRequest(job.Action.Executable, evidence,
-			job.Action.Arguments, job.TimeoutMS))
+			mut job.Action.Arguments, job.TimeoutMS))
 			return localrunner.Launch{ Active: child.State == 0, Process: child}
 		},
 		Poll: process.Poll, Cancel: process.Cancel,
@@ -2448,13 +2448,13 @@ fn compareBuildEvidence(cached text, uncached text) -> text {
 		if delimiter > 0 { target = selection[: delimiter]; through = selection[delimiter + 1:]}
 	}
 	if len(config.Targets[target]) == 0 { return "invalid frozen build target"}
-	let closure[] Stage = stageClosure(recipeStages(config), config.Targets[target])
+	let closure[] Stage = stageClosure(mut recipeStages(config), config.Targets[target])
 	var nodes[] Stage = [] Stage{}
 	for index := 0; index < len(closure); index ++ {
 		if target != "release" || closure[index].Kind != "release" { nodes = append(nodes, closure[index])}
 	}
-	if through != "" { nodes = stageClosure(nodes, [] text { through})}
-	if len(nodes) == 0 || configuredPlan(nodes, leftRecipe.SHA256, config.Slots, selection, config) != leftPlan {
+	if through != "" { nodes = stageClosure(mut nodes, [] text { through})}
+	if len(nodes) == 0 || configuredPlan(mut nodes, leftRecipe.SHA256, config.Slots, selection, config) != leftPlan {
 		return "frozen plan differs from the resolved recipe"
 	}
 	let repaired, repairedOK = observedBuildStages(cachedReport)

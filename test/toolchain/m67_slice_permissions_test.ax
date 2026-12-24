@@ -1,6 +1,7 @@
 module m67SlicePermissions
 use std.test
 use fixture_support
+use semantic_fixture
 
 fn accepts(source text) {
 	fixture_support.WriteText("main.ax", "module main\n" + source)
@@ -39,4 +40,198 @@ fn TestM67Case6713SliceWriteGrants() {
 	rejects("fn W(values mut []i32) {}\nfn Check() { W([]i32{0}) }\n", "pass the argument with mut")
 	rejects("fn R(values []i32) {}\nfn Check() { R(mut []i32{0}) }\n", "remove mut")
 	rejects("fn Check() { len(mut []i32{0}) }\n", "remove mut")
+}
+
+fn TestM67Case6714DirectSliceWrites() {
+	rejects("fn F(values[] i32) { values[0] = 4 }\n", "cannot write through read-only slice parameter values")
+	rejects("fn F(values[] i32) { values[0] += 4 }\n", "cannot write through read-only slice parameter values")
+	rejects("fn F(values[] i32) { values[0] ++ }\n", "cannot write through read-only slice parameter values")
+	accepts("fn F(values mut []i32) { values[0] = 4; values[0] += 2; values[0] ++ }\n")
+	rejects("fn F(values mut []i32) { values = []i32{} }\n", "cannot assign to a let binding")
+}
+
+fn TestM67Case6715SliceAliasFlow() {
+	rejects("fn F(values[] i32) { let alias = (values); alias[0] ++ }\n", "read-only slice parameter values")
+	rejects("fn F(values[] i32, flag bool) { var a = []i32{0}; if flag { a = values }; a[0] ++ }\n", "read-only slice parameter values")
+	rejects("fn F(values[] i32, flag bool) { var a = []i32{0}; for flag { a[0] ++; a = values } }\n", "read-only slice parameter values")
+	rejects("fn F(values[] i32, flag bool) { var a = []i32{0}; for flag { a = values; if flag { break }; a = []i32{0} }; a[0] ++ }\n", "read-only slice parameter values")
+	accepts("fn F(values[] i32, flag bool) { var a = values; if flag { a = values[:] } else { a = []i32{0} }; a[0] ++ }\n")
+}
+
+fn TestM67Case6716MutationBuiltins() {
+	rejects("fn F(values[] i32) { let next = append(values, 1) }\n", "append cannot write through")
+	rejects("fn F(values[] i32) { copy(values, []i32{1}) }\n", "copy cannot write through")
+	rejects("fn F(values[] map[text]i32) { delete(values[0], \"key\") }\n", "delete cannot write through")
+	accepts("fn F(values[] i32) -> int { let result = make([]i32, len(values)); return copy(result, values) }\n")
+}
+
+fn TestM67Case6717ForwardingWriteGrants() {
+	rejects("fn W<T>(values mut []T) {}\nfn F(values[] i32) { W(mut values) }\n", "cannot grant write access through read-only slice parameter values")
+	rejects("fn F(values[] i32, callback fn(mut []i32)) { callback(mut values) }\n", "cannot grant write access through read-only slice parameter values")
+	accepts("fn W<T>(values mut []T) {}\nfn R(values[] i32) {}\nfn F(values mut []i32) { R(values); W(mut values) }\n")
+}
+
+fn TestM67Case6718NestedSlicePaths() {
+	rejects("fn F(values[] []i32) { let row = values[0]; row[0] ++ }\n", "read-only slice parameter values")
+	rejects("type Row struct { cells[] i32 }\nfn F(values[] Row) { values[0].cells[0] ++ }\n", "read-only slice parameter values")
+	rejects("fn F(values[] map[text][]i32) { values[0][\"key\"][0] ++ }\n", "read-only slice parameter values")
+	accepts("fn F(values[] []i32) -> i32 { return values[0][0] }\n")
+}
+
+fn TestM67Case6731ReturningSlices() {
+	rejects("fn F(values[] i32) -> []i32 { return values }\n", "cannot let an alias escape")
+	rejects("fn F(values[] []i32) -> []i32 { let row = values[0]; return row }\n", "cannot let an alias escape")
+	accepts("fn F(values[] i32) -> []i32 { return values[:] }\nfn G(values[] i32) -> []i32 { return []i32{values...} }\n")
+}
+
+fn TestM67Case6732AuthorityEscapes() {
+	rejects("type Box struct { data[] i32 }\nfn F(values[] i32) -> Box { return Box{data: values} }\n", "cannot store an alias")
+	rejects("fn F(values[] i32) { let boxed any = values }\n", "cannot box an alias")
+	rejects("fn F(values[] i32) -> fn() -> i32 { return fn() -> i32 { return values[0] } }\n", "cannot let an alias escape")
+	accepts("fn F(values[] i32) -> i32 { let read = fn() -> i32 { return values[0] }; return read() }\n")
+}
+
+fn TestM67Case6735APIViewPermissions() {
+	fixture_support.Require(raw.MkdirAll("lib", 493), "could not create API fixture package")
+	fixture_support.WriteText("lib/axiom.json", "{\"schema\":1,\"package\":\"example.test/lib\",\"release\":\"1.0.0\",\"dependencies\":{},\"apiViews\":{\"1\":[\"lib.Work\"]}}\n")
+	fixture_support.WriteText("lib/module.ax", "module lib\nfn Work(values mut []i32, callback fn(mut []i32)) {}\n")
+	let writer test.CommandResult = fixture_support.Run([] text { "api", "emit", "--view", "1", "lib"}, 0)
+	fixture_support.RequireText(writer.Stdout, "\"schema\":2")
+	fixture_support.RequireText(writer.Stdout, "\"params\":[\"mut []I32\",\"fn(mut []I32)->()\"]")
+	fixture_support.WriteText("writer.json", writer.Stdout)
+	fixture_support.WriteText("lib/module.ax", "module lib\nfn Work(values[] i32, callback fn(mut []i32)) {}\n")
+	let reader test.CommandResult = fixture_support.Run([] text { "api", "emit", "--view", "1", "lib"}, 0)
+	fixture_support.WriteText("reader.json", reader.Stdout)
+	let changed test.CommandResult = fixture_support.Run([] text { "api", "check", "--baseline", "writer.json", "--digest", semantic_fixture.Digest(writer.Stdout), "lib"}, 1)
+	fixture_support.RequireText(changed.Stdout, "\"status\":\"incompatible\"")
+	fixture_support.WriteText("lib/module.ax", "module lib\nfn Work(values mut []i32, callback fn(mut []i32)) {}\n")
+	fixture_support.Run([] text { "api", "check", "--baseline", "reader.json", "--digest", semantic_fixture.Digest(reader.Stdout), "lib"}, 1)
+	let legacy text = "{\"schema\":1}\n"
+	fixture_support.WriteText("legacy.json", legacy)
+	let refused test.CommandResult = fixture_support.Run([] text { "api", "check", "--baseline", "legacy.json", "--digest", semantic_fixture.Digest(legacy), "lib"}, 2)
+	fixture_support.RequireText(refused.Stderr, "regenerate the baseline with axiom api emit")
+}
+
+fn TestM67Case6721VariadicStorageIsOwned() {
+	accepts("fn W(values mut []i32) { values[0] ++ }\nfn V(values ...i32) { W(mut values) }\nfn F(values[] i32) { V(values...) }\n")
+	rejects("fn W(values mut []i32) {}\nfn F(values[] i32) { W(mut values) }\n", "cannot grant write access")
+}
+
+fn TestM67Case6722SliceDiagnosticRelatedSite() {
+	fixture_support.WriteText("main.ax", "module main\nfn F(values[] i32) { let alias = values; alias[0] ++ }\n")
+	let result test.CommandResult = test.RunAxiomWith(test.Command{
+		Args: [] text { "check", "main.ax"},
+		Environment: [] text { "AXIOM_DIAGNOSTIC_FORMAT=json-v1"},
+	})
+	fixture_support.Require(result.ExitStatus == 1, result.Stderr)
+	fixture_support.RequireText(result.Stderr, "\"kind\":\"slice.permission.access\"")
+	fixture_support.RequireText(result.Stderr, "\"message\":\"read-only slice parameter values declared here\"")
+	let fields, oneDiagnostic = raw.JSONObject(result.Stderr)
+	fixture_support.Require(oneDiagnostic, "expected one JSON diagnostic")
+}
+
+fn TestM67Case6734PackageSliceWriteGrants() {
+	fixture_support.Require(raw.MkdirAll("lib", 493) && raw.MkdirAll("use-lib/src", 493), "could not create consumer and library")
+	fixture_support.WriteText("lib/axiom.json", "{\"schema\":1,\"package\":\"example.test/lib\",\"release\":\"1.0.0\",\"dependencies\":{},\"apiViews\":{}}\n")
+	fixture_support.WriteText("lib/module.ax", "module lib\nfn Write(values mut []i32) { values[0] ++ }\nfn Read(values[] i32) -> i32 { return values[0] }\n")
+	fixture_support.WriteText("use-lib/axiom.json", "{\"schema\":1,\"package\":\"example.test/use_lib\",\"release\":\"1.0.0\",\"source\":\"src\",\"dependencies\":{\"lib\":{\"path\":\"../lib\"}},\"apiViews\":{}}\n")
+	let header text = "module main\nfrom lib use lib\n"
+	let input text = "use-lib/src/main.ax"
+	fixture_support.WriteText(input, header + "fn main() -> i32 { let values = []i32{41}; lib.Write(mut values); return lib.Read(values) - 42 }\n")
+	fixture_support.Run([] text { "build", "-o", "consumer.axb", "use-lib"}, 0)
+	fixture_support.Run([] text { "run", "consumer.axb"}, 0)
+	fixture_support.WriteText(input, header + "fn main() -> i32 { let values = []i32{41}; lib.Write(values); return 0 }\n")
+	fixture_support.RequireText(fixture_support.Run([] text { "check", "use-lib"}, 1).Stderr, "pass the argument with mut")
+	fixture_support.WriteText(input, header + "fn main() -> i32 { let values = []i32{41}; return lib.Read(mut values) }\n")
+	fixture_support.RequireText(fixture_support.Run([] text { "check", "use-lib"}, 1).Stderr, "remove mut")
+}
+
+fn TestM67Case6719CopyBytesPermissionsAndOverlap() {
+	fixture_support.WriteText("main.ax", "module main\nuse std.collections\nfn main() -> i32 { let data = []byte{1,2,3}; if !collections.CopyBytes(mut data, 1, data, 0, 2) { return 1 }; if data[1] != 1 || data[2] != 2 { return 2 }; return 0 }\n")
+	fixture_support.Run([] text { "build", "-o", "copy.axb", "main.ax"}, 0)
+	fixture_support.Run([] text { "run", "copy.axb"}, 0)
+	fixture_support.WriteText("main.ax", "module main\nuse std.collections\nfn F(data[] byte) { collections.CopyBytes(mut data, 1, data, 0, 1) }\n")
+	fixture_support.RequireText(fixture_support.Run([] text { "check", "main.ax"}, 1).Stderr, "read-only slice parameter data")
+}
+
+fn TestM67Case6733ShallowCopiesPreserveNestedPermission() {
+	accepts("fn F(values[] []i32) -> i32 { let a = values[:]; a[0] = []i32{4}; return a[0][0] }\n")
+	rejects("fn F(values[] []i32) { let a = values[:]; a[0][0] ++ }\n", "read-only slice parameter values")
+	rejects("fn F(values[] []i32) { let a = [][]i32{values...}; a[0][0] ++ }\n", "read-only slice parameter values")
+	rejects("fn F(values[] []i32) -> [][]i32 { return values[:] }\n", "cannot let an alias escape")
+	rejects("fn F(values[] []i32) { let a = [][]i32{}; let b = append(a, values...) }\n", "append cannot store an alias")
+}
+
+fn TestM67Case6740WriteCallbackModeCannotBeErased() {
+	rejects("fn W(values mut []i32) {}\nfn F() { let boxed any = W }\n", "fn(mut []i32)")
+	rejects("fn F(boxed any) { let reader fn([]i32) = boxed }\n", "fn([]i32)")
+	rejects("fn F(boxed any) {}\nfn G() { let reader fn([]i32) = F }\n", "fn([]i32)")
+	fixture_support.Require(raw.MkdirAll("ops", 493) && raw.MkdirAll("callback/src", 493), "could not create callback packages")
+	fixture_support.WriteText("ops/axiom.json", "{\"schema\":1,\"package\":\"example.test/ops\",\"release\":\"1.0.0\",\"dependencies\":{},\"apiViews\":{}}\n")
+	fixture_support.WriteText("ops/module.ax", "module ops\ntype Task struct { Apply fn(mut []i32) }\nfn Change(values mut []i32) { values[0] ++ }\nfn Callback() -> fn(mut []i32) { return Change }\n")
+	fixture_support.WriteText("callback/axiom.json", "{\"schema\":1,\"package\":\"example.test/callback\",\"release\":\"1.0.0\",\"source\":\"src\",\"dependencies\":{\"ops\":{\"path\":\"../ops\"}},\"apiViews\":{}}\n")
+	let header text = "module main\nfrom ops use ops\n"
+	fixture_support.WriteText("callback/src/main.ax", header + "fn main() -> i32 { let values = []i32{41}; let task = ops.Task{Apply: ops.Callback()}; task.Apply(mut values); return values[0] - 42 }\n")
+	fixture_support.Run([] text { "build", "-o", "callback.axb", "callback"}, 0)
+	fixture_support.Run([] text { "run", "callback.axb"}, 0)
+	fixture_support.WriteText("callback/src/main.ax", header + "fn main() -> i32 { let callback fn([]i32) = ops.Callback(); return 0 }\n")
+	fixture_support.RequireText(fixture_support.Run([] text { "check", "callback"}, 1).Stderr, "fn(mut []i32)")
+}
+
+fn TestM67Case6741TemplateSlicePermissions() {
+	fixture_support.WriteText("main.ax", "module main\nuse std.syntax\nmacro Count(values[] i32) -> int { return quote! { len(splice(values)) } }\nfn Read(values[] i32) -> int { return Count!(values) }\n")
+	fixture_support.Run([] text { "check", "main.ax"}, 0)
+	fixture_support.WriteText("main.ax", "module main\nuse std.syntax\nmacro Escape(values[] i32) -> []i32 { return quote! { splice(values) } }\n")
+	fixture_support.RequireText(fixture_support.Run([] text { "check", "main.ax"}, 1).Stderr, "cannot let a template alias escape")
+}
+
+fn TestM67Case6736PermissionIdentityAndCache() {
+	fixture_support.Require(raw.MkdirAll("permissions/src", 493), "could not create snapshot fixture")
+	fixture_support.WriteText("permissions/axiom.json", "{\"apiViews\":{},\"dependencies\":{},\"package\":\"example.axiom/m67_permissions\",\"release\":\"1.0.0\",\"schema\":1,\"source\":\"src\"}\n")
+	let path text = "permissions/src/main.ax"
+	let first text = "module main\nfn Access(values[] i32) -> i32 { return values[0] }\n"
+	fixture_support.WriteText(path, first)
+	let readSnapshot text = semantic_fixture.Snapshot("permissions", 0)
+	fixture_support.RequireText(readSnapshot, "\"sliceParameterModes\":[{\"mode\":\"read\",\"position\":0,\"type\":\"[]i32\"}]")
+	fixture_support.Require(sliceCacheCheck(path, "reader-first.jsonl").ExitStatus == 0, "cold reader check failed")
+	fixture_support.Require(sliceCacheCheck(path, "reader-repeat.jsonl").ExitStatus == 0, "warm reader check failed")
+	fixture_support.RequireText(fixture_support.ReadFixtureText("reader-repeat.jsonl"), "\"cache\":\"hit\"")
+	fixture_support.WriteText(path, "module main\nfn Access(values mut []i32) -> i32 { return values[0] }\n")
+	let writeSnapshot text = semantic_fixture.Snapshot("permissions", 0)
+	fixture_support.RequireText(writeSnapshot, "\"sliceParameterModes\":[{\"mode\":\"write\",\"position\":0,\"type\":\"[]i32\"}]")
+	fixture_support.Require(semantic_fixture.Digest(readSnapshot) != semantic_fixture.Digest(writeSnapshot), "permission changed without a snapshot change")
+	fixture_support.Require(sliceCacheCheck(path, "writer.jsonl").ExitStatus == 0, "writer check failed")
+	fixture_support.RequireText(fixture_support.ReadFixtureText("writer.jsonl"), "\"cache\":\"miss\"")
+}
+
+fn sliceCacheCheck(path text, trace text) -> test.CommandResult{
+	return test.RunAxiomWith(test.Command{
+		Args: [] text { "check", path},
+		Environment: [] text { "AXIOM_COMPILER_CACHE=cache", "AXIOM_COMPILER_TRACE=" + trace},
+	})
+}
+
+fn TestM67Case6742WarmGraphRejectsOldCallPermission() {
+	fixture_support.Require(raw.MkdirAll("src/lib", 493), "could not create cache fixture modules")
+	fixture_support.WriteText("src/main.ax", "module main\nuse lib\nfn main() -> i32 { let data = []i32{42}; return lib.Access(data) - 42 }\n")
+	fixture_support.WriteText("src/lib/module.ax", "module lib\nfn Access(values[] i32) -> i32 { return values[0] }\n")
+	fixture_support.Require(sliceCacheCheck("src/main.ax", "graph-first.jsonl").ExitStatus == 0, "cold graph check failed")
+	fixture_support.Require(sliceCacheCheck("src/main.ax", "graph-repeat.jsonl").ExitStatus == 0, "warm graph check failed")
+	fixture_support.RequireText(fixture_support.ReadFixtureText("graph-repeat.jsonl"), "\"cache\":\"hit\"")
+	fixture_support.WriteText("src/lib/module.ax", "module lib\nfn Access(values mut []i32) -> i32 { return values[0] }\n")
+	let result test.CommandResult = sliceCacheCheck("src/main.ax", "graph-edited.jsonl")
+	fixture_support.Require(result.ExitStatus == 1, "warm graph accepted an obsolete permission")
+	fixture_support.RequireText(result.Stderr, "pass the argument with mut")
+}
+
+fn TestM67Case6737FormattedAndInspectedSliceModes() {
+	fixture_support.WriteText("main.ax", "module main\nfn Write(values mut[]i32) {}\nfn Use(work fn(mut[]i32), values mut[]i32) { work(mut(values)) }\n")
+	let formatted text = fixture_support.Run([] text { "fmt", "--stdout", "main.ax"}, 0).Stdout
+	fixture_support.RequireText(formatted, "values mut []i32")
+	fixture_support.RequireText(formatted, "fn(mut []i32)")
+	fixture_support.RequireText(formatted, "work(mut (values))")
+	fixture_support.WriteText("main.ax", formatted)
+	fixture_support.Run([] text { "fmt", "--check", "main.ax"}, 0)
+	let inspected text = fixture_support.Run([] text { "inspect", "main.ax", "--show", "functions", "--format", "json"}, 0).Stdout
+	fixture_support.RequireText(inspected, "\"sliceParameterModes\":[{\"position\":0,\"mode\":\"write\",\"type\":\"[]i32\"}]")
 }

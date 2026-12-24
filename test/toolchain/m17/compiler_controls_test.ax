@@ -12,7 +12,7 @@ fn contains(value text, needle text) {
 }
 
 fn run(args[] text, environment[] text, expected i32) -> test.CommandResult{
-	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: args, Environment: environment})
+	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: args[:], Environment: environment[:]})
 	require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
 	args[0] + ": expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) +
 	"\nstdout: " + result.Stdout + "\nstderr: " + result.Stderr)
@@ -43,10 +43,11 @@ fn fingerprint(path text) -> text {
 
 fn TestM8Metaprogramming() {
 	test.Assert(test.StageFixture("m8", "m8"))
-	let examples[] text = [] text { "quote", "expansion/main"}
+	test.Assert(test.StageFixture("m67-read-only-slice-parameters/adapted/m8/expansion", "m67-expansion"))
+	let examples[] text = [] text { "m8/quote.ax", "m67-expansion/main.ax"}
 	for i := 0; i < len(examples); i ++ {
 		let suffix text = raw.Decimal(i)
-		let source text = "m8/" + examples[i] + ".ax"
+		let source text = examples[i]
 		let first text = "first-" + suffix + ".axb"
 		let repeat text = "repeat-" + suffix + ".axb"
 		compileM8([] text { "build", "-o", first, source}, [] text {}, 0)
@@ -486,15 +487,15 @@ fn TestM61PortablePackageOfflinePolicy() {
 fn TestM61PortableAPIPolicy() {
 	let root text = "m61/618-tooling/"
 	stageLegacyFixture(root + "producer", "producer")
-	stageLegacyFixture(root + "expected/interface.json", "interface.json")
+	stageLegacyFixture("m67-read-only-slice-parameters/adapted/m61/interface.json", "interface.json")
 	let emitted text = run([] text { "api", "emit", "--view", "1", "producer"}, [] text {}, 0).Stdout
 	test.Assert(emitted == legacyText("interface.json"))
 
 	let historical text = "m41/regressions/m4/"
-	stageLegacyFixture(historical + "baseline/1.0.0-view-1.json", "baseline.json")
-	stageLegacyFixture(historical + "baseline/1.0.0-view-1.sha256", "baseline.sha256")
-	let digestLine text = legacyText("baseline.sha256")
-	let digest text = digestLine[: nextByte(digestLine, 0, '\n')]
+	// Use the newly emitted baseline for compatibility replay. Case 6735
+	// verifies that a schema-1 baseline requires regeneration.
+	writeLegacyText("baseline.json", emitted)
+	let digest text = raw.Hex(raw.SHA256([] byte(emitted)))
 	stageLegacyFixture(historical + "420-changed-signature/axiom.json", "changed/axiom.json")
 	stageLegacyFixture(historical + "420-changed-signature/src/answer.ax", "changed/src/answer/answer.ax")
 	stageLegacyFixture(historical + "421-removed-export/axiom.json", "removed/axiom.json")
@@ -508,7 +509,10 @@ fn TestM61PortableAPIPolicy() {
 }
 
 fn TestM61LibraryCapabilitiesAndStorePolicy() {
-	stageLegacyFixture("m61/619-library", "library")
+	stageLegacyFixture("m67-read-only-slice-parameters/adapted/m61/main.ax", "library/main.ax")
+	stageLegacyFixture("m61/619-library/raw-containment.ax", "library/raw-containment.ax")
+	stageLegacyFixture("m61/619-library/store-policy.ax", "library/store-policy.ax")
+	stageLegacyFixture("m61/619-library/modules.txt", "library/modules.txt")
 	run([] text { "build", "-o", "library.axb", "library/main.ax"}, [] text {}, 0)
 	let authority[] text = [] text { "AXIOM_CAPABILITIES=store,host,database,process"}
 	test.Assert(run([] text { "run", "library.axb", "--", "store.data", "library.db"}, authority, 0).Stdout == "0\n")

@@ -91,7 +91,15 @@ fn check(root text, baselinePath text, digest text) -> int {
 	}
 	var baseline Baseline = Baseline{}
 	baseline, ok = parseBaseline(baselineSource)
-	if ! ok { return common.Operational("API baseline", "invalid baseline interface")}
+	if ! ok {
+		let fields, parsed = json.Object(baselineSource)
+		let encoded, present = json.Field(fields, "schema")
+		let schema, valid = json.Int(encoded)
+		if parsed && present && valid && schema == 1 {
+			return common.Operational("API baseline", "schema 1 predates read-only slice parameters; regenerate the baseline with axiom api emit --view VIEW ROOT")
+		}
+		return common.Operational("API baseline", "invalid baseline interface")
+	}
 	var packageData package.PackageData = package.PackageData{}
 	var message text = ""
 	packageData, ok, message = package.Read(root)
@@ -108,8 +116,8 @@ fn check(root text, baselinePath text, digest text) -> int {
 	} else {
 		candidate, ok, message = symbolsFor(packageData, exports)
 		if ! ok { return reject(message)}
-		annotateExceptions(packageData, candidate)
-		changes = compareSymbols(baseline.Symbols, candidate, baseline.View)
+		annotateExceptions(packageData, mut candidate)
+		changes = compareSymbols(mut baseline.Symbols, mut candidate, baseline.View)
 	}
 	var candidateViews[] text = package.ViewNames(packageData.Manifest)
 	var candidateOnly[] text = [] text {}
@@ -136,10 +144,10 @@ fn interfaceJSON(packageData package.PackageData, view text) -> (text, bool, tex
 	var message text = ""
 	symbols, ok, message = symbolsFor(packageData, exports)
 	if ! ok { return "", false, message}
-	annotateExceptions(packageData, symbols)
+	annotateExceptions(packageData, mut symbols)
 	var encoded[] text = [] text {}
 	for index := 0; index < len(symbols); index ++ { encoded = append(encoded, renderSymbol(symbols[index]))}
-	let source text = "{\"package\":" + json.Quote(packageData.Manifest.Package) + ",\"payloadDigest\":" + json.Quote(packageData.Digest) + ",\"release\":" + json.Quote(packageData.Manifest.Release) + ",\"schema\":1,\"symbols\":" + renderRawArray(encoded) + ",\"view\":" + json.Quote(view) + "}"
+	let source text = "{\"package\":" + json.Quote(packageData.Manifest.Package) + ",\"payloadDigest\":" + json.Quote(packageData.Digest) + ",\"release\":" + json.Quote(packageData.Manifest.Release) + ",\"schema\":2,\"symbols\":" + renderRawArray(encoded) + ",\"view\":" + json.Quote(view) + "}"
 	var canonical text = ""
 	canonical, ok = json.Canonical(source)
 	if ! ok { return "", false, "could not render interface"}
@@ -151,7 +159,7 @@ fn ValidateExports(packageData package.PackageData, exports[] text) -> (bool, te
 	return ok, message
 }
 
-fn annotateExceptions(packageData package.PackageData, symbols[] Symbol) {
+fn annotateExceptions(packageData package.PackageData, symbols mut []Symbol) {
 	let root text = raw.PathClean(raw.PathJoin(packageData.Root, packageData.Manifest.Source))
 	let files, listed = sourceFiles(packageData)
 	if listed {
@@ -173,7 +181,7 @@ fn annotateExceptions(packageData package.PackageData, symbols[] Symbol) {
 				if moduleName == "" { continue}
 				let policy frontend.PackagePolicy = frontend.PackagePolicy{ SourceRoot: root,
 					Package: packageData.Manifest.Package, Release: packageData.Manifest.Release, Files: files}
-				let program, status = frontend.PreparePackageSnapshot(path, source, [] frontend.PackagePolicy{ policy})
+				let program, status = frontend.PreparePackageSnapshot(path, source, mut []frontend.PackagePolicy{ policy})
 				for item := 0; item < len(symbols); item ++ {
 					if symbols[item].Kind != "function" || symbols[item].Module != moduleName ||
 					len(symbols[item].ExceptionSummary) > 0 { continue}
@@ -262,7 +270,7 @@ fn symbolsFor(packageData package.PackageData, listed[] text) -> ([] Symbol, boo
 				parsedSources[sourceIndex] = true
 			}
 			symbol, ok, message = declarationSymbol(packageData.Manifest.Package, moduleName, name, sources[sourceIndex], exports,
-			parsed[sourceIndex], parsedConstraints[sourceIndex])
+			mut parsed[sourceIndex], parsedConstraints[sourceIndex])
 			if message != "" { return[] Symbol{}, false, "view " + full + ": " + message}
 			if ok {
 				if found { return[] Symbol{}, false, "duplicate declaration " + full}
@@ -275,7 +283,7 @@ fn symbolsFor(packageData package.PackageData, listed[] text) -> ([] Symbol, boo
 	return symbols, true, ""
 }
 
-fn declarationSymbol(packageName text, moduleName text, name text, source text, visible[] text, functions[] frontend.FunctionInfo,
+fn declarationSymbol(packageName text, moduleName text, name text, source text, visible[] text, functions mut []frontend.FunctionInfo,
 constraints[] frontend.ConstraintInfo) -> (Symbol, bool, text) {
 	for constraintIndex := 0; constraintIndex < len(constraints); constraintIndex ++ {
 		let declared frontend.ConstraintInfo = constraints[constraintIndex]
@@ -300,6 +308,7 @@ constraints[] frontend.ConstraintInfo) -> (Symbol, bool, text) {
 			if ! collections.ContainsText(genericNames, normalized) { normalized, ok, message = signatureType(normalized, moduleName, packageName, visible)}
 			if ! ok { return Symbol{}, false, message}
 			if variadic { normalized = "..." + normalized}
+			if declared.Params[index].WritableSlice{ normalized = "mut " + normalized}
 			parameters = append(parameters, normalized)
 		}
 		var results[] text = [] text {}
@@ -425,6 +434,20 @@ fn signatureType(source text, moduleName text, packageName text, visible[] text)
 	if value == "byte" { return "Byte", true, ""}
 	if value == "char" { return "Char", true, ""}
 	if value == "any" { return "Any", true, ""}
+	if text.HasPrefix(value, "fn(") {
+		let parameters, results = frontend.FunctionTypeParts(value)
+		let normalizedParameters, parametersOK, parameterError = signatureTypes(parameters, moduleName, packageName, visible)
+		if ! parametersOK { return "", false, parameterError}
+		let normalizedResults, resultsOK, resultError = signatureTypes(results, moduleName, packageName, visible)
+		if ! resultsOK { return "", false, resultError}
+		return "fn(" + common.Join(normalizedParameters, ",") + ")->(" + common.Join(normalizedResults, ",") + ")", true, ""
+	}
+	if text.HasPrefix(value, "mut ") || text.HasPrefix(value, "...") {
+		var prefixLength int = 3
+		if text.HasPrefix(value, "mut ") { prefixLength = 4}
+		let nested, ok, message = signatureType(value[prefixLength:], moduleName, packageName, visible)
+		return value[: prefixLength] + nested, ok, message
+	}
 	let resultArguments[] text = frontend.ResultTypeArguments(value)
 	if len(resultArguments) == 2 {
 		let success, successOK, successError = signatureType(resultArguments[0], moduleName, packageName, visible)
@@ -453,6 +476,16 @@ fn signatureType(source text, moduleName text, packageName text, visible[] text)
 	return "", false, "type " + full + " hidden from the view"
 }
 
+fn signatureTypes(values[] text, moduleName text, packageName text, visible[] text) -> ([] text, bool, text) {
+	var result[] text = [] text {}
+	for index := 0; index < len(values); index ++ {
+		let normalized, ok, message = signatureType(values[index], moduleName, packageName, visible)
+		if ! ok { return[] text {}, false, message}
+		result = append(result, normalized)
+	}
+	return result, true, ""
+}
+
 fn parseBaseline(source text) -> (Baseline, bool) {
 	var fields[] text = [] text {}
 	var ok bool = false
@@ -463,7 +496,7 @@ fn parseBaseline(source text) -> (Baseline, bool) {
 	var schema int = 0
 	rawValue, present = json.Field(fields, "schema")
 	if present { schema, ok = json.Int(rawValue)}
-	if ! present || ! ok || schema != 1 { return Baseline{}, false}
+	if ! present || ! ok || schema != 2 { return Baseline{}, false}
 	var packageName text = ""
 	var release text = ""
 	var view text = ""
@@ -520,7 +553,7 @@ fn parseBaseline(source text) -> (Baseline, bool) {
 	return Baseline{ Package: packageName, Release: release, View: view, PayloadDigest: payloadDigest, Symbols: symbols}, true
 }
 
-fn compareSymbols(before[] Symbol, after[] Symbol, view text) -> [] text {
+fn compareSymbols(before mut []Symbol, after mut []Symbol, view text) -> [] text {
 	var keys[] text = [] text {}
 	for index := 0; index < len(before); index ++ { keys = append(keys, before[index].Module + "." + before[index].Name)}
 	for index := 0; index < len(after); index ++ {
