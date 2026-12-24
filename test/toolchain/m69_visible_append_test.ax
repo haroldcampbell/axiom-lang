@@ -1,0 +1,113 @@
+module m69VisibleAppend
+use std.test
+use fixture_support
+
+fn stage() {
+	fixture_support.Stage("m69-visible-append", "m69")
+}
+
+fn runOutput(source text, expected text) {
+	fixture_support.Run([] text { "build", "-o", "case.axb", source}, 0)
+	let ran test.CommandResult = fixture_support.Run([] text { "run", "case.axb"}, 0)
+	let wanted text = fixture_support.ReadFixtureText(expected)
+	fixture_support.Require(ran.Stdout == wanted, "output of " + source + ":\n" + ran.Stdout + "\nexpected:\n" + wanted)
+	test.Assert(raw.Remove("case.axb"))
+}
+
+// program writes a main whose body is the given statements. The test writes
+// rejected programs because the formatter type-checks checked-in files.
+fn program(path text, declarations text, body text) {
+	fixture_support.WriteText(path, "module main\nuse std.cli\n\n" + declarations +
+	"fn main() -> i32 {\n\tvar base []i32 = []i32{1}\n\tlet more []i32 = []i32{2}\n" + body + "\treturn 0\n}\n")
+}
+
+// rejected checks a program and requires AX102 with the given message.
+fn rejected(path text, message text) {
+	let result test.CommandResult = fixture_support.Run([] text { "check", path}, 1)
+	fixture_support.RequireText(result.Stderr, "AX102: " + message + "\n")
+}
+
+// Case 6901: append assigned back to the same name, field or map entry.
+fn TestM69Case6901AssignedBack() {
+	stage()
+	runOutput("m69/6901-assigned-back.ax", "m69/6901-assigned-back.expected")
+}
+
+// Case 6902: an assignment to a different place, an index with a call, +=
+// and multiple assignment are rejected.
+fn TestM69Case6902OtherAssignments() {
+	program("different.ax", "", "\tvar other []i32 = []i32{}\n\tother = append(base, 1)\n\tcli.Out($\"${len(other)}\\n\")\n")
+	rejected("different.ax", "append grows base in place; assign the result back to base, or build a new slice with []i32{base..., 1}")
+	program("indexed.ax", "fn next() -> int {\n\treturn 0\n}\n\n",
+	"\tvar rows [][]i32 = [][]i32{[]i32{}}\n\trows[next()] = append(rows[next()], 1)\n")
+	rejected("indexed.ax", "append grows rows[next()] in place; assign the result back to rows[next()], or build a new slice with []i32{rows[next()]..., 1}")
+	program("multiple.ax", "", "\tvar other []i32 = []i32{}\n\tbase, other = append(base, 1), other\n\tcli.Out($\"${len(other)}\\n\")\n")
+	rejected("multiple.ax", "append grows base in place; assign the result back to base, or build a new slice with []i32{base..., 1}")
+}
+
+// Case 6903: append returned from a local or a mut parameter, alone or with
+// other results; the caller sees the growth through mut.
+fn TestM69Case6903Returned() {
+	stage()
+	runOutput("m69/6903-returned.ax", "m69/6903-returned.expected")
+}
+
+// Case 6904: a new binding from append is rejected with a literal suggestion.
+fn TestM69Case6904NewBinding() {
+	program("binding.ax", "", "\tlet next []i32 = append(base, 7)\n\tcli.Out($\"${len(next)}\\n\")\n")
+	rejected("binding.ax", "append grows base in place; assign the result back to base, or build a new slice with []i32{base..., 7}")
+}
+
+// Case 6905: append as an argument, a field value or an element.
+fn TestM69Case6905NestedValues() {
+	program("argument.ax", "", "\tcli.Out($\"${len(append(base, 7))}\\n\")\n")
+	rejected("argument.ax", "append grows base in place; assign the result back to base first, or pass []i32{base..., 7}")
+	program("field.ax", "type Box struct {\n\tItems []i32\n}\n\n", "\tlet box Box = Box{Items: append(base, 1)}\n\tcli.Out($\"${len(box.Items)}\\n\")\n")
+	rejected("field.ax", "append grows base in place; assign the result back to base, or build a new slice with []i32{base..., 1}")
+	program("element.ax", "", "\tlet rows [][]i32 = [][]i32{append(base, 1)}\n\tcli.Out($\"${len(rows)}\\n\")\n")
+	rejected("element.ax", "append grows base in place; assign the result back to base, or build a new slice with []i32{base..., 1}")
+}
+
+// Case 6906: a bare append statement and let _ = append(...) name the
+// assigned-back form.
+fn TestM69Case6906Statements() {
+	program("statement.ax", "", "\tappend(base, 7)\n")
+	rejected("statement.ax", "append's result must be assigned back: base = append(base, 7)")
+	program("discard.ax", "", "\tlet _ = append(base, 7)\n")
+	rejected("discard.ax", "append's result must be assigned back: base = append(base, 7)")
+}
+
+// Case 6907: a destination that is a call result or a literal, and a spread.
+fn TestM69Case6907Destinations() {
+	program("call.ax", "fn fresh() -> []i32 {\n\treturn []i32{1}\n}\n\n", "\tlet next []i32 = append(fresh(), 2)\n\tcli.Out($\"${len(next)}\\n\")\n")
+	rejected("call.ax", "append needs a slice name or place to grow; build a new slice with []i32{fresh()..., 2}")
+	program("literal.ax", "", "\tlet next []i32 = append([]i32{1}, 2)\n\tcli.Out($\"${len(next)}\\n\")\n")
+	rejected("literal.ax", "append needs a slice name or place to grow; build a new slice with []i32{[]i32{1}..., 2}")
+	program("spread.ax", "", "\tlet next []i32 = append(base, more...)\n\tcli.Out($\"${len(next)}\\n\")\n")
+	rejected("spread.ax", "append grows base in place; assign the result back to base, or build a new slice with []i32{base..., more...}")
+}
+
+// Case 6908: a read-only slice parameter as destination reports M67's
+// message, not M69's.
+fn TestM69Case6908ReadOnlyFirst() {
+	program("readonly.ax", "fn grow(values []i32) -> []i32 {\n\treturn append(values, 1)\n}\n\n", "\tbase = grow(base)\n")
+	let result test.CommandResult = fixture_support.Run([] text { "check", "readonly.ax"}, 1)
+	fixture_support.RequireText(result.Stderr, "read-only slice parameter values")
+	fixture_support.Require(!raw.TextContains(result.Stderr, "grows values in place"), result.Stderr)
+}
+
+// Case 6909: check, build and json-v1 diagnostics carry the same code,
+// message and span.
+fn TestM69Case6909Tools() {
+	program("tools.ax", "", "\tlet next []i32 = append(base, 7)\n\tcli.Out($\"${len(next)}\\n\")\n")
+	let checked test.CommandResult = fixture_support.Run([] text { "check", "tools.ax"}, 1)
+	let built test.CommandResult = fixture_support.Run([] text { "build", "-o", "tools.axb", "tools.ax"}, 1)
+	fixture_support.Require(checked.Stderr == built.Stderr, "check and build differ:\n" + checked.Stderr + "\n" + built.Stderr)
+	fixture_support.RequireText(checked.Stderr, "tools.ax:7:19: AX102: append grows base in place")
+	let json test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "check", "tools.ax"},
+		Environment: [] text { "AXIOM_DIAGNOSTIC_FORMAT=json-v1"}})
+	fixture_support.Require(json.ExitStatus == 1, "json-v1 check: expected exit 1\n" + json.Stderr)
+	fixture_support.RequireText(json.Stderr, "\"code\":\"AX102\"")
+	fixture_support.RequireText(json.Stderr, "\"message\":\"append grows base in place; assign the result back to base, or build a new slice with []i32{base..., 7}\"")
+	fixture_support.RequireText(json.Stderr, "\"kind\":\"append.placement\"")
+}

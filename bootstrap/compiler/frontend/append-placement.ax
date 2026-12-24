@@ -1,0 +1,162 @@
+module compiler.frontend
+use compiler.diagnostics
+
+// M69: append grows the slice it is given, in place, and returns it. The
+// checker accepts an append call only where its result replaces that slice:
+// assigned back to the same place, or returned with a name as destination.
+// Every other placement would leave another name holding the grown slice
+// while the code reads as if it made a new one.
+
+fn checkAppendPlacement(context SemanticContext, body BodyNode) -> bool {
+	return checkAppendNode(context, body, "statement")
+}
+
+// checkAppendNode walks node. holder names what holds node: "statement" for
+// a statement in a block, "argument" for a call argument, "value" otherwise.
+fn checkAppendNode(context SemanticContext, node BodyNode, holder text) -> bool {
+	if context.Program.Failed{ return false}
+	if node.Kind == "assign" && node.Token.Value == "=" && len(node.Operands) == 2 &&
+	len(node.Operands[0].Operands) == 1 && len(node.Operands[1].Operands) == 1 {
+		let target BodyNode = node.Operands[0].Operands[0]
+		let value BodyNode = node.Operands[1].Operands[0]
+		if appendCall(value) && len(value.Operands) > 1 && samePlace(target, value.Operands[1]) {
+			checkAppendNode(context, target, "value")
+			return checkAppendArguments(context, value)
+		}
+	}
+	// Each result of a return may be an append whose destination is a name.
+	if node.Kind == "return" {
+		for index := 0; index < len(node.Operands); index ++ {
+			let value BodyNode = node.Operands[index]
+			if appendCall(value) && len(value.Operands) > 1 && unwrapAppendPlace(value.Operands[1]).Kind == "name" {
+				checkAppendArguments(context, value)
+			} else { checkAppendNode(context, value, "value")}
+		}
+		return true
+	}
+	if node.Kind == "declare" && len(node.Names) == 1 && node.Names[0].Value == "_" && len(node.Operands) == 1 && appendCall(node.Operands[0]) {
+		return rejectAppendStatement(context, node.Operands[0])
+	}
+	if appendCall(node) {
+		if holder == "statement" { return rejectAppendStatement(context, node)}
+		return rejectAppendValue(context, node, holder)
+	}
+	var childHolder text = "value"
+	// A statement is an expression node directly inside a block.
+	if node.Kind == "block" || node.Kind == "expression" && holder == "statement" { childHolder = "statement"}
+	for index := 0; index < len(node.Operands); index ++ {
+		var holds text = childHolder
+		if node.Kind == "call" && index > 0 { holds = "argument"}
+		checkAppendNode(context, node.Operands[index], holds)
+	}
+	return true
+}
+
+// checkAppendArguments checks the elements of an accepted append call.
+fn checkAppendArguments(context SemanticContext, call BodyNode) -> bool {
+	for index := 1; index < len(call.Operands); index ++ { checkAppendNode(context, call.Operands[index], "argument")}
+	return true
+}
+
+fn appendCall(node BodyNode) -> bool {
+	if node.Kind != "call" || len(node.Operands) == 0 { return false}
+	let callee BodyNode = node.Operands[0]
+	return callee.Checked != nil && callee.Checked.Type == "builtin:append"
+}
+
+fn unwrapAppendPlace(node BodyNode) -> BodyNode{
+	if node.Kind == "parentheses" && len(node.Operands) > 0 { return unwrapAppendPlace(node.Operands[0])}
+	return node
+}
+
+// samePlace reports whether two expressions name the same slice: the same
+// binding, or the same field, index and key path written with names and
+// constants only, so evaluating either one names one place.
+fn samePlace(left BodyNode, right BodyNode) -> bool {
+	let a BodyNode = unwrapAppendPlace(left)
+	let b BodyNode = unwrapAppendPlace(right)
+	if a.Kind != b.Kind{ return false}
+	if a.Kind == "name" { return a.Token.Value == b.Token.Value && placeBinding(a) == placeBinding(b)}
+	if a.Kind == "select" { return a.Token.Value == b.Token.Value && samePlace(a.Operands[0], b.Operands[0])}
+	if a.Kind == "index" && len(a.Operands) == 2 && len(b.Operands) == 2 {
+		return samePlace(a.Operands[0], b.Operands[0]) && sameKey(a.Operands[1], b.Operands[1])
+	}
+	return false
+}
+
+fn placeBinding(node BodyNode) -> text {
+	if node.Checked == nil { return ""}
+	return node.Checked.Binding
+}
+
+// sameKey accepts an index or map key that is the same name or the same
+// literal; anything else may name a different element on each side.
+fn sameKey(left BodyNode, right BodyNode) -> bool {
+	let a BodyNode = unwrapAppendPlace(left)
+	let b BodyNode = unwrapAppendPlace(right)
+	if a.Kind == "name" { return b.Kind == "name" && a.Token.Value == b.Token.Value && placeBinding(a) == placeBinding(b)}
+	if a.Kind == "literal" || a.Kind == "number" || a.Kind == "string" {
+		return a.Kind == b.Kind && a.Token.Value == b.Token.Value
+	}
+	return false
+}
+
+fn appendSource(context SemanticContext, node BodyNode) -> text {
+	var start int = node.Token.Start
+	var end int = node.End
+	if node.Checked != nil && node.Checked.End > node.Checked.Start{ start = node.Checked.Start; end = node.Checked.End}
+	if start < 0 || end > len(context.Function.Source) || start >= end { return "values"}
+	return context.Function.Source[start: end]
+}
+
+// appendLiteral is the new-slice literal that does what the reader expected:
+// []T{destination..., items}.
+fn appendLiteral(context SemanticContext, call BodyNode) -> text {
+	let destination BodyNode = call.Operands[1]
+	var elementType text = "T"
+	if destination.Checked != nil && hasPrefix(destination.Checked.Type, "[]") { elementType = sourceName(context.Unit, destination.Checked.Type)}
+	var literal text = elementType + "{" + appendSource(context, destination) + "..."
+	for index := 2; index < len(call.Operands); index ++ { literal += ", " + appendSource(context, call.Operands[index])}
+	return literal + "}"
+}
+
+fn appendArguments(context SemanticContext, call BodyNode) -> text {
+	var result text = appendSource(context, call.Operands[1])
+	for index := 2; index < len(call.Operands); index ++ { result += ", " + appendSource(context, call.Operands[index])}
+	return result
+}
+
+fn appendSpan(call BodyNode) -> ExpressionInfo{
+	var info ExpressionInfo = ExpressionInfo{ Start: call.Token.Start, End: call.End}
+	if call.Operands[0].Checked != nil { info.Start = call.Operands[0].Checked.Start}
+	return info
+}
+
+// placementDetail marks an append placement diagnostic.
+fn placementDetail() -> diagnostics.Detail{
+	let detail diagnostics.Detail = diagnostics.Detail{ Kind: "append.placement"}
+	return detail
+}
+
+fn rejectAppendStatement(context SemanticContext, call BodyNode) -> bool {
+	if len(call.Operands) < 2 { return false}
+	let destination text = appendSource(context, call.Operands[1])
+	let message text = "append's result must be assigned back: " + destination + " = append(" + appendArguments(context, call) + ")"
+	rejectType(context, appendSpan(call), message, placementDetail())
+	return false
+}
+
+fn rejectAppendValue(context SemanticContext, call BodyNode, holder text) -> bool {
+	if len(call.Operands) < 2 { return false}
+	let destinationNode BodyNode = unwrapAppendPlace(call.Operands[1])
+	let literal text = appendLiteral(context, call)
+	let destination text = appendSource(context, call.Operands[1])
+	var message text = "append grows " + destination + " in place; assign the result back to " + destination + ", or build a new slice with " + literal
+	if destinationNode.Kind != "name" && destinationNode.Kind != "select" && destinationNode.Kind != "index" {
+		message = "append needs a slice name or place to grow; build a new slice with " + literal
+	} else if holder == "argument" {
+		message = "append grows " + destination + " in place; assign the result back to " + destination + " first, or pass " + literal
+	}
+	rejectType(context, appendSpan(call), message, placementDetail())
+	return false
+}
