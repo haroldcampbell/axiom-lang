@@ -57,7 +57,7 @@ fn Decode(format Format, data[] byte, maxStringBytes int, maxNesting int) -> Dec
 	return DecodeResult{ Status: Status.Unsupported}
 }
 
-fn EncodeStream(format Format, records[] Record, maxFrameBytes int, maxTotalBytes int) -> ([] byte, bool) {
+fn EncodeStream(format Format, records mut []Record, maxFrameBytes int, maxTotalBytes int) -> ([] byte, bool) {
 	if maxFrameBytes < 0 || maxTotalBytes < 0 { return[] byte {}, false}
 	var output[] byte = [] byte {}
 	for index := 0; index < len(records); index ++ {
@@ -66,7 +66,7 @@ fn EncodeStream(format Format, records[] Record, maxFrameBytes int, maxTotalByte
 		frame, ok = Encode(format, records[index])
 		if ! ok || len(frame) > maxFrameBytes || len(output) + 4 + len(frame) > maxTotalBytes { return[] byte {}, false}
 		output = append(output, byte((len(frame) >> 24) & 255), byte((len(frame) >> 16) & 255), byte((len(frame) >> 8) & 255), byte(len(frame) & 255))
-		output = appendBytes(output, frame)
+		output = appendBytes(mut output, frame)
 	}
 	return output, true
 }
@@ -109,13 +109,13 @@ fn DecodeStream(format Format, data[] byte, limits Limits) -> StreamResult{
 
 fn encodeProtobuf(record Record) -> [] byte {
 	var output[] byte = [] byte {}
-	output = appendVarint(output, 8)
-	output = appendVarint(output, int(record.ID) & 4294967295)
-	output = appendVarint(output, 18)
-	output = appendVarint(output, len(record.Name))
-	output = appendBytes(output, [] byte(record.Name))
-	output = appendVarint(output, 24)
-	if record.Active{ output = appendVarint(output, 1)} else { output = appendVarint(output, 0)}
+	output = appendVarint(mut output, 8)
+	output = appendVarint(mut output, int(record.ID) & 4294967295)
+	output = appendVarint(mut output, 18)
+	output = appendVarint(mut output, len(record.Name))
+	output = appendBytes(mut output, [] byte(record.Name))
+	output = appendVarint(mut output, 24)
+	if record.Active{ output = appendVarint(mut output, 1)} else { output = appendVarint(mut output, 0)}
 	return output
 }
 
@@ -161,7 +161,7 @@ fn decodeProtobuf(data[] byte, maxString int) -> DecodeResult{
 	return DecodeResult{ Record: record, Status: Status.OK}
 }
 
-fn appendVarint(output[] byte, value int) -> [] byte {
+fn appendVarint(output mut []byte, value int) -> [] byte {
 	var result[] byte = output
 	var remaining int = value
 	for remaining >= 128 {
@@ -217,16 +217,16 @@ fn skipProtobuf(data[] byte, cursor int, kind int) -> (int, bool) {
 
 fn encodeMessagePack(record Record) -> [] byte {
 	var output[] byte = [] byte { 131}
-	output = appendString(output, "id")
+	output = appendString(mut output, "id")
 	output = append(output, 210, byte((int(record.ID) >> 24) & 255), byte((int(record.ID) >> 16) & 255), byte((int(record.ID) >> 8) & 255), byte(record.ID & 255))
-	output = appendString(output, "name")
-	output = appendString(output, record.Name)
-	output = appendString(output, "active")
+	output = appendString(mut output, "name")
+	output = appendString(mut output, record.Name)
+	output = appendString(mut output, "active")
 	if record.Active{ output = append(output, 195)} else { output = append(output, 194)}
 	return output
 }
 
-fn appendString(output[] byte, value text) -> [] byte {
+fn appendString(output mut []byte, value text) -> [] byte {
 	let length int = len(value)
 	var result[] byte = output
 	if length < 32 {
@@ -238,7 +238,7 @@ fn appendString(output[] byte, value text) -> [] byte {
 	} else {
 		result = append(result, 219, byte((length >> 24) & 255), byte((length >> 16) & 255), byte((length >> 8) & 255), byte(length & 255))
 	}
-	return appendBytes(result, [] byte(value))
+	return appendBytes(mut result, [] byte(value))
 }
 
 fn decodeMessagePack(data[] byte, maxString int, maxNesting int) -> DecodeResult{
@@ -380,19 +380,19 @@ fn encodeGob(record Record) -> [] byte {
 	var value[] byte = [] byte { 255, 128}
 	if record.ID != 0 {
 		value = append(value, 1)
-		value = appendGobUint(value, encodeSigned(int(record.ID)))
+		value = appendGobUint(mut value, encodeSigned(int(record.ID)))
 	}
 	if record.Name != "" {
 		value = append(value, 1)
-		value = appendGobUint(value, len(record.Name))
-		value = appendBytes(value, [] byte(record.Name))
+		value = appendGobUint(mut value, len(record.Name))
+		value = appendBytes(mut value, [] byte(record.Name))
 	}
 	if record.Active{
 		value = append(value, 1, 1)
 	}
 	value = append(value, 0)
-	output = appendGobUint(output, len(value))
-	return appendBytes(output, value)
+	output = appendGobUint(mut output, len(value))
+	return appendBytes(mut output, value)
 }
 
 fn decodeGob(data[] byte, maxString int) -> DecodeResult{
@@ -444,7 +444,7 @@ fn decodeGob(data[] byte, maxString int) -> DecodeResult{
 	return DecodeResult{ Status: Status.Malformed}
 }
 
-fn appendGobUint(output[] byte, value int) -> [] byte {
+fn appendGobUint(output mut []byte, value int) -> [] byte {
 	if value < 128 { return append(output, byte(value & 255))}
 	var bytes[] byte = [] byte {}
 	var remaining int = value
@@ -483,7 +483,7 @@ fn gobPrefix() -> [] byte {
 	return[] byte { 46, 127, 3, 1, 1, 6, 82, 101, 99, 111, 114, 100, 1, 255, 128, 0, 1, 3, 1, 2, 73, 68, 1, 4, 0, 1, 4, 78, 97, 109, 101, 1, 12, 0, 1, 6, 65, 99, 116, 105, 118, 101, 1, 2, 0, 0, 0}
 }
 
-fn appendBytes(output[] byte, value[] byte) -> [] byte {
+fn appendBytes(output mut []byte, value[] byte) -> [] byte {
 	var result[] byte = output
 	for index := 0; index < len(value); index ++ { result = append(result, value[index])}
 	return result

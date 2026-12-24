@@ -103,16 +103,42 @@ fn relative(value text) -> bool { return localrunner.RelativeFile(value)}
 // generation returns the stages that build generation g of every product
 // with generation g-1: its runner runs its compiler. The seed is
 // generation 0.
+// stageZero builds the compiler and linker once with the seed, in the
+// seed's own artifact format. Generation 1 is then built by compiler-g0
+// and linked by linker-g0, so the seed runner only ever runs seed-format
+// artifacts and a change of artifact format needs no bridge (Idea 59).
+fn stageZero(runner json.Value, compilerSource text, timeout int) -> [] text {
+	let seedRunner text = "artifact:seed-runner"
+	return[] text {
+		processStage("linker-g0", "native", [] text { "preflight"}, [] text { "seed-runner", "seed-compiler", "native-active-sources"},
+		[] text { "linker-g0.axb"}, "seed-compiler", seedRunner,
+		[] text { "run", "artifact:seed-compiler", "--", "build", "-o", "artifact:linker-g0.axb", "source:" + name(runner, "linker")}, 0, timeout, 25, ""),
+		processStage("compiler-g0", "compiler", [] text { "preflight"}, [] text { "seed-runner", "seed-compiler", "compiler-active-sources"},
+		[] text { "compiler-g0.axb"}, "seed-compiler", seedRunner,
+		[] text { "run", "artifact:seed-compiler", "--", "build", "-o", "artifact:compiler-g0.axb", "source:" + compilerSource}, 0, timeout, 25, ""),
+	}
+}
+
 fn generation(g int, runner json.Value, compilerSource text, toolchainSource text, timeout int) -> [] text {
 	let suffix text = "-g" + raw.Decimal(g)
+	// Generation 1 runs on the seed runner with stage 0's compiler and
+	// linker; later generations run on the previous generation.
 	var hostRunner text = "seed-runner"
-	var hostCompiler text = "seed-compiler"
-	var after[] text = [] text { "preflight"}
+	var hostCompiler text = "compiler-g0.axb"
+	var payloadCompiler text = "compiler-g0.axb"
+	var hostLinker text = "linker-g0.axb"
+	var after[] text = [] text { "compiler-g0"}
+	var payloadAfter[] text = [] text { "compiler-g0"}
+	var linkAfter[] text = [] text { "linker-g0", "runner-payload" + suffix}
 	if g > 1 {
 		let previous text = "-g" + raw.Decimal(g - 1)
 		hostRunner = "axiom" + previous
 		hostCompiler = "compiler" + previous + ".axb"
+		payloadCompiler = "compiler" + suffix + ".axb"
+		hostLinker = "linker" + suffix + ".axb"
 		after = [] text { "runner" + previous + "-self-test", "compiler" + previous}
+		payloadAfter = [] text { "compiler" + suffix}
+		linkAfter = [] text { "linker" + suffix, "runner-payload" + suffix}
 	}
 	let runnerArtifact text = "artifact:" + hostRunner
 	let compilerArtifact text = "artifact:" + hostCompiler
@@ -122,17 +148,17 @@ fn generation(g int, runner json.Value, compilerSource text, toolchainSource tex
 	stages = append(stages, processStage("linker" + suffix, "native", after, [] text { hostRunner, hostCompiler, "native-active-sources"},
 	[] text { "linker" + suffix + ".axb"}, hostCompiler, runnerArtifact,
 	[] text { "run", compilerArtifact, "--", "build", "-o", "artifact:linker" + suffix + ".axb", "source:" + name(runner, "linker")}, 0, timeout, 25, ""))
-	// The native backend lowers only ABF v3 (M55 I2), so this generation's
-	// own compiler builds the runner payload: the previous generation's
-	// may predate ABF v3. The compiler frames the artifact itself, so
-	// every generation publishes the same bytes.
-	stages = append(stages, processStage("runner-payload" + suffix, "native", [] text { "compiler" + suffix},
-	[] text { hostRunner, "compiler" + suffix + ".axb", "native-active-sources"},
-	[] text { "runner" + suffix + ".axb"}, "compiler" + suffix + ".axb", runnerArtifact,
-	[] text { "run", "artifact:compiler" + suffix + ".axb", "--", "build", "-o", "artifact:runner" + suffix + ".axb", "source:" + name(runner, "source")}, 0, timeout, 25, ""))
-	stages = append(stages, processStage("runner" + suffix, "native", [] text { "linker" + suffix, "runner-payload" + suffix},
-	[] text { hostRunner, "linker" + suffix + ".axb", "runner" + suffix + ".axb"}, [] text { "axiom" + suffix}, "linker" + suffix + ".axb", runnerArtifact,
-	[] text { "run", "artifact:linker" + suffix + ".axb", "--", "build", "-o", "artifact:axiom" + suffix, "artifact:runner" + suffix + ".axb"}, 0, timeout, 25,
+	// The runner payload must be in the new format, so a compiler that
+	// emits it builds the payload: compiler-g0 for generation 1, and each
+	// later generation's own compiler. The compiler frames the artifact
+	// itself, so every generation publishes the same bytes.
+	stages = append(stages, processStage("runner-payload" + suffix, "native", payloadAfter,
+	[] text { hostRunner, payloadCompiler, "native-active-sources"},
+	[] text { "runner" + suffix + ".axb"}, payloadCompiler, runnerArtifact,
+	[] text { "run", "artifact:" + payloadCompiler, "--", "build", "-o", "artifact:runner" + suffix + ".axb", "source:" + name(runner, "source")}, 0, timeout, 25, ""))
+	stages = append(stages, processStage("runner" + suffix, "native", linkAfter,
+	[] text { hostRunner, hostLinker, "runner" + suffix + ".axb"}, [] text { "axiom" + suffix}, hostLinker, runnerArtifact,
+	[] text { "run", "artifact:" + hostLinker, "--", "build", "-o", "artifact:axiom" + suffix, "artifact:runner" + suffix + ".axb"}, 0, timeout, 25,
 	",\"executableOutputs\":[" + q("axiom" + suffix) + "]"))
 	stages = append(stages, processStage("runner" + suffix + "-self-test", "native", [] text { "runner" + suffix}, [] text { "axiom" + suffix},
 	[] text { "runner" + suffix + "-self-test.status"}, "axiom" + suffix, "artifact:axiom" + suffix, selfArgs, number(selfTest, "exit"), 30000, 10,
@@ -214,6 +240,8 @@ fn Expand(recipe json.Value) -> (text, text) {
 	let timeout int = 300000
 	var stages[] text = [] text { "{\"id\":\"preflight\",\"kind\":\"preflight\",\"needs\":[],\"inputs\":[\"working-source\",\"changed-inputs\"]," +
 		"\"outputs\":[\"source-inventory\",\"focused-test-plan\"],\"builder\":\"qualified-toolchain\",\"timeoutMs\":900000,\"memoryFloorPercent\":25}"}
+	let zero[] text = stageZero(runner, compilerSource, timeout)
+	for index := 0; index < len(zero); index ++ { stages = append(stages, zero[index])}
 	for g := 1; g <= fixedPoint + 1; g ++ {
 		let built[] text = generation(g, runner, compilerSource, toolchainSource, timeout)
 		if len(built) == 0 { return "", "bootstrap.products.runner.selfTest must declare args and exit"}
@@ -497,7 +525,7 @@ fn BuildGraph(loaded Loaded) -> (Graph, text) {
 			AssemblerRunner: name(action, "runner"), AssemblerCompiler: name(action, "compiler"), ExecutableOutputs: executableOutputs,
 			Environment: environment, ReceiptFile: receiptFile, ReceiptText: name(receipt, "contents"), EqualArtifacts: equalArtifacts}
 	}
-	let plan, invalid = localrunner.PlanJobs(jobs, slots)
+	let plan, invalid = localrunner.PlanJobs(mut jobs, slots)
 	if invalid != "" { return Graph{}, invalid}
 	var ordered[] Stage = [] Stage{}
 	for index := 0; index < len(plan.Jobs); index ++ { ordered = append(ordered, authored[plan.Jobs[index].ID])}

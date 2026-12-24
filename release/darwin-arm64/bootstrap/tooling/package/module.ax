@@ -69,7 +69,7 @@ type Pending struct {
 	Via text
 }
 
-type CompileSource = fn(text, text, [] frontend.PackagePolicy, text, frontend.BuildOptions) -> int
+type CompileSource = fn(text, text, mut []frontend.PackagePolicy, text, frontend.BuildOptions) -> int
 
 fn BuildCommand(args[] text, compileSource CompileSource, checkSource CompileSource) -> int {
 	var output text = ""
@@ -158,7 +158,7 @@ fn BuildCommand(args[] text, compileSource CompileSource, checkSource CompileSou
 	let options frontend.BuildOptions = frontend.BuildOptions{ Managed: managedOutput(output), Hints: hints != "off"}
 	var status int = 0
 	if ! raw.IsDir(input) {
-		status = compileSource(input, output, [] frontend.PackagePolicy{}, scopePolicy, options)
+		status = compileSource(input, output, mut []frontend.PackagePolicy{}, scopePolicy, options)
 	} else { status = buildLockedPackageWithOptions(input, "", "", output, cache, locked || offline, locked, scopePolicy, options, compileSource)}
 	if status == 0 { emitBuildAdvice(options)}
 	return status
@@ -576,7 +576,7 @@ fn resolve(root text, repository text, requestedCache text) -> int {
 			pending = append(pending, Pending{ Dependency: child, Via: item.Via + " -> " + child.Alias})
 		}
 	}
-	records = sortLockedRecords(records)
+	records = sortLockedRecords(mut records)
 	if cache == "" { cache = raw.PathJoin(raw.PathJoin(root, ".axiom"), "cache")}
 	for packageIndex := locals; packageIndex < len(packages); packageIndex ++ {
 		if ! seedPackage(cache, packages[packageIndex]) { return reject("could not seed package cache")}
@@ -678,28 +678,28 @@ fn buildLockedPackageWithOptions(requestedRoot text, file text, replaced text, o
 	// Compile every package where it already lives. The root package and each
 	// locked payload were listed and validated by readPackage, so diagnostics
 	// name the files the user can open rather than a temporary copy.
-	let policies[] frontend.PackagePolicy = packagePolicies(packages, records)
+	let policies[] frontend.PackagePolicy = packagePolicies(mut packages, records)
 	for index := 0; index < locals; index ++ {
 		var shown text = displayRoot(packages[index].Root)
 		if index == 0 { shown = displayRoot(requestedRoot)}
-		policies[index].Edges = missingEdges(packages[index], shown, policies[index].Edges)
+		policies[index].Edges = missingEdges(packages[index], shown, mut policies[index].Edges)
 	}
 	let sourceRoot text = packageSourceRoot(rootPackage)
 	options.SourceRoot = sourceRoot
-	if file == "*" { return compileModules(rootPackage, sourceRoot, policies, options, compileSource)}
+	if file == "*" { return compileModules(rootPackage, sourceRoot, mut policies, options, compileSource)}
 	var entry text = file
 	if entry == "" { entry = raw.PathJoin(sourceRoot, "main.ax")}
 	if ! raw.IsRegular(entry) {
 		cli.Err(root + ":1:1: AX104: expected src/main.ax with an executable main declaration\n")
 		return 1
 	}
-	return compileSource(entry, output, policies, scopePolicy, options)
+	return compileSource(entry, output, mut policies, scopePolicy, options)
 }
 
 // compileModules compiles one file of each module, so a library without
 // main.ax and modules that nothing imports are checked too. A file brings
 // the rest of its module with it. The first failure ends the check.
-fn compileModules(data PackageData, sourceRoot text, policies[] frontend.PackagePolicy, options frontend.BuildOptions, compileSource CompileSource) -> int {
+fn compileModules(data PackageData, sourceRoot text, policies mut []frontend.PackagePolicy, options frontend.BuildOptions, compileSource CompileSource) -> int {
 	let seen map[text] bool = make(map[text] bool)
 	// Each compile reports the advice for the modules it loads; keep one copy.
 	var advice[] diagnostics.Advisory = [] diagnostics.Advisory{}
@@ -710,7 +710,7 @@ fn compileModules(data PackageData, sourceRoot text, policies[] frontend.Package
 		if seen[module]{ continue}
 		seen[module] = true
 		options.Advice = [] diagnostics.Advisory{}
-		let status int = compileSource(raw.PathJoin(sourceRoot, data.Files[index]), "", policies, "", options)
+		let status int = compileSource(raw.PathJoin(sourceRoot, data.Files[index]), "", mut policies, "", options)
 		if status != 0 { return status}
 		for item := 0; item < len(options.Advice); item ++ {
 			let key text = options.Advice[item].Path + "\x00" + raw.Decimal(options.Advice[item].Start) + "\x00" + options.Advice[item].Kind
@@ -804,13 +804,13 @@ fn Missing(data PackageData) -> [] text {
 
 // missingEdges adds an edge without a target for each missing dependency,
 // so the compiler can report what the nearby search found.
-fn missingEdges(data PackageData, shown text, edges[] frontend.PackageEdge) -> [] frontend.PackageEdge{
+fn missingEdges(data PackageData, shown text, edges mut []frontend.PackageEdge) -> [] frontend.PackageEdge{
 	let missing[] text = Missing(data)
 	if len(missing) == 0 { return edges}
 	let matches, stopped = nearby.Search(data.Root)
 	var result[] frontend.PackageEdge = edges
 	for index := 0; index < len(missing); index ++ {
-		let named[] nearby.Match = nearby.Named(matches, missing[index])
+		let named[] nearby.Match = nearby.Named(mut matches, missing[index])
 		var candidates[] text = [] text {}
 		for item := 0; item < len(named); item ++ { candidates = append(candidates, named[item].Path)}
 		var hint text = ""
@@ -851,7 +851,6 @@ fn ShellWord(value text) -> text {
 	return result + "'"
 }
 
-// CheckCommand checks a package and its dependencies without an artifact.
 // CheckCommand checks a package folder, or with --hints a file. The compiler
 // checks a file without --hints itself.
 fn CheckCommand(args[] text, compileSource CompileSource, checkHintsOn fn(text) -> int, checkHintsOff fn(text) -> int) -> int {
@@ -939,7 +938,7 @@ fn firstFolder(path text) -> text {
 	return path[: slash]
 }
 
-fn packagePolicies(packages[] PackageData, records[] LockedRecord) -> [] frontend.PackagePolicy{
+fn packagePolicies(packages mut []PackageData, records[] LockedRecord) -> [] frontend.PackagePolicy{
 	var policies[] frontend.PackagePolicy = [] frontend.PackagePolicy{}
 	for packageIndex := 0; packageIndex < len(packages); packageIndex ++ {
 		let item PackageData = packages[packageIndex]
@@ -1376,7 +1375,7 @@ fn seedPackage(cache text, packageData PackageData) -> bool {
 	return ok && copied.Digest == packageData.Digest
 }
 
-fn sortLockedRecords(records[] LockedRecord) -> [] LockedRecord{
+fn sortLockedRecords(records mut []LockedRecord) -> [] LockedRecord{
 	var keys[] text = [] text {}
 	for index := 0; index < len(records); index ++ { keys = append(keys, records[index].Package + "\x00" + records[index].Release)}
 	keys = raw.SortText(keys)
