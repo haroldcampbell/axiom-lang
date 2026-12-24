@@ -1,0 +1,36 @@
+module main
+
+use std.authority
+use std.cli
+use std.store
+use std.trace
+
+// 6611: a handler that throws on its second event stops only its own
+// observer: the body runs on unchanged and the outer observer sees every
+// event.
+
+type Stop struct {
+	Seen i32
+}
+
+fn main() -> i32 {
+	let seen[] i32 = [] i32 { 0}
+	let fragile fn(trace.Event) = fn(event trace.Event) {
+		seen[0] = seen[0] + 1
+		if seen[0] == 2 { throw Stop{ Seen: seen[0]}}
+	}
+	let outerSeen[] i32 = [] i32 { 0}
+	let counting fn(trace.Event) = fn(event trace.Event) {
+		outerSeen[0] = outerSeen[0] + 1
+	}
+	let outer = trace.Observe(trace.Selection{ Scopes: [] trace.SystemScope{ trace.SystemScope.Store}}, counting, fn() {
+		let report = trace.Observe(trace.Selection{ Scopes: [] trace.SystemScope{ trace.SystemScope.Store}}, fragile, fn() {
+			let first = store.Read(authority.Capability{}, "m66-a")
+			let second = store.Read(authority.Capability{}, "m66-b")
+			cli.Out($"body finished ${first.Status == second.Status}\n")
+		})
+		if report.Status == trace.Status.HandlerFailed{ cli.Out($"handler failed after ${seen[0]}\n")}
+	})
+	cli.Out($"outer saw ${outerSeen[0]} delivered ${outer.Delivered} ${outer.Status == trace.Status.Observed}\n")
+	return 0
+}

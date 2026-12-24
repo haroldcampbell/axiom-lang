@@ -1,0 +1,314 @@
+module m66ScopeEventHandlers
+use std.test
+use fixture_support
+
+fn stage() {
+	fixture_support.Stage("m66-scope-event-handlers", "m66")
+}
+
+// runOutput builds source, runs it and compares stdout with the expected file.
+fn runOutput(source text, expected text) {
+	fixture_support.Run([] text { "build", "-o", "case.axb", source}, 0)
+	let ran test.CommandResult = fixture_support.Run([] text { "run", "case.axb"}, 0)
+	let wanted text = fixture_support.ReadFixtureText(expected)
+	fixture_support.Require(ran.Stdout == wanted, "output of " + source + ":\n" + ran.Stdout + "\nexpected:\n" + wanted)
+	test.Assert(raw.Remove("case.axb"))
+}
+
+// jsonCheck runs check with json-v1 diagnostics and the given exit status.
+fn jsonCheck(args[] text, expected i32) -> test.CommandResult{
+	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: args[:], Environment: [] text { "AXIOM_DIAGNOSTIC_FORMAT=json-v1"}})
+	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+	"expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) + "\nstderr: " + result.Stderr)
+	return result
+}
+
+// wrongHandler writes a program whose handler has the given signature. The
+// test writes it because the formatter type-checks, so a file that must fail
+// type checking cannot be a checked-in fixture.
+fn wrongHandler(path text, signature text) {
+	fixture_support.WriteText(path, "module main\nuse std.trace\n\nfn handler" + signature + "\n\n" +
+	"fn main() -> i32 {\n\ttrace.Observe(trace.Selection{Scopes: []trace.SystemScope{trace.SystemScope.Store}}, handler, fn() {})\n" +
+	"\treturn 0\n}\n")
+}
+
+// Case 6601: the std.trace types, backing texts and zero values; a handler
+// with the wrong signature is AX102 at the Observe call.
+fn TestM66Case6601Types() {
+	stage()
+	runOutput("m66/6601-types.ax", "m66/6601-types.expected")
+	let signatures[] text = [] text {
+		"(event trace.Event) -> bool { return true }",
+		"(event text) {}",
+		"(event trace.Event, extra i32) {}",
+	}
+	for index := 0; index < len(signatures); index ++ {
+		let path text = "wrong-handler-" + raw.Decimal(index) + ".ax"
+		wrongHandler(path, signatures[index])
+		let rejected test.CommandResult = fixture_support.Run([] text { "check", path}, 1)
+		fixture_support.RequireText(rejected.Stderr, "AX102")
+		fixture_support.RequireText(rejected.Stderr, "fn(stdlib.trace.Event)->()")
+	}
+}
+
+// Case 6602: a handler's effects are checked at the call to Observe. From a
+// group that rejects filesystem, a filesystem handler is AX106; from
+// unrestricted main, the same handler builds even when the body calls a
+// group that rejects filesystem.
+fn TestM66Case6602HandlerEffects() {
+	stage()
+	fixture_support.WriteText("rejected-handler.ax", "module main\nuse std.fs\nuse std.trace\n\n" +
+	"fn record(event trace.Event) {\n\tfs.Append(\"m66-audit.log\", []byte(event.Operation))\n}\n\nfn work() {}\n\n" +
+	"@rejected_scopes(\"filesystem\") {\n\tfn Audited() {\n" +
+	"\t\ttrace.Observe(trace.Selection{Scopes: []trace.SystemScope{trace.SystemScope.Network}}, record, work)\n\t}\n}\n\n" +
+	"fn main() -> i32 {\n\tAudited()\n\treturn 0\n}\n")
+	let rejected test.CommandResult = fixture_support.Run([] text { "check", "rejected-handler.ax"}, 1)
+	fixture_support.RequireText(rejected.Stderr,
+	"AX106: scope gate rejects filesystem via main.Audited -> stdlib.trace.Observe -> main.record -> stdlib.fs.Append")
+	runOutput("m66/6602-accepted-handler.ax", "m66/6602-accepted-handler.expected")
+}
+
+// Case 6603: a handler from a record field or a call result cannot be
+// resolved, so an executable policy rejects it as an unresolved callback.
+fn TestM66Case6603UnresolvedHandler() {
+	stage()
+	let sources[] text = [] text { "m66/6603-field-handler.ax", "m66/6603-returned-handler.ax"}
+	for index := 0; index < len(sources); index ++ {
+		let rejected test.CommandResult = jsonCheck([] text { "check", "--scope-policy", "m66/6603-policy.json", sources[index]}, 1)
+		fixture_support.RequireText(rejected.Stderr, "\"code\":\"AX106\"")
+		fixture_support.RequireText(rejected.Stderr, "\"reason\":\"unresolvedCallback\"")
+		fixture_support.RequireText(rejected.Stderr, "scope gate rejects unknown.callback")
+	}
+}
+
+// Case 6604: the scope report lists the handler's effect under the
+// registering root through stdlib.trace.Observe; std.trace adds no adapter.
+fn TestM66Case6604ScopeReport() {
+	stage()
+	let report test.CommandResult = fixture_support.Run([] text {
+		"check", "--scope-report", "--scope-root", "main.main", "m66/6604-scope-report.ax",
+	}, 0)
+	fixture_support.RequireText(report.Stdout, "\"effect\":\"filesystem\"")
+	fixture_support.RequireText(report.Stdout, "\"target\":\"stdlib.trace.Observe\"")
+	fixture_support.RequireText(report.Stdout, "\"target\":\"main.record\"")
+	fixture_support.Run([] text { "build", "-o", "report.axb", "m66/6604-scope-report.ax"}, 0)
+	let inspected test.CommandResult = fixture_support.Run([] text { "inspect", "report.axb"}, 0)
+	// The only adapter row is the handler's fs.Append.
+	fixture_support.RequireText(inspected.Stdout, "adapters 1\n")
+	fixture_support.RequireText(inspected.Stdout, "\n  stdlib.fs.Append filesystem result ")
+}
+
+// Case 6606: invalid selections return InvalidSelection without running the
+// body; eight scopes with capacity 65536 run it.
+fn TestM66Case6606InvalidSelection() {
+	stage()
+	runOutput("m66/6606-invalid-selection.ax", "m66/6606-invalid-selection.expected")
+}
+
+// Case 6619: an AX106 call chain lists only the calls on the path, not the
+// calls the function made before it (scope paths are copied, not appended in
+// place).
+fn TestM66Case6619ChainWithoutSiblings() {
+	fixture_support.WriteText("siblings.ax", "module main\nuse std.fs\n\n" +
+	"fn record() {\n\tfs.Append(\"m66.log\", []byte(\"x\"))\n}\n\nfn numbers() -> i32 {\n\treturn 1\n}\n\n" +
+	"fn apply(callback fn()) {\n\tcallback()\n}\n\n" +
+	"@rejected_scopes(\"filesystem\") {\n\tfn Audited() {\n\t\tlet n i32 = numbers()\n\t\tapply(record)\n\t}\n}\n\n" +
+	"fn main() -> i32 {\n\tAudited()\n\treturn 0\n}\n")
+	let rejected test.CommandResult = fixture_support.Run([] text { "check", "siblings.ax"}, 1)
+	fixture_support.RequireText(rejected.Stderr,
+	"scope gate rejects filesystem via main.Audited -> main.apply -> main.record -> stdlib.fs.Append\n")
+}
+
+// Case 6620: a function value from a record field passed to any
+// standard-library function is an unresolved callback under a policy.
+fn TestM66Case6620StandardLibraryFieldCallback() {
+	stage()
+	let rejected test.CommandResult = jsonCheck([] text {
+		"check", "--scope-policy", "m66/6603-policy.json", "m66/6620-std-field-callback.ax",
+	}, 1)
+	fixture_support.RequireText(rejected.Stderr, "\"reason\":\"unresolvedCallback\"")
+}
+
+// member is the raw JSON of an object's field.
+fn member(source text, wanted text) -> text {
+	let fields, ok = raw.JSONObject(source)
+	fixture_support.Require(ok, "invalid JSON object: " + source)
+	for index := 0; index + 1 < len(fields); index += 2 {
+		if fields[index] == wanted { return fields[index + 1]}
+	}
+	return ""
+}
+
+fn stringMember(source text, wanted text) -> text {
+	let value, ok = raw.JSONString(member(source, wanted))
+	fixture_support.Require(ok, "expected string field " + wanted + " in " + source)
+	return value
+}
+
+// tracedRun builds source and runs it under an external scope trace of the
+// given roots and scopes, written to output; it returns the run's stdout.
+fn tracedRun(source text, roots text, scopes text, output text) -> text {
+	fixture_support.WriteText("trace-config.json", "{\"roots\":" + roots + ",\"scopes\":" + scopes +
+	",\"maxEvents\":256,\"output\":\"" + output + "\"}")
+	fixture_support.Run([] text { "build", "-o", "traced.axb", source}, 0)
+	let ran test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "run", "traced.axb"},
+		Environment: [] text { "AXIOM_SCOPE_TRACE_CONFIG=trace-config.json"}})
+	fixture_support.Require(ran.Outcome == test.CommandOutcome.Exited && ran.ExitStatus == 0, "traced run failed: " + ran.Stderr)
+	test.Assert(raw.Remove("traced.axb"))
+	return ran.Stdout
+}
+
+// traceEvents lists the operation events of an exported trace.
+fn traceEvents(output text) -> [] text {
+	let document, read = raw.ReadText(output, 1048576)
+	fixture_support.Require(read, "missing trace " + output)
+	let events, ok = raw.JSONArray(member(document, "events"))
+	fixture_support.Require(ok, "trace without events: " + document)
+	var operations[] text = [] text {}
+	for index := 0; index < len(events); index ++ {
+		if member(events[index], "operation") != "" { operations = append(operations, events[index])}
+	}
+	return operations
+}
+
+// traceLine writes a trace event as the 6605 handler prints one, without
+// its attempt id.
+fn traceLine(event text) -> text {
+	var line text = "attempt"
+	if stringMember(event, "event") == "operation.result" { line = "result"}
+	line = line + " " + stringMember(event, "scope") + " " + stringMember(event, "operation")
+	if line[0] == 'r' { line = line + " " + stringMember(event, "outcome")}
+	let status text = member(event, "status")
+	if status != "" { line = line + " status " + status}
+	return line
+}
+
+// withoutIds drops each line's leading attempt id and the lines after the
+// events.
+fn withoutIds(output text) -> [] text {
+	var lines[] text = [] text {}
+	var start int = 0
+	for index := 0; index < len(output); index ++ {
+		if output[index] == '\n' {
+			let line text = output[start: index]
+			var space int = 0
+			for space < len(line) && line[space] != ' ' { space += 1}
+			if space < len(line) && line[0] >= '0' && line[0] <= '9' { lines = append(lines, line[space + 1:])}
+			start = index + 1
+		}
+	}
+	return lines
+}
+
+// Case 6605: events arrive in M64's order, and the handler's sequence
+// equals the external trace of the same body.
+fn TestM66Case6605Order() {
+	stage()
+	runOutput("m66/6605-order.ax", "m66/6605-order.expected")
+	let observed text = tracedRun("m66/6605-order.ax", "[\"main.Work\"]",
+	"[\"store\",\"network\",\"filesystem\",\"database\",\"process\",\"process.exec\",\"host\",\"crypto.random\"]", "trace-6605.json")
+	let handler[] text = withoutIds(observed)
+	let events[] text = traceEvents("trace-6605.json")
+	fixture_support.Require(len(handler) == 8 && len(events) == 8, "expected 8 events each:\n" + observed)
+	for index := 0; index < len(events); index ++ {
+		let traced text = traceLine(events[index])
+		fixture_support.Require(traced == handler[index], "event " + raw.Decimal(index) + ": trace " + traced + ", handler " + handler[index])
+	}
+}
+
+// Case 6607: no event before or after Observe, none from the handler's own
+// adapter call; an external trace still records that call, through the
+// handler.
+fn TestM66Case6607HandlerEffects() {
+	stage()
+	runOutput("m66/6607-handler-effects.ax", "m66/6607-handler-effects.expected")
+	let observed text = tracedRun("m66/6607-handler-effects.ax", "[\"main.main\"]", "[\"filesystem\"]", "trace-6607.json")
+	fixture_support.Require(observed == fixture_support.ReadFixtureText("m66/6607-handler-effects.expected"), "traced output:\n" + observed)
+	let events[] text = traceEvents("trace-6607.json")
+	var appends int = 0
+	for index := 0; index < len(events); index ++ {
+		if stringMember(events[index], "operation") == "stdlib.fs.Append" {
+			fixture_support.RequireText(member(events[index], "callPath"), "\"main.Work\",\"stdlib.fs.ReadText\"")
+			fixture_support.RequireText(member(events[index], "callPath"), "\"main.record\",\"stdlib.fs.Append\"]")
+			appends += 1
+		}
+	}
+	fixture_support.Require(appends == 4, "expected two traced fs.Append calls, each an attempt and a result; got " + raw.Decimal(appends))
+}
+
+// Case 6608: nested observers, outermost first, and a ninth Observe.
+fn TestM66Case6608NestedObservers() {
+	stage()
+	runOutput("m66/6608-nested.ax", "m66/6608-nested.expected")
+}
+
+// Case 6609: events inside a protected call arrive after it returns, marked
+// Delayed, and observation runs no collection inside it.
+fn TestM66Case6609ProtectedDelivery() {
+	stage()
+	runOutput("m66/6609-protected.ax", "m66/6609-protected.expected")
+	fixture_support.Run([] text { "build", "-o", "protected.axb", "m66/6609-protected.ax"}, 0)
+	let ran test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "run", "protected.axb"},
+		Environment: [] text { "AXIOM_VM_HEAP=trace"}})
+	fixture_support.RequireText(ran.Stderr, "heap: collections 0 ")
+	test.Assert(raw.Remove("protected.axb"))
+}
+
+// Case 6610: capacity bounds the kept events; the rest are dropped.
+fn TestM66Case6610Capacity() {
+	stage()
+	runOutput("m66/6610-capacity.ax", "m66/6610-capacity.expected")
+}
+
+// Case 6611: a failing handler stops only its observer.
+fn TestM66Case6611HandlerFailure() {
+	stage()
+	runOutput("m66/6611-handler-failure.ax", "m66/6611-handler-failure.expected")
+}
+
+// Case 6612: the body's exception reaches the caller's try.
+fn TestM66Case6612BodyThrows() {
+	stage()
+	runOutput("m66/6612-body-throws.ax", "m66/6612-body-throws.expected")
+}
+
+// heapCounts keeps the heap report's allocation and collection counts,
+// before its timings, and its trace hook count.
+fn heapCounts(source text) -> text {
+	fixture_support.Run([] text { "build", "-o", "counted.axb", source}, 0)
+	let ran test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "run", "counted.axb"},
+		Environment: [] text { "AXIOM_VM_HEAP=report"}})
+	test.Assert(raw.Remove("counted.axb"))
+	var counts text = ""
+	var start int = 0
+	for index := 0; index < len(ran.Stderr); index ++ {
+		if ran.Stderr[index] == '\n' {
+			let line text = ran.Stderr[start: index]
+			var end int = 0
+			for end + 6 <= len(line) && line[end: end + 6] != " gc-ms" { end += 1}
+			if end + 6 <= len(line) { counts = counts + line[: end] + "\n"}
+			if len(line) > 22 && line[: 22] == "heap: trace-hook-calls" { counts = counts + line + "\n"}
+			start = index + 1
+		}
+	}
+	return counts
+}
+
+// Case 6613: untraced runs allocate the same with or without std.trace and
+// enter no hook; an observed run enters one hook a call inside Observe.
+fn TestM66Case6613CostWhenOff() {
+	stage()
+	let untraced text = heapCounts("m66/6613-untraced.ax")
+	let imports text = heapCounts("m66/6613-imports-trace.ax")
+	fixture_support.Require(untraced == imports, "untraced:\n" + untraced + "\nimports std.trace:\n" + imports)
+	fixture_support.RequireText(untraced, "heap: trace-hook-calls 0\n")
+	fixture_support.RequireText(heapCounts("m66/6613-hook-calls.ax"), "heap: trace-hook-calls 4\n")
+}
+
+// Case 6614: no secrets in events, a fresh path for every event, and a
+// path deeper than 16 cut and marked partial.
+fn TestM66Case6614PrivacyAndPaths() {
+	stage()
+	runOutput("m66/6614-privacy.ax", "m66/6614-privacy.expected")
+	fixture_support.Require(!raw.TextContains(fixture_support.ReadFixtureText("m66/6614-privacy.expected"), "secret"), "an event holds a secret")
+}

@@ -1,0 +1,40 @@
+module main
+use std.authority
+use std.cli
+use std.fs
+use std.http
+use std.trace
+
+// 6614: no event field holds a path, URL, token or payload; a handler that
+// changes its event's call path does not change the next event's; a
+// call path deeper than 16 is cut to 16 and marked partial.
+fn show(event trace.Event) {
+	var line text = event.Operation
+	for index := 0; index < len(event.CallPath); index ++ {
+		line = line + " " + event.CallPath[index]
+	}
+	cli.Out($"${line} status=${event.Status} partial=${event.PartialPath} length=${len(event.CallPath)}\n")
+	event.CallPath[0] = "changed-secret"
+}
+
+fn deep(level i32) {
+	if level < 20 {
+		deep(level + 1)
+	} else {
+		fs.ReadText("m66-secret-path-token", 16)
+	}
+}
+
+fn Work() {
+	fs.ReadText("m66-secret-path-token", 16)
+	http.Fetch(authority.Capability{}, http.ClientRequest{ URL: "https://secret.example/token", Body: [] byte("secret-payload")})
+}
+
+fn main() -> i32 {
+	let selection = trace.Selection{ Scopes: [] trace.SystemScope{ trace.SystemScope.Filesystem, trace.SystemScope.Network}}
+	trace.Observe(selection, show, Work)
+	trace.Observe(selection, show, fn() {
+		deep(1)
+	})
+	return 0
+}

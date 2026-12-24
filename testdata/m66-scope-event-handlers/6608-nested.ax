@@ -1,0 +1,41 @@
+module main
+use std.authority
+use std.cli
+use std.fs
+use std.store
+use std.trace
+
+// 6608: an event both observers select reaches the outer handler first; a
+// scope only the inner one selects reaches only the inner; a ninth nested
+// Observe returns TooManyObservers without running its body.
+fn outer(event trace.Event) {
+	if event.Phase == trace.Phase.Attempt{ cli.Out($"outer ${event.Operation}\n")}
+}
+
+fn inner(event trace.Event) {
+	if event.Phase == trace.Phase.Attempt{ cli.Out($"inner ${event.Operation}\n")}
+}
+
+fn quiet(event trace.Event) {}
+
+fn nest(level i32) {
+	let report = trace.Observe(trace.Selection{ Scopes: [] trace.SystemScope{ trace.SystemScope.Host}}, quiet, fn() {
+		if level < 9 {
+			nest(level + 1)
+		} else {
+			cli.Out("ninth body ran\n")
+		}
+	})
+	if report.Status == trace.Status.TooManyObservers{ cli.Out($"observer ${level}: too many\n")}
+}
+
+fn main() -> i32 {
+	trace.Observe(trace.Selection{ Scopes: [] trace.SystemScope{ trace.SystemScope.Filesystem}}, outer, fn() {
+		trace.Observe(trace.Selection{ Scopes: [] trace.SystemScope{ trace.SystemScope.Filesystem, trace.SystemScope.Store}}, inner, fn() {
+			fs.ReadText("m66-missing-file", 16)
+			store.Read(authority.Capability{}, "m66-a")
+		})
+	})
+	nest(1)
+	return 0
+}

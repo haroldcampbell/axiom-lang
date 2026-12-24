@@ -7332,7 +7332,7 @@ fn scopeRootReport(program FrontProgram, root FunctionInfo, rule ScopeRule, boun
 	let scan ScopeScan = ScopeScan{ Root: qualifiedFunction(root), Rule: rule, Visited: make(map[text] bool),
 		Seen: make(map[text] bool), Findings: [] text {}, Remaining: bound, Collect: true}
 	let rootEdge ScopeEdge = ScopeEdge{ Name: scan.Root, Path: root.Path, Start: root.NameStart, End: root.NameEnd}
-	checkScopeFunction(program, root, scan, mut []ScopeEdge{}, rootEdge, root.Source)
+	checkScopeFunction(program, root, scan, [] ScopeEdge{}, rootEdge, root.Source)
 	var findings text = "["
 	for index := 0; index < len(scan.Findings); index ++ {
 		if index > 0 { findings += ","}
@@ -7466,7 +7466,7 @@ fn checkComplexityRoot(program FrontProgram, function FunctionInfo) -> bool {
 fn checkScopeRoot(program FrontProgram, root FunctionInfo, rule ScopeRule) -> bool {
 	let scan ScopeScan = ScopeScan{ Root: qualifiedFunction(root), Rule: rule, Visited: make(map[text] bool)}
 	let edge ScopeEdge = ScopeEdge{ Name: scan.Root, Path: root.Path, Start: root.NameStart, End: root.NameEnd}
-	if ! checkScopeFunction(program, root, scan, mut []ScopeEdge{}, edge, root.Source) { return false}
+	if ! checkScopeFunction(program, root, scan, [] ScopeEdge{}, edge, root.Source) { return false}
 	if program.HasExceptionSyntax && program.ExceptionDiagnostics[root.Path + "\x00" + root.Name]{
 		return scopeFinding(program, scan, [] ScopeEdge{}, edge, root.Source, "diagnostics.emit", "")
 	}
@@ -7483,7 +7483,19 @@ fn scopeStep(scan ScopeScan, depth int) -> bool {
 	return true
 }
 
-fn checkScopeFunction(program FrontProgram, function FunctionInfo, scan ScopeScan, path mut []ScopeEdge, incoming ScopeEdge, callerSource text) -> bool {
+// scopePath returns path followed by edge in a new slice. append grows its
+// argument in place, so appending to the shared path would add every sibling
+// call to the chain of later findings.
+fn scopePath(path[] ScopeEdge, edge ScopeEdge) -> [] ScopeEdge{
+	var next[] ScopeEdge = [] ScopeEdge{}
+	for index := 0; index < len(path); index ++ {
+		let step ScopeEdge = path[index]
+		next = append(next, ScopeEdge{ Name: step.Name, Path: step.Path, Start: step.Start, End: step.End})
+	}
+	return append(next, edge)
+}
+
+fn checkScopeFunction(program FrontProgram, function FunctionInfo, scan ScopeScan, path[] ScopeEdge, incoming ScopeEdge, callerSource text) -> bool {
 	if ! scopeStep(scan, len(path)) { return true}
 	let key text = function.Path + "\x00" + function.Module + "." + function.Name
 	if scan.Visited[key]{ return true}
@@ -7499,7 +7511,7 @@ fn checkScopeFunction(program FrontProgram, function FunctionInfo, scan ScopeSca
 		return true
 	}
 	if standardScopeModule(function) { return true}
-	if ! checkScopeBody(program, function, function.Body, scan, mut path) { return false}
+	if ! checkScopeBody(program, function, function.Body, scan, path) { return false}
 	for index := 0; index < len(program.References); index ++ {
 		if ! scopeStep(scan, len(path)) { break}
 		let reference DirectReference = program.References[index]
@@ -7515,9 +7527,13 @@ fn checkScopeFunction(program FrontProgram, function FunctionInfo, scan ScopeSca
 		}
 		if ! found { continue}
 		let edge ScopeEdge = ScopeEdge{ Name: qualifiedFunction(target), Path: reference.Path, Start: reference.Start, End: reference.End}
-		var next[] ScopeEdge = path
-		next = append(next, edge)
-		if ! checkScopeFunction(program, target, scan, mut next, edge, function.Source) { return false}
+		var through[] ScopeEdge = path
+		// A callback this function passes is reached through the function
+		// that receives it, so the chain names the receiver first.
+		if ! calls {
+			through = scopePath(path, ScopeEdge{ Name: reference.CallerModule + "." + reference.CallerName, Path: reference.Path, Start: reference.Start, End: reference.End})
+		}
+		if ! checkScopeFunction(program, target, scan, scopePath(through, edge), edge, function.Source) { return false}
 	}
 	return true
 }
@@ -7646,42 +7662,57 @@ fn AdapterTraces(program FrontProgram, function FunctionInfo) -> [] AdapterTrace
 	return traces
 }
 
-fn checkScopeBody(program FrontProgram, function FunctionInfo, node BodyNode, scan ScopeScan, path mut []ScopeEdge) -> bool {
+fn checkScopeBody(program FrontProgram, function FunctionInfo, node BodyNode, scan ScopeScan, path[] ScopeEdge) -> bool {
 	if ! scopeStep(scan, len(path)) { return true}
 	if node.Kind == "call" && len(node.Operands) > 0 {
 		let callable BodyNode = node.Operands[0]
 		let checked ExpressionInfo = callable.Checked
 		if checked.Assignable && hasPrefix(checked.Type, "fn(") && ! knownCallbackTarget(program, function) {
 			let edge ScopeEdge = ScopeEdge{ Name: "indirect callback", Path: function.Path, Start: checked.Start, End: checked.End}
-			var next[] ScopeEdge = path
-			next = append(next, edge)
-			if ! scopeFinding(program, scan, next, edge, function.Source, "unknown.callback", "unresolvedCallback") { return false}
+			if ! scopeFinding(program, scan, scopePath(path, edge), edge, function.Source, "unknown.callback", "unresolvedCallback") { return false}
 		}
 		if hasPrefix(checked.Name, "raw.") || hasPrefix(checked.Binding, "raw.") {
 			let edge ScopeEdge = ScopeEdge{ Name: checked.Name, Path: function.Path, Start: checked.Start, End: checked.End}
-			var next[] ScopeEdge = path
-			next = append(next, edge)
-			if ! scopeFinding(program, scan, next, edge, function.Source, "unknown.native", "unclassifiedBoundary") { return false}
+			if ! scopeFinding(program, scan, scopePath(path, edge), edge, function.Source, "unknown.native", "unclassifiedBoundary") { return false}
+		}
+		// The checker does not read standard-library bodies, so a function
+		// value it cannot name is unresolved where it is passed to one.
+		if standardCallee(program, checked) {
+			for index := 1; index < len(node.Operands); index ++ {
+				let argument BodyNode = node.Operands[index]
+				let value ExpressionInfo = argument.Checked
+				if ! hasPrefix(value.Type, "fn(") || argument.Kind == "function" { continue}
+				if contains(value.Binding, ".") && ! value.Assignable{ continue}
+				if value.Assignable && knownCallbackTarget(program, function) { continue}
+				let edge ScopeEdge = ScopeEdge{ Name: "indirect callback", Path: function.Path, Start: value.Start, End: value.End}
+				if ! scopeFinding(program, scan, scopePath(path, edge), edge, function.Source, "unknown.callback", "unresolvedCallback") { return false}
+			}
 		}
 		if checked.Name == "make" || checked.Name == "append" || checked.Type == "builtin:new" {
 			let edge ScopeEdge = ScopeEdge{ Name: checked.Name, Path: function.Path, Start: checked.Start, End: checked.End}
-			var next[] ScopeEdge = path
-			next = append(next, edge)
-			if ! scopeFinding(program, scan, next, edge, function.Source, "memory.allocate", "") { return false}
+			if ! scopeFinding(program, scan, scopePath(path, edge), edge, function.Source, "memory.allocate", "") { return false}
 		}
 	}
 	if node.Kind == "function" || node.Kind == "composite" || len(node.ResultBranch) > 0 ||
 	node.Kind == "result-match" || node.TypedPropagation || node.Kind == "defer" ||
 	(node.Kind == "throw" && len(node.Operands) > 0) {
 		let edge ScopeEdge = ScopeEdge{ Name: node.Kind, Path: function.Path, Start: node.Token.Start, End: node.End}
-		var next[] ScopeEdge = path
-		next = append(next, edge)
-		if ! scopeFinding(program, scan, next, edge, function.Source, "memory.allocate", "") { return false}
+		if ! scopeFinding(program, scan, scopePath(path, edge), edge, function.Source, "memory.allocate", "") { return false}
 	}
 	for index := 0; index < len(node.Operands); index ++ {
-		if ! checkScopeBody(program, function, node.Operands[index], scan, mut path) { return false}
+		if ! checkScopeBody(program, function, node.Operands[index], scan, path) { return false}
 	}
 	return true
+}
+
+// standardCallee reports whether a call names a standard-library function.
+fn standardCallee(program FrontProgram, callable ExpressionInfo) -> bool {
+	if callable.Assignable || ! contains(callable.Binding, ".") { return false}
+	let candidates[] FunctionInfo = program.Functions[finalName(callable.Binding)]
+	for index := 0; index < len(candidates); index ++ {
+		if candidates[index].Module == prefixName(callable.Binding) { return standardScopeModule(candidates[index])}
+	}
+	return false
 }
 
 fn knownCallbackTarget(program FrontProgram, function FunctionInfo) -> bool {
