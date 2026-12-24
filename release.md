@@ -4,6 +4,20 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M69 · Visible `append` growth
+
+- `append` is accepted only where its result replaces the slice it grows:
+  `xs = append(xs, …)` (the same name, field or map entry), or
+  `return append(xs, …)` where `xs` is a local or a `mut` parameter.
+  Other placements, such as `let next = append(base, 7)`, are AX102 and
+  suggest a literal instead: `[]i32{base..., 7}`.
+- Source-breaking, with no runtime change: the same programs build the
+  same artifacts.
+- Fixes the scope gate receiving the scope-policy file's path as an
+  allowed scope in builds that use a cache directory.
+- `std.wire`'s encoder changed form; the `wire-interchange` compatibility
+  digest is updated.
+
 ## M67 · Read-only slice parameters
 
 - Plain slice parameters such as `values []i32` provide read access.
