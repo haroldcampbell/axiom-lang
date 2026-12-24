@@ -4,6 +4,27 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M67 · Read-only slice parameters
+
+- Plain slice parameters such as `values []i32` provide read access.
+  To update the caller's slice, declare `values mut []i32` and call
+  the function with `mut values`. A writable callback retains that
+  permission in its type, such as `fn(mut []i32)`.
+- Read-only permissions follow aliases and nested collection access.
+  To return an independently writable slice, copy its elements first.
+  Slicing a collection of references copies its outer slots and keeps
+  the referenced elements shared.
+- Migrate source packages and their callers together. The destination
+  of `collections.CopyBytes`, the slice in `collections.FillBytes`, and
+  the slice in `collections.Set` now take an explicit write grant.
+- Regenerate old API baselines with `axiom api emit --view VIEW ROOT`
+  and pass the new baseline and its digest to `axiom api check`. Either
+  direction of a public slice-parameter mode change is API-incompatible.
+- Permissions are checked before lowering. Slice parameter passage uses
+  the same VM calling convention and storage as before.
+- The bootstrap sources now use `mut`, so this release is built from the
+  `m67-syntax-d7af2ec` seed, and the checked-in seed is refreshed.
+
 ## M68 · Scope gate checks passed callbacks
 
 - A function passed by name, as in `collections.ForEach(values, save)`,
