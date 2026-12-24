@@ -4,6 +4,23 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M66 · Scope event handlers
+
+- New `std.trace`: `Observe`, `Selection`, `Event`, `Report` and
+  `SystemScope`. `trace.Observe(selection, handler, body)` runs `body` and
+  hands `handler` an event each time a selected adapter is attempted and
+  when it finishes. Inside a protected call, events wait until it returns;
+  a handler that throws stops only itself. The compiler checks a handler's
+  effects where `Observe` is called.
+- The runner gains `raw.TraceBegin` and `raw.TraceEnd`, delivers events
+  from its existing slot-32 hooks, and adds a `heap: trace-hook-calls` line
+  to `AXIOM_VM_HEAP` reports.
+- The scope gate lists only the calls on an AX106 path, and under an
+  executable policy it rejects unresolved function values passed to
+  standard-library functions (`unresolvedCallback`).
+- No syntax change and no ABF generation change. Not yet: vetoing, region
+  events, roots chosen in source, native hooks (M57), other platforms.
+
 ## M69 · Visible `append` growth
 
 - `append` is accepted only where its result replaces the slice it grows:
