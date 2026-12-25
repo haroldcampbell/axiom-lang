@@ -1,0 +1,181 @@
+module compiler.frontend
+use compiler.diagnostics
+
+// The audit reads retained, checked bodies only. Binding offsets distinguish
+// shadowed locals. A write effect flows from a callee slot to each actual
+// argument, including calls in another unit and mutually recursive calls.
+type RecordAudit struct {
+	Program FrontProgram
+	Writes map[text] bool
+	Calls[] RecordCall
+}
+
+type RecordCall struct {
+	Slot text
+	Effect text
+	Path text
+	Start int
+	End int
+	Reason text
+	Message text
+}
+
+type RecordLocal struct {
+	Function FunctionInfo
+	Parameters map[text] text
+	Immutable map[text] bool
+	Aliases map[text] text
+	LastRead map[text] int
+}
+
+fn AuditRecords(program FrontProgram) {
+	let audit RecordAudit = RecordAudit{ Program: program, Writes: make(map[text] bool), Calls: [] RecordCall{}}
+	for index := 0; index < len(program.Units); index ++ {
+		let unit UnitInfo = program.Units[index]
+		for at := 0; at < len(unit.Records); at ++ {
+			let record RecordInfo = unit.Records[at]
+			let key text = NominalTypeKey(program, record.Path, record.Module, record.Name)
+			for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex ++ {
+				let field FieldInfo = record.Fields[fieldIndex]
+				let cycle text = recordCycle(program, key, field.Type, make(map[text] bool))
+				if cycle != "" {
+					diagnostics.RecordAdvice(record.Path, field.Start, field.End, "recursive", key + "." + field.Name + " contains " + cycle)
+				}
+			}
+		}
+		for at := 0; at < len(unit.Functions); at ++ {
+			let function FunctionInfo = unit.Functions[at]
+			if function.Body == nil { continue}
+			let local RecordLocal = RecordLocal{ Function: function, Parameters: make(map[text] text),
+				Immutable: make(map[text] bool), Aliases: make(map[text] text), LastRead: make(map[text] int)}
+			for param := 0; param < len(function.Params); param ++ {
+				let parameter ParameterInfo = function.Params[param]
+				if program.Records[parameter.Type]{
+					local.Parameters[raw.Decimal(parameter.Start)] = function.RuntimeModule + "." + function.Name + "#" + raw.Decimal(param)
+				}
+			}
+			recordReads(local, function.Body)
+			recordEffects(audit, local, function.Body)
+		}
+	}
+	var changed bool = true
+	for changed {
+		changed = false
+		for index := 0; index < len(audit.Calls); index ++ {
+			let call RecordCall = audit.Calls[index]
+			if call.Slot != "" && ! audit.Writes[call.Slot] && audit.Writes[call.Effect]{
+				audit.Writes[call.Slot] = true
+				changed = true
+			}
+		}
+	}
+	for index := 0; index < len(audit.Calls); index ++ {
+		let call RecordCall = audit.Calls[index]
+		if call.Effect == "" || audit.Writes[call.Effect]{
+			diagnostics.RecordAdvice(call.Path, call.Start, call.End, call.Reason, call.Message)
+		}
+	}
+}
+
+// Only inline storage contributes to a cycle. Each branch of the search
+// visits a declaration once, even for a diamond or an unrelated cycle.
+fn recordCycle(program FrontProgram, root text, value text, seen map[text] bool) -> text {
+	var key text = value
+	for fixedArrayLength(key) > 0 { key = indexedType(key)}
+	if key == root { return root}
+	if ! program.Records[key] || seen[key]{ return ""}
+	seen[key] = true
+	let fields[] FieldInfo = program.RecordDecls[key].Fields
+	for index := 0; index < len(fields); index ++ {
+		let cycle text = recordCycle(program, root, fields[index].Type, seen)
+		if cycle != "" { return key + "." + fields[index].Name + " -> " + cycle}
+	}
+	return ""
+}
+
+fn recordReads(local RecordLocal, node BodyNode) {
+	if node.Kind == "name" && node.Checked != nil && node.Token.Start > local.LastRead[node.Checked.Binding]{
+		local.LastRead[node.Checked.Binding] = node.Token.Start
+	}
+	for index := 0; index < len(node.Operands); index ++ { recordReads(local, node.Operands[index])}
+}
+
+// The nearest record binding owns a field write. Crossing a slice, map
+// or pointer breaks the value path, even if its container is a record.
+fn recordRoot(node BodyNode) -> BodyNode{
+	var base BodyNode = node
+	for base.Kind == "select" || base.Kind == "parentheses" || base.Kind == "index" && base.Operands[0].Checked != nil && fixedArrayLength(base.Operands[0].Checked.Type) > 0 {
+		base = base.Operands[0]
+	}
+	return base
+}
+
+fn recordWrite(audit RecordAudit, local RecordLocal, target BodyNode, effect text) -> bool {
+	if effect == "" && target.Kind != "select" && target.Kind != "index" { return false}
+	let root BodyNode = recordRoot(target)
+	if root.Kind != "name" || root.Checked == nil || ! audit.Program.Records[root.Checked.Type]{ return false}
+	let key text = root.Checked.Binding
+	let slot text = local.Parameters[key]
+	var reason text = ""
+	if slot != "" { reason = "parameter"
+	} else if local.Immutable[key]{ reason = "let"}
+	if effect == "" && slot != "" { audit.Writes[slot] = true}
+	var message text = local.Function.Name + " writes " + root.Token.Value
+	if effect != "" { message += " through " + effect}
+	if reason != "" {
+		audit.Calls = append(audit.Calls, RecordCall{ Slot: slot, Effect: effect, Path: local.Function.Path, Start: root.Token.Start,
+			End: target.End, Reason: reason, Message: message})
+	}
+	let original text = local.Aliases[key]
+	if original != "" && local.LastRead[original] >= target.End{
+		audit.Calls = append(audit.Calls, RecordCall{ Effect: effect, Path: local.Function.Path, Start: root.Token.Start,
+			End: target.End, Reason: "alias", Message: message + " (may rely on sharing)"})
+	}
+	return true
+}
+
+fn recordEffects(audit RecordAudit, local RecordLocal, node BodyNode) -> bool {
+	for index := 0; index < len(node.Operands); index ++ { recordEffects(audit, local, node.Operands[index])}
+	if node.Kind == "incdec" { recordWrite(audit, local, node.Operands[0], ""); return false}
+	if node.Kind == "call" && len(node.Operands) > 1 {
+		let callee BodyNode = node.Operands[0]
+		if callee.Checked == nil || callee.Checked.RuntimeBinding == "" { return false}
+		for index := 1; index < len(node.Operands); index ++ {
+			let argument BodyNode = node.Operands[index]
+			if argument.Checked != nil && audit.Program.Records[argument.Checked.Type]{
+				recordWrite(audit, local, argument, callee.Checked.RuntimeBinding + "#" + raw.Decimal(index - 1))
+			}
+		}
+	}
+	if node.Kind != "declare" && node.Kind != "assign" { return false}
+	var values[] BodyNode = node.Operands
+	var names[] FrontToken = node.Names
+	if node.Kind == "assign" {
+		let targets[] BodyNode = node.Operands[0].Operands
+		values = node.Operands[1].Operands
+		names = [] FrontToken{}
+		for index := 0; index < len(targets); index ++ {
+			let target BodyNode = targets[index]
+			recordWrite(audit, local, target, "")
+			names = append(names, target.Token)
+		}
+	}
+	for index := 0; index < len(names); index ++ {
+		var key text = raw.Decimal(names[index].Start)
+		if node.Kind == "assign" && node.Token.Value != ":=" {
+			let target BodyNode = node.Operands[0].Operands[index]
+			if target.Kind != "name" || target.Checked == nil { continue}
+			key = target.Checked.Binding
+		}
+		if node.Token.Value == "let" { local.Immutable[key] = true}
+		local.Aliases[key] = ""
+		if index < len(values) {
+			let value BodyNode = values[index]
+			if value.Checked != nil && audit.Program.Records[value.Checked.Type]{
+				let root BodyNode = recordRoot(value)
+				if root.Kind == "name" && root.Checked != nil && root.Checked.Binding != key { local.Aliases[key] = root.Checked.Binding}
+			}
+		}
+	}
+	return true
+}

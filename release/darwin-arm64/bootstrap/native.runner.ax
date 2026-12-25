@@ -1263,8 +1263,9 @@ fn hostFail(vm int, message int) -> bool {
 
 // hostNumber numbers the host functions; vmLoadHosts resolves a name once
 // and hostInvoke dispatches on the number: 1-17 values, 20-56 files and
-// paths, 60-79 the process and its launch, 80-95 child processes, the
-// network and libraries, 100-115 artifacts and tests. 0 is unknown.
+// paths, 60-79 the process and its launch, 80-97 child processes, the
+// network, libraries and std.trace, 100-115 artifacts and tests. 0 is
+// unknown.
 fn hostNumber(name int) -> int {
 	if ! textStarts(name, "raw.") { return 0}
 	let short int = textPart(name, 4, vmLength(name))
@@ -1361,6 +1362,8 @@ fn hostNumber(name int) -> int {
 	if vmTextIs(short, "SQLiteStatementExec") { return 93}
 	if vmTextIs(short, "SQLiteStatementQueryText") { return 94}
 	if vmTextIs(short, "SQLiteResourceCounts") { return 95}
+	if vmTextIs(short, "TraceBegin") { return 96}
+	if vmTextIs(short, "TraceEnd") { return 97}
 	if vmTextIs(short, "ArtifactCall") { return 100}
 	if vmTextIs(short, "ArtifactTestCall") { return 101}
 	if vmTextIs(short, "ArtifactRun") { return 102}
@@ -2568,6 +2571,8 @@ fn hostOutside(vm int, host int, entry int, frame int) -> bool {
 		return returnPointer(frame, stats)
 	}
 	if host == 90 { return cInvoke(vm, entry, frame)}
+	if host == 96 { return returnStatus(frame, traceBegin(vm, entry, frame))}
+	if host == 97 { return returnPointer(frame, traceEnd(vm, entry, frame))}
 	return hostSQLite(vm, host, entry, frame)
 }
 
@@ -3882,7 +3887,10 @@ fn traceEnter(vm int, state int, function int, depth int) {
 		}
 	}
 	let region int = vmGet(state, 6)
-	if region > 0 {
+	let block int = vmPointer(traceExtra(state, 4), 0)
+	var watched int = 0
+	if vmGet(traceExtra(state, 4), 0) != 0 { if vmGet(block, 2) == 0 { watched = vmGet(block, 4)}}
+	if region > 0 || watched != 0 {
 		let table int = vmPointer(vm, 64)
 		let count int = vmGet(vm, 65)
 		for index := 0; index < count; index ++ {
@@ -3891,16 +3899,24 @@ fn traceEnter(vm int, state int, function int, depth int) {
 			if owner > function { index = count
 			} else if owner == function {
 				let scope int = native.LoadU16(native.PointerAdd(row, 4))
-				if vmGet(state, 8) & (1 << (scope - 1)) != 0 {
-					let attempts int = vmGet(frame, 3)
-					if attempts < 8 {
-						let attempt int = traceIncrement(state, 5)
-						vmSet(frame, 4 + attempts * 2, attempt)
-						vmSet(frame, 5 + attempts * 2, index + 1)
-						vmSet(frame, 3, attempts + 1)
-						traceRecord(state, 3, attempt, region, function, 0, depth, scope,
-						native.LoadU16(native.PointerAdd(row, 18)), vmU32(native.PointerAdd(row, 24)))
-					}
+				let bit int = 1 << (scope - 1)
+				let external bool = region > 0 && vmGet(state, 8) & bit != 0
+				let observed bool = watched & bit != 0
+				let attempts int = vmGet(frame, 3)
+				if(external || observed) && attempts < 8 {
+					// A pair keeps the trace's attempt in the low 32 bits
+					// and the observers' in the high ones.
+					var attempt int = 0
+					if external { attempt = traceIncrement(state, 5)}
+					var seen int = 0
+					if observed { seen = traceIncrement(block, 1)}
+					vmSet(frame, 4 + attempts * 2, attempt + seen * 4294967296)
+					vmSet(frame, 5 + attempts * 2, index + 1)
+					vmSet(frame, 3, attempts + 1)
+					let flags int = native.LoadU16(native.PointerAdd(row, 18))
+					let denied int = vmU32(native.PointerAdd(row, 24))
+					if external { traceRecord(state, 3, attempt, region, function, 0, depth, scope, flags, denied)}
+					if observed { traceObserve(vm, state, block, 3, seen, function, scope, flags, 0, denied, depth)}
 				}
 			}
 		}
@@ -3938,15 +3954,19 @@ fn traceFinish(vm int, state int, function int, depth int, base int, success boo
 	let region int = vmGet(state, 6)
 	let parent int = vmGet(frame, 1)
 	for index := 0; index < vmGet(frame, 3); index ++ {
-		let attempt int = vmGet(frame, 4 + index * 2)
+		let pair int = vmGet(frame, 4 + index * 2)
+		let attempt int = pair & 4294967295
+		let seen int = pair >> 32
 		let row int = native.PointerAdd(vmPointer(vm, 64), (vmGet(frame, 5 + index * 2) - 1) * 28)
 		var status int =-1
 		if success { status = traceAdapterStatus(base, row)}
 		var flags int = native.LoadU16(native.PointerAdd(row, 18))
 		if status >= 0 { flags = flags | 2}
 		if success { flags = flags | 4}
-		traceRecord(state, 4, attempt, region, function, status, depth,
-		native.LoadU16(native.PointerAdd(row, 4)), flags, vmU32(native.PointerAdd(row, 24)))
+		let scope int = native.LoadU16(native.PointerAdd(row, 4))
+		let denied int = vmU32(native.PointerAdd(row, 24))
+		if attempt > 0 { traceRecord(state, 4, attempt, region, function, status, depth, scope, flags, denied)}
+		if seen > 0 { traceObserve(vm, state, vmPointer(traceExtra(state, 4), 0), 4, seen, function, scope, flags, status, denied, depth)}
 	}
 	if region != parent {
 		var outcome int = 0
@@ -3959,8 +3979,242 @@ fn traceFinish(vm int, state int, function int, depth int, base int, success boo
 
 // traceExtra is a word after the events: 1 the VM's call depth, 2 the
 // depth + 1 of the protected call in progress (0 for none), 3 the index +
-// 1 of a function whose entry waits for its REQUIREs (0 for none).
+// 1 of a function whose entry waits for its REQUIREs (0 for none), 4 the
+// observer block of std.trace (M66; 0 for none).
 fn traceExtra(state int, slot int) -> int { return native.PointerAdd(traceEvent(state, vmGet(state, 0)), slot * 8)}
+
+// std.trace observers (M66). The observer block is kept outside the heap:
+// 0 the active observers, 1 the last attempt id, 2 1 while a handler runs,
+// 3 1 when the trace state was made for the observers, 4 the scopes the
+// live observers select, 5-7 the base, pc and VM depth of the hook in
+// progress, 8 1 when that hook may run a handler, 9 the events kept for
+// later; from word 10 a scratch event, from word 40 eight observers of 16
+// words: 0 scope mask, 1 capacity, 2 handler, 3 event type, 4 first trace
+// depth, 5 delivered, 6 dropped, 7 1 once the handler failed, 8 kept
+// events, 9 their count, 10 start time. An event is 25 words: kind (3
+// attempt, 4 result), attempt id, function, scope, flags, status, denial
+// tag, elapsed time, path length and up to 16 functions.
+fn traceObserver(block int, index int) -> int { return native.PointerAdd(block, (40 + index * 16) * 8)}
+
+// vmTracePlace records where a hook runs, so a handler's stack segment
+// keeps the caller's frames visible to the collector. Depth -1 means no
+// handler may run there.
+fn vmTracePlace(vm int, base int, pc int, depth int) {
+	let holder int = traceExtra(vmPointer(vm, 32), 4)
+	if vmGet(holder, 0) != 0 {
+		let block int = vmPointer(holder, 0)
+		vmSetPointer(block, 5, base)
+		vmSet(block, 6, pc)
+		vmSet(block, 7, depth)
+		if depth >= 0 { vmSet(block, 8, 1)} else { vmSet(block, 8, 0)}
+	}
+}
+
+// traceProtected says whether a frame at VM depth level runs inside a
+// protected call (M20), directly or through a callback.
+fn traceProtected(vm int, level int) -> bool {
+	if vmGet(vm, 55) != 0 { return true}
+	let root int = vmGet(vm, 42)
+	return root != 0 && level + 1 >= root
+}
+
+fn traceUnion(block int) {
+	var mask int = 0
+	for index := 0; index < vmGet(block, 0); index ++ {
+		let observer int = traceObserver(block, index)
+		if vmGet(observer, 7) == 0 { mask = mask | vmGet(observer, 0)}
+	}
+	vmSet(block, 4, mask)
+}
+
+// traceFill writes an event, with the call path from first to depth.
+fn traceFill(event int, state int, kind int, id int, function int, scope int, flags int, status int, denied int, elapsed int, first int, depth int) {
+	vmSet(event, 0, kind)
+	vmSet(event, 1, id)
+	vmSet(event, 2, function)
+	vmSet(event, 3, scope)
+	vmSet(event, 4, flags)
+	vmSet(event, 5, status)
+	vmSet(event, 6, denied)
+	vmSet(event, 7, elapsed)
+	vmSet(event, 8, depth - first + 1)
+	for index := 0; index < 16 && first + index <= depth; index ++ { vmSet(event, 9 + index, vmGet(traceFrame(state, first + index), 0))}
+}
+
+// traceObserve hands an adapter event to each observer that selects its
+// scope and was active when the call began, outermost first. Inside a
+// protected call, or where no handler may run, the event is kept for
+// later, up to the observer's capacity, and counted as dropped beyond it.
+fn traceObserve(vm int, state int, block int, kind int, id int, function int, scope int, flags int, status int, denied int, depth int) {
+	let later bool = vmGet(block, 8) == 0 || traceProtected(vm, vmGet(block, 7))
+	let now int = sys.Uptime()
+	for index := 0; index < vmGet(block, 0); index ++ {
+		let observer int = traceObserver(block, index)
+		if vmGet(observer, 7) == 0 && vmGet(observer, 0) & (1 << (scope - 1)) != 0 && depth >= vmGet(observer, 4) {
+			let elapsed int = now - vmGet(observer, 10)
+			if later {
+				let kept int = vmGet(observer, 9)
+				if kept < vmGet(observer, 1) {
+					traceFill(native.PointerAdd(vmPointer(observer, 8), kept * 200), state, kind, id, function, scope, flags, status, denied, elapsed, vmGet(observer, 4), depth)
+					vmSet(observer, 9, kept + 1)
+					vmSet(block, 9, vmGet(block, 9) + 1)
+				} else { vmSet(observer, 6, vmGet(observer, 6) + 1)}
+			} else {
+				let scratch int = native.PointerAdd(block, 80)
+				traceFill(scratch, state, kind, id, function, scope, flags, status, denied, elapsed, vmGet(observer, 4), depth)
+				traceDeliver(vm, block, observer, scratch, false)
+			}
+		}
+	}
+}
+
+// traceDrain delivers every kept event, observer by observer, marked
+// Delayed. The counts are cleared first: no event is kept while a handler
+// runs, so the buffers stay as they are until the drain ends.
+fn traceDrain(vm int, block int) {
+	vmSet(block, 9, 0)
+	for index := 0; index < vmGet(block, 0); index ++ {
+		let observer int = traceObserver(block, index)
+		let kept int = vmGet(observer, 9)
+		vmSet(observer, 9, 0)
+		for at := 0; at < kept; at ++ {
+			if vmGet(observer, 7) == 0 { traceDeliver(vm, block, observer, native.PointerAdd(vmPointer(observer, 8), at * 200), true)}
+		}
+	}
+}
+
+// traceDeliver builds a std.trace Event and runs the observer's handler on
+// a stack of its own. While it runs no event reaches any observer. A
+// handler that fails stops its observer; the program goes on.
+fn traceDeliver(vm int, block int, observer int, event int, delayed bool) {
+	let type int = vmPointer(observer, 3)
+	let record int = newRecord(type)
+	let kind int = vmGet(event, 0)
+	let flags int = vmGet(event, 4)
+	let status int = vmGet(event, 5)
+	if kind == 4 {
+		setField(type, record, "Phase", native.Untag(1))
+		var outcome int = 1
+		if flags & 4 == 0 { outcome = 3
+		} else if flags & 3 == 3 && status == vmGet(event, 6) { outcome = 2}
+		setField(type, record, "Outcome", native.Untag(outcome))
+		if flags & 2 != 0 {
+			setField(type, record, "Status", native.Untag(status))
+			setField(type, record, "HasStatus", native.Untag(1))
+		}
+	}
+	setField(type, record, "Scope", native.Untag(vmGet(event, 3) - 1))
+	setField(type, record, "Operation", traceOperationName(vm, vmGet(event, 2)))
+	setField(type, record, "AttemptId", native.Untag(vmGet(event, 1)))
+	setField(type, record, "ElapsedNS", native.Untag(vmGet(event, 7)))
+	let length int = vmGet(event, 8)
+	let path int = vmNewArray(0, 8)
+	for index := 0; index < 16 && index < length; index ++ { vmAppend(path, native.Tag(vmFunctionName(vm, vmGet(event, 9 + index) - 1)))}
+	setField(type, record, "CallPath", path)
+	if length > 16 { setField(type, record, "PartialPath", native.Untag(1))}
+	if delayed { setField(type, record, "Delayed", native.Untag(1))}
+	let savedBase int = vmWord(vm, 46)
+	let savedPC int = vmWord(vm, 47)
+	let savedDepth int = vmWord(vm, 48)
+	vmSetWord(vm, 46, vmWord(block, 5))
+	vmSet(vm, 47, vmGet(block, 6))
+	vmSet(vm, 48, vmGet(block, 7))
+	vmSet(block, 2, 1)
+	let answer int = sys.Allocate(8)
+	let answered bool = vmCallback(vm, 0, vmPointer(observer, 2), record, answer)
+	sys.Free(answer)
+	vmSet(block, 2, 0)
+	vmSetWord(vm, 46, savedBase)
+	vmSetWord(vm, 47, savedPC)
+	vmSetWord(vm, 48, savedDepth)
+	if answered { vmSet(observer, 5, vmGet(observer, 5) + 1)
+	} else {
+		let host int = hostState(vm)
+		sys.Free(vmPointer(host, 22))
+		vmSet(host, 22, 0)
+		vmSet(host, 23, 0)
+		vmSet(observer, 7, 1)
+		traceUnion(block)
+	}
+}
+
+// traceBegin starts an observer: raw.TraceBegin(mask, capacity, handler).
+// It returns the observer's token, or 0 when eight are already active. The
+// first observer of an untraced run makes a trace state with no roots and
+// no event space, so only observers see events.
+fn traceBegin(vm int, entry int, frame int) -> int {
+	let mask int = vmGet(frame, 0)
+	var capacity int = vmGet(frame, 1)
+	if capacity == 0 { capacity = 256}
+	let handler int = vmPointer(frame, 2)
+	var owned bool = false
+	if vmGet(vm, 32) == 0 {
+		vmSetPointer(vm, 32, sys.Allocate(164448 + 64))
+		owned = true
+	}
+	let state int = vmPointer(vm, 32)
+	let holder int = traceExtra(state, 4)
+	if vmGet(holder, 0) == 0 {
+		vmSetPointer(holder, 0, sys.Allocate(168 * 8))
+		if owned { vmSet(vmPointer(holder, 0), 3, 1)}
+	}
+	let block int = vmPointer(holder, 0)
+	let count int = vmGet(block, 0)
+	if count >= 8 { return 0}
+	let observer int = traceObserver(block, count)
+	sys.Clear(observer, 128)
+	vmSet(observer, 0, mask)
+	vmSet(observer, 1, capacity)
+	vmSetPointer(observer, 2, handler)
+	vmSetPointer(observer, 3, callbackType(vm, describedBy(vm, argumentCode(entry, 2)), 0))
+	vmSet(observer, 4, vmGet(traceExtra(state, 1), 0))
+	vmSetPointer(observer, 8, sys.Allocate(capacity * 200))
+	vmSet(observer, 10, sys.Uptime())
+	vmSet(block, 0, count + 1)
+	traceUnion(block)
+	return count + 1
+}
+
+// traceEnd ends the observer with token and every one inside it, and
+// returns the outer one's Report. Events still kept (the observer ended
+// inside a protected call) count as dropped. The last observer frees the
+// block, and the trace state when it made it.
+fn traceEnd(vm int, entry int, frame int) -> int {
+	let token int = vmGet(frame, 0)
+	let type int = resultType(vm, entry)
+	let report int = newRecord(type)
+	let state int = vmPointer(vm, 32)
+	if vmGet(vm, 32) == 0 { return report}
+	let holder int = traceExtra(state, 4)
+	if vmGet(holder, 0) == 0 { return report}
+	let block int = vmPointer(holder, 0)
+	let count int = vmGet(block, 0)
+	if token < 1 || token > count { return report}
+	for index := count - 1; index >= token - 1; index -- {
+		let observer int = traceObserver(block, index)
+		let kept int = vmGet(observer, 9)
+		vmSet(observer, 6, vmGet(observer, 6) + kept)
+		vmSet(block, 9, vmGet(block, 9) - kept)
+		sys.Free(vmPointer(observer, 8))
+		if index == token - 1 {
+			if vmGet(observer, 7) != 0 { setField(type, report, "Status", native.Untag(3))}
+			setField(type, report, "Delivered", native.Untag(vmGet(observer, 5)))
+			setField(type, report, "Dropped", native.Untag(vmGet(observer, 6)))
+		}
+	}
+	vmSet(block, 0, token - 1)
+	traceUnion(block)
+	if token == 1 {
+		let owned bool = vmGet(block, 3) == 1
+		vmSet(holder, 0, 0)
+		sys.Free(block)
+		if owned {
+			vmSet(vm, 32, 0)
+			sys.Free(state)
+		}
+	}
+	return report
+}
 
 // traceLookup is the index + 1 of a function's qualified name, or 0.
 fn traceLookup(vm int, name int) -> int {
@@ -4017,7 +4271,7 @@ fn prepareTrace(vm int, settings int) -> int {
 		if scope == 0 || scopeMask & (1 << (scope - 1)) != 0 { return native.Null()}
 		scopeMask = scopeMask | (1 << (scope - 1))
 	}
-	let state int = sys.Allocate(164480 + maximum * 208)
+	let state int = sys.Allocate(164512 + maximum * 208)
 	vmSet(state, 0, maximum)
 	vmSet(state, 8, scopeMask)
 	vmSet(state, 9, count)
@@ -4269,7 +4523,7 @@ fn vmHeapInit(vm int) {
 	vmSetPointer(vm, 36, vmPageHeap())
 	vmSet(vm, 40, vmMinimumThreshold())
 	vmSetPointer(vm, 49, vmAllocate(256 * 40))
-	vmSetPointer(vm, 54, vmAllocate(17 * 8))
+	vmSetPointer(vm, 54, vmAllocate(18 * 8))
 	vmSetPointer(vm, 56, vmAllocate(4096 * 8))
 	vmSet(vm, 58, 4096)
 	let mode int = sys.Getenv("AXIOM_VM_GC")
@@ -4554,6 +4808,8 @@ fn vmHeapReport(vm int) {
 	vmWriteDecimal(vmGet(stats, 5))
 	writeCString(2, "/")
 	vmWriteDecimal(vmGet(stats, 11))
+	writeCString(2, "\nheap: trace-hook-calls ")
+	vmWriteDecimal(vmGet(stats, 17))
 	writeCString(2, "\n")
 }
 
@@ -6109,7 +6365,7 @@ fn vmLateOp(vm int, base int, depth int, op int, a int, b int, c int, pc int) ->
 	let target int = b + c * 65536
 	if op == 94 {
 		if vmRequire(vm, vmPointer(base, a), vmPointer(vmPointer(vm, 2), target)) {
-			if vmGet(vm, 32) != 0 { vmTraceRequired(vm, pc)}
+			if vmGet(vm, 32) != 0 { vmTraceRequired(vm, pc, base, depth)}
 			return pc
 		}
 		return 0 - 2
@@ -6203,7 +6459,11 @@ fn vmUnwind(vm int, exception int, handlers int, count int, depth int, pc int, b
 			if outcome == 2 { return 2}
 			current = vmPointer(vm, 31)
 		}
-		if vmGet(vm, 32) != 0 { vmTraceLeave(vm, frameBase, false)}
+		if vmGet(vm, 32) != 0 {
+			// The exception in flight stays a root while a handler runs.
+			vmSetPointer(vm, 31, current)
+			vmTraceLeave(vm, frameBase, false, at - 1, level)
+		}
 		level = level - 1
 		if level >= 0 {
 			let record int = native.PointerAdd(calls, level * 32)
@@ -6245,9 +6505,11 @@ fn vmExecuteTraced(vm int) -> int {
 	if vmGet(vm, 32) == 0 { return vmExecuteLoop(vm)}
 	let state int = vmPointer(vm, 32)
 	let start int = vmGet(traceExtra(state, 1), 0)
-	vmTraceCall(vm, vmGet(vm, 9))
+	let entry int = vmGet(vm, 9)
+	vmTraceCall(vm, entry, vmPointer(vm, 5), vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), entry * 16), 4)), 0)
 	let status int = vmExecuteLoop(vm)
-	for vmGet(traceExtra(state, 1), 0) > start { vmTraceLeave(vm, native.Null(), false)}
+	// A failed run delivers nothing to observers (depth -1).
+	for vmGet(traceExtra(state, 1), 0) > start { vmTraceLeave(vm, native.Null(), false, 0,-1)}
 	return status
 }
 
@@ -6255,7 +6517,10 @@ fn vmExecuteTraced(vm int) -> int {
 // pushed. @requires is checked before the trace enters a function, so a function starting with REQUIRE (after PROTECT) is entered
 // when its last REQUIRE passes (vmTraceRequired); a failed one ends the
 // run with the function never entered.
-fn vmTraceCall(vm int, index int) {
+fn vmTraceCall(vm int, index int, base int, pc int, depth int) {
+	let stats int = vmPointer(vm, 54)
+	vmSet(stats, 17, vmGet(stats, 17) + 1)
+	vmTracePlace(vm, base, pc, depth)
 	let code int = vmPointer(vm, 0)
 	var at int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
 	if native.LoadU16(native.PointerAdd(code, at * 8)) == 95 { at = at + 1}
@@ -6265,7 +6530,8 @@ fn vmTraceCall(vm int, index int) {
 
 // vmTraceRequired runs after a REQUIRE passes, with pc at the next
 // instruction: after the last one it enters the pending function.
-fn vmTraceRequired(vm int, pc int) {
+fn vmTraceRequired(vm int, pc int, base int, depth int) {
+	vmTracePlace(vm, base, pc, depth)
 	if native.LoadU16(native.PointerAdd(vmPointer(vm, 0), pc * 8)) != 94 {
 		let slot int = traceExtra(vmPointer(vm, 32), 3)
 		let pending int = native.LoadU64(slot)
@@ -6287,23 +6553,34 @@ fn vmTraceEnter(vm int, index int) {
 		let start int = vmU32(native.PointerAdd(native.PointerAdd(vmPointer(vm, 1), index * 16), 4))
 		if native.LoadU16(native.PointerAdd(vmPointer(vm, 0), start * 8)) == 95 { native.StoreU64(traceExtra(state, 2), depth + 1)}
 	}
-	if depth < 1024 { traceEnter(vm, state, index + 1, depth)}
+	// The depth moves first: a handler run from traceEnter enters its
+	// frames above this one.
 	native.StoreU64(traceExtra(state, 1), depth + 1)
+	if depth < 1024 { traceEnter(vm, state, index + 1, depth)}
 }
 
 // vmTraceLeave leaves the innermost traced frame. On a return, base holds
 // the results described by the generation-5 adapter table.
-fn vmTraceLeave(vm int, base int, success bool) {
+fn vmTraceLeave(vm int, base int, success bool, pc int, level int) {
+	vmTracePlace(vm, base, pc, level)
 	let state int = vmPointer(vm, 32)
 	let depth int = vmGet(traceExtra(state, 1), 0) - 1
-	native.StoreU64(traceExtra(state, 1), depth)
+	// The frame stays counted while its results go out, so a handler's
+	// frames do not overwrite it.
 	if depth < 1024 {
 		let frame int = traceFrame(state, depth)
 		traceFinish(vm, state, vmGet(frame, 0), depth, base, success)
 	}
+	native.StoreU64(traceExtra(state, 1), depth)
 	if vmGet(traceExtra(state, 2), 0) == depth + 1 {
 		native.StoreU64(traceExtra(state, 2), 0)
 		traceIncrement(state, 11)
+	}
+	// Events an observer kept inside a protected call (M20) go out once
+	// the caller is no longer protected.
+	if vmGet(traceExtra(state, 4), 0) != 0 && level >= 0 {
+		let block int = vmPointer(traceExtra(state, 4), 0)
+		if vmGet(block, 9) > 0 && vmGet(block, 2) == 0 && ! traceProtected(vm, level - 1) { traceDrain(vm, block)}
 	}
 }
 
@@ -6559,7 +6836,7 @@ fn vmExecuteLoop(vm int) -> int {
 						base = callee
 						pc = vmU32(native.PointerAdd(record, 4))
 						vmClearFrame(callee, native.LoadU16(native.PointerAdd(record, 8)), frame)
-						if vmGet(vm, 32) != 0 { vmTraceCall(vm, a)}
+						if vmGet(vm, 32) != 0 { vmTraceCall(vm, a, base, pc, depth)}
 					}
 				}
 			} else if op == 19 {
@@ -6580,7 +6857,7 @@ fn vmExecuteLoop(vm int) -> int {
 				}
 				if leaving {
 					if vmGet(vm, 42) == depth + 1 { vmSet(vm, 42, 0)}
-					if vmGet(vm, 32) != 0 { vmTraceLeave(vm, base, true)}
+					if vmGet(vm, 32) != 0 { vmTraceLeave(vm, base, true, pc - 1, depth)}
 					if depth == 0 {
 						vmSet(vm, 11, b)
 						if b > 0 { vmSet(vm, 12, vmGet(base, 0))}
@@ -6777,7 +7054,7 @@ fn vmExecuteLoop(vm int) -> int {
 									base = callee
 									pc = vmU32(native.PointerAdd(record, 4))
 									vmClearFrame(callee, native.LoadU16(native.PointerAdd(record, 8)), frame)
-									if vmGet(vm, 32) != 0 { vmTraceCall(vm, index)}
+									if vmGet(vm, 32) != 0 { vmTraceCall(vm, index, base, pc, depth)}
 								}
 							}
 						}

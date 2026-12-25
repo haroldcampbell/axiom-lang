@@ -1,0 +1,114 @@
+module stdlib.trace
+
+// std.trace lets a program observe the adapter operations its own code
+// performs (M66). Observe runs body and delivers each selected attempt and
+// result to handler. The scope gate checks handler's effects at the call to
+// Observe, like any callback passed to a standard-library function.
+//
+// The runner delivers the events (raw.TraceBegin and raw.TraceEnd): at
+// once outside a protected call, and marked Delayed once it returns inside
+// one.
+
+// SystemScope is one of M64's adapter scopes, in M64's canonical order.
+type SystemScope enum<text> {
+	Store: "store"
+	Network: "network"
+	Filesystem: "filesystem"
+	Database: "database"
+	Process: "process"
+	ProcessExec: "process.exec"
+	Host: "host"
+	CryptoRandom: "crypto.random"
+}
+
+type Phase enum {
+	Attempt
+	Result
+}
+
+type Outcome enum {
+	Pending
+	Completed
+	Denied
+	Error
+}
+
+type Event struct {
+	Phase Phase
+	Scope SystemScope
+	Operation text
+	AttemptId i64
+	Outcome Outcome
+	Status i32
+	HasStatus bool
+	ElapsedNS i64
+	CallPath[] text
+	PartialPath bool
+	Delayed bool
+}
+
+// Selection names the scopes to observe: 1 to 8, each at most once.
+// Capacity is the number of delayed events kept per protected interval,
+// 0 to 65536; 0 means 256.
+type Selection struct {
+	Scopes[] SystemScope
+	Capacity i32
+}
+
+type Status enum {
+	Observed
+	InvalidSelection
+	TooManyObservers
+	HandlerFailed
+}
+
+type Report struct {
+	Status Status
+	Delivered i64
+	Dropped i64
+}
+
+// Observe runs body while handler observes the selected scopes. An invalid
+// selection returns InvalidSelection without running body.
+fn Observe(selection Selection, handler fn(Event), body fn()) -> Report{
+	if ! validSelection(selection) { return Report{ Status: Status.InvalidSelection}}
+	let token int = raw.TraceBegin(scopeMask(selection.Scopes), selection.Capacity, handler)
+	if token == 0 { return Report{ Status: Status.TooManyObservers}}
+	var report Report = Report{}
+	try {
+		body()
+	} finally {
+		report = raw.TraceEnd(token)
+	}
+	return report
+}
+
+// scopeMask has bit k set for the scope with tag k.
+fn scopeMask(scopes[] SystemScope) -> int {
+	var mask int = 0
+	for index := 0; index < len(scopes); index ++ { mask = mask | scopeBit(scopes[index])}
+	return mask
+}
+
+fn scopeBit(scope SystemScope) -> int {
+	if scope == SystemScope.Store{ return 1}
+	if scope == SystemScope.Network{ return 2}
+	if scope == SystemScope.Filesystem{ return 4}
+	if scope == SystemScope.Database{ return 8}
+	if scope == SystemScope.Process{ return 16}
+	if scope == SystemScope.ProcessExec{ return 32}
+	if scope == SystemScope.Host{ return 64}
+	return 128
+}
+
+fn validSelection(selection Selection) -> bool {
+	let count int = len(selection.Scopes)
+	if count == 0 || count > 8 { return false}
+	if selection.Capacity < 0 || selection.Capacity > 65536 { return false}
+	for index := 0; index < count; index ++ {
+		for other := index + 1; other < count; other ++ {
+			if selection.Scopes[index] == selection.Scopes[other]{ return false}
+		}
+	}
+	return true
+}

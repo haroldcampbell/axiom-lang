@@ -1,0 +1,49 @@
+module compiler.frontend
+use compiler.diagnostics
+
+// A grant controls writes to the caller's fields. The parameter binding
+// itself stays immutable, so rebinding the name stays a separate operation.
+fn acceptsWriteGrant(program FrontProgram, unit UnitInfo, value text) -> bool {
+	return hasPrefix(value, "[]") || program.Records[value] || recordExists(program, unit, value)
+}
+
+// Stop at the first subscript. Indices into one collection share an
+// exclusivity region. Distinct fields above the subscript are disjoint.
+fn recordPlace(node BodyNode) -> (BodyNode, text) {
+	if node.Kind == "parentheses" { return recordPlace(node.Operands[0])}
+	if node.Kind != "select" && node.Kind != "index" { return node, ""}
+	let root, prefix = recordPlace(node.Operands[0])
+	if contains(prefix, "[") { return root, prefix}
+	if node.Kind == "index" { return root, prefix + "[."}
+	return root, prefix + node.Token.Value + "."
+}
+
+fn recordGrant(context SemanticContext, argument BodyNode, previous[] text) -> text {
+	let root, path = recordPlace(argument)
+	let span ExpressionInfo = ExpressionInfo{ Start: argument.MutStart, End: argument.End}
+	let name text = root.Token.Value
+	let index int = findBinding(context, name)
+	let detail diagnostics.Detail = diagnostics.Detail{ Kind: "record.permission.place"}
+	if root.Kind != "name" || root.Checked == nil || index < 0 {
+		rejectType(context, span, "mut requires a writable record place", detail)
+	} else {
+		let binding BindingInfo = context.Bindings[index]
+		if context.Lambda > binding.Lambda && binding.WriteGrant{
+			rejectType(context, span, "a callback cannot capture a record write grant", detail)
+		} else if ! binding.Mutable && ! binding.WriteGrant{
+			var message text = name + " is declared with let; declare it with var to pass it as mut"
+			if binding.Parameter{ message = name + " is a plain parameter; declare it " + name + " mut " + binding.Type + " to pass it as mut"}
+			rejectType(context, span, message, detail)
+		} else {
+			let key text = root.Checked.Binding + "." + path
+			for at := 0; at < len(previous); at ++ {
+				if hasPrefix(key, previous[at]) || hasPrefix(previous[at], key) {
+					rejectType(context, span, name + " is passed as mut twice in one call", diagnostics.Detail{ Kind: "record.permission.overlap"})
+					break
+				}
+			}
+			return key
+		}
+	}
+	return ""
+}

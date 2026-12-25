@@ -286,7 +286,7 @@ fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bo
 	}
 	if ! job(evidence, "stock-archive", "/usr/bin/tar", [] text { "-xzf", archive, "-C", stock}, env, 120000, 0) ||
 	! job(evidence, "install", raw.PathJoin(clean, installScript), [] text { prefix},
-	append(copyEnvironment(env), "AXIOM_RELEASE_DIR=" + release), 120000, 0) {
+	[] text { env..., "AXIOM_RELEASE_DIR=" + release}, 120000, 0) {
 		return false
 	}
 	let candidateSHA, candidateOK = CandidateIdentity(prefix, true)
@@ -473,7 +473,7 @@ fn verifySourceClosure(clean text, release text, prefix text, evidence Evidence)
 }
 
 fn InstalledJobs(axiom text, clean text, prefix text, evidence Evidence, env mut []text) -> [] ReleaseJob{
-	var runnerEnv[] text = append(copyEnvironment(env), "AXIOM_M17_COMPILER_ARTIFACT=" + prefix + "/lib/axiom/compiler.axb")
+	var runnerEnv[] text = [] text { env..., "AXIOM_M17_COMPILER_ARTIFACT=" + prefix + "/lib/axiom/compiler.axb"}
 	runnerEnv = append(runnerEnv, "AXIOM_M17_EQUIVALENCE_REPORT=" + evidence.Root + "/legacy-equivalence.tsv")
 	let jobs[] qualificationrecipe.InstalledJob = evidence.Recipe.InstalledJobs
 	var configured[] ReleaseJob = [] ReleaseJob{}
@@ -501,7 +501,7 @@ fn fileShardsAt(job ReleaseJob, count int, firstLane int) -> [] ReleaseJob{
 	let total text = raw.Decimal(count)
 	for index := 1; index <= count; index ++ {
 		let suffix text = raw.Decimal(index)
-		let arguments[] text = append(copyEnvironment(job.Arguments), "--file-shard", suffix + "/" + total)
+		let arguments[] text = [] text { job.Arguments..., "--file-shard", suffix + "/" + total}
 		var dependencies[] text = copyEnvironment(job.Predecessors)
 		if index > 1 && index != secondLane { dependencies = append(dependencies, job.Name + "-" + raw.Decimal(index - 1))}
 		shards = append(shards, ReleaseJob{ Name: job.Name + "-" + suffix, Executable: job.Executable,
@@ -715,8 +715,8 @@ fn forbiddenToolEnvironment(axiom text, clean text, scratch text, evidence Evide
 		}
 	}
 	let pathSetting text = "PATH=" + path + ":/usr/bin:/bin"
-	let probePath[] text = append(copyEnvironment(env), pathSetting)
-	let probeEnv[] text = append(probePath, "AXIOM_VERIFY_SENTINEL_LOG=" + probeLog)
+	let probePath[] text = [] text { env..., pathSetting}
+	let probeEnv[] text = [] text { probePath..., "AXIOM_VERIFY_SENTINEL_LOG=" + probeLog}
 	if ! jobExpected(evidence, "sentinel-control", "/usr/bin/env", [] text { "go", "version"}, probeEnv, 5000, 0, 99) {
 		return env, false
 	}
@@ -726,7 +726,7 @@ fn forbiddenToolEnvironment(axiom text, clean text, scratch text, evidence Evide
 		return env, false
 	}
 
-	var restricted[] text = append(copyEnvironment(env), pathSetting)
+	var restricted[] text = [] text { env..., pathSetting}
 	restricted = append(restricted, "AXIOM_VERIFY_SENTINEL_LOG=" + callsLog)
 	restricted = append(restricted, "HOME=" + scratch + "/subject-home")
 	restricted = append(restricted, "TMPDIR=" + scratch + "/subject-tmp")
@@ -757,7 +757,7 @@ fn compilerTokenLimitJob(probe NativeProbe) -> (ReleaseJob, bool) {
 	for exponent := 0; exponent < 18; exponent ++ { tokens += tokens}
 	let input text = "module main\nfn main() -> i32 { " + tokens + "; return 0 }\n"
 	if ! raw.AtomicWrite(source, [] byte(input)) { return ReleaseJob{}, failure("could not stage token limit source")}
-	let environment[] text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_DIAGNOSTIC_STAGE=1")
+	let environment[] text = [] text { probe.SubjectEnv..., "AXIOM_DIAGNOSTIC_STAGE=1"}
 	return ReleaseJob{ Name: "compiler-token-limit", Executable: probe.Runner,
 		Arguments: [] text { "build", "-o", destination, source}, Environment: environment, TimeoutMS: 300000,
 		ExpectedExit: [] int { 1}, ExpectedDiagnostic: "AX105: lexer: token limit exceeds 262144", AbsentOutput: destination}, true
@@ -774,13 +774,13 @@ fn verifyLoopback(probe NativeProbe) -> bool {
 	probe.SubjectEnv, 30000, 0) {
 		return false
 	}
-	let network[] text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_CAPABILITIES=network")
+	let network[] text = [] text { probe.SubjectEnv..., "AXIOM_CAPABILITIES=network"}
 	return job(probe.Report, "loopback-http", client, [] text { probe.Runner, service}, network, 30000, 0) &&
 	evidenceContains(probe.Report, "loopback-http.stdout", "\"peakRSSBytes\":")
 }
 
 fn emitProbe(probe NativeProbe, label text, input text, target text, listing text, expected int) -> bool {
-	let environment[] text = append(copyEnvironment(probe.SubjectEnv), "AXIOM_NATIVE_LISTING=" + listing)
+	let environment[] text = [] text { probe.SubjectEnv..., "AXIOM_NATIVE_LISTING=" + listing}
 	return jobExpected(probe.Report, "emit-" + label, probe.Runner,
 	[] text { "run", probe.Backend, "--", "build", "-o", target, input}, environment, 30000, 0, expected)
 }
@@ -1397,7 +1397,7 @@ fn RunReleaseJobsWithPrelude(root text, evidence Evidence, jobs mut []ReleaseJob
 	for index := 0; index < len(jobs); index ++ {
 		let job ReleaseJob = jobs[index]
 		var dependencies[] text = job.Predecessors
-		if early != "" && job.Name != early { dependencies = append(copyEnvironment(dependencies), prelude)}
+		if early != "" && job.Name != early { dependencies = [] text { dependencies..., prelude}}
 		plan += job.Name + "\t" + common.Join(dependencies, ",") + "\n"
 	}
 	if ! record(evidence, "release-jobs.plan.tsv", plan) { return false}
