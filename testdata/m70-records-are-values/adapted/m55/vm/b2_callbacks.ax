@@ -1,0 +1,40 @@
+module main
+use std.authority
+use std.cli
+use std.process
+
+// A VM closure passed to a raw host function and called back by it
+// (M55-VM-03, checklist B2): a cancellation probe that mutates a shared
+// counter, then a named function that catches an exception inside the
+// callback and translates it (M34 3407: none may escape).
+type Abort struct { Code i32}
+
+fn raise() -> bool {
+	throw Abort{ Code: 1}
+}
+
+fn abort() -> bool {
+	try {
+		return raise()
+	} catch _ {
+		cli.Out("translated in callback\n")
+		return true
+	}
+}
+
+fn main() -> i32 {
+	let grant, allowed = authority.Request("process.exec")
+	if ! allowed { return 3}
+	let delay process.Request = process.Request{ Executable: "/bin/sleep", Directory: "/", Args: [] text { "10"},
+		Environment: [] text {}, TimeoutMS: 5000, Stdout: process.StreamMode.Discard, Stderr: process.StreamMode.Discard,
+		StdoutBytes: 0, StderrBytes: 0}
+	let polls[] int = [] int { 0}
+	let result process.Result = process.RunControlled(grant, delay, [] byte {}, fn() -> bool {
+		polls[0] ++
+		return polls[0] == 3
+	})
+	if result.Outcome == process.Outcome.Cancelled && polls[0] == 3 { cli.Out("cancelled after 3 polls\n")}
+	let aborted process.Result = process.RunControlled(grant, delay, [] byte {}, abort)
+	if aborted.Outcome == process.Outcome.Cancelled{ cli.Out("cancelled by translation\n")}
+	return 0
+}

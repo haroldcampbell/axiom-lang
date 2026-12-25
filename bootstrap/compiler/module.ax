@@ -47,7 +47,7 @@ fn buildPackageWithPoliciesAndScope(path text, output text, policies mut []front
 	return compileWithScopePolicy(path, output, true, false, true, mut policies, policyPath)
 }
 
-fn buildWithOptions(path text, output text, policies mut []frontend.PackagePolicy, policy text, options frontend.BuildOptions) -> int {
+fn buildWithOptions(path text, output text, policies mut []frontend.PackagePolicy, policy text, options mut frontend.BuildOptions) -> int {
 	var allowed[] text = [] text {}
 	if policy != "" {
 		let scopes, ok, message = readScopePolicy(policy)
@@ -57,7 +57,7 @@ fn buildWithOptions(path text, output text, policies mut []frontend.PackagePolic
 	var effective[] frontend.PackagePolicy = policies
 	if len(effective) == 0 { effective = bootstrapPolicies(path)}
 	return compileConfigured(path, output, true, false, true, mut effective, nil,
-	raw.Getenv("AXIOM_COMPILER_TRACE"), mut allowed, policy != "", policy, options)
+	raw.Getenv("AXIOM_COMPILER_TRACE"), mut allowed, policy != "", policy, mut options)
 }
 
 fn bootstrapPolicies(path text) -> [] frontend.PackagePolicy{
@@ -145,20 +145,23 @@ fn BootstrapPair(args[] text) -> int { return bootstrapPair(args)}
 fn BuildTest(path text, output text, tokens map[text] frontend.LexedSource) -> int {
 	return buildTest(path, output, tokens)
 }
-fn BuildWithOptions(path text, output text, policies mut []frontend.PackagePolicy, policy text, options frontend.BuildOptions) -> int {
-	return buildWithOptions(path, output, mut policies, policy, options)
+fn BuildWithOptions(path text, output text, policies mut []frontend.PackagePolicy, policy text, request frontend.BuildOptions) -> (int, frontend.BuildOptions) {
+	var options frontend.BuildOptions = request
+	let status int = buildWithOptions(path, output, mut policies, policy, mut options)
+	return status, options
 }
 fn Check(path text) -> int { return check(path)}
 fn CheckRecords(path text) -> int {
-	return compileConfigured(path, "", false, false, false, mut checkPolicies(path), nil, "", mut []text {}, false, "", frontend.BuildOptions{ RecordsAudit: true})
+	var options frontend.BuildOptions = frontend.BuildOptions{ RecordsAudit: true}
+	return compileConfigured(path, "", false, false, false, mut checkPolicies(path), nil, "", mut []text {}, false, "", mut options)
 }
 fn CheckPackage(path text, policies mut []frontend.PackagePolicy) -> int {
 	return compileWithPolicy(path, "", false, false, true, mut policies)
 }
 // CheckWithOptions checks a package file without writing an artifact and
 // collects build advice when options ask for it.
-fn CheckWithOptions(path text, policies mut []frontend.PackagePolicy, options frontend.BuildOptions) -> int {
-	return compileConfigured(path, "", false, false, true, mut policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"), mut []text {}, false, "", options)
+fn CheckWithOptions(path text, policies mut []frontend.PackagePolicy, options mut frontend.BuildOptions) -> int {
+	return compileConfigured(path, "", false, false, true, mut policies, nil, raw.Getenv("AXIOM_COMPILER_TRACE"), mut []text {}, false, "", mut options)
 }
 fn CheckWithScopePolicy(path text, policyPath text) -> int { return checkWithScopePolicy(path, policyPath)}
 // CheckHinted checks one file as axiom check does, and writes the build
@@ -168,8 +171,8 @@ fn CheckHinted(path text, hints bool) -> int {
 		raw.CLIOut(help.CheckPage())
 		return 0
 	}
-	let options frontend.BuildOptions = frontend.BuildOptions{ Hints: hints}
-	let status int = compileConfigured(path, "", false, false, true, mut checkPolicies(path), nil, raw.Getenv("AXIOM_COMPILER_TRACE"), mut []text {}, false, "", options)
+	var options frontend.BuildOptions = frontend.BuildOptions{ Hints: hints}
+	let status int = compileConfigured(path, "", false, false, true, mut checkPolicies(path), nil, raw.Getenv("AXIOM_COMPILER_TRACE"), mut []text {}, false, "", mut options)
 	if status == 0 {
 		for index := 0; index < len(options.Advice); index ++ { diagnostics.Advise(options.Advice[index])}
 	}
@@ -217,15 +220,15 @@ fn checkScopeReport(args[] text) -> int {
 	}
 	let source, ok = driver.Read(raw.PathClean(input))
 	if ! ok { return 2}
-	let program, prepared = frontend.Prepare(raw.PathClean(input), source, false, false, false)
+	var program, prepared = frontend.Prepare(raw.PathClean(input), source, false, false, false)
 	if prepared != 0 { return prepared}
-	let checked int = frontend.CheckSemantics(program, [] bool {}, true, false)
+	let checked int = frontend.CheckSemantics(mut program, [] bool {}, true, false)
 	if checked != 0 { return checked}
-	let contracted int = contracts.Verify(program)
+	let contracted int = contracts.Verify(mut program)
 	if contracted != 0 { return contracted}
 	if ! frontend.ScopeSelectorsValid(program, roots) { return 2}
-	let status int = frontend.CheckScopes(program, mut allowed, policy != "", policy)
-	raw.CLIOut(frontend.ScopeReport(program, roots, mut allowed, policy != "", policy, program.FailureStage == "scope"))
+	let status int = frontend.CheckScopes(mut program, mut allowed, policy != "", policy)
+	raw.CLIOut(frontend.ScopeReport(mut program, roots, mut allowed, policy != "", policy, program.FailureStage == "scope"))
 	return status
 }
 
@@ -294,18 +297,18 @@ fn compileWithInputs(path text, output text, requireEntry bool, testing bool, al
 }
 
 fn compileWithInputsAndScopes(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies mut []frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text, allowed mut []text, scopeGate bool, policy text) -> int {
-	return compileConfigured(path, output, requireEntry, testing, allowReuse, mut policies, shared, trace, mut allowed, scopeGate, policy,
-	frontend.BuildOptions{ Managed: false})
+	var options frontend.BuildOptions = frontend.BuildOptions{ Managed: false}
+	return compileConfigured(path, output, requireEntry, testing, allowReuse, mut policies, shared, trace, mut allowed, scopeGate, policy, mut options)
 }
 
-fn compileConfigured(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies mut []frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text, allowed mut []text, scopeGate bool, policy text, options frontend.BuildOptions) -> int {
-	let times profile.Times = profile.Start(trace)
+fn compileConfigured(path text, output text, requireEntry bool, testing bool, allowReuse bool, policies mut []frontend.PackagePolicy, shared map[text] frontend.LexedSource, trace text, allowed mut []text, scopeGate bool, policy text, options mut frontend.BuildOptions) -> int {
+	var times profile.Times = profile.Start(trace)
 	let input text = raw.PathClean(path)
 	var source text = ""
 	var ok bool = false
 	source, ok = driver.Read(input)
 	if ! ok { return 2}
-	times.Load = profile.Elapsed(times)
+	times.Load = profile.Elapsed(mut times)
 	var program frontend.FrontProgram
 	var status int = 0
 	if shared != nil {
@@ -315,7 +318,7 @@ fn compileConfigured(path text, output text, requireEntry bool, testing bool, al
 	} else {
 		program, status = frontend.PreparePackage(input, source, requireEntry, testing, trace != "", mut policies)
 	}
-	profile.Elapsed(times)
+	profile.Elapsed(mut times)
 	if status != 0 {
 		if trace != "" { profile.Write(times, program, cache.Plan{}, status)}
 		return status
@@ -350,22 +353,22 @@ fn compileConfigured(path text, output text, requireEntry bool, testing bool, al
 		let retainScopeBodies bool = scopeGate || frontend.HasScopeGroups(program)
 		let exceptionGraph bool = contracts.MayUseExceptions(program)
 		let retainWholeProgramBodies bool = retainScopeBodies || frontend.HasExecutionContracts(program) || exceptionGraph
-		status = frontend.CheckSemantics(program, cachePlan.Reuse, emitting || retainWholeProgramBodies || options.RecordsAudit, retainWholeProgramBodies)
-		times.Check = profile.Elapsed(times) - program.BodyParseMillis
-		if status == 0 && program.BuildHints{ orderAdvice(program)}
-		if status == 0 { status = contracts.Verify(program)}
-		if status == 0 { status = frontend.CheckScopes(program, mut allowed, scopeGate, policy)}
-		if status == 0 && options.RecordsAudit{ frontend.AuditRecords(program)}
+		status = frontend.CheckSemantics(mut program, cachePlan.Reuse, emitting || retainWholeProgramBodies || options.RecordsAudit, retainWholeProgramBodies)
+		times.Check = profile.Elapsed(mut times) - program.BodyParseMillis
+		if status == 0 && program.BuildHints{ orderAdvice(mut program)}
+		if status == 0 { status = contracts.Verify(mut program)}
+		if status == 0 { status = frontend.CheckScopes(mut program, mut allowed, scopeGate, policy)}
+		if status == 0 && options.RecordsAudit{ frontend.AuditRecords(mut program)}
 		if status == 0 && emitting {
-			payload, status = emit(program, testing)
+			payload, status = emit(mut program, testing)
 			times.Lowered = len(program.EmitOrder)
-			times.Lower = profile.Elapsed(times)
+			times.Lower = profile.Elapsed(mut times)
 		}
 		if status == 0 && len(program.Advice) == 0 { cache.Save(cachePlan, payload)}
 	}
 	if status == 0 && emitting {
 		if options.Managed{ status = backend.PublishManaged(payload, output)} else { status = backend.Publish(payload, output)}
-		times.Publish = profile.Elapsed(times)
+		times.Publish = profile.Elapsed(mut times)
 	}
 	if status == 0 && program.BuildHints{ options.Advice = program.Advice}
 	if trace != "" { profile.Write(times, program, cachePlan, status)}
@@ -397,12 +400,12 @@ fn readScopePolicy(path text) -> ([] text, bool, text) {
 }
 
 // emit lowers the checked program to an ABF v3 payload.
-fn emit(program frontend.FrontProgram, testing bool) -> (text, int) {
+fn emit(program mut frontend.FrontProgram, testing bool) -> (text, int) {
 	let root frontend.UnitInfo = program.Units[0]
 	var entry text = "main"
 	if raw.TextContains(root.Source, "// axiom:driver") { entry = ""}
 	if testing { entry = bytecode.TestEntries()}
-	let payload, emitted, message = bytecode.Emit(program, root.Module, entry)
+	let payload, emitted, message = bytecode.Emit(mut program, root.Module, entry)
 	if ! emitted {
 		raw.CLIErr(message + "\n")
 		return "", 2
@@ -411,7 +414,7 @@ fn emit(program frontend.FrontProgram, testing bool) -> (text, int) {
 }
 
 // orderAdvice lists the advice in unit order.
-fn orderAdvice(program frontend.FrontProgram) {
+fn orderAdvice(program mut frontend.FrontProgram) {
 	var ordered[] diagnostics.Advisory = [] diagnostics.Advisory{}
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
 		for index := 0; index < len(program.Advice); index ++ {

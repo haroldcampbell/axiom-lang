@@ -30,7 +30,7 @@ type ReleaseInput struct {
 }
 
 fn ParseReleaseInput(args[] text) -> (ReleaseInput, bool) {
-	let input ReleaseInput = ReleaseInput{ Archive: "", ArchiveSHA256: "", CandidateSHA256: "", HandoffOnly: false}
+	var input ReleaseInput = ReleaseInput{ Archive: "", ArchiveSHA256: "", CandidateSHA256: "", HandoffOnly: false}
 	for index := 0; index < len(args); index ++ {
 		let flag text = args[index]
 		if flag == "--handoff-only" && ! input.HandoffOnly{
@@ -126,13 +126,13 @@ fn Command(args[] text) -> int {
 		raw.RemoveAll(scratch)
 		return common.Operational("verify", "AXIOM_VERIFY_LANES must be auto or a lane count from 1 through 64")
 	}
-	let evidence Evidence = Evidence{ Root: output, MemoryFloor: floor, Lanes: lanes, Durations: raw.Getenv("AXIOM_QUALIFY_DURATIONS"),
+	var evidence Evidence = Evidence{ Root: output, MemoryFloor: floor, Lanes: lanes, Durations: raw.Getenv("AXIOM_QUALIFY_DURATIONS"),
 		Resume: raw.Getenv("AXIOM_VERIFY_RESUME")}
 	let reserved bool = raw.WriteExclusive(output + "/scratch-path.txt", [] byte(scratch + "\n"), 384)
 	if ! reserved {
 		cli.Err("verify: could not reserve the evidence directory\n")
 	}
-	let passed bool = reserved && qualify(root, scratch, evidence, input)
+	let passed bool = reserved && qualify(root, scratch, mut evidence, input)
 	if ! raw.RemoveAll(scratch) {
 		return common.Operational("verify", "could not remove scratch directory " + scratch)
 	}
@@ -227,7 +227,7 @@ fn failure(message text) -> bool {
 	return false
 }
 
-fn qualify(root text, scratch text, evidence Evidence, input ReleaseInput) -> bool {
+fn qualify(root text, scratch text, evidence mut Evidence, input ReleaseInput) -> bool {
 	let clean text = scratch + "/child"
 	let stock text = scratch + "/stock"
 	let prefix text = scratch + "/install"
@@ -566,7 +566,7 @@ fn twoDigits(value int) -> text {
 // RegressionFileJobs splits an installed test job into one job per file.
 // Each job keeps suite-relative test names and gets its own HOME and TMPDIR.
 fn RegressionFileJobs(job ReleaseJob, scratch text, isolated[] text, durationsPath text) -> (FileJobs, bool) {
-	let result FileJobs = FileJobs{ ByPath: [] ReleaseJob{}, Files: [] text {}, Schedule: [] ReleaseJob{}}
+	var result FileJobs = FileJobs{ ByPath: [] ReleaseJob{}, Files: [] text {}, Schedule: [] ReleaseJob{}}
 	let target text = job.Arguments[len(job.Arguments) - 1]
 	let found[] text = raw.SortText(raw.ListFiles(target, "_test.ax"))
 	if len(found) == 0 || len(found) > 99 { return result, failure("regression target must hold between 1 and 99 test files")}
@@ -594,7 +594,7 @@ fn RegressionFileJobs(job ReleaseJob, scratch text, isolated[] text, durationsPa
 	let ordered[] text = localrunner.OrderByDuration(result.Files, durations, recorded)
 	var previousIsolated text = ""
 	for index := 0; index < len(ordered); index ++ {
-		let fileJob ReleaseJob = byFile[ordered[index]]
+		var fileJob ReleaseJob = byFile[ordered[index]]
 		if isolatedSet[ordered[index]]{
 			if previousIsolated != "" { fileJob.Predecessors = append(fileJob.Predecessors, previousIsolated)}
 			previousIsolated = fileJob.Name
@@ -1277,6 +1277,12 @@ fn startReleaseWork(token text, root text, job ReleaseJob) -> ReleaseWork{
 	return ReleaseWork{ Job: job, Handle: process.Start(token, request), StartedMS: started}
 }
 
+// The scheduler callbacks share one cached sample per run.
+type MemorySample struct {
+	CheckedMS int
+	Available bool
+}
+
 type RecipeRelease struct {
 	Root text
 	Evidence Evidence
@@ -1285,18 +1291,17 @@ type RecipeRelease struct {
 	Prepare fn() -> bool
 	Jobs map[text] ReleaseJob
 	Work map[text] ReleaseWork
-	MemoryCheckedMS int
-	MemoryAvailable bool
+	Memory[] MemorySample
 }
 
 fn admitRecipeRelease(run RecipeRelease, job localrunner.Job, active int) -> bool {
 	if active == 0 || job.ID == run.Prelude{ return true}
 	let now int = raw.MonotonicMillis()
-	if run.MemoryCheckedMS == 0 || now - run.MemoryCheckedMS >= 1000 {
-		run.MemoryAvailable = releaseMemoryAvailable(run.Token, run.Root, run.Evidence.MemoryFloor)
-		run.MemoryCheckedMS = now
+	if run.Memory[0].CheckedMS == 0 || now - run.Memory[0].CheckedMS >= 1000 {
+		run.Memory[0].Available = releaseMemoryAvailable(run.Token, run.Root, run.Evidence.MemoryFloor)
+		run.Memory[0].CheckedMS = now
 	}
-	return run.MemoryAvailable
+	return run.Memory[0].Available
 }
 
 fn startRecipeRelease(run RecipeRelease, job localrunner.Job) -> localrunner.Launch{
@@ -1331,7 +1336,7 @@ fn releasePlanJob(job ReleaseJob, prelude text, early text) -> localrunner.Job{
 }
 
 fn runRecipeRelease(root text, evidence Evidence, token text, jobs mut []ReleaseJob, parallel bool, early text, prepare fn() -> bool) -> bool {
-	let run RecipeRelease = RecipeRelease{ Root: root, Evidence: evidence, Token: token, Prelude: "native-fixture-probes", Prepare: prepare,
+	let run RecipeRelease = RecipeRelease{ Memory: [] MemorySample{ MemorySample{}}, Root: root, Evidence: evidence, Token: token, Prelude: "native-fixture-probes", Prepare: prepare,
 		Jobs: make(map[text] ReleaseJob), Work: make(map[text] ReleaseWork)}
 	var nodes[] localrunner.Job = [] localrunner.Job{}
 	var beganEarly bool = false

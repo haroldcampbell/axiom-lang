@@ -69,7 +69,7 @@ type Pending struct {
 	Via text
 }
 
-type CompileSource = fn(text, text, mut []frontend.PackagePolicy, text, frontend.BuildOptions) -> int
+type CompileSource = fn(text, text, mut []frontend.PackagePolicy, text, frontend.BuildOptions) -> (int, frontend.BuildOptions)
 
 fn BuildCommand(args[] text, compileSource CompileSource, checkSource CompileSource) -> int {
 	var output text = ""
@@ -119,8 +119,8 @@ fn BuildCommand(args[] text, compileSource CompileSource, checkSource CompileSou
 		let data, readable, _ = readPackage(canonicalRoot(input))
 		if readable && data.RootModule != "main" && ! raw.IsRegular(raw.PathJoin(packageSourceRoot(data), "main.ax")) {
 			if output != "" { return common.Operational("build", data.Manifest.Package + " is a library and has no main module, so there is no artifact for -o")}
-			let options frontend.BuildOptions = frontend.BuildOptions{ Managed: true, Hints: hints != "off"}
-			let status int = buildLockedPackageWithOptions(input, "*", "", "", cache, locked || offline, locked, scopePolicy, options, checkSource)
+			var options frontend.BuildOptions = frontend.BuildOptions{ Managed: true, Hints: hints != "off"}
+			let status int = buildLockedPackageWithOptions(input, "*", "", "", cache, locked || offline, locked, scopePolicy, mut options, checkSource)
 			if status == 0 {
 				emitBuildAdvice(options)
 				cli.Out("checked " + data.Manifest.Package + ": library, no artifact written\n")
@@ -155,11 +155,11 @@ fn BuildCommand(args[] text, compileSource CompileSource, checkSource CompileSou
 		if ! raw.IsDir(input) { return common.Operational("watch", "the first release watches one local package directory")}
 		return watchPackage(input, output, cache, locked || offline, scopePolicy, hints != "off", compileSource)
 	}
-	let options frontend.BuildOptions = frontend.BuildOptions{ Managed: managedOutput(output), Hints: hints != "off"}
+	var options frontend.BuildOptions = frontend.BuildOptions{ Managed: managedOutput(output), Hints: hints != "off"}
 	var status int = 0
 	if ! raw.IsDir(input) {
-		status = compileSource(input, output, mut []frontend.PackagePolicy{}, scopePolicy, options)
-	} else { status = buildLockedPackageWithOptions(input, "", "", output, cache, locked || offline, locked, scopePolicy, options, compileSource)}
+		status, options = compileSource(input, output, mut []frontend.PackagePolicy{}, scopePolicy, options)
+	} else { status = buildLockedPackageWithOptions(input, "", "", output, cache, locked || offline, locked, scopePolicy, mut options, compileSource)}
 	if status == 0 { emitBuildAdvice(options)}
 	return status
 }
@@ -178,7 +178,7 @@ fn emitBuildAdvice(options frontend.BuildOptions) {
 
 // A watch session prints a file's advice once for each change to that file:
 // shown holds the digest of each file whose advice has been printed.
-fn emitWatchAdvice(options frontend.BuildOptions, shown map[text] text) {
+fn emitWatchAdvice(options mut frontend.BuildOptions, shown map[text] text) {
 	var kept[] diagnostics.Advisory = [] diagnostics.Advisory{}
 	let current map[text] text = make(map[text] text)
 	for index := 0; index < len(options.Advice); index ++ {
@@ -280,7 +280,7 @@ fn watchFingerprint(root text) -> (text, bool, text) {
 	return common.DigestText(input), true, ""
 }
 
-fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolicy text, options frontend.BuildOptions, compileSource CompileSource) -> int {
+fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolicy text, options mut frontend.BuildOptions, compileSource CompileSource) -> int {
 	var data PackageData = PackageData{}
 	var ok bool = false
 	var message text = ""
@@ -288,7 +288,7 @@ fn watchCandidate(root text, output text, cache text, mandatory bool, scopePolic
 	if ok && len(data.Manifest.Dependencies) != 0 {
 		return common.Operational("watch", "the first release supports dependency-free local packages")
 	}
-	return buildLockedPackageWithOptions(root, "", "", output, cache, mandatory, false, scopePolicy, options, compileSource)
+	return buildLockedPackageWithOptions(root, "", "", output, cache, mandatory, false, scopePolicy, mut options, compileSource)
 }
 
 fn watchOwnsOutput(output text, expected text) -> bool {
@@ -362,8 +362,8 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 			}
 			if raw.PathKind(candidate) != "missing" { raw.Remove(candidate)}
 			cli.Err("watch: building " + root + "\n")
-			let options frontend.BuildOptions = frontend.BuildOptions{ Managed: false, Hints: hints}
-			let buildStatus int = watchCandidate(root, candidate, cache, mandatory, scopePolicy, options, compileSource)
+			var options frontend.BuildOptions = frontend.BuildOptions{ Managed: false, Hints: hints}
+			let buildStatus int = watchCandidate(root, candidate, cache, mandatory, scopePolicy, mut options, compileSource)
 			if ! raw.WatchWait(0) {
 				result = 130
 				break
@@ -420,7 +420,7 @@ fn watchPackage(rootValue text, outputValue text, cache text, mandatory bool, sc
 					if published {
 						expected = candidateDigest
 						cli.Err("watch: published " + output + "\n")
-						emitWatchAdvice(options, shown)
+						emitWatchAdvice(mut options, shown)
 					}
 				} else if buildStatus == 1 {
 					cli.Err("watch: source rejected; preserving the last artifact\n")
@@ -595,7 +595,7 @@ fn resolve(root text, repository text, requestedCache text) -> int {
 // file is the source to compile: "" for the package's main.ax, or "*" to
 // compile every module, which writes no artifact. The package is read without
 // replaced, a file that file stands in for.
-fn buildLockedPackageWithOptions(requestedRoot text, file text, replaced text, output text, requestedCache text, mandatory bool, reproducible bool, scopePolicy text, options frontend.BuildOptions, compileSource CompileSource) -> int {
+fn buildLockedPackageWithOptions(requestedRoot text, file text, replaced text, output text, requestedCache text, mandatory bool, reproducible bool, scopePolicy text, options mut frontend.BuildOptions, compileSource CompileSource) -> int {
 	// The compiler compares cleaned paths, and raw.PathClean standardizes
 	// spellings such as ".", "./pkg" and /private/tmp. Packages compile in
 	// place, so give it one canonical absolute spelling of each root.
@@ -686,20 +686,22 @@ fn buildLockedPackageWithOptions(requestedRoot text, file text, replaced text, o
 	}
 	let sourceRoot text = packageSourceRoot(rootPackage)
 	options.SourceRoot = sourceRoot
-	if file == "*" { return compileModules(rootPackage, sourceRoot, mut policies, options, compileSource)}
+	if file == "*" { return compileModules(rootPackage, sourceRoot, mut policies, mut options, compileSource)}
 	var entry text = file
 	if entry == "" { entry = raw.PathJoin(sourceRoot, "main.ax")}
 	if ! raw.IsRegular(entry) {
 		cli.Err(root + ":1:1: AX104: expected src/main.ax with an executable main declaration\n")
 		return 1
 	}
-	return compileSource(entry, output, mut policies, scopePolicy, options)
+	let status, updated = compileSource(entry, output, mut policies, scopePolicy, options)
+	options.Advice = updated.Advice
+	return status
 }
 
 // compileModules compiles one file of each module, so a library without
 // main.ax and modules that nothing imports are checked too. A file brings
 // the rest of its module with it. The first failure ends the check.
-fn compileModules(data PackageData, sourceRoot text, policies mut []frontend.PackagePolicy, options frontend.BuildOptions, compileSource CompileSource) -> int {
+fn compileModules(data PackageData, sourceRoot text, policies mut []frontend.PackagePolicy, options mut frontend.BuildOptions, compileSource CompileSource) -> int {
 	let seen map[text] bool = make(map[text] bool)
 	// Each compile reports the advice for the modules it loads; keep one copy.
 	var advice[] diagnostics.Advisory = [] diagnostics.Advisory{}
@@ -710,13 +712,13 @@ fn compileModules(data PackageData, sourceRoot text, policies mut []frontend.Pac
 		if seen[module]{ continue}
 		seen[module] = true
 		options.Advice = [] diagnostics.Advisory{}
-		let status int = compileSource(raw.PathJoin(sourceRoot, data.Files[index]), "", mut policies, "", options)
+		let status, updated = compileSource(raw.PathJoin(sourceRoot, data.Files[index]), "", mut policies, "", options)
 		if status != 0 { return status}
-		for item := 0; item < len(options.Advice); item ++ {
-			let key text = options.Advice[item].Path + "\x00" + raw.Decimal(options.Advice[item].Start) + "\x00" + options.Advice[item].Kind
+		for item := 0; item < len(updated.Advice); item ++ {
+			let key text = updated.Advice[item].Path + "\x00" + raw.Decimal(updated.Advice[item].Start) + "\x00" + updated.Advice[item].Kind
 			if reported[key]{ continue}
 			reported[key] = true
-			advice = append(advice, options.Advice[item])
+			advice = append(advice, updated.Advice[item])
 		}
 	}
 	options.Advice = advice
@@ -873,8 +875,8 @@ fn CheckCommand(args[] text, compileSource CompileSource, checkHintsOn fn(text) 
 		if hints { return checkHintsOn(input)}
 		return checkHintsOff(input)
 	}
-	let options frontend.BuildOptions = frontend.BuildOptions{ Hints: hints}
-	let status int = buildLockedPackageWithOptions(input, "*", "", "", "", false, false, "", options, compileSource)
+	var options frontend.BuildOptions = frontend.BuildOptions{ Hints: hints}
+	let status int = buildLockedPackageWithOptions(input, "*", "", "", "", false, false, "", mut options, compileSource)
 	if status == 0 { emitBuildAdvice(options)}
 	return status
 }
@@ -899,8 +901,8 @@ fn CheckFile(path text, replaced text, hints bool, checkSource fn(text) -> int, 
 	let imports[] frontend.ImportInfo = frontend.PackageImports(body)
 	for index := 0; readable && index < len(imports); index ++ { if imports[index].From != "" { depends = true}}
 	if ! depends { return checkSource(path)}
-	let options frontend.BuildOptions = frontend.BuildOptions{ Hints: hints}
-	let status int = buildLockedPackageWithOptions(folder, file, replaced, "", "", false, false, "", options, compileSource)
+	var options frontend.BuildOptions = frontend.BuildOptions{ Hints: hints}
+	let status int = buildLockedPackageWithOptions(folder, file, replaced, "", "", false, false, "", mut options, compileSource)
 	if status == 0 && hints { emitBuildAdvice(options)}
 	return status
 }

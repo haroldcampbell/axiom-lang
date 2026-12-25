@@ -136,7 +136,7 @@ type FunctionState struct {
 	Failed text
 }
 
-fn dataCString(compiler NativeCompiler, value text) -> int {
+fn dataCString(compiler mut NativeCompiler, value text) -> int {
 	for len(compiler.Data) % 8 != 0 { compiler.Data = append(compiler.Data, 0)}
 	let offset int = len(compiler.Data)
 	for index := 0; index < len(value); index ++ { compiler.Data = append(compiler.Data, value[index])}
@@ -144,26 +144,26 @@ fn dataCString(compiler NativeCompiler, value text) -> int {
 	return offset
 }
 
-fn dataAddress(compiler NativeCompiler, offset int, register int) {
-	address(compiler, compiler.Layout.DataPrefix + offset, register)
+fn dataAddress(compiler mut NativeCompiler, offset int, register int) {
+	address(mut compiler, compiler.Layout.DataPrefix + offset, register)
 }
 
-fn address(compiler NativeCompiler, dataOffset int, register int) {
+fn address(compiler mut NativeCompiler, dataOffset int, register int) {
 	let pageSize int = compiler.Layout.PageSize
 	let pcPage int = (compiler.Layout.CodeOffset + len(compiler.Code)) / pageSize
 	let target int = compiler.Layout.DataOffset + dataOffset
-	emit(compiler, arm64.AddressPage(register, target / pageSize - pcPage))
-	emit(compiler, arm64.AddImmediate(register, register, target % pageSize))
+	emit(mut compiler, arm64.AddressPage(register, target / pageSize - pcPage))
+	emit(mut compiler, arm64.AddImmediate(register, register, target % pageSize))
 }
 
-fn importPointer(compiler NativeCompiler, index int, register int) {
+fn importPointer(compiler mut NativeCompiler, index int, register int) {
 	let pageSize int = compiler.Layout.PageSize
 	let pcPage int = (compiler.Layout.CodeOffset + len(compiler.Code)) / pageSize
-	emit(compiler, arm64.AddressPage(register, compiler.Layout.DataOffset / pageSize - pcPage))
-	emit(compiler, arm64.Load64(register, register, index * 8))
+	emit(mut compiler, arm64.AddressPage(register, compiler.Layout.DataOffset / pageSize - pcPage))
+	emit(mut compiler, arm64.Load64(register, register, index * 8))
 }
 
-fn emit(compiler NativeCompiler, instruction int) {
+fn emit(compiler mut NativeCompiler, instruction int) {
 	if instruction < 0 {
 		compiler.EncodingFailed = true
 	} else {
@@ -172,18 +172,18 @@ fn emit(compiler NativeCompiler, instruction int) {
 	}
 }
 
-fn mark(compiler NativeCompiler, name text) {
+fn mark(compiler mut NativeCompiler, name text) {
 	compiler.Symbols = append(compiler.Symbols, Symbol{ Name: name, Position: len(compiler.Code)})
 }
 
-fn branch(compiler NativeCompiler, name text, link bool) {
+fn branch(compiler mut NativeCompiler, name text, link bool) {
 	compiler.Patches = append(compiler.Patches, Patch{ Name: name, Position: len(compiler.Code), Link: link, Condition: - 1})
-	emit(compiler, arm64.Branch(0, link))
+	emit(mut compiler, arm64.Branch(0, link))
 }
 
-fn conditionalBranch(compiler NativeCompiler, name text, condition int) {
+fn conditionalBranch(compiler mut NativeCompiler, name text, condition int) {
 	compiler.Patches = append(compiler.Patches, Patch{ Name: name, Position: len(compiler.Code), Link: false, Condition: condition})
-	emit(compiler, arm64.ConditionalBranch(0, condition))
+	emit(mut compiler, arm64.ConditionalBranch(0, condition))
 }
 
 fn setU32(output mut []byte, position int, value int) {
@@ -231,14 +231,14 @@ fn resolve(compiler NativeCompiler) -> bool {
 
 // constant loads any 64-bit value: MOVN for a small negative one, else
 // MOVZ and a MOVK for each other nonzero 16-bit part.
-fn constant(compiler NativeCompiler, register int, value int) {
+fn constant(compiler mut NativeCompiler, register int, value int) {
 	if value < 0 && value >= - 65536 {
-		emit(compiler, arm64.MoveNot(register,-value - 1))
+		emit(mut compiler, arm64.MoveNot(register,-value - 1))
 	} else {
-		emit(compiler, arm64.MoveLow(register, value & 65535))
+		emit(mut compiler, arm64.MoveLow(register, value & 65535))
 		for part := 1; part < 4; part ++ {
 			let bits int = (value >>(part * 16)) & 65535
-			if bits != 0 { emit(compiler, arm64.MoveKeep(register, bits, part))}
+			if bits != 0 { emit(mut compiler, arm64.MoveKeep(register, bits, part))}
 		}
 	}
 }
@@ -248,38 +248,38 @@ fn tagged(value int) -> int { return value * 2 + 1}
 // ---- register allocation
 
 // writeHome stores a slot's value in its home.
-fn writeHome(compiler NativeCompiler, state FunctionState, slot int) {
+fn writeHome(compiler mut NativeCompiler, state mut FunctionState, slot int) {
 	var register int = state.SlotReg[slot]
 	let pin int = state.Pin[slot]
 	if pin >= 0 {
-		vacate(compiler, state, pin)
+		vacate(mut compiler, mut state, pin)
 		register = state.SlotReg[slot]
-		if register < 0 { constant(compiler, pin, state.ConstWord[slot])
+		if register < 0 { constant(mut compiler, pin, state.ConstWord[slot])
 		} else {
-			emit(compiler, arm64.Move(pin, register))
+			emit(mut compiler, arm64.Move(pin, register))
 			unbind(state, slot)
 		}
 	} else if register < 0 {
 		register = 17
-		if state.ConstWord[slot] == 0 { register = 31} else { constant(compiler, 17, state.ConstWord[slot])}
+		if state.ConstWord[slot] == 0 { register = 31} else { constant(mut compiler, 17, state.ConstWord[slot])}
 	}
-	if pin < 0 { emit(compiler, arm64.Store64Offset(register, 31, slot * 8))}
+	if pin < 0 { emit(mut compiler, arm64.Store64Offset(register, 31, slot * 8))}
 	state.Dirty[slot] = false
 }
 
 // vacate moves the slots that share a pinned register to a scratch one,
 // before the pinned register takes a new value.
-fn vacate(compiler NativeCompiler, state FunctionState, pin int) {
+fn vacate(compiler mut NativeCompiler, state mut FunctionState, pin int) {
 	let held[] int = state.RegSlots[pin]
 	if len(held) > 0 {
-		let saved int = take(compiler, state, false)
-		emit(compiler, arm64.Move(saved, pin))
+		let saved int = take(mut compiler, mut state, false)
+		emit(mut compiler, arm64.Move(saved, pin))
 		state.RegSlots[pin] = [] int {}
-		for index := 0; index < len(held); index ++ { bind(state, held[index], saved)}
+		for index := 0; index < len(held); index ++ { bind(mut state, held[index], saved)}
 	}
 }
 
-fn touch(state FunctionState, register int) {
+fn touch(state mut FunctionState, register int) {
 	state.Clock ++
 	state.RegUse[register] = state.Clock
 }
@@ -289,7 +289,7 @@ fn touch(state FunctionState, register int) {
 // instruction has read is given out only for its result, so a lowering
 // reads every operand before it writes the result and keeps intermediate
 // values in x16 and x17.
-fn take(compiler NativeCompiler, state FunctionState, result bool) -> int {
+fn take(compiler mut NativeCompiler, state mut FunctionState, result bool) -> int {
 	var best int =-1
 	for register := 0; register < 16; register ++ {
 		// Writing a pinned slot's home could change a register that the
@@ -305,15 +305,15 @@ fn take(compiler NativeCompiler, state FunctionState, result bool) -> int {
 	}
 	let held[] int = state.RegSlots[best]
 	for index := 0; index < len(held); index ++ {
-		if state.Dirty[held[index]] && ! state.IsConst[held[index]]{ writeHome(compiler, state, held[index])}
+		if state.Dirty[held[index]] && ! state.IsConst[held[index]]{ writeHome(mut compiler, mut state, held[index])}
 		state.SlotReg[held[index]] =-1
 	}
 	if len(held) > 0 { state.RegSlots[best] = [] int {}}
-	touch(state, best)
+	touch(mut state, best)
 	return best
 }
 
-fn bind(state FunctionState, slot int, register int) {
+fn bind(state mut FunctionState, slot int, register int) {
 	state.SlotReg[slot] = register
 	state.RegSlots[register] = append(state.RegSlots[register], slot)
 	if ! state.InTouched[slot]{
@@ -334,14 +334,14 @@ fn unbind(state FunctionState, slot int) {
 }
 
 // drop forgets a slot's value: it is dead or about to be written.
-fn drop(state FunctionState, slot int) {
+fn drop(state mut FunctionState, slot int) {
 	unbind(state, slot)
 	state.Dirty[slot] = false
 	state.IsConst[slot] = false
 	if state.FlagSlot == slot { state.FlagSlot =-1}
 }
 
-fn outside(state FunctionState, slot int) -> bool {
+fn outside(state mut FunctionState, slot int) -> bool {
 	if slot < state.Slots{ return false}
 	state.Failed = "register r" + raw.Decimal(slot) + " is outside the frame"
 	return true
@@ -349,37 +349,37 @@ fn outside(state FunctionState, slot int) -> bool {
 
 // use gives a register that holds the slot's value. It is valid until the
 // next instruction is lowered.
-fn use(compiler NativeCompiler, state FunctionState, slot int) -> int {
-	if outside(state, slot) { return 0}
+fn use(compiler mut NativeCompiler, state mut FunctionState, slot int) -> int {
+	if outside(mut state, slot) { return 0}
 	var register int = state.SlotReg[slot]
 	if register < 0 && state.Pin[slot] >= 0 && !(state.IsConst[slot] && state.Dirty[slot]) { return state.Pin[slot]}
 	if register < 0 {
-		register = take(compiler, state, false)
-		if state.IsConst[slot]{ constant(compiler, register, state.ConstWord[slot])
-		} else { emit(compiler, arm64.Load64(register, 31, slot * 8))}
-		bind(state, slot, register)
-	} else if register < 16 { touch(state, register)}
+		register = take(mut compiler, mut state, false)
+		if state.IsConst[slot]{ constant(mut compiler, register, state.ConstWord[slot])
+		} else { emit(mut compiler, arm64.Load64(register, 31, slot * 8))}
+		bind(mut state, slot, register)
+	} else if register < 16 { touch(mut state, register)}
 	return register
 }
 
 // define gives the register that receives the slot's new value.
-fn define(compiler NativeCompiler, state FunctionState, slot int) -> int {
-	if outside(state, slot) { return 0}
-	drop(state, slot)
+fn define(compiler mut NativeCompiler, state mut FunctionState, slot int) -> int {
+	if outside(mut state, slot) { return 0}
+	drop(mut state, slot)
 	let pin int = state.Pin[slot]
 	if pin < 0 {
-		let register int = take(compiler, state, true)
-		bind(state, slot, register)
+		let register int = take(mut compiler, mut state, true)
+		bind(mut state, slot, register)
 		state.Dirty[slot] = true
 		return register
 	}
-	vacate(compiler, state, pin)
+	vacate(mut compiler, mut state, pin)
 	return pin
 }
 
-fn defineConstant(compiler NativeCompiler, state FunctionState, slot int, word int) -> bool {
-	if outside(state, slot) { return false}
-	drop(state, slot)
+fn defineConstant(compiler NativeCompiler, state mut FunctionState, slot int, word int) -> bool {
+	if outside(mut state, slot) { return false}
+	drop(mut state, slot)
 	state.Dirty[slot] = true
 	state.IsConst[slot] = true
 	state.ConstWord[slot] = word
@@ -390,36 +390,36 @@ fn defineConstant(compiler NativeCompiler, state FunctionState, slot int, word i
 	return true
 }
 
-fn copySlot(compiler NativeCompiler, state FunctionState, target int, source int) -> bool {
+fn copySlot(compiler mut NativeCompiler, state mut FunctionState, target int, source int) -> bool {
 	if target == source { return true}
-	if outside(state, target) || outside(state, source) { return false}
-	if state.IsConst[source]{ return defineConstant(compiler, state, target, state.ConstWord[source])}
-	let register int = use(compiler, state, source)
-	drop(state, target)
-	bind(state, target, register)
+	if outside(mut state, target) || outside(mut state, source) { return false}
+	if state.IsConst[source]{ return defineConstant(compiler, mut state, target, state.ConstWord[source])}
+	let register int = use(mut compiler, mut state, source)
+	drop(mut state, target)
+	bind(mut state, target, register)
 	state.Dirty[target] = true
 	return true
 }
 
 // flushBelow writes the values of slots under limit to memory, before a
 // call: the callee's window starts at limit and holds nothing live.
-fn flushBelow(compiler NativeCompiler, state FunctionState, limit int) {
+fn flushBelow(compiler mut NativeCompiler, state mut FunctionState, limit int) {
 	for index := 0; index < len(state.Touched); index ++ {
 		let slot int = state.Touched[index]
-		if slot < limit && state.Dirty[slot]{ writeHome(compiler, state, slot)}
+		if slot < limit && state.Dirty[slot]{ writeHome(mut compiler, mut state, slot)}
 	}
 }
 
 // leave writes the values that are live at instruction target to memory,
 // before a branch or fall-through to it.
-fn leave(compiler NativeCompiler, state FunctionState, target int) {
+fn leave(compiler mut NativeCompiler, state mut FunctionState, target int) {
 	for index := 0; index < len(state.Touched); index ++ {
 		let slot int = state.Touched[index]
-		if state.Dirty[slot] && liveAt(state, target, slot) { writeHome(compiler, state, slot)}
+		if state.Dirty[slot] && liveAt(state, target, slot) { writeHome(mut compiler, mut state, slot)}
 	}
 }
 
-fn forget(state FunctionState) {
+fn forget(state mut FunctionState) {
 	for index := 0; index < len(state.Touched); index ++ {
 		let slot int = state.Touched[index]
 		state.SlotReg[slot] =-1
@@ -436,9 +436,9 @@ fn forget(state FunctionState) {
 
 // ---- machine idioms on tagged words
 
-fn retag(compiler NativeCompiler, register int, untagged int) {
-	emit(compiler, arm64.AddRegister(register, untagged, untagged))
-	emit(compiler, arm64.AddImmediate(register, register, 1))
+fn retag(compiler mut NativeCompiler, register int, untagged int) {
+	emit(mut compiler, arm64.AddRegister(register, untagged, untagged))
+	emit(mut compiler, arm64.AddImmediate(register, register, 1))
 }
 
 // branchOnly reports that the next instruction branches on slot and nothing
@@ -461,44 +461,44 @@ fn branchOnly(state FunctionState, slot int) -> bool {
 }
 
 // booleanResult defines slot as the bool that the flags decide.
-fn booleanResult(compiler NativeCompiler, state FunctionState, slot int, condition int) {
-	if ! outside(state, slot) && branchOnly(state, slot) { drop(state, slot)
+fn booleanResult(compiler mut NativeCompiler, state mut FunctionState, slot int, condition int) {
+	if ! outside(mut state, slot) && branchOnly(state, slot) { drop(mut state, slot)
 	} else {
-		emit(compiler, arm64.SetCondition(16, condition))
-		retag(compiler, define(compiler, state, slot), 16)
+		emit(mut compiler, arm64.SetCondition(16, condition))
+		retag(mut compiler, define(mut compiler, mut state, slot), 16)
 	}
 	state.FlagSlot = slot
 	state.FlagCondition = condition
 }
 
-fn compareWord(compiler NativeCompiler, state FunctionState, register int, word int) {
+fn compareWord(compiler mut NativeCompiler, state mut FunctionState, register int, word int) {
 	state.FlagSlot =-1
 	if word >= 0 && word <= 4095 {
-		emit(compiler, arm64.CompareImmediate(register, word))
+		emit(mut compiler, arm64.CompareImmediate(register, word))
 	} else {
-		constant(compiler, 17, word)
-		emit(compiler, arm64.Compare(register, 17))
+		constant(mut compiler, 17, word)
+		emit(mut compiler, arm64.Compare(register, 17))
 	}
 }
 
 // compareSlots compares two slots' words, the second as an immediate when
 // it is a constant.
-fn compareSlots(compiler NativeCompiler, state FunctionState, left int, right int) {
-	let register int = use(compiler, state, left)
-	if ! outside(state, right) && state.IsConst[right]{ compareWord(compiler, state, register, state.ConstWord[right])
+fn compareSlots(compiler mut NativeCompiler, state mut FunctionState, left int, right int) {
+	let register int = use(mut compiler, mut state, left)
+	if ! outside(mut state, right) && state.IsConst[right]{ compareWord(mut compiler, mut state, register, state.ConstWord[right])
 	} else {
-		emit(compiler, arm64.Compare(register, use(compiler, state, right)))
+		emit(mut compiler, arm64.Compare(register, use(mut compiler, mut state, right)))
 		state.FlagSlot =-1
 	}
 }
 
 // addWord puts source + word in register.
-fn addWord(compiler NativeCompiler, register int, source int, word int) {
-	if word >= 0 && word <= 4095 { emit(compiler, arm64.AddImmediate(register, source, word))
-	} else if word < 0 && word >= - 4095 { emit(compiler, arm64.SubImmediate(register, source,-word))
+fn addWord(compiler mut NativeCompiler, register int, source int, word int) {
+	if word >= 0 && word <= 4095 { emit(mut compiler, arm64.AddImmediate(register, source, word))
+	} else if word < 0 && word >= - 4095 { emit(mut compiler, arm64.SubImmediate(register, source,-word))
 	} else {
-		constant(compiler, 17, word)
-		emit(compiler, arm64.AddRegister(register, source, 17))
+		constant(mut compiler, 17, word)
+		emit(mut compiler, arm64.AddRegister(register, source, 17))
 	}
 }
 
@@ -506,34 +506,34 @@ fn addWord(compiler NativeCompiler, register int, source int, word int) {
 // the base register and byte offset of a load or store: a constant index
 // gives a scaled offset; else x16 is base + 4 * (2 * index + 1), so the
 // offset is -4.
-fn element(compiler NativeCompiler, state FunctionState, base int, index int) -> (int, int) {
-	let block int = use(compiler, state, base)
-	if ! outside(state, index) && state.IsConst[index]{
+fn element(compiler mut NativeCompiler, state mut FunctionState, base int, index int) -> (int, int) {
+	let block int = use(mut compiler, mut state, base)
+	if ! outside(mut state, index) && state.IsConst[index]{
 		let word int = state.ConstWord[index] >> 1
 		if word >= 0 && word < 4096 { return block, word * 8}
 	}
-	emit(compiler, arm64.AddScaled4(16, block, use(compiler, state, index)))
+	emit(mut compiler, arm64.AddScaled4(16, block, use(mut compiler, mut state, index)))
 	return 16,-4
 }
 
-fn loadElement(compiler NativeCompiler, register int, block int, offset int) {
-	if offset < 0 { emit(compiler, arm64.LoadUnscaled64(register, block, offset))
-	} else { emit(compiler, arm64.Load64(register, block, offset))}
+fn loadElement(compiler mut NativeCompiler, register int, block int, offset int) {
+	if offset < 0 { emit(mut compiler, arm64.LoadUnscaled64(register, block, offset))
+	} else { emit(mut compiler, arm64.Load64(register, block, offset))}
 }
 
-fn storeElement(compiler NativeCompiler, register int, block int, offset int) {
-	if offset < 0 { emit(compiler, arm64.StoreUnscaled64(register, block, offset))
-	} else { emit(compiler, arm64.Store64Offset(register, block, offset))}
+fn storeElement(compiler mut NativeCompiler, register int, block int, offset int) {
+	if offset < 0 { emit(mut compiler, arm64.StoreUnscaled64(register, block, offset))
+	} else { emit(mut compiler, arm64.Store64Offset(register, block, offset))}
 }
 
 // moveArguments puts count slots from first in x0 and up. The moves
 // between registers go first, each once no other move still reads its
 // target; x17 breaks a cycle.
-fn moveArguments(compiler NativeCompiler, state FunctionState, first int, count int) -> bool {
+fn moveArguments(compiler mut NativeCompiler, state mut FunctionState, first int, count int) -> bool {
 	var source[] int = [] int {}
 	for index := 0; index < count; index ++ {
 		let slot int = first + index
-		if outside(state, slot) { return false}
+		if outside(mut state, slot) { return false}
 		if state.SlotReg[slot] < 0 && state.Pin[slot] >= 0 && !(state.IsConst[slot] && state.Dirty[slot]) { source = append(source, state.Pin[slot])
 		} else { source = append(source, state.SlotReg[slot])}
 	}
@@ -551,31 +551,31 @@ fn moveArguments(compiler NativeCompiler, state FunctionState, first int, count 
 				blocked = index
 				continue
 			}
-			emit(compiler, arm64.Move(index, source[index]))
+			emit(mut compiler, arm64.Move(index, source[index]))
 			source[index] = index
 			moved = true
 		}
 		if pending > 0 && ! moved {
 			// Every pending move waits for another: free one source.
 			let register int = source[blocked]
-			emit(compiler, arm64.Move(17, register))
+			emit(mut compiler, arm64.Move(17, register))
 			for index := 0; index < count; index ++ { if source[index] == register { source[index] = 17}}
 		}
 	}
 	for index := 0; index < count; index ++ {
 		if source[index] >= 0 { continue}
-		if state.IsConst[first + index]{ constant(compiler, index, state.ConstWord[first + index])
-		} else { emit(compiler, arm64.Load64(index, 31, (first + index) * 8))}
+		if state.IsConst[first + index]{ constant(mut compiler, index, state.ConstWord[first + index])
+		} else { emit(mut compiler, arm64.Load64(index, 31, (first + index) * 8))}
 	}
 	return true
 }
 
 // callResult follows a call: the scratch registers are lost and x0 holds
 // slot's value.
-fn callResult(compiler NativeCompiler, state FunctionState, slot int) {
-	forget(state)
-	bind(state, slot, 0)
-	touch(state, 0)
+fn callResult(compiler NativeCompiler, state mut FunctionState, slot int) {
+	forget(mut state)
+	bind(mut state, slot, 0)
+	touch(mut state, 0)
 	state.Dirty[slot] = true
 }
 
@@ -643,7 +643,7 @@ fn inlined(program Program, index int) -> bool {
 }
 
 // expand appends a function's instructions with its registers shifted.
-fn expand(program Program, state FunctionState, index int, shift int, outer bool) {
+fn expand(program Program, state mut FunctionState, index int, shift int, outer bool) {
 	let first int = program.First[index]
 	let end int = functionEnd(program, index)
 	if shift + program.Frames[index] > state.Slots{ state.Slots = shift + program.Frames[index]}
@@ -659,7 +659,7 @@ fn expand(program Program, state FunctionState, index int, shift int, outer bool
 		let c int = operand(program, pc, 3)
 		if op == 95 || op == 97 { continue}
 		if op == 18 && inlined(program, a) {
-			expand(program, state, a, shift + b, false)
+			expand(program, mut state, a, shift + b, false)
 			continue
 		}
 		if op == 19 && ! outer {
@@ -794,7 +794,7 @@ fn findTables(state FunctionState) {
 // arm ends in an indirect branch of its own, which the processor predicts
 // from the arms that ran before it. A conditional branch to the start goes
 // to a jump added at the end of the body.
-fn threadHeads(state FunctionState) {
+fn threadHeads(state mut FunctionState) {
 	let size int = len(state.Body)
 	state.Heads = make(map[int][] int)
 	if size == 0 || state.Body[size - 1].Op != 15 && state.Body[size - 1].Op != 19 { state.Heads = make(map[int][] int)
@@ -808,7 +808,7 @@ fn threadHeads(state FunctionState) {
 			if len(way) > 0 { state.Heads[start] = way}
 		}
 		for index := 0; index < size; index ++ {
-			let inst Inst = state.Body[index]
+			var inst Inst = state.Body[index]
 			if inst.Op == 15 || inst.Target < 0 { continue}
 			let way, found = state.Heads[inst.Target]
 			if ! found || inst.Target > index { continue}
@@ -852,10 +852,10 @@ fn opposite(inst Inst, target int) -> Inst{
 
 // tidy sends branches past jumps, then removes instructions nothing
 // reaches and jumps to the next instruction: an expanded return leaves both.
-fn tidy(state FunctionState) {
+fn tidy(state mut FunctionState) {
 	let size int = len(state.Body)
 	for index := 0; index < size; index ++ {
-		let inst Inst = state.Body[index]
+		var inst Inst = state.Body[index]
 		for steps := 0; steps < 8; steps ++ {
 			if inst.Target < 0 || inst.Target >= size || state.Body[inst.Target].Op != 15 { break}
 			inst.Target = state.Body[inst.Target].Target
@@ -894,7 +894,7 @@ fn tidy(state FunctionState) {
 // later before they are written. A block starts at each label and runs
 // through conditional branches to the next label, jump or return, so one
 // pass over it backwards sees every branch out of it.
-fn liveness(state FunctionState) {
+fn liveness(state mut FunctionState) {
 	let size int = len(state.Body)
 	let words int = (state.Slots + 31) / 32
 	state.Live = make(map[int][] int)
@@ -952,7 +952,7 @@ type Ranges struct {
 	Entry map[int] int
 }
 
-fn newRange(ranges Ranges) -> int {
+fn newRange(ranges mut Ranges) -> int {
 	ranges.Parent = append(ranges.Parent, len(ranges.Parent))
 	ranges.Weight = append(ranges.Weight, 0)
 	return len(ranges.Parent) - 1
@@ -969,7 +969,7 @@ fn rangeRoot(ranges Ranges, range int) -> int {
 
 // meet joins the current ranges of the slots live at a label with the
 // label's own, or, on arriving there, makes the label's current.
-fn meet(state FunctionState, ranges Ranges, label int, arrive bool) {
+fn meet(state FunctionState, ranges mut Ranges, label int, arrive bool) {
 	let live[] int = state.Live[label]
 	for word := 0; word < len(live); word ++ {
 		if live[word] == 0 { continue}
@@ -979,7 +979,7 @@ fn meet(state FunctionState, ranges Ranges, label int, arrive bool) {
 			let key int = label * state.Slots + slot
 			var entry, found = ranges.Entry[key]
 			if ! found {
-				entry = newRange(ranges)
+				entry = newRange(mut ranges)
 				ranges.Entry[key] = entry
 			}
 			if arrive { ranges.Current[slot] = entry
@@ -1003,7 +1003,7 @@ fn weigh(state FunctionState, change[] int) -> [] int {
 	var heaviest[] int = make([] int, state.Slots)
 	// stamp[slot] is the last block that wrote the slot.
 	var stamp[] int = make([] int, state.Slots)
-	for slot := 0; slot < state.Slots; slot ++ { ranges.Current[slot] = newRange(ranges)}
+	for slot := 0; slot < state.Slots; slot ++ { ranges.Current[slot] = newRange(mut ranges)}
 	var block int = 1
 	var depth int = 0
 	var falls bool = true
@@ -1012,8 +1012,8 @@ fn weigh(state FunctionState, change[] int) -> [] int {
 		depth = depth + change[index]
 		if state.Label[index]{
 			block ++
-			if falls { meet(state, ranges, index, false)}
-			meet(state, ranges, index, true)
+			if falls { meet(state, mut ranges, index, false)}
+			meet(state, mut ranges, index, true)
 		}
 		var cost int = 1
 		if depth == 1 { cost = 8}
@@ -1029,9 +1029,9 @@ fn weigh(state FunctionState, change[] int) -> [] int {
 		let target int = written(inst)
 		if target >= 0 && target < state.Slots{
 			stamp[target] = block
-			ranges.Current[target] = newRange(ranges)
+			ranges.Current[target] = newRange(mut ranges)
 		}
-		if inst.Target >= 0 { meet(state, ranges, inst.Target, false)}
+		if inst.Target >= 0 { meet(state, mut ranges, inst.Target, false)}
 		falls = inst.Op != 15 && inst.Op != 19
 	}
 	for label := 0; label < len(state.Label); label ++ {
@@ -1052,12 +1052,12 @@ fn weigh(state FunctionState, change[] int) -> [] int {
 // keep in registers for the whole function: the seven heaviest (weigh),
 // and only in a function with a loop, because x22 to x28 are saved on
 // entry.
-fn analyze(state FunctionState) {
-	tidy(state)
+fn analyze(state mut FunctionState) {
+	tidy(mut state)
 	var size int = len(state.Body)
 	state.InChain = make([] bool, size)
 	findTables(state)
-	threadHeads(state)
+	threadHeads(mut state)
 	size = len(state.Body)
 	state.Label = make([] bool, size + 1)
 	var change[] int = make([] int, size + 2)
@@ -1083,7 +1083,7 @@ fn analyze(state FunctionState) {
 			} else if way[step + 1] != next { state.Label[next] = true}
 		}
 	}
-	liveness(state)
+	liveness(mut state)
 	let weight[] int = weigh(state, change)
 	for slot := 0; slot < state.Slots; slot ++ {
 		state.Pin = append(state.Pin,-1)
@@ -1104,29 +1104,29 @@ fn analyze(state FunctionState) {
 // nativeCall lowers NATIVE (108): the native.* intrinsic named by host
 // entry, with its arguments in registers base and up and its result in
 // base.
-fn nativeCall(compiler NativeCompiler, program Program, state FunctionState, entry int, base int, count int) -> bool {
+fn nativeCall(compiler mut NativeCompiler, program Program, state mut FunctionState, entry int, base int, count int) -> bool {
 	let full text = hostName(program, entry)
 	if len(full) < 8 || full[: 7] != "native." { return false}
 	let name text = full[7:]
-	if base + count > state.Slots{ return !outside(state, base + count)}
+	if base + count > state.Slots{ return !outside(mut state, base + count)}
 	if len(name) > 3 && name[: 3] == "Raw" && name != "RawBits" {
 		if count != 2 { return false}
 		if name == "RawLess" || name == "RawEqual" {
-			compareSlots(compiler, state, base, base + 1)
-			drop(state, base + 1)
-			if name == "RawEqual" { booleanResult(compiler, state, base, arm64.Eq())} else { booleanResult(compiler, state, base, arm64.Lt())}
+			compareSlots(mut compiler, mut state, base, base + 1)
+			drop(mut state, base + 1)
+			if name == "RawEqual" { booleanResult(mut compiler, mut state, base, arm64.Eq())} else { booleanResult(mut compiler, mut state, base, arm64.Lt())}
 			return true
 		}
-		let left int = use(compiler, state, base)
+		let left int = use(mut compiler, mut state, base)
 		if name == "RawAdd" && state.IsConst[base + 1]{
 			let word int = state.ConstWord[base + 1]
-			addWord(compiler, define(compiler, state, base), left, word)
-			drop(state, base + 1)
+			addWord(mut compiler, define(mut compiler, mut state, base), left, word)
+			drop(mut state, base + 1)
 			return true
 		}
-		let right int = use(compiler, state, base + 1)
-		drop(state, base + 1)
-		let result int = define(compiler, state, base)
+		let right int = use(mut compiler, mut state, base + 1)
+		drop(mut state, base + 1)
+		let result int = define(mut compiler, mut state, base)
 		var instruction int =-1
 		if name == "RawAdd" { instruction = arm64.AddRegister(result, left, right)}
 		if name == "RawSub" { instruction = arm64.SubRegister(result, left, right)}
@@ -1138,71 +1138,71 @@ fn nativeCall(compiler NativeCompiler, program Program, state FunctionState, ent
 		if name == "RawShiftLeft" { instruction = arm64.ShiftLeft(result, left, right)}
 		if name == "RawShiftRight" { instruction = arm64.ShiftRightSigned(result, left, right)}
 		if instruction == - 1 { return false}
-		emit(compiler, instruction)
+		emit(mut compiler, instruction)
 	} else if name == "Null" && count == 0 {
-		defineConstant(compiler, state, base, 0)
+		defineConstant(compiler, mut state, base, 0)
 	} else if(name == "GlobalLoad" && count == 1) || (name == "GlobalStore" && count == 2) {
 		// The global's slot is a constant: an LI into the first argument.
 		if ! state.IsConst[base]{ return false}
 		let slot int = state.ConstWord[base] >> 1
 		if slot < 0 || slot >= 64 { return false}
 		if name == "GlobalLoad" {
-			emit(compiler, arm64.Load64(define(compiler, state, base), 21, slot * 8))
+			emit(mut compiler, arm64.Load64(define(mut compiler, mut state, base), 21, slot * 8))
 		} else {
-			emit(compiler, arm64.Store64Offset(use(compiler, state, base + 1), 21, slot * 8))
-			drop(state, base)
-			drop(state, base + 1)
+			emit(mut compiler, arm64.Store64Offset(use(mut compiler, mut state, base + 1), 21, slot * 8))
+			drop(mut state, base)
+			drop(mut state, base + 1)
 		}
 	} else if name == "ArgCount" && count == 0 {
-		emit(compiler, arm64.Move(define(compiler, state, base), 19))
+		emit(mut compiler, arm64.Move(define(mut compiler, mut state, base), 19))
 	} else if name == "Arg" && count == 1 {
-		emit(compiler, arm64.ShiftRightBy(16, use(compiler, state, base), 1))
-		emit(compiler, arm64.LoadIndexed64(define(compiler, state, base), 20, 16))
+		emit(mut compiler, arm64.ShiftRightBy(16, use(mut compiler, mut state, base), 1))
+		emit(mut compiler, arm64.LoadIndexed64(define(mut compiler, mut state, base), 20, 16))
 	} else if name == "Tag" && count == 1 {
-		let word int = use(compiler, state, base)
-		retag(compiler, define(compiler, state, base), word)
+		let word int = use(mut compiler, mut state, base)
+		retag(mut compiler, define(mut compiler, mut state, base), word)
 	} else if name == "Untag" && count == 1 {
-		if state.IsConst[base]{ defineConstant(compiler, state, base, state.ConstWord[base] >> 1)
+		if state.IsConst[base]{ defineConstant(compiler, mut state, base, state.ConstWord[base] >> 1)
 		} else {
-			let word int = use(compiler, state, base)
-			emit(compiler, arm64.ShiftRightBy(define(compiler, state, base), word, 1))
+			let word int = use(mut compiler, mut state, base)
+			emit(mut compiler, arm64.ShiftRightBy(define(mut compiler, mut state, base), word, 1))
 		}
 	} else if name == "PointerAdd" && count == 2 {
-		let pointer int = use(compiler, state, base)
+		let pointer int = use(mut compiler, mut state, base)
 		if state.IsConst[base + 1]{
 			let bytes int = state.ConstWord[base + 1] >> 1
-			drop(state, base + 1)
-			addWord(compiler, define(compiler, state, base), pointer, bytes)
+			drop(mut state, base + 1)
+			addWord(mut compiler, define(mut compiler, mut state, base), pointer, bytes)
 		} else {
-			let bytes int = use(compiler, state, base + 1)
-			drop(state, base + 1)
-			emit(compiler, arm64.AddHalved(define(compiler, state, base), pointer, bytes))
+			let bytes int = use(mut compiler, mut state, base + 1)
+			drop(mut state, base + 1)
+			emit(mut compiler, arm64.AddHalved(define(mut compiler, mut state, base), pointer, bytes))
 		}
 	} else if(name == "LoadU8" || name == "LoadU16" || name == "LoadU64" || name == "LoadS32") && count == 1 {
-		let pointer int = use(compiler, state, base)
-		if name == "LoadU8" { emit(compiler, arm64.LoadByte(16, pointer))}
-		if name == "LoadU16" { emit(compiler, arm64.LoadHalfword(16, pointer))}
-		if name == "LoadU64" { emit(compiler, arm64.Load64(16, pointer, 0))}
-		if name == "LoadS32" { emit(compiler, arm64.LoadSignedWord(16, pointer))}
-		retag(compiler, define(compiler, state, base), 16)
+		let pointer int = use(mut compiler, mut state, base)
+		if name == "LoadU8" { emit(mut compiler, arm64.LoadByte(16, pointer))}
+		if name == "LoadU16" { emit(mut compiler, arm64.LoadHalfword(16, pointer))}
+		if name == "LoadU64" { emit(mut compiler, arm64.Load64(16, pointer, 0))}
+		if name == "LoadS32" { emit(mut compiler, arm64.LoadSignedWord(16, pointer))}
+		retag(mut compiler, define(mut compiler, mut state, base), 16)
 	} else if name == "LoadWord" && count == 1 {
 		// A raw 64-bit word, not retagged: the VM's untagged slots (M55 S03).
 		// Only the Raw* intrinsics, stores of words and comparisons with
 		// Null may use the result.
-		let pointer int = use(compiler, state, base)
-		emit(compiler, arm64.Load64(define(compiler, state, base), pointer, 0))
+		let pointer int = use(mut compiler, mut state, base)
+		emit(mut compiler, arm64.Load64(define(mut compiler, mut state, base), pointer, 0))
 	} else if name == "LoadSlot" && count == 2 {
 		// The raw word at index of the block at base: LoadWord with the
 		// index scaled by the machine.
-		let block, offset = element(compiler, state, base, base + 1)
-		drop(state, base + 1)
-		loadElement(compiler, define(compiler, state, base), block, offset)
+		let block, offset = element(mut compiler, mut state, base, base + 1)
+		drop(mut state, base + 1)
+		loadElement(mut compiler, define(mut compiler, mut state, base), block, offset)
 	} else if name == "StoreSlot" && count == 3 {
-		let block, offset = element(compiler, state, base, base + 1)
-		storeElement(compiler, use(compiler, state, base + 2), block, offset)
-		drop(state, base)
-		drop(state, base + 1)
-		drop(state, base + 2)
+		let block, offset = element(mut compiler, mut state, base, base + 1)
+		storeElement(mut compiler, use(mut compiler, mut state, base + 2), block, offset)
+		drop(mut state, base)
+		drop(mut state, base + 1)
+		drop(mut state, base + 2)
 	} else if(name == "Field" || name == "SignedField") && count == 2 {
 		// The 16-bit field at a constant index (0 to 3, or 1 to 3 when
 		// signed) of a raw word, as an integer: the field is taken with the bit below it, which becomes
@@ -1210,57 +1210,57 @@ fn nativeCall(compiler NativeCompiler, program Program, state FunctionState, ent
 		if ! state.IsConst[base + 1]{ return false}
 		let field int = state.ConstWord[base + 1] >> 1
 		if field < 0 || field > 3 || field == 0 && name == "SignedField" { return false}
-		let word int = use(compiler, state, base)
-		drop(state, base + 1)
-		if field == 0 { emit(compiler, arm64.InsertBits(16, word, 1, 16))
-		} else if name == "Field" { emit(compiler, arm64.ExtractBits(16, word, field * 16 - 1, 17))
-		} else { emit(compiler, arm64.ExtractSignedBits(16, word, field * 16 - 1, 17))}
-		emit(compiler, arm64.OrOne(define(compiler, state, base), 16))
+		let word int = use(mut compiler, mut state, base)
+		drop(mut state, base + 1)
+		if field == 0 { emit(mut compiler, arm64.InsertBits(16, word, 1, 16))
+		} else if name == "Field" { emit(mut compiler, arm64.ExtractBits(16, word, field * 16 - 1, 17))
+		} else { emit(mut compiler, arm64.ExtractSignedBits(16, word, field * 16 - 1, 17))}
+		emit(mut compiler, arm64.OrOne(define(mut compiler, mut state, base), 16))
 	} else if name == "RawBits" && count == 3 {
 		// Bits first to first + count - 1 of a raw word as a signed raw word.
 		if ! state.IsConst[base + 1] || ! state.IsConst[base + 2]{ return false}
 		let first int = state.ConstWord[base + 1] >> 1
 		let bits int = state.ConstWord[base + 2] >> 1
-		let word int = use(compiler, state, base)
-		drop(state, base + 1)
-		drop(state, base + 2)
-		emit(compiler, arm64.ExtractSignedBits(define(compiler, state, base), word, first, bits))
+		let word int = use(mut compiler, mut state, base)
+		drop(mut state, base + 1)
+		drop(mut state, base + 2)
+		emit(mut compiler, arm64.ExtractSignedBits(define(mut compiler, mut state, base), word, first, bits))
 	} else if name == "StoreWord" && count == 2 {
-		let pointer int = use(compiler, state, base)
-		emit(compiler, arm64.Store64(use(compiler, state, base + 1), pointer))
-		drop(state, base)
-		drop(state, base + 1)
+		let pointer int = use(mut compiler, mut state, base)
+		emit(mut compiler, arm64.Store64(use(mut compiler, mut state, base + 1), pointer))
+		drop(mut state, base)
+		drop(mut state, base + 1)
 	} else if(name == "StoreU8" || name == "StoreU16" || name == "StoreU32" || name == "StoreU64") && count == 2 {
-		let pointer int = use(compiler, state, base)
-		emit(compiler, arm64.ShiftRightBy(16, use(compiler, state, base + 1), 1))
-		if name == "StoreU8" { emit(compiler, arm64.StoreByte(16, pointer))}
-		if name == "StoreU16" { emit(compiler, arm64.StoreHalfword(16, pointer))}
-		if name == "StoreU32" { emit(compiler, arm64.StoreWord32(16, pointer))}
-		if name == "StoreU64" { emit(compiler, arm64.Store64(16, pointer))}
-		drop(state, base)
-		drop(state, base + 1)
+		let pointer int = use(mut compiler, mut state, base)
+		emit(mut compiler, arm64.ShiftRightBy(16, use(mut compiler, mut state, base + 1), 1))
+		if name == "StoreU8" { emit(mut compiler, arm64.StoreByte(16, pointer))}
+		if name == "StoreU16" { emit(mut compiler, arm64.StoreHalfword(16, pointer))}
+		if name == "StoreU32" { emit(mut compiler, arm64.StoreWord32(16, pointer))}
+		if name == "StoreU64" { emit(mut compiler, arm64.Store64(16, pointer))}
+		drop(mut state, base)
+		drop(mut state, base + 1)
 	} else if name == "OpenLibrary" && count == 1 {
-		flushBelow(compiler, state, base)
-		emit(compiler, arm64.Move(0, use(compiler, state, base)))
-		constant(compiler, 1, 1)
-		importPointer(compiler, 2, 16)
-		emit(compiler, arm64.CallRegister(16))
-		callResult(compiler, state, base)
+		flushBelow(mut compiler, mut state, base)
+		emit(mut compiler, arm64.Move(0, use(mut compiler, mut state, base)))
+		constant(mut compiler, 1, 1)
+		importPointer(mut compiler, 2, 16)
+		emit(mut compiler, arm64.CallRegister(16))
+		callResult(compiler, mut state, base)
 	} else if name == "Symbol" && count == 1 {
-		flushBelow(compiler, state, base)
-		emit(compiler, arm64.Move(1, use(compiler, state, base)))
-		emit(compiler, arm64.MoveNot(0, 1))
-		importPointer(compiler, 3, 16)
-		emit(compiler, arm64.CallRegister(16))
-		callResult(compiler, state, base)
+		flushBelow(mut compiler, mut state, base)
+		emit(mut compiler, arm64.Move(1, use(mut compiler, mut state, base)))
+		emit(mut compiler, arm64.MoveNot(0, 1))
+		importPointer(mut compiler, 3, 16)
+		emit(mut compiler, arm64.CallRegister(16))
+		callResult(compiler, mut state, base)
 	} else if len(name) == 5 && name[: 4] == "Call" && name[4] >= '0' && name[4] <= '6' {
 		let arguments int = int(name[4] - '0')
 		if count != arguments + 1 { return false}
-		flushBelow(compiler, state, base)
-		emit(compiler, arm64.Move(16, use(compiler, state, base)))
-		moveArguments(compiler, state, base + 1, arguments)
-		emit(compiler, arm64.CallRegister(16))
-		callResult(compiler, state, base)
+		flushBelow(mut compiler, mut state, base)
+		emit(mut compiler, arm64.Move(16, use(mut compiler, mut state, base)))
+		moveArguments(mut compiler, mut state, base + 1, arguments)
+		emit(mut compiler, arm64.CallRegister(16))
+		callResult(compiler, mut state, base)
 	} else {
 		return false
 	}
@@ -1269,24 +1269,24 @@ fn nativeCall(compiler NativeCompiler, program Program, state FunctionState, ent
 
 // hostCall lowers HOSTN (53) for the two raw functions the native subset
 // lowers itself, with arguments from base and the result in base.
-fn hostCall(compiler NativeCompiler, program Program, state FunctionState, entry int, base int) -> bool {
+fn hostCall(compiler mut NativeCompiler, program Program, state mut FunctionState, entry int, base int) -> bool {
 	let full text = hostName(program, entry)
 	if len(full) < 5 || full[: 4] != "raw." { return false}
 	let targetName text = full[4:]
 	if targetName == "NativeArgCount" {
-		emit(compiler, arm64.Move(define(compiler, state, base), 19))
+		emit(mut compiler, arm64.Move(define(mut compiler, mut state, base), 19))
 	} else if targetName == "NativeArgEquals" {
-		flushBelow(compiler, state, base)
-		let expected int = use(compiler, state, base + 1)
-		emit(compiler, arm64.ShiftRightBy(16, use(compiler, state, base), 1))
-		emit(compiler, arm64.LoadIndexed64(16, 20, 16))
-		emit(compiler, arm64.Move(1, expected))
-		emit(compiler, arm64.Move(0, 16))
-		importPointer(compiler, 1, 16)
-		emit(compiler, arm64.CallRegister(16))
-		forget(state)
-		emit(compiler, arm64.CompareImmediate32(0, 0))
-		booleanResult(compiler, state, base, arm64.Eq())
+		flushBelow(mut compiler, mut state, base)
+		let expected int = use(mut compiler, mut state, base + 1)
+		emit(mut compiler, arm64.ShiftRightBy(16, use(mut compiler, mut state, base), 1))
+		emit(mut compiler, arm64.LoadIndexed64(16, 20, 16))
+		emit(mut compiler, arm64.Move(1, expected))
+		emit(mut compiler, arm64.Move(0, 16))
+		importPointer(mut compiler, 1, 16)
+		emit(mut compiler, arm64.CallRegister(16))
+		forget(mut state)
+		emit(mut compiler, arm64.CompareImmediate32(0, 0))
+		booleanResult(mut compiler, mut state, base, arm64.Eq())
 	} else {
 		return false
 	}
@@ -1295,15 +1295,15 @@ fn hostCall(compiler NativeCompiler, program Program, state FunctionState, entry
 
 // arithmetic lowers ops 4-8 and 33-42 on tagged integers. The native
 // subset does not check overflow or division by zero, as before M55.
-fn arithmetic(compiler NativeCompiler, state FunctionState, op int, a int, b int, c int) -> bool {
-	if outside(state, b) || outside(state, c) { return true}
+fn arithmetic(compiler mut NativeCompiler, state mut FunctionState, op int, a int, b int, c int) -> bool {
+	if outside(mut state, b) || outside(mut state, c) { return true}
 	let known bool = state.IsConst[c]
 	let value int = state.ConstWord[c] >> 1
 	if known && (op == 4 || op == 38 || op == 5 || op == 39) && value < 1048576 && value > - 1048576 {
 		var delta int = value * 2
 		if op == 5 || op == 39 { delta =-delta}
-		let left int = use(compiler, state, b)
-		addWord(compiler, define(compiler, state, a), left, delta)
+		let left int = use(mut compiler, mut state, b)
+		addWord(mut compiler, define(mut compiler, mut state, a), left, delta)
 		return true
 	}
 	if known && (op == 6 || op == 40 || op == 36) {
@@ -1312,40 +1312,40 @@ fn arithmetic(compiler NativeCompiler, state FunctionState, op int, a int, b int
 		if op == 36 && value >= 0 && value < 63 { shift = value}
 		if op != 36 { for power := 0; power < 30; power ++ { if value == 1 << power { shift = power}}}
 		if shift >= 0 {
-			emit(compiler, arm64.SubImmediate(16, use(compiler, state, b), 1))
-			if shift > 0 { emit(compiler, arm64.ShiftLeftBy(16, 16, shift))}
-			emit(compiler, arm64.AddImmediate(define(compiler, state, a), 16, 1))
+			emit(mut compiler, arm64.SubImmediate(16, use(mut compiler, mut state, b), 1))
+			if shift > 0 { emit(mut compiler, arm64.ShiftLeftBy(16, 16, shift))}
+			emit(mut compiler, arm64.AddImmediate(define(mut compiler, mut state, a), 16, 1))
 			return true
 		}
 	}
-	let left int = use(compiler, state, b)
-	let right int = use(compiler, state, c)
+	let left int = use(mut compiler, mut state, b)
+	let right int = use(mut compiler, mut state, c)
 	if op == 4 || op == 38 {
-		let result int = define(compiler, state, a)
-		emit(compiler, arm64.AddRegister(result, left, right))
-		emit(compiler, arm64.SubImmediate(result, result, 1))
+		let result int = define(mut compiler, mut state, a)
+		emit(mut compiler, arm64.AddRegister(result, left, right))
+		emit(mut compiler, arm64.SubImmediate(result, result, 1))
 	} else if op == 5 || op == 39 {
-		let result int = define(compiler, state, a)
-		emit(compiler, arm64.SubRegister(result, left, right))
-		emit(compiler, arm64.AddImmediate(result, result, 1))
+		let result int = define(mut compiler, mut state, a)
+		emit(mut compiler, arm64.SubRegister(result, left, right))
+		emit(mut compiler, arm64.AddImmediate(result, result, 1))
 	} else if op == 33 {
-		emit(compiler, arm64.And(define(compiler, state, a), left, right))
+		emit(mut compiler, arm64.And(define(mut compiler, mut state, a), left, right))
 	} else if op == 34 {
-		emit(compiler, arm64.Or(define(compiler, state, a), left, right))
+		emit(mut compiler, arm64.Or(define(mut compiler, mut state, a), left, right))
 	} else if op == 35 {
-		emit(compiler, arm64.Xor(16, left, right))
-		emit(compiler, arm64.AddImmediate(define(compiler, state, a), 16, 1))
+		emit(mut compiler, arm64.Xor(16, left, right))
+		emit(mut compiler, arm64.AddImmediate(define(mut compiler, mut state, a), 16, 1))
 	} else {
-		emit(compiler, arm64.ShiftRightBy(16, left, 1))
-		emit(compiler, arm64.ShiftRightBy(17, right, 1))
+		emit(mut compiler, arm64.ShiftRightBy(16, left, 1))
+		emit(mut compiler, arm64.ShiftRightBy(17, right, 1))
 		var instruction int =-1
 		if op == 6 || op == 40 { instruction = arm64.Mul(16, 16, 17)}
 		if op == 7 || op == 41 { instruction = arm64.SignedDiv(16, 16, 17)}
 		if op == 36 { instruction = arm64.ShiftLeft(16, 16, 17)}
 		if op == 37 { instruction = arm64.ShiftRightSigned(16, 16, 17)}
 		if instruction == - 1 { return false}
-		emit(compiler, instruction)
-		retag(compiler, define(compiler, state, a), 16)
+		emit(mut compiler, instruction)
+		retag(mut compiler, define(mut compiler, mut state, a), 16)
 	}
 	return true
 }
@@ -1366,54 +1366,54 @@ fn bodyLabel(state FunctionState, at int) -> text { return "$" + raw.Decimal(sta
 // other falls through to the chain. A chained jump ends a copy of a loop's
 // head, where the chain itself is not next, so any other value branches to
 // the chain.
-fn tableJump(compiler NativeCompiler, state FunctionState, at int, table[] int, chained bool) {
+fn tableJump(compiler mut NativeCompiler, state mut FunctionState, at int, table[] int, chained bool) {
 	for value := 0; value < len(table); value ++ {
-		if value == 0 || table[value] != table[value - 1]{ leave(compiler, state, table[value])}
+		if value == 0 || table[value] != table[value - 1]{ leave(mut compiler, mut state, table[value])}
 	}
-	let register int = use(compiler, state, state.Body[at].A)
-	compareWord(compiler, state, register, tagged(len(table) - 1))
+	let register int = use(mut compiler, mut state, state.Body[at].A)
+	compareWord(mut compiler, mut state, register, tagged(len(table) - 1))
 	compiler.Chains ++
 	let chain text = "$chain-" + raw.Decimal(compiler.Chains)
-	conditionalBranch(compiler, chain, arm64.Hi())
-	emit(compiler, arm64.ShiftRightBy(17, register, 1))
+	conditionalBranch(mut compiler, chain, arm64.Hi())
+	emit(mut compiler, arm64.ShiftRightBy(17, register, 1))
 	for len(compiler.Data) % 8 != 0 { compiler.Data = append(compiler.Data, 0)}
-	dataAddress(compiler, len(compiler.Data), 16)
-	emit(compiler, arm64.LoadIndexedSigned32(17, 16, 17))
+	dataAddress(mut compiler, len(compiler.Data), 16)
+	emit(mut compiler, arm64.LoadIndexedSigned32(17, 16, 17))
 	let anchor int = len(compiler.Code)
-	emit(compiler, arm64.AddressHere(16))
-	emit(compiler, arm64.AddRegister(16, 16, 17))
-	emit(compiler, arm64.BranchRegister(16))
+	emit(mut compiler, arm64.AddressHere(16))
+	emit(mut compiler, arm64.AddRegister(16, 16, 17))
+	emit(mut compiler, arm64.BranchRegister(16))
 	for value := 0; value < len(table); value ++ {
 		compiler.TableEntries = append(compiler.TableEntries, TableEntry{ Name: bodyLabel(state, table[value]), Position: len(compiler.Data), Anchor: anchor})
 		compiler.Data = append(compiler.Data, 0, 0, 0, 0)
 	}
 	// Reached only from the comparison above, so the registers still hold.
-	mark(compiler, chain)
+	mark(mut compiler, chain)
 	if ! chained {
-		leave(compiler, state, at)
-		branch(compiler, bodyLabel(state, at), false)
+		leave(mut compiler, mut state, at)
+		branch(mut compiler, bodyLabel(state, at), false)
 	}
 }
 
 // copyHead lowers a jump to a loop's start as the way from there to the
 // jump table. Values stay in their registers: nothing else arrives here.
-fn copyHead(compiler NativeCompiler, program Program, state FunctionState, way[] int) -> bool {
+fn copyHead(compiler mut NativeCompiler, program Program, state mut FunctionState, way[] int) -> bool {
 	for step := 0; step + 1 < len(way); step ++ {
 		let at int = way[step]
 		var inst Inst = state.Body[at]
 		if inst.Op == 15 { continue}
 		if inst.Target >= 0 && way[step + 1] != at + 1 { inst = opposite(inst, at + 1)}
-		if ! instruction(compiler, program, state, at, inst) { return false}
+		if ! instruction(mut compiler, program, mut state, at, inst) { return false}
 	}
 	let last int = way[len(way) - 1]
 	let table, found = state.Tables[last]
-	if found { tableJump(compiler, state, last, table, false)}
+	if found { tableJump(mut compiler, mut state, last, table, false)}
 	return found
 }
 
 // instruction lowers the instruction at a place in the body. It returns
 // false for one the native subset does not have.
-fn instruction(compiler NativeCompiler, program Program, state FunctionState, at int, inst Inst) -> bool {
+fn instruction(compiler mut NativeCompiler, program Program, state mut FunctionState, at int, inst Inst) -> bool {
 	let op int = inst.Op
 	let a int = inst.A
 	let b int = inst.B
@@ -1422,85 +1422,85 @@ fn instruction(compiler NativeCompiler, program Program, state FunctionState, at
 	state.Floor = state.Clock
 	state.Next = at + 1
 	if op == 1 {
-		defineConstant(compiler, state, a, tagged(signed32(wide)))
+		defineConstant(compiler, mut state, a, tagged(signed32(wide)))
 	} else if op == 2 {
 		if wide >= len(program.Ints) { return false}
 		let value int = program.Ints[wide]
 		if value > 2305843009213693951 || value < - 2305843009213693952 { return false}
-		defineConstant(compiler, state, a, tagged(value))
+		defineConstant(compiler, mut state, a, tagged(value))
 	} else if op == 3 || op == 96 {
-		copySlot(compiler, state, a, b)
+		copySlot(mut compiler, mut state, a, b)
 	} else if op >= 4 && op <= 7 || op >= 33 && op <= 41 {
-		return arithmetic(compiler, state, op, a, b, c)
+		return arithmetic(mut compiler, mut state, op, a, b, c)
 	} else if op == 9 || op == 44 {
-		let value int = use(compiler, state, b)
-		constant(compiler, 16, 2)
-		emit(compiler, arm64.SubRegister(define(compiler, state, a), 16, value))
+		let value int = use(mut compiler, mut state, b)
+		constant(mut compiler, 16, 2)
+		emit(mut compiler, arm64.SubRegister(define(mut compiler, mut state, a), 16, value))
 	} else if op >= 10 && op <= 13 {
-		compareSlots(compiler, state, b, c)
-		if op == 10 { booleanResult(compiler, state, a, arm64.Eq())}
-		if op == 11 { booleanResult(compiler, state, a, arm64.Ne())}
-		if op == 12 { booleanResult(compiler, state, a, arm64.Lt())}
-		if op == 13 { booleanResult(compiler, state, a, arm64.Le())}
+		compareSlots(mut compiler, mut state, b, c)
+		if op == 10 { booleanResult(mut compiler, mut state, a, arm64.Eq())}
+		if op == 11 { booleanResult(mut compiler, mut state, a, arm64.Ne())}
+		if op == 12 { booleanResult(mut compiler, mut state, a, arm64.Lt())}
+		if op == 13 { booleanResult(mut compiler, mut state, a, arm64.Le())}
 	} else if op == 14 {
-		compareWord(compiler, state, use(compiler, state, b), 1)
-		booleanResult(compiler, state, a, arm64.Eq())
+		compareWord(mut compiler, mut state, use(mut compiler, mut state, b), 1)
+		booleanResult(mut compiler, mut state, a, arm64.Eq())
 	} else if op == 15 {
 		let way, copied = state.Heads[inst.Target]
-		if copied { return copyHead(compiler, program, state, way)}
-		leave(compiler, state, inst.Target)
-		if inst.Target != at + 1 { branch(compiler, bodyLabel(state, inst.Target), false)}
+		if copied { return copyHead(mut compiler, program, mut state, way)}
+		leave(mut compiler, mut state, inst.Target)
+		if inst.Target != at + 1 { branch(mut compiler, bodyLabel(state, inst.Target), false)}
 	} else if op == 16 || op == 17 {
 		var condition int = arm64.Eq()
 		if state.FlagSlot == a {
 			// The flags of the comparison that gave the bool still stand.
 			condition = state.FlagCondition
-			leave(compiler, state, inst.Target)
+			leave(mut compiler, mut state, inst.Target)
 		} else {
-			leave(compiler, state, inst.Target)
-			compareWord(compiler, state, use(compiler, state, a), 3)
+			leave(mut compiler, mut state, inst.Target)
+			compareWord(mut compiler, mut state, use(mut compiler, mut state, a), 3)
 		}
 		if op == 17 { condition = condition ^ 1}
-		conditionalBranch(compiler, bodyLabel(state, inst.Target), condition)
+		conditionalBranch(mut compiler, bodyLabel(state, inst.Target), condition)
 	} else if op >= 98 && op <= 107 {
 		let table, found = state.Tables[at]
-		if found { tableJump(compiler, state, at, table, true)}
+		if found { tableJump(mut compiler, mut state, at, table, true)}
 		// Writing values home may move them, so it comes before the reads.
-		leave(compiler, state, inst.Target)
-		let left int = use(compiler, state, a)
+		leave(mut compiler, mut state, inst.Target)
+		let left int = use(mut compiler, mut state, a)
 		if op <= 101 {
-			let right int = use(compiler, state, b)
-			emit(compiler, arm64.Compare(left, right))
+			let right int = use(mut compiler, mut state, b)
+			emit(mut compiler, arm64.Compare(left, right))
 			state.FlagSlot =-1
 		} else {
-			compareWord(compiler, state, left, tagged(signed16(b)))
+			compareWord(mut compiler, mut state, left, tagged(signed16(b)))
 		}
-		conditionalBranch(compiler, bodyLabel(state, inst.Target), relation(op))
+		conditionalBranch(mut compiler, bodyLabel(state, inst.Target), relation(op))
 	} else if op == 32 || op == 43 {
-		let value int = use(compiler, state, b)
-		addWord(compiler, define(compiler, state, a), value, 2 * signed16(c))
+		let value int = use(mut compiler, mut state, b)
+		addWord(mut compiler, define(mut compiler, mut state, a), value, 2 * signed16(c))
 	} else if op == 20 {
 		if wide >= len(program.Texts) { return false}
-		if compiler.TextOffsets[wide] < 0 { compiler.TextOffsets[wide] = dataCString(compiler, program.Texts[wide])}
-		dataAddress(compiler, compiler.TextOffsets[wide], define(compiler, state, a))
+		if compiler.TextOffsets[wide] < 0 { compiler.TextOffsets[wide] = dataCString(mut compiler, program.Texts[wide])}
+		dataAddress(mut compiler, compiler.TextOffsets[wide], define(mut compiler, mut state, a))
 	} else if op == 28 {
-		let block, offset = element(compiler, state, b, c)
-		loadElement(compiler, define(compiler, state, a), block, offset)
+		let block, offset = element(mut compiler, mut state, b, c)
+		loadElement(mut compiler, define(mut compiler, mut state, a), block, offset)
 	} else if op == 29 {
-		let block, offset = element(compiler, state, a, b)
-		storeElement(compiler, use(compiler, state, c), block, offset)
+		let block, offset = element(mut compiler, mut state, a, b)
+		storeElement(mut compiler, use(mut compiler, mut state, c), block, offset)
 	} else if op == 26 {
 		// MAKE with a constant length: words in the frame, each holding 0.
-		if outside(state, b) || ! state.IsConst[b]{ return false}
+		if outside(mut state, b) || ! state.IsConst[b]{ return false}
 		let count int = state.ConstWord[b] >> 1
 		if count <= 0 || count > 128 { return false}
 		let backing int = state.Backing
 		state.Backing = state.Backing + count
-		constant(compiler, 17, 1)
-		for index := 0; index < count; index ++ { emit(compiler, arm64.Store64Offset(17, 31, (backing + index) * 8))}
-		let result int = define(compiler, state, a)
-		emit(compiler, arm64.AddImmediate(16, 31, backing * 8 & 4095))
-		emit(compiler, arm64.AddImmediatePages(result, 16, backing * 8 >> 12))
+		constant(mut compiler, 17, 1)
+		for index := 0; index < count; index ++ { emit(mut compiler, arm64.Store64Offset(17, 31, (backing + index) * 8))}
+		let result int = define(mut compiler, mut state, a)
+		emit(mut compiler, arm64.AddImmediate(16, 31, backing * 8 & 4095))
+		emit(mut compiler, arm64.AddImmediatePages(result, 16, backing * 8 >> 12))
 	} else if op == 18 {
 		if a >= len(program.First) {
 			raw.CLIErr("native backend: unresolved branch target function " + raw.Decimal(a) + "\n")
@@ -1515,33 +1515,33 @@ fn instruction(compiler NativeCompiler, program Program, state FunctionState, at
 			compiler.EncodingFailed = true
 			count = 16
 		}
-		if outside(state, b) { return true}
-		flushBelow(compiler, state, b)
-		moveArguments(compiler, state, b, count)
-		branch(compiler, program.Names[a], true)
-		callResult(compiler, state, b)
+		if outside(mut state, b) { return true}
+		flushBelow(mut compiler, mut state, b)
+		moveArguments(mut compiler, mut state, b, count)
+		branch(mut compiler, program.Names[a], true)
+		callResult(compiler, mut state, b)
 	} else if op == 19 {
 		if b > 1 { return false}
-		if b == 1 { moveArguments(compiler, state, a, 1)} else { constant(compiler, 0, 1)}
-		if at + 1 < len(state.Body) { branch(compiler, state.Return, false)}
+		if b == 1 { moveArguments(mut compiler, mut state, a, 1)} else { constant(mut compiler, 0, 1)}
+		if at + 1 < len(state.Body) { branch(mut compiler, state.Return, false)}
 	} else if op == 108 {
-		return nativeCall(compiler, program, state, a, b, c)
+		return nativeCall(mut compiler, program, mut state, a, b, c)
 	} else if op == 53 {
-		if outside(state, b) { return true}
-		return hostCall(compiler, program, state, a, b)
+		if outside(mut state, b) { return true}
+		return hostCall(mut compiler, program, mut state, a, b)
 	} else {
 		return false
 	}
 	return true
 }
 
-fn compileFunction(compiler NativeCompiler, program Program, index int) -> bool {
+fn compileFunction(compiler mut NativeCompiler, program Program, index int) -> bool {
 	let name text = program.Names[index]
 	var state FunctionState = FunctionState{ Name: name, Index: index, Body: [] Inst{}, Tables: make(map[int][] int), Pin: [] int {}, SlotReg: [] int {},
 		Touched: [] int {}, RegSlots: [][] int {}, RegUse: make([] int, 32), FlagSlot: - 1, Return: "$return-" + raw.Decimal(index), Failed: ""}
 	for register := 0; register < 32; register ++ { state.RegSlots = append(state.RegSlots, [] int {})}
-	expand(program, state, index, 0, true)
-	analyze(state)
+	expand(program, mut state, index, 0, true)
+	analyze(mut state)
 	state.Dirty = make([] bool, state.Slots)
 	state.IsConst = make([] bool, state.Slots)
 	state.InTouched = make([] bool, state.Slots)
@@ -1556,33 +1556,33 @@ fn compileFunction(compiler NativeCompiler, program Program, index int) -> bool 
 	var pairs int = 0
 	for slot := 0; slot < state.Slots; slot ++ { if state.Pin[slot] >= 0 { pairs ++}}
 	pairs = (pairs + 1) / 2
-	mark(compiler, name)
-	emit(compiler, arm64.PushPair(29, 30))
-	emit(compiler, arm64.AddImmediate(29, 31, 0))
-	for pair := 0; pair < pairs; pair ++ { emit(compiler, arm64.PushPair(22 + pair * 2, 23 + pair * 2))}
-	if frame >> 12 > 0 { emit(compiler, arm64.SubImmediatePages(31, 31, frame >> 12))}
-	if frame & 4095 > 0 { emit(compiler, arm64.SubImmediate(31, 31, frame & 4095))}
+	mark(mut compiler, name)
+	emit(mut compiler, arm64.PushPair(29, 30))
+	emit(mut compiler, arm64.AddImmediate(29, 31, 0))
+	for pair := 0; pair < pairs; pair ++ { emit(mut compiler, arm64.PushPair(22 + pair * 2, 23 + pair * 2))}
+	if frame >> 12 > 0 { emit(mut compiler, arm64.SubImmediatePages(31, 31, frame >> 12))}
+	if frame & 4095 > 0 { emit(mut compiler, arm64.SubImmediate(31, 31, frame & 4095))}
 	let params int = program.Params[index]
 	if params > 16 { compiler.EncodingFailed = true}
 	for slot := 0; slot < params && slot < 16; slot ++ {
-		if state.Pin[slot] >= 0 { emit(compiler, arm64.Move(state.Pin[slot], slot))
+		if state.Pin[slot] >= 0 { emit(mut compiler, arm64.Move(state.Pin[slot], slot))
 		} else {
-			bind(state, slot, slot)
+			bind(mut state, slot, slot)
 			state.Dirty[slot] = true
-			touch(state, slot)
+			touch(mut state, slot)
 		}
 	}
 	var live bool = true
 	for at := 0; at <= len(state.Body); at ++ {
 		if state.Label[at]{
 			// Control can arrive here from elsewhere.
-			if live { leave(compiler, state, at)}
-			forget(state)
-			mark(compiler, bodyLabel(state, at))
+			if live { leave(mut compiler, mut state, at)}
+			forget(mut state)
+			mark(mut compiler, bodyLabel(state, at))
 			live = true
 		}
 		if at == len(state.Body) || ! live { continue}
-		if ! instruction(compiler, program, state, at, state.Body[at]) {
+		if ! instruction(mut compiler, program, mut state, at, state.Body[at]) {
 			if state.Failed != "reported" {
 				raw.CLIErr("native backend: unsupported instruction " + raw.Decimal(state.Body[at].Op) + " at " +
 				raw.Decimal(at) + " in " + name + "\n")
@@ -1599,12 +1599,12 @@ fn compileFunction(compiler NativeCompiler, program Program, index int) -> bool 
 		raw.CLIErr("native backend: frame exceeds native stack allocation in " + name + ": " + raw.Decimal(state.Backing * 8) + "\n")
 		return false
 	}
-	if live { constant(compiler, 0, 1)}
-	mark(compiler, state.Return)
-	if pairs > 0 { emit(compiler, arm64.SubImmediate(31, 29, pairs * 16))} else { emit(compiler, arm64.AddImmediate(31, 29, 0))}
-	for pair := pairs; pair > 0; pair -- { emit(compiler, arm64.PopPair(20 + pair * 2, 21 + pair * 2))}
-	emit(compiler, arm64.PopPair(29, 30))
-	emit(compiler, arm64.Return())
+	if live { constant(mut compiler, 0, 1)}
+	mark(mut compiler, state.Return)
+	if pairs > 0 { emit(mut compiler, arm64.SubImmediate(31, 29, pairs * 16))} else { emit(mut compiler, arm64.AddImmediate(31, 29, 0))}
+	for pair := pairs; pair > 0; pair -- { emit(mut compiler, arm64.PopPair(20 + pair * 2, 21 + pair * 2))}
+	emit(mut compiler, arm64.PopPair(29, 30))
+	emit(mut compiler, arm64.Return())
 	return true
 }
 
@@ -1612,24 +1612,24 @@ fn compileProgram(program Program) -> (NativeCompiler, bool) {
 	var compiler NativeCompiler = NativeCompiler{ Code: [] byte {}, Data: [] byte {}, Symbols: [] Symbol{}, Patches: [] Patch{},
 		Layout: macho.Layout(), EncodingFailed: false, TextOffsets: [] int {}, TableEntries: [] TableEntry{}}
 	for index := 0; index < len(program.Texts); index ++ { compiler.TextOffsets = append(compiler.TextOffsets,-1)}
-	mark(compiler, "$native-entry")
-	emit(compiler, arm64.PushPair(29, 30))
-	emit(compiler, arm64.AddImmediate(29, 31, 0))
-	emit(compiler, arm64.PushPair(19, 20))
+	mark(mut compiler, "$native-entry")
+	emit(mut compiler, arm64.PushPair(29, 30))
+	emit(mut compiler, arm64.AddImmediate(29, 31, 0))
+	emit(mut compiler, arm64.PushPair(19, 20))
 	// Reserve a callee-saved register for the process-wide native globals.
-	emit(compiler, arm64.PushPair(21, 22))
-	address(compiler, compiler.Layout.GlobalOffset, 21)
-	emit(compiler, arm64.Move(20, 1))
-	emit(compiler, arm64.AddRegister(19, 0, 0))
-	emit(compiler, arm64.AddImmediate(19, 19, 1))
-	branch(compiler, program.Names[program.Entry], true)
-	emit(compiler, arm64.ShiftRightBy(0, 0, 1))
-	emit(compiler, arm64.PopPair(21, 22))
-	emit(compiler, arm64.PopPair(19, 20))
-	emit(compiler, arm64.PopPair(29, 30))
-	emit(compiler, arm64.Return())
+	emit(mut compiler, arm64.PushPair(21, 22))
+	address(mut compiler, compiler.Layout.GlobalOffset, 21)
+	emit(mut compiler, arm64.Move(20, 1))
+	emit(mut compiler, arm64.AddRegister(19, 0, 0))
+	emit(mut compiler, arm64.AddImmediate(19, 19, 1))
+	branch(mut compiler, program.Names[program.Entry], true)
+	emit(mut compiler, arm64.ShiftRightBy(0, 0, 1))
+	emit(mut compiler, arm64.PopPair(21, 22))
+	emit(mut compiler, arm64.PopPair(19, 20))
+	emit(mut compiler, arm64.PopPair(29, 30))
+	emit(mut compiler, arm64.Return())
 	for index := 0; index < len(program.First); index ++ {
-		if ! compileFunction(compiler, program, index) {
+		if ! compileFunction(mut compiler, program, index) {
 			raw.CLIErr("native backend: while compiling " + program.Names[index] + "\n")
 			return compiler, false
 		}

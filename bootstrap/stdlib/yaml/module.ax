@@ -81,7 +81,7 @@ fn invalidUTF8(source text) -> int {
 	return-1
 }
 
-fn setFailure(parser Parser, status Status, offset int) {
+fn setFailure(parser mut Parser, status Status, offset int) {
 	if parser.Outcome == Status.Ok{ parser.Outcome = status; parser.Failure = offset}
 }
 
@@ -121,8 +121,8 @@ fn nextContent(parser Parser, position int) -> int {
 	return index
 }
 
-fn addNode(parser Parser, offset int) -> bool {
-	if parser.Nodes == parser.MaximumNodes{ setFailure(parser, Status.Limit, offset); return false}
+fn addNode(parser mut Parser, offset int) -> bool {
+	if parser.Nodes == parser.MaximumNodes{ setFailure(mut parser, Status.Limit, offset); return false}
 	parser.Nodes ++
 	return true
 }
@@ -156,74 +156,74 @@ fn singleQuoted(value text) -> (text, bool) {
 	return text(result), true
 }
 
-fn mappingName(parser Parser, value text, offset int) -> (text, bool) {
+fn mappingName(parser mut Parser, value text, offset int) -> (text, bool) {
 	let key text = text.Trim(value)
-	if key == "" || key == "<<" { setFailure(parser, Status.Unsupported, offset); return "", false}
+	if key == "" || key == "<<" { setFailure(mut parser, Status.Unsupported, offset); return "", false}
 	if key[0] == '\'' {
 		let decoded, ok = singleQuoted(key)
-		if ! ok { setFailure(parser, Status.Syntax, offset); return "", false}
+		if ! ok { setFailure(mut parser, Status.Syntax, offset); return "", false}
 		return decoded, true
 	}
 	if key[0] == '"' {
 		let decoded, status = json.Parse(key, json.DefaultLimits())
-		if status != json.Status.Ok || decoded.Kind != json.Kind.String{ setFailure(parser, Status.Syntax, offset); return "", false}
+		if status != json.Status.Ok || decoded.Kind != json.Kind.String{ setFailure(mut parser, Status.Syntax, offset); return "", false}
 		return decoded.Scalar, true
 	}
 	return key, true
 }
 
-fn countJSON(parser Parser, value json.Value, depth int, offset int) -> bool {
-	if depth > parser.Depth{ setFailure(parser, Status.Limit, offset); return false}
-	if ! addNode(parser, offset) { return false}
+fn countJSON(parser mut Parser, value json.Value, depth int, offset int) -> bool {
+	if depth > parser.Depth{ setFailure(mut parser, Status.Limit, offset); return false}
+	if ! addNode(mut parser, offset) { return false}
 	if value.Kind == json.Kind.Array || value.Kind == json.Kind.Object{
 		for index := 0; index < len(value.Values); index ++ {
-			if ! countJSON(parser, value.Values[index], depth + 1, offset) { return false}
+			if ! countJSON(mut parser, value.Values[index], depth + 1, offset) { return false}
 		}
 	}
 	return true
 }
 
-fn scalar(parser Parser, value text, offset int, depth int) -> json.Value{
+fn scalar(parser mut Parser, value text, offset int, depth int) -> json.Value{
 	let token text = text.Trim(value)
-	if token == "" { addNode(parser, offset); return json.Value{ Kind: json.Kind.Null}}
+	if token == "" { addNode(mut parser, offset); return json.Value{ Kind: json.Kind.Null}}
 	if token[0] == '%' || token[0] == '!' || token[0] == '&' || token[0] == '*' || token[0] == '|' || token[0] == '>' || token[0] == '?' {
-		setFailure(parser, Status.Unsupported, offset); return json.Value{ Kind: json.Kind.Invalid}
+		setFailure(mut parser, Status.Unsupported, offset); return json.Value{ Kind: json.Kind.Invalid}
 	}
 	if token[0] == '[' || token[0] == '{' || token[0] == '"' {
 		let parsed, status = json.Parse(token, json.DefaultLimits())
-		if status != json.Status.Ok{ setFailure(parser, Status.Syntax, offset); return json.Value{ Kind: json.Kind.Invalid}}
-		countJSON(parser, parsed, depth, offset)
+		if status != json.Status.Ok{ setFailure(mut parser, Status.Syntax, offset); return json.Value{ Kind: json.Kind.Invalid}}
+		countJSON(mut parser, parsed, depth, offset)
 		return parsed
 	}
 	if token[0] == '\'' {
 		let decoded, ok = singleQuoted(token)
-		if ! ok { setFailure(parser, Status.Syntax, offset); return json.Value{ Kind: json.Kind.Invalid}}
-		addNode(parser, offset)
+		if ! ok { setFailure(mut parser, Status.Syntax, offset); return json.Value{ Kind: json.Kind.Invalid}}
+		addNode(mut parser, offset)
 		return json.Value{ Kind: json.Kind.String, Scalar: decoded}
 	}
-	if token == "true" { addNode(parser, offset); return json.Value{ Kind: json.Kind.Boolean, Truth: true}}
-	if token == "false" { addNode(parser, offset); return json.Value{ Kind: json.Kind.Boolean, Truth: false}}
-	if token == "null" { addNode(parser, offset); return json.Value{ Kind: json.Kind.Null}}
+	if token == "true" { addNode(mut parser, offset); return json.Value{ Kind: json.Kind.Boolean, Truth: true}}
+	if token == "false" { addNode(mut parser, offset); return json.Value{ Kind: json.Kind.Boolean, Truth: false}}
+	if token == "null" { addNode(mut parser, offset); return json.Value{ Kind: json.Kind.Null}}
 	let number, numberStatus = json.Parse(token, json.DefaultLimits())
-	if numberStatus == json.Status.Ok && number.Kind == json.Kind.Number{ addNode(parser, offset); return number}
-	addNode(parser, offset)
+	if numberStatus == json.Status.Ok && number.Kind == json.Kind.Number{ addNode(mut parser, offset); return number}
+	addNode(mut parser, offset)
 	return json.Value{ Kind: json.Kind.String, Scalar: token}
 }
 
-fn block(parser Parser, position int, indent int, depth int) -> (json.Value, int) {
+fn block(parser mut Parser, position int, indent int, depth int) -> (json.Value, int) {
 	let start int = nextContent(parser, position)
-	if start >= parser.End{ addNode(parser, 0); return json.Value{ Kind: json.Kind.Null}, start}
-	if depth > parser.Depth{ setFailure(parser, Status.Limit, parser.Lines[start].Offset); return json.Value{ Kind: json.Kind.Invalid}, start}
-	if parser.Lines[start].Indent != indent { setFailure(parser, Status.Syntax, parser.Lines[start].Offset); return json.Value{ Kind: json.Kind.Invalid}, start}
+	if start >= parser.End{ addNode(mut parser, 0); return json.Value{ Kind: json.Kind.Null}, start}
+	if depth > parser.Depth{ setFailure(mut parser, Status.Limit, parser.Lines[start].Offset); return json.Value{ Kind: json.Kind.Invalid}, start}
+	if parser.Lines[start].Indent != indent { setFailure(mut parser, Status.Syntax, parser.Lines[start].Offset); return json.Value{ Kind: json.Kind.Invalid}, start}
 	if text.HasPrefix(parser.Lines[start].Content, "-") && (len(parser.Lines[start].Content) == 1 || parser.Lines[start].Content[1] == ' ') {
-		return sequence(parser, start, indent, depth)
+		return sequence(mut parser, start, indent, depth)
 	}
-	return mapping(parser, start, indent, depth, "", 0, false)
+	return mapping(mut parser, start, indent, depth, "", 0, false)
 }
 
-fn mapping(parser Parser, position int, indent int, depth int, initial text, initialOffset int, hasInitial bool) -> (json.Value, int) {
+fn mapping(parser mut Parser, position int, indent int, depth int, initial text, initialOffset int, hasInitial bool) -> (json.Value, int) {
 	var result json.Value = json.Value{ Kind: json.Kind.Object, Values: [] json.Value{}, Names: [] text {}}
-	if ! addNode(parser, initialOffset) { return json.Value{ Kind: json.Kind.Invalid}, position}
+	if ! addNode(mut parser, initialOffset) { return json.Value{ Kind: json.Kind.Invalid}, position}
 	let seen map[text] bool = make(map[text] bool)
 	var index int = position
 	var pending text = initial
@@ -242,19 +242,19 @@ fn mapping(parser Parser, position int, indent int, depth int, initial text, ini
 			index ++
 		}
 		let colon int = splitMapping(content)
-		if colon < 0 { setFailure(parser, Status.Syntax, offset); break}
-		let name, valid = mappingName(parser, content[: colon], offset)
+		if colon < 0 { setFailure(mut parser, Status.Syntax, offset); break}
+		let name, valid = mappingName(mut parser, content[: colon], offset)
 		if ! valid { break}
-		if seen[name]{ setFailure(parser, Status.Syntax, offset); break}
+		if seen[name]{ setFailure(mut parser, Status.Syntax, offset); break}
 		seen[name] = true
 		let rest text = text.Trim(content[colon + 1:])
 		var child json.Value
-		if rest != "" { child = scalar(parser, rest, offset + colon + 1, depth + 1)
+		if rest != "" { child = scalar(mut parser, rest, offset + colon + 1, depth + 1)
 		} else {
 			let nested int = nextContent(parser, index)
 			if nested < parser.End && parser.Lines[nested].Indent > indent {
-				child, index = block(parser, nested, parser.Lines[nested].Indent, depth + 1)
-			} else { child = scalar(parser, "", offset + len(content), depth + 1)}
+				child, index = block(mut parser, nested, parser.Lines[nested].Indent, depth + 1)
+			} else { child = scalar(mut parser, "", offset + len(content), depth + 1)}
 		}
 		result.Names = append(result.Names, name)
 		result.Values = append(result.Values, child)
@@ -262,9 +262,9 @@ fn mapping(parser Parser, position int, indent int, depth int, initial text, ini
 	return result, index
 }
 
-fn sequence(parser Parser, position int, indent int, depth int) -> (json.Value, int) {
+fn sequence(parser mut Parser, position int, indent int, depth int) -> (json.Value, int) {
 	var result json.Value = json.Value{ Kind: json.Kind.Array, Values: [] json.Value{}, Names: [] text {}}
-	if ! addNode(parser, parser.Lines[position].Offset) { return json.Value{ Kind: json.Kind.Invalid}, position}
+	if ! addNode(mut parser, parser.Lines[position].Offset) { return json.Value{ Kind: json.Kind.Invalid}, position}
 	var index int = position
 	for parser.Outcome == Status.Ok{
 		index = nextContent(parser, index)
@@ -276,13 +276,13 @@ fn sequence(parser Parser, position int, indent int, depth int) -> (json.Value, 
 		var child json.Value
 		let colon int = splitMapping(rest)
 		if rest != "" && colon >= 0 {
-			child, index = mapping(parser, index, indent + 2, depth + 1, rest, line.Offset + 2, true)
-		} else if rest != "" { child = scalar(parser, rest, line.Offset + 2, depth + 1)
+			child, index = mapping(mut parser, index, indent + 2, depth + 1, rest, line.Offset + 2, true)
+		} else if rest != "" { child = scalar(mut parser, rest, line.Offset + 2, depth + 1)
 		} else {
 			let nested int = nextContent(parser, index)
 			if nested < parser.End && parser.Lines[nested].Indent > indent {
-				child, index = block(parser, nested, parser.Lines[nested].Indent, depth + 1)
-			} else { child = scalar(parser, "", line.Offset + len(line.Content), depth + 1)}
+				child, index = block(mut parser, nested, parser.Lines[nested].Indent, depth + 1)
+			} else { child = scalar(mut parser, "", line.Offset + len(line.Content), depth + 1)}
 		}
 		result.Values = append(result.Values, child)
 	}
@@ -297,7 +297,7 @@ fn Parse(source text, limits Limits) -> (json.Value, Diagnostic) {
 	var base int = 0
 	if len(source) >= 3 && source[0] == 239 && source[1] == 187 && source[2] == 191 { base = 3}
 	let sourceLines, count = lines(source, base)
-	let parser Parser = Parser{ Lines: sourceLines, End: count, Depth: limits.Depth, MaximumNodes: limits.Nodes,
+	var parser Parser = Parser{ Lines: sourceLines, End: count, Depth: limits.Depth, MaximumNodes: limits.Nodes,
 		Outcome: Status.Ok, Failure: - 1, Nodes: 0}
 	var start int = nextContent(parser, 0)
 	if start >= parser.End{ return json.Value{ Kind: json.Kind.Invalid}, Diagnostic{ Status: Status.Syntax, Offset: len(source)}}
@@ -305,29 +305,29 @@ fn Parse(source text, limits Limits) -> (json.Value, Diagnostic) {
 	if start >= parser.End || parser.Lines[start].Content == "..." { return json.Value{ Kind: json.Kind.Invalid}, Diagnostic{ Status: Status.Syntax, Offset: len(source)}}
 	var end int = start
 	for end < parser.End && parser.Lines[end].Content != "..." {
-		if parser.Lines[end].Content == "---" { setFailure(parser, Status.Syntax, parser.Lines[end].Offset); break}
+		if parser.Lines[end].Content == "---" { setFailure(mut parser, Status.Syntax, parser.Lines[end].Offset); break}
 		end ++
 	}
 	parser.End = end
-	let value, consumed = block(parser, start, parser.Lines[start].Indent, 0)
-	if parser.Outcome == Status.Ok && nextContent(parser, consumed) < parser.End{ setFailure(parser, Status.Syntax, parser.Lines[nextContent(parser, consumed)].Offset)}
+	let value, consumed = block(mut parser, start, parser.Lines[start].Indent, 0)
+	if parser.Outcome == Status.Ok && nextContent(parser, consumed) < parser.End{ setFailure(mut parser, Status.Syntax, parser.Lines[nextContent(parser, consumed)].Offset)}
 	if end < count {
 		let trailing int = nextContent(Parser{ Lines: sourceLines, End: count}, end + 1)
-		if trailing < count { setFailure(parser, Status.Syntax, sourceLines[trailing].Offset)}
+		if trailing < count { setFailure(mut parser, Status.Syntax, sourceLines[trailing].Offset)}
 	}
 	if parser.Outcome != Status.Ok{ return json.Value{ Kind: json.Kind.Invalid}, Diagnostic{ Status: parser.Outcome, Offset: parser.Failure}}
 	return value, Diagnostic{ Status: Status.Ok, Offset: - 1}
 }
 
-fn write(writer Writer, value text) -> bool {
+fn write(writer mut Writer, value text) -> bool {
 	if writer.Outcome != Status.Ok{ return false}
 	if len(value) > writer.Ceiling - len(writer.Bytes) { writer.Outcome = Status.Limit; return false}
 	for index := 0; index < len(value); index ++ { writer.Bytes = append(writer.Bytes, value[index])}
 	return true
 }
 
-fn indentation(writer Writer, count int) -> bool {
-	for index := 0; index < count; index ++ { if ! write(writer, " ") { return false}}
+fn indentation(writer mut Writer, count int) -> bool {
+	for index := 0; index < count; index ++ { if ! write(mut writer, " ") { return false}}
 	return true
 }
 
@@ -341,14 +341,14 @@ fn inlineValue(value json.Value) -> (text, Status) {
 
 fn container(value json.Value) -> bool { return value.Kind == json.Kind.Array || value.Kind == json.Kind.Object}
 
-fn writeValue(writer Writer, value json.Value, indent int, depth int) -> bool {
+fn writeValue(writer mut Writer, value json.Value, indent int, depth int) -> bool {
 	if depth > writer.Depth{ writer.Outcome = Status.Limit; return false}
 	if writer.Nodes == writer.MaximumNodes{ writer.Outcome = Status.Limit; return false}
 	writer.Nodes ++
 	if ! container(value) || len(value.Values) == 0 {
 		let encoded, status = inlineValue(value)
 		if status != Status.Ok{ writer.Outcome = status; return false}
-		return write(writer, encoded)
+		return write(mut writer, encoded)
 	}
 	if value.Kind == json.Kind.Object{
 		if len(value.Names) != len(value.Values) { writer.Outcome = Status.InvalidValue; return false}
@@ -357,32 +357,32 @@ fn writeValue(writer Writer, value json.Value, indent int, depth int) -> bool {
 			let name text = value.Names[index]
 			if seen[name] || invalidUTF8(name) >= 0 { writer.Outcome = Status.InvalidValue; return false}
 			seen[name] = true
-			indentation(writer, indent)
+			indentation(mut writer, indent)
 			let encodedName, nameStatus = inlineValue(json.Value{ Kind: json.Kind.String, Scalar: name})
 			if nameStatus != Status.Ok{ writer.Outcome = nameStatus; return false}
-			write(writer, encodedName + ":")
+			write(mut writer, encodedName + ":")
 			let child json.Value = value.Values[index]
-			if container(child) && len(child.Values) > 0 { write(writer, "\n"); writeValue(writer, child, indent + 2, depth + 1)
-			} else { write(writer, " "); writeValue(writer, child, indent + 2, depth + 1); write(writer, "\n")}
+			if container(child) && len(child.Values) > 0 { write(mut writer, "\n"); writeValue(mut writer, child, indent + 2, depth + 1)
+			} else { write(mut writer, " "); writeValue(mut writer, child, indent + 2, depth + 1); write(mut writer, "\n")}
 		}
 		return writer.Outcome == Status.Ok
 	}
 	for index := 0; index < len(value.Values); index ++ {
-		indentation(writer, indent)
-		write(writer, "-")
+		indentation(mut writer, indent)
+		write(mut writer, "-")
 		let child json.Value = value.Values[index]
-		if container(child) && len(child.Values) > 0 { write(writer, "\n"); writeValue(writer, child, indent + 2, depth + 1)
-		} else { write(writer, " "); writeValue(writer, child, indent + 2, depth + 1); write(writer, "\n")}
+		if container(child) && len(child.Values) > 0 { write(mut writer, "\n"); writeValue(mut writer, child, indent + 2, depth + 1)
+		} else { write(mut writer, " "); writeValue(mut writer, child, indent + 2, depth + 1); write(mut writer, "\n")}
 	}
 	return writer.Outcome == Status.Ok
 }
 
 fn Emit(value json.Value, limits Limits) -> (text, Diagnostic) {
 	if ! validLimits(limits) { return "", Diagnostic{ Status: Status.Limit, Offset: - 1}}
-	let writer Writer = Writer{ Bytes: [] byte {}, Ceiling: limits.OutputBytes, Depth: limits.Depth, MaximumNodes: limits.Nodes,
+	var writer Writer = Writer{ Bytes: [] byte {}, Ceiling: limits.OutputBytes, Depth: limits.Depth, MaximumNodes: limits.Nodes,
 		Outcome: Status.Ok, Nodes: 0}
-	writeValue(writer, value, 0, 0)
-	if writer.Outcome == Status.Ok && ! container(value) { write(writer, "\n")}
+	writeValue(mut writer, value, 0, 0)
+	if writer.Outcome == Status.Ok && ! container(value) { write(mut writer, "\n")}
 	if writer.Outcome != Status.Ok{ return "", Diagnostic{ Status: writer.Outcome, Offset: - 1}}
 	return text(writer.Bytes), Diagnostic{ Status: Status.Ok, Offset: - 1}
 }

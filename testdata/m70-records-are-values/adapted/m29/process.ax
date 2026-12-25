@@ -1,0 +1,57 @@
+module main
+use std.authority
+use std.cli
+use std.process
+
+fn main() -> i32 {
+	let args[] text = cli.Args()
+	var grant authority.Capability
+	let requested, _ = authority.Request(args[0])
+	grant = requested
+	var request process.Request = process.Request{ Executable: "/bin/sh", Directory: args[1],
+		Args: [] text { "-c", "exit 7"}, Environment: [] text {}, TimeoutMS: 5000,
+		Stdout: process.StreamMode.Capture, Stderr: process.StreamMode.Capture, StdoutBytes: 1024, StderrBytes: 1024}
+	let mode text = args[2]
+	if mode == "wrong-context" { grant = authority.Capability{ Scope: "process.exec", Token: args[3]}}
+	if mode == "token" { cli.Out(grant.Token); cli.Exit(0); return 0}
+	if mode == "fidelity" {
+		request.Environment = [] text { "EXPLICIT=present"}
+		request.Args = [] text { "-c", "printf '<%s><%s><%s><%s><%s>\n' \"$1\" \"$2\" \"$3\" \"$EXPLICIT\" \"${AXIOM_CAPABILITIES-unset}\"; pwd -P; read ignored && exit 9; printf err >&2; exit 7", "fixture", "", "with space", "x;y"}
+	}
+	if mode == "relative" { request.Executable = "bin/sh"}
+	if mode == "missing" { request.Executable = args[1] + "/does-not-exist"}
+	if mode == "duplicate" { request.Environment = [] text { "KEY=a", "KEY=b"}}
+	if mode == "nul" { request.Args = [] text { text([] byte { 0})}}
+	if mode == "signal" { request.Args = [] text { "-c", "kill -TERM $$"}}
+	if mode == "timeout" {
+		request.TimeoutMS = 100
+		request.Args = [] text { "-c", "/bin/sleep 10 & wait"}
+	}
+	if mode == "cleanup-fault" {
+		request.TimeoutMS = 50
+		request.Args = [] text { "-c", "exec /bin/sleep 3"}
+	}
+	if mode == "overflow" { request.StdoutBytes = 2; request.Args = [] text { "-c", "printf 123; printf err >&2"}}
+	if mode == "exact" { request.StdoutBytes = 3; request.StderrBytes = 3; request.Args = [] text { "-c", "printf 123; printf err >&2"}}
+	if mode == "inherit" {
+		request.Stdout = process.StreamMode.Inherit
+		request.Stderr = process.StreamMode.Discard
+		request.StdoutBytes = 0
+		request.StderrBytes = 0
+		request.Args = [] text { "-c", "printf inherited; printf discarded >&2"}
+	}
+	let result process.Result = process.Run(grant, request)
+	if result.Outcome == process.Outcome.Invalid{ cli.Out("invalid\n")}
+	if result.Outcome == process.Outcome.Denied{ cli.Out("denied\n")}
+	if result.Outcome == process.Outcome.LaunchFailed{ cli.Out("launchFailed\n")}
+	if result.Outcome == process.Outcome.Exited{ cli.Out("exited\n")}
+	if result.Outcome == process.Outcome.Signaled{ cli.Out("signaled\n")}
+	if result.Outcome == process.Outcome.TimedOut{ cli.Out("timeout\n")}
+	if result.Outcome == process.Outcome.OutputLimit{ cli.Out("overflow\n")}
+	if result.Outcome == process.Outcome.CleanupFailed{ cli.Out("cleanupFailed\n")}
+	cli.Out(text(result.Stdout))
+	cli.Err(text(result.Stderr))
+	if result.HasExitCode{ cli.Exit(result.ExitCode)}
+	cli.Exit(0)
+	return 0
+}

@@ -28,13 +28,13 @@ type RecordLocal struct {
 	LastRead map[text] int
 }
 
-fn AuditRecords(program FrontProgram) {
-	let audit RecordAudit = RecordAudit{ Program: program, Writes: make(map[text] bool), Calls: [] RecordCall{}}
+fn AuditRecords(program mut FrontProgram) {
+	var audit RecordAudit = RecordAudit{ Program: program, Writes: make(map[text] bool), Calls: [] RecordCall{}}
 	for index := 0; index < len(program.Units); index ++ {
 		let unit UnitInfo = program.Units[index]
 		for at := 0; at < len(unit.Records); at ++ {
 			let record RecordInfo = unit.Records[at]
-			let key text = NominalTypeKey(program, record.Path, record.Module, record.Name)
+			let key text = NominalTypeKey(mut program, record.Path, record.Module, record.Name)
 			for fieldIndex := 0; fieldIndex < len(record.Fields); fieldIndex ++ {
 				let field FieldInfo = record.Fields[fieldIndex]
 				let cycle text = recordCycle(program, key, field.Type, make(map[text] bool))
@@ -56,7 +56,7 @@ fn AuditRecords(program FrontProgram) {
 				}
 			}
 			recordReads(local, function.Body)
-			recordEffects(audit, local, function.Body)
+			recordEffects(mut audit, local, function.Body)
 		}
 	}
 	var changed bool = true
@@ -111,7 +111,7 @@ fn recordRoot(node BodyNode) -> BodyNode{
 	return base
 }
 
-fn recordWrite(audit RecordAudit, local RecordLocal, target BodyNode, effect text) -> bool {
+fn recordWrite(audit mut RecordAudit, local RecordLocal, target BodyNode, effect text) -> bool {
 	if effect == "" && target.Kind != "select" && target.Kind != "index" { return false}
 	let root BodyNode = recordRoot(target)
 	if root.Kind != "name" || root.Checked == nil || ! audit.Program.Records[root.Checked.Type]{ return false}
@@ -135,16 +135,16 @@ fn recordWrite(audit RecordAudit, local RecordLocal, target BodyNode, effect tex
 	return true
 }
 
-fn recordEffects(audit RecordAudit, local RecordLocal, node BodyNode) -> bool {
-	for index := 0; index < len(node.Operands); index ++ { recordEffects(audit, local, node.Operands[index])}
-	if node.Kind == "incdec" { recordWrite(audit, local, node.Operands[0], ""); return false}
+fn recordEffects(audit mut RecordAudit, local RecordLocal, node BodyNode) -> bool {
+	for index := 0; index < len(node.Operands); index ++ { recordEffects(mut audit, local, node.Operands[index])}
+	if node.Kind == "incdec" { recordWrite(mut audit, local, node.Operands[0], ""); return false}
 	if node.Kind == "call" && len(node.Operands) > 1 {
 		let callee BodyNode = node.Operands[0]
 		if callee.Checked == nil || callee.Checked.RuntimeBinding == "" { return false}
 		for index := 1; index < len(node.Operands); index ++ {
 			let argument BodyNode = node.Operands[index]
 			if argument.Checked != nil && audit.Program.Records[argument.Checked.Type]{
-				recordWrite(audit, local, argument, callee.Checked.RuntimeBinding + "#" + raw.Decimal(index - 1))
+				recordWrite(mut audit, local, argument, callee.Checked.RuntimeBinding + "#" + raw.Decimal(index - 1))
 			}
 		}
 	}
@@ -157,7 +157,7 @@ fn recordEffects(audit RecordAudit, local RecordLocal, node BodyNode) -> bool {
 		names = [] FrontToken{}
 		for index := 0; index < len(targets); index ++ {
 			let target BodyNode = targets[index]
-			recordWrite(audit, local, target, "")
+			recordWrite(mut audit, local, target, "")
 			names = append(names, target.Token)
 		}
 	}
