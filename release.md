@@ -4,6 +4,20 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M73 S01 · Extensible text enums
+
+- An empty text enum declares an open base: `type Scope enum<text> {}`.
+  Extensions use `enum<Base>`, as in
+  `type Reports enum<Scope> { Read: "reports.read" }`.
+- Each member needs a distinct nonempty text value across the build for
+  its base; the compiler names both owners of a duplicate, across modules
+  and packages.
+- Members widen to the base, and a switch on the base needs `default`.
+  Use `std.enums.Value` to get the text. Parse a specific extension with
+  `std.enums.TryParse`.
+- `axiom fmt` and the VS Code extension (0.8.0) support `enum<Base>`.
+  Scope-typed authority APIs follow in M73 S02.
+
 ## M70 · Explicit updates to record arguments
 
 - A record parameter may be written `counter mut Counter`. Call with
