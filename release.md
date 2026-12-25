@@ -4,6 +4,14 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M70 S02a · Record writer migration
+
+- Record writers in the compiler and standard library now declare `mut`.
+- The opt-in `check --records-audit` skips writes that already have an
+  explicit grant.
+- Assigning a record to a second name still shares changes between the
+  two bindings. Value copies follow in a later M70 slice.
+
 ## M73 S01 · Extensible text enums
 
 - An empty text enum declares an open base: `type Scope enum<text> {}`.
