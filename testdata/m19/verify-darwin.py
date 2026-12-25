@@ -73,7 +73,7 @@ def verify_fixture(runner, fixtures, work, environment, legacy_runner):
     policy = Path(environment["AXIOM_FFI_POLICY"])
     write_policy(policy, "fixture", library, "1.0.0", bindings)
     artifact = work / "fixture.axb"
-    run([runner, "build", "-o", artifact, fixtures / "fixture.ax"])
+    run([runner, "build", "-o", artifact, fixtures.parent / "m73-scope-tracing/adapted/m19/fixture.ax"])
     assert artifact.read_bytes()[8:12] == b"\x03\x00\x0b\x00"
     marker = work / "loaded"
     environment = {**environment, "AXIOM_FFI_LOAD_MARKER": str(marker)}
@@ -145,7 +145,7 @@ def verify_ffmpeg(runner, fixtures, work, environment, library):
     run(["clang", "-arch", "arm64", "-o", reference, fixtures / "ffmpeg-reference.c"])
     expected = run([reference, library]).stdout
     artifact = work / "ffmpeg.axb"
-    run([runner, "build", "-o", artifact, fixtures / "ffmpeg.ax"])
+    run([runner, "build", "-o", artifact, fixtures.parent / "m73-scope-tracing/adapted/m19/ffmpeg.ax"])
     result = run([runner, "run", artifact], environment=environment)
     assert result.stdout == expected, (expected, result.stdout, result.stderr)
     print(f"FFmpeg matched C version {expected.strip()} and released AVFrame")

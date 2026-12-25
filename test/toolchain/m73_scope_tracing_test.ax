@@ -66,6 +66,166 @@ fn TestM73OpenSet() {
 	rejects("TryParse.ax", "Scope is open")
 }
 
+fn runWithGrant(args[] text, environment[] text, expected i32) -> test.CommandResult{
+	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: args[:], Environment: environment[:]})
+	fixture_support.Require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == expected,
+	"expected exit " + raw.Decimal(expected) + ", got " + raw.Decimal(result.ExitStatus) +
+	"\nstdout: " + result.Stdout + "\nstderr: " + result.Stderr)
+	return result
+}
+
+fn TestM73TypedAuthority() {
+	stage()
+	fixture_support.Run([] text { "build", "-o", "guard.axb", "cases/authorization.ax"}, 0)
+	let granted = runWithGrant([] text { "run", "guard.axb"}, [] text { "AXIOM_CAPABILITIES=reports.read"}, 0)
+	fixture_support.Require(granted.Stdout == "42\n", granted.Stdout)
+	let denied = runWithGrant([] text { "run", "guard.axb"}, [] text { "AXIOM_CAPABILITIES=reports.write"}, 0)
+	fixture_support.Require(denied.Stdout == "1\n", denied.Stdout)
+	let published = fixture_support.Run([] text { "api", "emit", "--view", "1", "cases/auth-api"}, 0)
+	fixture_support.RequireText(published.Stdout, "\"scope\":\"reports.read\"")
+}
+
+fn TestM73RejectText() {
+	stage()
+	let guidance text = " takes an authority.Scope; declare the name in an enum that extends authority.Scope"
+	rejects("text-request.ax", "authority.Request" + guidance)
+	rejects("text-check.ax", "authority.Check" + guidance)
+	rejects("text-annotation.ax", "@requires" + guidance)
+}
+
+fn TestM73LauncherGrants() {
+	stage()
+	let entered = runWithGrant([] text { "check", "cases/authorization.ax"}, [] text {}, 0)
+	fixture_support.Require(entered.Stderr == "", entered.Stderr)
+	fixture_support.Run([] text { "build", "-o", "launcher.axb", "cases/authorization.ax"}, 0)
+	let allowed = runWithGrant([] text { "run", "launcher.axb"}, [] text { "AXIOM_CAPABILITIES=store,reports.read"}, 0)
+	let wrong = runWithGrant([] text { "run", "launcher.axb"}, [] text { "AXIOM_CAPABILITIES=reports.reader"}, 0)
+	fixture_support.Require(allowed.Stdout == "42\n" && wrong.Stdout == "1\n", "grant matching must use the full name")
+}
+
+fn observed(name text, config text) -> test.CommandResult{
+	stage()
+	fixture_support.Run([] text { "build", "-o", "observed.axb", "cases/" + name + ".ax"}, 0)
+	var env[] text = [] text { "AXIOM_CAPABILITIES=reports.read"}
+	if config != "" {
+		fixture_support.WriteText("trace.json", config)
+		env = append(env, "AXIOM_SCOPE_TRACE_CONFIG=trace.json")
+	}
+	return runWithGrant([] text { "run", "observed.axb"}, env, 0)
+}
+
+fn TestM73Selection() {
+	stage()
+	fixture_support.Stage("m66-scope-event-handlers/6602-accepted-handler.ax", "original.ax")
+	fixture_support.Run([] text { "build", "-o", "original.axb", "original.ax"}, 0)
+	runs("selection")
+}
+
+fn TestM73AuthorizationEvents() {
+	let output = observed("events", "")
+	let expected text = "std.authority.Request reports.read granted valid=true delayed=false\n" +
+	"std.authority.Request reports.write denied valid=true delayed=false\n" +
+	"std.authority.Check reports.read granted valid=true delayed=false\n" +
+	"std.authority.Check reports.write denied valid=true delayed=false\n" +
+	"@requires reports.read granted valid=true delayed=false\n42\n"
+	fixture_support.Require(output.Stdout == expected, output.Stdout)
+}
+
+fn TestM73DelayedAuthorization() {
+	let result = observed("delayed", "")
+	fixture_support.Require(result.Stdout == "delayed std.authority.Request\nafter\n42\n", result.Stdout)
+}
+
+fn traceConfig() -> text {
+	return "{\"roots\":[\"main.Work\"],\"scopes\":[\"reports.read\",\"reports.write\"],\"maxEvents\":128,\"output\":\"events.json\"}"
+}
+
+fn TestM73EventPrivacy() {
+	let result = observed("events", traceConfig())
+	let document text = fixture_support.ReadFixtureText("events.json")
+	let visible text = result.Stdout + document
+	fixture_support.Require(!raw.TextContains(visible, "hidden-body-argument"), "argument in trace")
+	fixture_support.Require(!raw.TextContains(visible, "reports.skip"), "unselected scope in trace")
+	fixture_support.Require(!raw.TextContains(visible, "Token") && ! raw.TextContains(visible, "Capability"), "capability in trace")
+	fixture_support.RequireText(document, "main.Work")
+
+	// A rejected gate reports the required scope before the body can run.
+	fixture_support.Stage("m73-scope-tracing/adapted/m25", "m25")
+	fixture_support.Run([] text { "build", "-o", "gate.axb", "m25/capabilities/main.ax"}, 0)
+	fixture_support.WriteText("gate.json", "{\"roots\":[\"main.main\"],\"scopes\":[\"reports.read\"],\"maxEvents\":16,\"output\":\"gate-events.json\"}")
+	let failed = runWithGrant([] text { "run", "gate.axb", "--", "forged"}, [] text { "AXIOM_SCOPE_TRACE_CONFIG=gate.json"}, 2)
+	let gate text = fixture_support.ReadFixtureText("gate-events.json")
+	fixture_support.RequireText(gate, "\"operation\":\"@requires\"")
+	fixture_support.RequireText(gate, "\"outcome\":\"denied\"")
+	fixture_support.Require(!raw.TextContains(gate + failed.Stdout, "foreign-token"), "forged token in trace")
+}
+
+fn readEvents(document text, supported text) -> ([] text, bool) {
+	let fields, parsed = raw.JSONObject(document)
+	fixture_support.Require(parsed, "invalid report")
+	var events[] text = [] text {}
+	var version text = ""
+	for index := 0; index + 1 < len(fields); index += 2 {
+		if fields[index] == "schemaVersion" { version = fields[index + 1]}
+		if fields[index] == "events" {
+			let rows, ok = raw.JSONArray(fields[index + 1])
+			fixture_support.Require(ok, "events array")
+			events = rows
+		}
+	}
+	if version != supported { return[] text {}, false}
+	return events, true
+}
+
+fn TestM73Schema() {
+	observed("events", traceConfig())
+	let document text = fixture_support.ReadFixtureText("events.json")
+	let old, accepted = readEvents(document, "2")
+	fixture_support.Require(!accepted && len(old) == 0, "schema-2 reader accepted the report")
+	let events, valid = readEvents(document, "3")
+	fixture_support.Require(valid, "expected schema 3")
+	var checks int = 0
+	for index := 0; index < len(events); index ++ {
+		if ! raw.TextContains(events[index], "\"event\":\"authorization.check\"") { continue}
+		fixture_support.RequireText(events[index], "\"callPath\"")
+		fixture_support.RequireText(events[index], "\"scope\":\"reports.")
+		fixture_support.RequireText(events[index], "\"outcome\"")
+		checks ++
+	}
+	fixture_support.Require(checks == 5, "expected five authorization checks: " + document)
+}
+
+fn unobservedWork(source text) -> text {
+	fixture_support.Run([] text { "build", "-o", "counted.axb", source}, 0)
+	let ran test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "run", "counted.axb"},
+		Environment: [] text { "AXIOM_VM_HEAP=report", "AXIOM_VM_TRACE=1", "AXIOM_CAPABILITIES=reports.read"}})
+	test.Assert(raw.Remove("counted.axb"))
+	var counts text = ""
+	var instructions int = 0
+	var start int = 0
+	for index := 0; index < len(ran.Stderr); index ++ {
+		if ran.Stderr[index] == '\n' {
+			let line text = ran.Stderr[start: index]
+			if len(line) > 0 && line[0] >= '0' && line[0] <= '9' { instructions ++}
+			var end int = 0
+			for end + 6 <= len(line) && line[end: end + 6] != " gc-ms" { end += 1}
+			if end + 6 <= len(line) { counts = counts + line[: end] + "\n"}
+			if len(line) > 22 && line[: 22] == "heap: trace-hook-calls" { counts = counts + line + "\n"}
+			start = index + 1
+		}
+	}
+	fixture_support.Require(instructions > 0, ran.Stderr)
+	return raw.Decimal(instructions) + " instructions\n" + counts
+}
+
+fn TestM73ObserverOff() {
+	stage()
+	let plain text = unobservedWork("cases/authorization.ax")
+	let imported text = unobservedWork("cases/off-import.ax")
+	fixture_support.Require(plain == imported, plain + imported)
+	fixture_support.RequireText(plain, "heap: trace-hook-calls 0")
+}
+
 fn TestM73Tools() {
 	stage()
 	let formatted = fixture_support.Run([] text { "fmt", "--stdout", "cases/modules/audit/module.ax"}, 0)

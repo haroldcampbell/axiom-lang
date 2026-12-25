@@ -2024,7 +2024,8 @@ fn incdec(e mut Emitter, node frontend.BodyNode) -> bool {
 // temporary the value is computed into.
 fn operand(e mut Emitter, node frontend.BodyNode) -> (int, bool) {
 	if node.Kind == "parentheses" { return operand(mut e, node.Operands[0])}
-	if node.Kind == "name" && len(node.StaticName) == 0 && len(node.Checked.EnumTag) == 0 && len(node.CompareBacking.Name) == 0 && ! node.ConstantIntKnown{
+	if directEnumText(node) { return operand(mut e, node.Operands[1])}
+	if node.Kind == "name" && len(node.StaticName) == 0 && len(node.Checked.EnumTag) == 0 && (len(node.CompareBacking.Name) == 0 || frontend.UsesEnumText(node.CompareBacking)) && ! node.ConstantIntKnown{
 		let register int = lookup(e, node.Token.Value)
 		if register >= 0 && ! e.Cells[register]{ return register, true}
 	}
@@ -2703,7 +2704,7 @@ fn plainNode(node frontend.BodyNode) -> bool {
 // plainLocal is the frame slot of a local name that is not held in a
 // cell, or -1.
 fn plainLocal(e Emitter, node frontend.BodyNode) -> int {
-	if node.Kind == "name" && len(node.StaticName) == 0 && len(node.Checked.EnumTag) == 0 && len(node.CompareBacking.Name) == 0 && ! node.ConstantIntKnown{
+	if node.Kind == "name" && len(node.StaticName) == 0 && len(node.Checked.EnumTag) == 0 && (len(node.CompareBacking.Name) == 0 || frontend.UsesEnumText(node.CompareBacking)) && ! node.ConstantIntKnown{
 		let register int = lookup(e, node.Token.Value)
 		if register >= 0 && ! e.Cells[register]{ return register}
 	}
@@ -3195,6 +3196,7 @@ fn sliceConversion(e mut Emitter, node frontend.BodyNode, argument frontend.Body
 fn builtinCall(e mut Emitter, node frontend.BodyNode, target int) -> (int, bool, bool) {
 	let callee frontend.BodyNode = node.Operands[0]
 	if len(node.EnumHelper) > 0 {
+		if directEnumText(node) { return 0, true, into(mut e, node.Operands[1], target)}
 		let results, count, ok = enumHelper(mut e, node)
 		if ok && results != target { emit(mut e, 3, target, results, 0)}
 		return 0, true, ok
@@ -3339,6 +3341,12 @@ fn builtinCall(e mut Emitter, node frontend.BodyNode, target int) -> (int, bool,
 		return 0, true, fail(mut e, node.Token.Start, name + " conversion from " + arguments[0].Checked.Type)
 	}
 	return 0, false, false
+}
+
+// An open enum and its extensions already use the host text representation.
+// Emit the operand directly, including when a host argument has a target.
+fn directEnumText(node frontend.BodyNode) -> bool {
+	return node.EnumHelper == "Value" && frontend.UsesEnumText(node.HelperEnum)
 }
 
 // enumHelper emits enums.Value, enums.TryParse or enums.IsDefined as a

@@ -263,6 +263,21 @@ fn symbolsFor(packageData package.PackageData, listed[] text) -> ([] Symbol, boo
 			if ! parsedSources[sourceIndex]{
 				let functions, diagnostic = frontend.PublishedFunctions(paths[sourceIndex], sources[sourceIndex])
 				if diagnostic != "" { return[] Symbol{}, false, paths[sourceIndex] + ": " + diagnostic}
+				// Annotation members need the package's declaration environment.
+				// Keep source spellings for the rest of the exported signature.
+				for index := 0; index < len(functions); index ++ {
+					if len(functions[index].RequiredScopes) == 0 { continue}
+					let path text = raw.PathJoin(sourceRoot, paths[sourceIndex])
+					let policy frontend.PackagePolicy = frontend.PackagePolicy{ SourceRoot: sourceRoot,
+						Package: packageData.Manifest.Package, Release: packageData.Manifest.Release, Files: files}
+					let program, status = frontend.PreparePackageSnapshot(path, sources[sourceIndex], mut []frontend.PackagePolicy{ policy})
+					if status != 0 { return[] Symbol{}, false, paths[sourceIndex] + ": " + program.FailureMessage}
+					let unit frontend.UnitInfo = program.Units[program.UnitByPath[raw.PathClean(path)] - 1]
+					for item := 0; item < len(functions); item ++ {
+						functions[item].RequiredScopes = unit.Functions[item].RequiredScopes
+					}
+					break
+				}
 				let constraints, constraintDiagnostic = frontend.PublishedConstraints(paths[sourceIndex], sources[sourceIndex])
 				if constraintDiagnostic != "" { return[] Symbol{}, false, paths[sourceIndex] + ": " + constraintDiagnostic}
 				parsed[sourceIndex] = functions

@@ -1,0 +1,64 @@
+module main
+use std.authority
+use std.trace
+use std.cli
+use std.process
+use std.wire
+
+fn neverCancel() -> bool { return false}
+fn cancelNow() -> bool { return true}
+
+type RetryDecision enum {
+	DoNotRetry
+	RetrySameJob
+}
+
+fn retry(outcome process.Outcome) -> RetryDecision{
+	if outcome == process.Outcome.TimedOut || outcome == process.Outcome.Cancelled ||
+	outcome == process.Outcome.CleanupFailed{ return RetryDecision.RetrySameJob}
+	return RetryDecision.DoNotRetry
+}
+
+fn request(executable text, directory text, arguments[] text, timeout int) -> process.Request{
+	return process.Request{ Executable: executable, Directory: directory, Args: arguments,
+		Environment: [] text {}, TimeoutMS: timeout, Stdout: process.StreamMode.Capture,
+		Stderr: process.StreamMode.Capture, StdoutBytes: 64, StderrBytes: 64}
+}
+
+fn main() -> i32 {
+	let args[] text = cli.Args()
+	let grant, granted = authority.Request(trace.SystemScope.ProcessExec)
+	if ! granted { return 1}
+	let jobID i32 = 7
+	if jobID < 1 || jobID > 1048576 { return 9}
+	let payload, encoded = wire.Encode(wire.Format.Protobuf,
+	wire.Record{ ID: jobID, Name: "job", Active: true})
+	if ! encoded || len(payload) > 64 { return 2}
+	let echoed process.Result = process.RunControlled(grant,
+	request("/bin/cat", args[0], [] text {}, 1000), payload, neverCancel)
+	if echoed.Outcome != process.Outcome.Exited || ! echoed.HasExitCode || echoed.ExitCode != 0 { return 3}
+	let decoded wire.DecodeResult = wire.Decode(wire.Format.Protobuf, echoed.Stdout, 16, 4)
+	if decoded.Status != wire.Status.OK || decoded.Record.ID != 7 || decoded.Record.Name != "job" ||
+	! decoded.Record.Active{ return 4}
+	if retry(echoed.Outcome) != RetryDecision.DoNotRetry{ return 10}
+
+	let malformed process.Result = process.RunControlled(grant,
+	request("/bin/sh", args[0], [] text { "-c", "printf bad"}, 1000), [] byte {}, neverCancel)
+	if malformed.Outcome != process.Outcome.Exited ||
+	wire.Decode(wire.Format.Protobuf, malformed.Stdout, 16, 4).Status == wire.Status.OK{ return 5}
+	if retry(malformed.Outcome) != RetryDecision.DoNotRetry{ return 11}
+	let timed process.Result = process.RunControlled(grant,
+	request("/bin/sleep", args[0], [] text { "2"}, 20), [] byte {}, neverCancel)
+	if timed.Outcome != process.Outcome.TimedOut{ return 6}
+	if retry(timed.Outcome) != RetryDecision.RetrySameJob{ return 12}
+	let exited process.Result = process.RunControlled(grant,
+	request("/bin/sh", args[0], [] text { "-c", "exit 7"}, 1000), [] byte {}, neverCancel)
+	if exited.Outcome != process.Outcome.Exited || ! exited.HasExitCode || exited.ExitCode != 7 { return 7}
+	if retry(exited.Outcome) != RetryDecision.DoNotRetry{ return 13}
+	let cancelled process.Result = process.RunControlled(grant,
+	request("/bin/sleep", args[0], [] text { "2"}, 1000), [] byte {}, cancelNow)
+	if cancelled.Outcome != process.Outcome.Cancelled{ return 8}
+	if retry(cancelled.Outcome) != RetryDecision.RetrySameJob ||
+	retry(process.Outcome.CleanupFailed) != RetryDecision.RetrySameJob{ return 14}
+	return 0
+}

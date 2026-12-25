@@ -1,0 +1,51 @@
+module main
+use std.authority
+use std.trace
+use std.cli
+use std.process
+
+fn request(directory text, script text, timeout int, output int) -> process.Request{
+	return process.Request{ Executable: "/bin/sh", Directory: directory, Args: [] text { "-c", script},
+		Environment: [] text {}, TimeoutMS: timeout, Stdout: process.StreamMode.Capture,
+		Stderr: process.StreamMode.Capture, StdoutBytes: output, StderrBytes: 1024}
+}
+
+fn outcome(value process.Outcome) -> text {
+	if value == process.Outcome.Exited{ return "exited"}
+	if value == process.Outcome.Signaled{ return "signaled"}
+	if value == process.Outcome.TimedOut{ return "timeout"}
+	if value == process.Outcome.OutputLimit{ return "overflow"}
+	if value == process.Outcome.Cancelled{ return "cancelled"}
+	if value == process.Outcome.CleanupFailed{ return "cleanup"}
+	return "other"
+}
+
+fn main() -> i32 {
+	let args[] text = cli.Args()
+	let grant, allowed = authority.Request(trace.SystemScope.ProcessExec)
+	if ! allowed { cli.Out("denied\n"); return 2}
+	let mode text = args[0]
+	let directory text = args[1]
+	var selected process.Request = request(directory, "printf out; printf err >&2; exit 7", 5000, 1024)
+	if mode == "timeout" { selected = request(directory, "sleep 10 & echo $!; wait", 100, 1024)}
+	if mode == "cancel" { selected = request(directory, "sleep 10 & wait", 5000, 1024)}
+	if mode == "overflow" { selected = request(directory, "printf 123", 5000, 2)}
+	if mode == "interrupt" { selected = request(directory, "kill -INT $$", 5000, 1024)}
+	if mode == "release-budget" { selected = request(directory, "exit 0", 1800000, 1024)}
+	if mode == "leak" { selected = request(directory, "sleep 10 & echo $! > \"$1\"; wait", 5000, 1024); selected.Args = [] text { "-c", selected.Args[1], "fixture", args[2]}}
+	if mode == "probe" { selected.Executable = "/bin/kill"; selected.Args = [] text { "-0", args[2]}}
+	let handle, started = process.Start(grant, selected)
+	if started.State != process.AsyncState.Pending{ cli.Out("start-" + outcome(started.Result.Outcome) + "\n"); return 3}
+	if mode == "leak" { raw.TransportWait(0, 50); cli.Out("scope-exit\n"); return 0}
+	var terminal process.Observation
+	if mode == "cancel" { terminal = process.Cancel(handle)
+	} else { terminal = process.Wait(handle)}
+	cli.Out(outcome(terminal.Result.Outcome) + "\n")
+	cli.Out("elapsed=" + raw.Decimal(terminal.ElapsedMS) + " peak=" + raw.Decimal(terminal.PeakRSSBytes) + "\n")
+	cli.Out(text(terminal.Result.Stdout))
+	cli.Err(text(terminal.Result.Stderr))
+	if terminal.Result.HasExitCode{ cli.Out("child-exit=" + raw.Decimal(terminal.Result.ExitCode) + "\n")}
+	let duplicate process.Observation = process.Wait(handle)
+	if duplicate.State == process.AsyncState.Invalid{ cli.Out("observed-once\n")}
+	return 0
+}

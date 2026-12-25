@@ -1,0 +1,43 @@
+module main
+use std.authority
+use std.cli
+use std.enums
+use std.trace
+
+type Reports enum<authority.Scope> {
+	Read: "reports.read"
+	Write: "reports.write"
+	Skip: "reports.skip"
+}
+
+@requires(Reports.Read, grant)
+fn Guarded(grant authority.Capability, argument text) -> i32 {
+	if argument == "" { return 3}
+	return 42
+}
+
+fn audit(event trace.Event) {
+	var outcome text = "denied"
+	if event.Outcome == trace.Outcome.Completed{ outcome = "granted"}
+	let ok bool = event.Kind == trace.Kind.Authorization && event.Phase == trace.Phase.Result && ! event.HasStatus
+	cli.Out($"${event.Operation} ${enums.Value(event.Scope)} ${outcome} valid=${ok} delayed=${event.Delayed}\n")
+}
+
+fn Work() {
+	let grant, ok = authority.Request(Reports.Read)
+	if ! ok { cli.Exit(2)}
+	let unused, denied = authority.Request(Reports.Write)
+	let other, skip = authority.Request(Reports.Skip)
+	if denied || skip { cli.Out("unexpected grant\n")}
+	if ! authority.Check(grant, Reports.Read) { cli.Out("grant failed\n")}
+	if authority.Check(grant, Reports.Write) { cli.Out("unexpected check\n")}
+	let answer i32 = Guarded(grant, "hidden-body-argument")
+	if answer != 42 { cli.Out("guard failed\n")}
+}
+
+fn main() -> i32 {
+	let selected[] trace.Scope = [] trace.Scope{ trace.SystemScope.Host, Reports.Read, Reports.Write}
+	let result = trace.Observe(trace.Selection{ Scopes: selected}, audit, Work)
+	if result.Status != trace.Status.Observed || result.Delivered != 5 || result.Dropped != 0 { return 1}
+	return 42
+}

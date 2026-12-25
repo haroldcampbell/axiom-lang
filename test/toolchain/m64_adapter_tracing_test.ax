@@ -90,7 +90,7 @@ fn TestM64AdapterMetadataInventory() {
 	fixture_support.RequireText(inspected.Stdout, "stdlib.http.Fetch process.exec result 0 depth 1 denied 2")
 }
 
-// Cases 6404-6406: schema-v2 pairs preserve M27's region and store shape,
+// Cases 6404-6406: schema-3 pairs preserve M27's region and store shape,
 // use canonical multi-effect order, observe only declared tags, and leak no
 // fixture payload.
 fn TestM64TraceSchemaAndMatrix() {
@@ -103,11 +103,12 @@ fn TestM64TraceSchemaAndMatrix() {
 	"traced inventory failed: " + run.Stdout + run.Stderr)
 	fixture_support.Require(run.Stdout == plain.Stdout && run.Stderr == plain.Stderr, "trace changed program output")
 	let report text = fixture_support.ReadFixtureText("trace.json")
-	fixture_support.Require(integerMember(report, "schemaVersion") == 2, "wrong trace schema")
+	fixture_support.Require(integerMember(report, "schemaVersion") == 3, "wrong trace schema")
 	fixture_support.Require(member(report, "complete") == "true" && integerMember(report, "dropped") == 0, "incomplete trace")
 	let events, parsed = raw.JSONArray(member(report, "events"))
-	fixture_support.Require(parsed && len(events) == 100, "expected 49 operation pairs and one region pair")
+	fixture_support.Require(parsed && len(events) >= 100, "expected 49 operation pairs and one region pair")
 	var attempts map[int] text = make(map[int] text)
+	var authorizations int = 0
 	var attemptCount int = 0
 	var resultCount int = 0
 	var withoutStatus int = 0
@@ -118,7 +119,10 @@ fn TestM64TraceSchemaAndMatrix() {
 		fixture_support.Require(elapsed >= previous, "elapsed time moved backward")
 		previous = elapsed
 		let event text = stringMember(events[index], "event")
-		if event == "operation.attempt" {
+		if event == "authorization.check" {
+			authorizations ++
+			fixture_support.Require(!hasMember(events[index], "status"), "authorization exposed status")
+		} else if event == "operation.attempt" {
 			attemptCount ++
 			let id int = integerMember(events[index], "attemptId")
 			let operation text = stringMember(events[index], "operation")
@@ -138,7 +142,7 @@ fn TestM64TraceSchemaAndMatrix() {
 			if ! hasMember(events[index], "status") { withoutStatus ++}
 		}
 	}
-	fixture_support.Require(attemptCount == 49 && resultCount == 49 && fetchScope == 2, "wrong operation pairing")
+	fixture_support.Require(len(events) == 100 + authorizations && attemptCount == 49 && resultCount == 49 && fetchScope == 2, "wrong operation pairing")
 	fixture_support.Require(withoutStatus == 13, "status must appear only for described public tags")
 	fixture_support.RequireText(report, "\"operation\":\"store.Read\"")
 	fixture_support.RequireText(report, "\"outcome\":\"denied\"")
@@ -149,7 +153,7 @@ fn TestM64TraceSchemaAndMatrix() {
 	}
 }
 
-// Case 6404: empty selection remains valid; unknown and duplicate scopes
+// Case 6404: empty selection remains valid; application names are valid and duplicate names
 // reject before user execution. Capacity still keeps M27's prefix contract.
 fn TestM64TraceConfigurationAndCapacity() {
 	stage()
@@ -161,7 +165,7 @@ fn TestM64TraceConfigurationAndCapacity() {
 	fixture_support.Require(!raw.TextContains(emptyReport, "operation.attempt"), "empty scopes recorded an operation")
 	config("unknown.json", "[\"unknown\"]", 8, "unknown-trace.json")
 	let unknown test.CommandResult = traced("inventory.axb", "unknown.json")
-	fixture_support.Require(unknown.ExitStatus == 2 && unknown.Stdout == "" && ! test.WorkspaceExists("unknown-trace.json"), "unknown scope executed user code")
+	fixture_support.Require(unknown.ExitStatus == 0 && unknown.Stdout == "42\n" && test.WorkspaceExists("unknown-trace.json"), "application scope rejected")
 	config("duplicate.json", "[\"store\",\"store\"]", 8, "duplicate-trace.json")
 	let duplicate test.CommandResult = traced("inventory.axb", "duplicate.json")
 	fixture_support.Require(duplicate.ExitStatus == 2 && duplicate.Stdout == "" && ! test.WorkspaceExists("duplicate-trace.json"), "duplicate scope executed user code")

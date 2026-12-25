@@ -1,0 +1,651 @@
+module main
+use std.authority
+use std.trace
+use std.cli
+use std.fs
+use std.io
+use std.json
+use std.process
+use std.text
+
+// M55-EQ-01 differential job. Runs the regression, runner, native-ABI,
+// example and product suites with two installs, and compares every test
+// result and every command a test runs: arguments, stdout, stderr, exit
+// status and outcome. approved.tsv lists the differences that are allowed.
+// M55 compared the tree walker with the VM; M57 compares the VM with native
+// code (case 5706).
+
+type Suite struct {
+	Name text
+	Fixtures text
+	Target text
+	Legacy bool
+	Shards int
+	TimeoutMS int
+}
+
+type Engine struct {
+	Name text
+	Install text
+}
+
+type Job struct {
+	Suite Suite
+	Engine Engine
+	Shard int
+	Base text
+}
+
+type Record struct {
+	Key text
+	Pair text
+	Fields[] text
+	Values[] text
+}
+
+type Groups struct {
+	Records map[text][] Record
+	Seen map[text] bool
+	Order[] text
+}
+
+type Tally struct {
+	Same int
+	Approved int
+	Unexpected int
+	Report[] text
+}
+
+fn suites() -> [] Suite{
+	return[] Suite{
+		Suite{ Name: "regressions", Fixtures: "testdata", Target: "test/toolchain", Legacy: true, Shards: 4, TimeoutMS: 1800000},
+		Suite{ Name: "runner", Fixtures: "testdata", Target: "testdata/m17/runner", Legacy: true, Shards: 1, TimeoutMS: 1800000},
+		Suite{ Name: "native-abi", Fixtures: ".", Target: "testdata/m17/release", Legacy: false, Shards: 1, TimeoutMS: 1800000},
+		Suite{ Name: "examples", Fixtures: ".", Target: "test/examples", Legacy: false, Shards: 1, TimeoutMS: 1800000},
+		Suite{ Name: "products", Fixtures: ".", Target: "test/products/p002_html_views_test.ax", Legacy: false, Shards: 1, TimeoutMS: 1800000},
+	}
+}
+
+fn usage() -> i32 {
+	cli.Err("usage: eq01 run BASELINE_INSTALL CANDIDATE_INSTALL OUT [LANES [SUITE...]]\n       eq01 compare BASELINE_INSTALL CANDIDATE_INSTALL OUT [SUITE...]\n")
+	return 2
+}
+
+fn main() -> i32 {
+	let args[] text = cli.Args()
+	if len(args) < 4 { return usage()}
+	let engines[] Engine = [] Engine{
+		Engine{ Name: "baseline", Install: args[1]},
+		Engine{ Name: "candidate", Install: args[2]},
+	}
+	let out text = args[3]
+	var lanes int = 8
+	var first int = 4
+	if args[0] == "run" && len(args) > 4 {
+		lanes = int(args[4][0] - '0')
+		first = 5
+	}
+	var selected[] Suite = [] Suite{}
+	let all[] Suite = suites()
+	for index := 0; index < len(all); index ++ {
+		var wanted bool = len(args) <= first
+		for name := first; name < len(args); name ++ { if args[name] == all[index].Name{ wanted = true}}
+		if wanted { selected = append(selected, all[index])}
+	}
+	if args[0] == "run" {
+		if ! runSuites(selected, engines, out, lanes) { return 2}
+	} else if args[0] != "compare" {
+		return usage()
+	}
+	let approved[] text = approvedRows()
+	var unexpected int = 0
+	var reportLines[] text = [] text {}
+	for index := 0; index < len(selected); index ++ {
+		let tally Tally = compareSuite(selected[index], engines, out, approved)
+		unexpected += tally.Unexpected
+		let summary text = selected[index].Name + ": " + raw.Decimal(tally.Same) + " same, " +
+		raw.Decimal(tally.Approved) + " approved, " + raw.Decimal(tally.Unexpected) + " unexpected\n"
+		cli.Out(summary)
+		reportLines = append(reportLines, "== " + summary)
+		for row := 0; row < len(tally.Report); row ++ { reportLines = append(reportLines, tally.Report[row])}
+	}
+	let report text = raw.PathJoin(out, "report.txt")
+	var body text = ""
+	for index := 0; index < len(reportLines); index ++ { body += reportLines[index]}
+	if ! writeText(report, body) { cli.Err("cannot write " + report + "\n"); return 2}
+	cli.Out("report: " + report + "\n")
+	if unexpected > 0 { return 1}
+	return 0
+}
+
+// --- running ---------------------------------------------------------------
+
+fn environment(job Job) -> [] text {
+	var env[] text = [] text {
+		"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "LANG=C",
+		"HOME=" + raw.Getenv("HOME"), "TMPDIR=" + raw.Getenv("TMPDIR"),
+		"AXIOM_TEST_DEADLINE_STEP=1", "AXIOM_EQ_TRACE=" + job.Base + ".trace",
+	}
+	if job.Suite.Legacy{
+		env = append(env, "AXIOM_M17_COMPILER_ARTIFACT=" + job.Engine.Install + "/lib/axiom/compiler.axb")
+		env = append(env, "AXIOM_M17_EQUIVALENCE_REPORT=" + job.Base + ".legacy.tsv")
+	}
+	return env
+}
+
+fn request(job Job) -> process.Request{
+	var args[] text = [] text { "test", "--json", "--fixtures", job.Suite.Fixtures}
+	if job.Suite.Shards > 1 {
+		args = append(args, "--file-shard")
+		args = append(args, raw.Decimal(job.Shard) + "/" + raw.Decimal(job.Suite.Shards))
+	}
+	args = append(args, job.Suite.Target)
+	// The shell redirects the suite's output to files: captured output is
+	// limited to 1 MiB a stream.
+	var command[] text = [] text { "-c", "exec \"$0\" \"$@\" > '" + job.Base + ".out' 2> '" + job.Base + ".err'",
+		job.Engine.Install + "/bin/axiom"}
+	for index := 0; index < len(args); index ++ { command = append(command, args[index])}
+	let root, resolved = fs.ResolvePath(".")
+	if resolved != fs.Status.Ok{ return process.Request{}}
+	return process.Request{ Executable: "/bin/sh", Directory: root, Args: command,
+		Environment: environment(job), TimeoutMS: job.Suite.TimeoutMS, Stdout: process.StreamMode.Discard,
+		Stderr: process.StreamMode.Discard, StdoutBytes: 0, StderrBytes: 0}
+}
+
+fn jobs(selected[] Suite, engines[] Engine, out text) -> [] Job{
+	var list[] Job = [] Job{}
+	for engine := 0; engine < len(engines); engine ++ {
+		for index := 0; index < len(selected); index ++ {
+			let suite Suite = selected[index]
+			for shard := 1; shard <= suite.Shards; shard ++ {
+				let base text = raw.PathJoin(out, suite.Name + "-" + engines[engine].Name + "-" + raw.Decimal(shard))
+				list = append(list, Job{ Suite: suite, Engine: engines[engine], Shard: shard, Base: base})
+			}
+		}
+	}
+	return list
+}
+
+fn outcomeName(value process.Outcome) -> text {
+	if value == process.Outcome.Exited{ return "exited"}
+	if value == process.Outcome.Signaled{ return "signaled"}
+	if value == process.Outcome.TimedOut{ return "timed-out"}
+	if value == process.Outcome.OutputLimit{ return "output-limit"}
+	if value == process.Outcome.LaunchFailed{ return "launch-failed"}
+	return "failed"
+}
+
+fn finish(job Job, observed process.Observation, started int) -> bool {
+	let result process.Result = observed.Result
+	var status text = outcomeName(result.Outcome)
+	if result.HasExitCode{ status = raw.Decimal(result.ExitCode)}
+	var seconds int = (raw.MonotonicMillis() - started) / 1000
+	if observed.ElapsedMS > 0 { seconds = observed.ElapsedMS / 1000}
+	let ok bool = writeText(job.Base + ".status", status + "\n")
+	cli.Out("done " + job.Suite.Name + " " + job.Engine.Name + " " + raw.Decimal(job.Shard) + " status " + status +
+	" " + raw.Decimal(seconds) + "s\n")
+	return ok
+}
+
+fn runSuites(selected[] Suite, engines[] Engine, out text, lanes int) -> bool {
+	let grant, allowed = authority.Request(trace.SystemScope.ProcessExec)
+	if ! allowed { cli.Err("eq01 needs AXIOM_CAPABILITIES=process.exec\n"); return false}
+	if fs.MakeDirectories(out) != fs.Status.Ok{ cli.Err("cannot create " + out + "\n"); return false}
+	let list[] Job = jobs(selected, engines, out)
+	var handles[] process.Handle = [] process.Handle{}
+	var running[] int = [] int {}
+	var starts[] int = [] int {}
+	var next int = 0
+	var ok bool = true
+	for next < len(list) || len(running) > 0 {
+		for next < len(list) && len(running) < lanes {
+			let job Job = list[next]
+			if ! writeText(job.Base + ".trace", "") { return false}
+			let handle, started = process.Start(grant, request(job))
+			if started.State != process.AsyncState.Pending{
+				cli.Err("cannot start " + job.Base + "\n")
+				return false
+			}
+			handles = append(handles, handle)
+			running = append(running, next)
+			starts = append(starts, raw.MonotonicMillis())
+			next ++
+		}
+		// Collect every finished job, then pause briefly before polling again.
+		var finished bool = false
+		var index int = 0
+		for index < len(running) {
+			let observed process.Observation = process.Poll(handles[index])
+			if observed.State == process.AsyncState.Pending{
+				index ++
+				continue
+			}
+			if ! finish(list[running[index]], observed, starts[index]) { ok = false}
+			var keptHandles[] process.Handle = [] process.Handle{}
+			var keptRunning[] int = [] int {}
+			var keptStarts[] int = [] int {}
+			for other := 0; other < len(running); other ++ {
+				if other == index { continue}
+				keptHandles = append(keptHandles, handles[other])
+				keptRunning = append(keptRunning, running[other])
+				keptStarts = append(keptStarts, starts[other])
+			}
+			handles = keptHandles
+			running = keptRunning
+			starts = keptStarts
+			finished = true
+		}
+		if ! finished { raw.TransportWait(0, 200)}
+	}
+	return ok
+}
+
+// --- comparing -------------------------------------------------------------
+
+fn approvedRows() -> [] text {
+	let source, status = fs.ReadText("testdata/m55/eq01/approved.tsv", 1048576)
+	if status != fs.ReadStatus.Ok{ return[] text {}}
+	let rows, split = text.Split(source, "\n", 4096)
+	if split != text.EditStatus.Ok{ return[] text {}}
+	var keys[] text = [] text {}
+	for index := 0; index < len(rows); index ++ {
+		let row text = rows[index]
+		if row == "" || row[0] == '#' { continue}
+		let tab int = text.Index(row, "\t")
+		if tab <= 0 { continue}
+		let rest text = row[tab + 1:]
+		let second int = text.Index(rest, "\t")
+		if second <= 0 { continue}
+		keys = append(keys, row[: tab] + "\t" + rest[: second])
+	}
+	return keys
+}
+
+fn isApproved(approved[] text, suite text, key text) -> bool {
+	for index := 0; index < len(approved); index ++ {
+		let tab int = text.Index(approved[index], "\t")
+		if approved[index][: tab] != suite { continue}
+		let pattern text = approved[index][tab + 1:]
+		if pattern == key { return true}
+		if text.HasSuffix(pattern, "*") && text.HasPrefix(key, pattern[: len(pattern) - 1]) { return true}
+	}
+	return false
+}
+
+fn readAll(job Job, suffix text) -> text {
+	let input, opened = fs.Open(job.Base + suffix, false)
+	if ! opened { return ""}
+	var source text = ""
+	for {
+		let chunk, read = io.Read(input, 1048576)
+		if ! read || len(chunk) == 0 { break}
+		source += text(chunk)
+	}
+	fs.Close(input)
+	return source
+}
+
+// writeText replaces path's contents, 1 MiB a write.
+fn writeText(path text, value text) -> bool {
+	fs.Remove(path)
+	let output, opened = fs.Open(path, true)
+	if ! opened { return false}
+	let bytes[] byte = [] byte(value)
+	var ok bool = true
+	for start := 0; start < len(bytes); start += 1048576 {
+		var end int = start + 1048576
+		if end > len(bytes) { end = len(bytes)}
+		if ! io.Write(output, bytes[start: end]) { ok = false}
+	}
+	return fs.Close(output) && ok
+}
+
+fn lines(source text) -> [] text {
+	var result[] text = [] text {}
+	var start int = 0
+	for index := 0; index < len(source); index ++ {
+		if source[index] == '\n' {
+			if index > start { result = append(result, source[start: index])}
+			start = index + 1
+		}
+	}
+	if start < len(source) { result = append(result, source[start:])}
+	return result
+}
+
+fn isAlnum(value byte) -> bool {
+	return text.IsASCIIDigit(value) || text.IsASCIILower(value) || text.IsASCIIUpper(value)
+}
+
+// mask replaces the run of letters and digits after each marker with "*".
+fn mask(value text, marker text) -> text {
+	var result text = ""
+	var rest text = value
+	for {
+		let at int = text.Index(rest, marker)
+		if at < 0 { break}
+		var end int = at + len(marker)
+		for end < len(rest) && isAlnum(rest[end]) { end ++}
+		result += rest[: at + len(marker)] + "*"
+		rest = rest[end:]
+	}
+	return result + rest
+}
+
+fn replaceAll(value text, old text, replacement text) -> text {
+	if old == "" { return value}
+	var result text = ""
+	var rest text = value
+	for {
+		let at int = text.Index(rest, old)
+		if at < 0 { break}
+		result += rest[: at] + replacement
+		rest = rest[at + len(old):]
+	}
+	return result + rest
+}
+
+fn normalize(value text, engine Engine, out text) -> text {
+	var result text = replaceAll(value, engine.Install, "<install>")
+	result = replaceAll(result, out, "<out>")
+	// Both names, on both sides: help text also says "--candidate-sha256".
+	result = replaceAll(result, "-baseline-", "-<engine>-")
+	result = replaceAll(result, "-candidate-", "-<engine>-")
+	result = mask(result, "axiom-case-")
+	result = mask(result, "axiom-test-")
+	// Values that differ from run to run.
+	let volatile[] text = [] text { "elapsed=", "peak=", "gc-ms ", "pause-ms ", "mark-ms ", "max-rss-mb "}
+	for index := 0; index < len(volatile); index ++ { result = mask(result, volatile[index])}
+	result = maskTokens(result)
+	// Digests of the artifact itself, which differ between compilers, and values derived from them.
+	let format[] text = [] text { "artifactFingerprint\\\":\\\"", "artifactFingerprint\":\"", "\\\"seed\\\":\\\"", "\"seed\":\"", "seed ", "build sha256:"}
+	for index := 0; index < len(format); index ++ { result = mask(result, format[index])}
+	return result
+}
+
+fn isHex(value byte) -> bool {
+	return text.IsASCIIDigit(value) || (value >= 'A' && value <= 'F') || (value >= 'a' && value <= 'f')
+}
+
+// tokenLength is the length of the random token at index, or 0: 32
+// hexadecimal digits, or a UUID (8-4-4-4-12), which runners before M55 S04
+// used.
+fn tokenLength(value text, index int) -> int {
+	if index > 0 && isHex(value[index - 1]) { return 0}
+	var at int = index
+	var digits int = 0
+	for at < len(value) && digits < 33 && (isHex(value[at]) || (value[at] == '-' && digits >= 8)) {
+		if value[at] != '-' { digits ++}
+		at ++
+	}
+	if digits == 32 && (at == index + 32 || at == index + 36) { return at - index}
+	return 0
+}
+
+// maskTokens replaces each random token, such as a capability token, with
+// "<token>".
+fn maskTokens(value text) -> text {
+	var result text = ""
+	var start int = 0
+	var index int = 0
+	for index + 32 <= len(value) {
+		var length int = 0
+		if isHex(value[index]) { length = tokenLength(value, index)}
+		if length > 0 {
+			result += value[start: index] + "<token>"
+			index += length
+			start = index
+		} else {
+			index ++
+		}
+	}
+	return result + value[start:]
+}
+
+fn parseRecord(line text, fields[] text, keyField text) -> Record{
+	var limits json.Limits = json.DefaultLimits()
+	limits.InputBytes = 1048576
+	limits.Depth = 8
+	var record Record = Record{ Key: "", Pair: "", Fields: fields, Values: [] text {}}
+	if len(line) > limits.InputBytes{
+		record.Values = append(record.Values, line)
+		record.Fields = [] text { "line"}
+		return record
+	}
+	let value, status = json.Parse(line, limits)
+	if status != json.Status.Ok{
+		record.Values = append(record.Values, line)
+		record.Fields = [] text { "line"}
+		return record
+	}
+	let key, found = json.Field(value, keyField)
+	if found == json.Status.Ok{ record.Key = key.Scalar}
+	let pair, paired = json.Field(value, "pair")
+	if paired == json.Status.Ok{ record.Pair = pair.Scalar}
+	for index := 0; index < len(fields); index ++ {
+		let field, present = json.Field(value, fields[index])
+		var shown text = "<missing>"
+		if present == json.Status.Ok{
+			if field.Kind == json.Kind.Array{
+				shown = ""
+				for item := 0; item < len(field.Values); item ++ {
+					if item > 0 { shown += " "}
+					shown += "[" + field.Values[item].Scalar + "]"
+				}
+			} else if field.Kind == json.Kind.Boolean{
+				shown = "false"
+				if field.Truth{ shown = "true"}
+			} else {
+				shown = field.Scalar
+			}
+		}
+		record.Values = append(record.Values, shown)
+	}
+	return record
+}
+
+fn excerpt(value text, at int) -> text {
+	var start int = at - 80
+	if start < 0 { start = 0}
+	var end int = at + 160
+	if end > len(value) { end = len(value)}
+	var shown text = value[start: end]
+	shown = replaceAll(shown, "\n", "\\n")
+	if start > 0 { shown = "..." + shown}
+	if end < len(value) { shown += "..."}
+	return shown
+}
+
+fn firstDifference(left text, right text) -> int {
+	var index int = 0
+	for index < len(left) && index < len(right) && left[index] == right[index]{ index ++}
+	return index
+}
+
+fn note(tally Tally, approved bool, line text) {
+	if approved {
+		tally.Approved ++
+		tally.Report = append(tally.Report, "approved " + line)
+	} else {
+		tally.Unexpected ++
+		tally.Report = append(tally.Report, "DIFF " + line)
+	}
+}
+
+fn compareRecords(tally Tally, label text, approved[] text, suite text, key text, left Record, right Record) -> bool {
+	if len(left.Fields) != len(right.Fields) || len(left.Values) != len(right.Values) {
+		note(tally, isApproved(approved, suite, key), label + ": unparsed record\n")
+		return false
+	}
+	var same bool = true
+	for index := 0; index < len(left.Values); index ++ {
+		if left.Values[index] != right.Values[index]{
+			let at int = firstDifference(left.Values[index], right.Values[index])
+			note(tally, isApproved(approved, suite, key) || isApproved(approved, suite, key + " " + left.Fields[index]), label + " " + left.Fields[index] + " at byte " + raw.Decimal(at) +
+			"\n  baseline:  " + excerpt(left.Values[index], at) + "\n  candidate: " + excerpt(right.Values[index], at) + "\n")
+			same = false
+		}
+	}
+	return same
+}
+
+// grouped splits normalized JSON lines into records grouped by key, in first-appearance order.
+fn grouped(source[] text, fields[] text, keyField text) -> Groups{
+	let groups Groups = Groups{ Records: make(map[text][] Record), Seen: make(map[text] bool), Order: [] text {}}
+	for index := 0; index < len(source); index ++ {
+		let record Record = parseRecord(source[index], fields, keyField)
+		if ! groups.Seen[record.Key]{
+			groups.Seen[record.Key] = true
+			groups.Order = append(groups.Order, record.Key)
+			groups.Records[record.Key] = [] Record{}
+		}
+		var list[] Record = append(groups.Records[record.Key], record)
+		// A pair's two commands race, so which one wins carries no meaning:
+		// each keeps its arguments, and the two results are put in order.
+		let last int = len(list) - 1
+		if record.Pair == "1" && last > 0 && list[last - 1].Pair == "0" && before(results(record), results(list[last - 1])) {
+			let earlier Record = list[last - 1]
+			var first[] text = [] text { earlier.Values[0]}
+			var second[] text = [] text { record.Values[0]}
+			for index := 1; index < len(record.Values); index ++ {
+				first = append(first, record.Values[index])
+				second = append(second, earlier.Values[index])
+			}
+			list[last - 1] = Record{ Key: earlier.Key, Pair: "0", Fields: earlier.Fields, Values: first}
+			list[last] = Record{ Key: record.Key, Pair: "1", Fields: record.Fields, Values: second}
+		}
+		groups.Records[record.Key] = list
+	}
+	return groups
+}
+
+// results joins every field after the first (the arguments).
+fn results(record Record) -> text {
+	var result text = ""
+	for index := 1; index < len(record.Values); index ++ { result += record.Values[index] + "\t\t"}
+	return result
+}
+
+fn before(left text, right text) -> bool {
+	let at int = firstDifference(left, right)
+	if at == len(left) { return at < len(right)}
+	if at == len(right) { return false}
+	return left[at] < right[at]
+}
+
+fn engineText(suite Suite, engine Engine, out text, suffix text) -> text {
+	var joined text = ""
+	for shard := 1; shard <= suite.Shards; shard ++ {
+		let job Job = Job{ Suite: suite, Engine: engine, Shard: shard,
+			Base: raw.PathJoin(out, suite.Name + "-" + engine.Name + "-" + raw.Decimal(shard))}
+		joined += normalize(readAll(job, suffix), engine, out)
+		if suffix == ".status" { joined = text.Trim(joined) + " "}
+	}
+	return joined
+}
+
+// align pairs records with equal first fields (the command arguments, or the
+// result event) along a longest common subsequence; it returns index pairs.
+fn align(a[] Record, b[] Record) -> [] int {
+	let width int = len(b) + 1
+	var table[] int = make([] int, (len(a) + 1) * width)
+	for i := len(a) - 1; i >= 0; i -- {
+		for j := len(b) - 1; j >= 0; j -- {
+			if a[i].Values[0] == b[j].Values[0]{
+				table[i * width + j] = table[(i + 1) * width + j + 1] + 1
+			} else if table[(i + 1) * width + j] >= table[i * width + j + 1]{
+				table[i * width + j] = table[(i + 1) * width + j]
+			} else {
+				table[i * width + j] = table[i * width + j + 1]
+			}
+		}
+	}
+	var pairs[] int = [] int {}
+	var i int = 0
+	var j int = 0
+	for i < len(a) && j < len(b) {
+		if a[i].Values[0] == b[j].Values[0]{
+			pairs = append(pairs, i)
+			pairs = append(pairs, j)
+			i ++
+			j ++
+		} else if table[(i + 1) * width + j] >= table[i * width + j + 1]{
+			i ++
+		} else {
+			j ++
+		}
+	}
+	return pairs
+}
+
+fn compareGroups(tally Tally, suite Suite, kind text, approved[] text, left Groups, right Groups) {
+	for index := 0; index < len(left.Order); index ++ {
+		let key text = left.Order[index]
+		let ok bool = isApproved(approved, suite.Name, key)
+		if ! right.Seen[key]{
+			note(tally, ok, kind + " " + key + ": only in the baseline\n")
+			continue
+		}
+		let a[] Record = left.Records[key]
+		let b[] Record = right.Records[key]
+		var same bool = true
+		let pairs[] int = align(a, b)
+		var i int = 0
+		var j int = 0
+		for p := 0; p <= len(pairs); p += 2 {
+			var nextA int = len(a)
+			var nextB int = len(b)
+			if p < len(pairs) {
+				nextA = pairs[p]
+				nextB = pairs[p + 1]
+			}
+			for i < nextA {
+				note(tally, ok || isApproved(approved, suite.Name, key + " " + a[i].Fields[0]), kind + " " + key + " #" + raw.Decimal(i + 1) + ": only in the baseline: " + a[i].Values[0] + "\n")
+				same = false
+				i ++
+			}
+			for j < nextB {
+				note(tally, ok || isApproved(approved, suite.Name, key + " " + b[j].Fields[0]), kind + " " + key + " candidate #" + raw.Decimal(j + 1) + ": only in the candidate: " + b[j].Values[0] + "\n")
+				same = false
+				j ++
+			}
+			if p < len(pairs) {
+				var label text = kind + " " + key
+				if len(a) > 1 { label += " #" + raw.Decimal(i + 1)}
+				if ! compareRecords(tally, label, approved, suite.Name, key, a[i], b[j]) { same = false}
+				i ++
+				j ++
+			}
+		}
+		if same { tally.Same ++}
+	}
+	for index := 0; index < len(right.Order); index ++ {
+		if ! left.Seen[right.Order[index]]{
+			note(tally, isApproved(approved, suite.Name, right.Order[index]), kind + " " + right.Order[index] + ": only in the candidate\n")
+		}
+	}
+}
+
+fn compareSuite(suite Suite, engines[] Engine, out text, approved[] text) -> Tally{
+	let tally Tally = Tally{ Same: 0, Approved: 0, Unexpected: 0, Report: [] text {}}
+	let baseline Engine = engines[0]
+	let candidate Engine = engines[1]
+	let suiteKey text = "suite"
+	let ok bool = isApproved(approved, suite.Name, suiteKey)
+	let leftStatus text = engineText(suite, baseline, out, ".status")
+	let rightStatus text = engineText(suite, candidate, out, ".status")
+	if leftStatus != rightStatus { note(tally, ok, "suite exit status: baseline " + leftStatus + "candidate " + rightStatus + "\n")}
+	let leftErr text = engineText(suite, baseline, out, ".err")
+	let rightErr text = engineText(suite, candidate, out, ".err")
+	if leftErr != rightErr {
+		let at int = firstDifference(leftErr, rightErr)
+		note(tally, ok, "suite stderr at byte " + raw.Decimal(at) + "\n  baseline:  " + excerpt(leftErr, at) + "\n  candidate: " + excerpt(rightErr, at) + "\n")
+	}
+	let resultFields[] text = [] text { "event", "outcome", "output", "diagnostic", "tests", "failures"}
+	compareGroups(tally, suite, "test", approved, grouped(lines(engineText(suite, baseline, out, ".out")), resultFields, "test"),
+	grouped(lines(engineText(suite, candidate, out, ".out")), resultFields, "test"))
+	let traceFields[] text = [] text { "args", "stdout", "stderr", "status", "outcome"}
+	compareGroups(tally, suite, "commands", approved, grouped(lines(engineText(suite, baseline, out, ".trace")), traceFields, "case"),
+	grouped(lines(engineText(suite, candidate, out, ".trace")), traceFields, "case"))
+	return tally
+}

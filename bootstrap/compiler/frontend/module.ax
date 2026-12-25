@@ -1647,26 +1647,13 @@ fn declarationRequiredFunction(cursor mut Cursor, path text, source text, module
 			return FunctionInfo{}
 		}
 		expect(mut cursor, "(")
-		let literal FrontToken = cursor.Token
-		if literal.Class != "string" {
-			fail(mut cursor, literal.Start, literal.End, "requires expects a literal scope")
-			return FunctionInfo{}
-		}
-		advance(mut cursor)
-		let scope text = DecodeLiteral(literal.Value)
-		if ! validScopeName(scope) {
-			fail(mut cursor, literal.Start, literal.End, "invalid required scope " + scope)
-			return FunctionInfo{}
-		}
+		// Defer the diagnostic until types and imports are available.
+		var scope text = ""
+		if cursor.Token.Class == "string" { advance(mut cursor)
+		} else { scope = qualified(mut cursor)}
 		expect(mut cursor, ",")
 		let parameter text = identifier(mut cursor)
 		expect(mut cursor, ")")
-		for index := 0; index < len(scopes); index ++ {
-			if scopes[index] == scope && parameters[index] == parameter {
-				fail(mut cursor, start, previousEnd(cursor), "duplicate capability requirement")
-				return FunctionInfo{}
-			}
-		}
 		scopes = append(scopes, scope)
 		parameters = append(parameters, parameter)
 		starts = append(starts, start)
@@ -1768,6 +1755,36 @@ fn HasMacroInvocations(program FrontProgram) -> bool {
 		}
 	}
 	return false
+}
+
+fn scopeTypeMessage(name text) -> text {
+	return name + " takes an authority.Scope; declare the name in an enum that extends authority.Scope"
+}
+
+// REQUIRE and API views need the backing name, independent of import aliases.
+fn requiredScope(program mut FrontProgram, unit UnitInfo, function FunctionInfo, index int) -> text {
+	let name text = function.RequiredScopes[index]
+	let start int = function.RequirementStarts[index]
+	let end int = function.RequirementEnds[index]
+	let owner text = prefixName(name)
+	if owner != "" {
+		let key text = resolveEnumType(mut program, unit, owner, start, end)
+		if program.Failed{ return ""}
+		let declared EnumInfo = enumByIdentity(program, key)
+		let parent EnumInfo = enumByIdentity(program, declared.BaseKey)
+		if parent.Module == "stdlib.authority" && parent.Name == "Scope" {
+			let member text = finalName(name)
+			for variant := 0; variant < len(declared.Variants); variant ++ {
+				if declared.Variants[variant].Name != member { continue}
+				let scope text = declared.Variants[variant].Value
+				if validScopeName(scope) { return scope}
+				reject(mut program, unit.Path, unit.Source, start, end, "AX102", "invalid required scope " + scope, "checker")
+				return ""
+			}
+		}
+	}
+	reject(mut program, unit.Path, unit.Source, start, end, "AX102", scopeTypeMessage("@requires"), "checker")
+	return ""
 }
 
 fn validScopeName(value text) -> bool {
@@ -2814,6 +2831,15 @@ fn checkDeclarationsWith(program mut FrontProgram, requireEntry bool, testing bo
 			}
 			for requirementIndex := 0; requirementIndex < len(function.RequiredScopes); requirementIndex ++ {
 				let wanted text = function.RequiredParameters[requirementIndex]
+				let scope text = requiredScope(mut program, unit, function, requirementIndex)
+				if program.Failed{ return declarationFailure(program, quiet)}
+				for previous := 0; previous < requirementIndex; previous ++ {
+					if function.RequiredScopes[previous] == scope && function.RequiredParameters[previous] == wanted {
+						reject(mut program, function.Path, function.Source, function.RequirementStarts[requirementIndex], function.RequirementEnds[requirementIndex], "AX102", "duplicate capability requirement", "checker")
+						return declarationFailure(program, quiet)
+					}
+				}
+				function.RequiredScopes[requirementIndex] = scope
 				var found bool = false
 				for parameterIndex := 0; parameterIndex < len(function.Params); parameterIndex ++ {
 					let parameter ParameterInfo = function.Params[parameterIndex]
@@ -2949,6 +2975,17 @@ fn enumDeclarationError(program mut FrontProgram, unit UnitInfo, declared EnumIn
 }
 
 // Widen individual values only. Container and function types stay invariant.
+// A Selection literal constructs fresh storage. Check an M66 literal's
+// members against its declared type before widening the individual items.
+// Never allow an existing writable slice to acquire a wider element type.
+fn selectionLiteral(context SemanticContext, value BodyNode, wanted text, got text) -> bool {
+	if wanted != "[]enum:stdlib.authority.Scope" || got != "[]enum:stdlib.trace.SystemScope" { return false}
+	if value.Kind != "composite" || len(value.Operands) != 2 { return false}
+	let elements[] BodyNode = value.Operands[1].Operands
+	if hasSpread(elements) { return false}
+	return widensEnum(context.Program, wanted[2:], got[2:])
+}
+
 fn widensEnum(program FrontProgram, wanted text, got text) -> bool {
 	return hasPrefix(wanted, "enum:") && hasPrefix(got, "enum:") && program.Enums[got].BaseKey == wanted
 }
@@ -5881,6 +5918,7 @@ fn checkRecordEnumFields(context mut SemanticContext, node mut BodyNode, element
 			wanted = fields[index].Type
 		}
 		item = checkExpressionAs(mut context, mut valueNode, wanted)
+		if selectionLiteral(context, valueNode, wanted, item.Type) { item.Type = wanted}
 		if element.Kind == "keyed" { element.Operands[1] = valueNode} else { elements[index] = valueNode}
 		if name != "" { initialized[name] = true}
 		if wanted == "" && name != "" {
@@ -6502,7 +6540,12 @@ fn callExpression(context mut SemanticContext, callable ExpressionInfo, nodes mu
 							detail.RelatedMessage = "parameter " + parameter.Name + " declared here"
 						}
 					}
-					rejectType(mut context, actual, "cannot use " + actual.Type + " as " + expected[index] + " argument", detail)
+					var message text = "cannot use " + actual.Type + " as " + expected[index] + " argument"
+					if actual.Type == "text" && expected[index] == "enum:stdlib.authority.Scope" {
+						let name text = finalName(callable.Name)
+						if name == "Request" || name == "Check" { message = scopeTypeMessage("authority." + name)}
+					}
+					rejectType(mut context, actual, message, detail)
 				}
 			}
 		}
