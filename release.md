@@ -4,6 +4,22 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M70 · Explicit updates to record arguments
+
+- A record parameter may be written `counter mut Counter`. Call with
+  `mut counter` on a writable binding, field or element. A call rejects
+  overlapping record grants. Function types, exported signatures and
+  semantic snapshots preserve the permission.
+- `axiom check --records-audit FILE` reports writes through ordinary
+  parameters, field updates through immutable bindings, possible sharing
+  dependencies and recursive fields as JSON advice on stderr. Findings
+  keep a successful check successful.
+- This release adds the syntax and the audit only. Ordinary record
+  writes, assignments and calls behave as before. Use the new spelling
+  when migrating a record writer and forward the permission explicitly
+  through its callers; M70's later slices make records values and
+  migrate the standard library.
+
 ## M66 · Scope event handlers
 
 - New `std.trace`: `Observe`, `Selection`, `Event`, `Report` and
