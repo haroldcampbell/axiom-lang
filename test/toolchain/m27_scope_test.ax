@@ -88,26 +88,27 @@ fn TestM27ScopeReport() {
 	test.Assert(fixture_support.Run([] text { "check", "--scope-report", "--scope-root", "absent.root", "audit.ax"}, 2).Stdout == "")
 }
 
-fn trace(artifact text, argument text, grant text, output text, roots text, maximum text, status i32) -> test.CommandResult{
-	fixture_support.WriteText("trace-config.json", "{\"roots\":" + roots + ",\"scopes\":[\"store\"],\"maxEvents\":" + maximum + ",\"output\":\"" + output + "\"}")
+fn trace(artifact text, argument text, grant text, output text, maximum text, status i32) -> test.CommandResult{
+	fixture_support.WriteText("trace-config.json", "{\"scopes\":[\"store\"],\"maxEvents\":" + maximum + ",\"output\":\"" + output + "\"}")
 	return command([] text { "run", artifact, "--", argument}, [] text { "AXIOM_SCOPE_TRACE_CONFIG=trace-config.json", "AXIOM_CAPABILITIES=" + grant}, status)
 }
 
 fn TestM27ScopeTrace() {
-	stageRates()
-	fixture_support.Run([] text { "build", "--scope-policy", "allow-store.json", "-o", "audit.axb", "audit.ax"}, 0)
+	fixture_support.Stage("m73-scope-tracing/roots/m27", "selected")
+	fixture_support.Stage("m27/allow-store.json", "allow-store.json")
+	fixture_support.Stage("m73-scope-tracing/adapted/m27/seed.ax", "seed.ax")
+	fixture_support.Run([] text { "build", "--scope-policy", "allow-store.json", "-o", "audit.axb", "selected/audit.ax"}, 0)
 	fixture_support.Run([] text { "build", "-o", "seed.axb", "seed.ax"}, 0)
-	let roots text = "[\"main.RunRates\",\"rates.CalcRatesWithCache\"]"
-	test.Assert(trace("audit.axb", "skip", "", "skip.json", roots, "64", 0).Stdout == "42\n")
+	test.Assert(trace("audit.axb", "skip", "", "skip.json", "64", 0).Stdout == "42\n")
 	let skip text = fixture_support.ReadFixtureText("skip.json")
 	fixture_support.RequireText(skip, "region.enter")
 	test.Assert(!raw.TextContains(skip, "operation.attempt"))
-	test.Assert(trace("audit.axb", "read", "", "denied.json", roots, "64", 0).Stdout == "1\n")
+	test.Assert(trace("audit.axb", "read", "", "denied.json", "64", 0).Stdout == "1\n")
 	fixture_support.RequireText(fixture_support.ReadFixtureText("denied.json"), "\"outcome\":\"denied\"")
-	trace("audit.axb", "read", "store", "missing.json", roots, "64", 0)
+	trace("audit.axb", "read", "store", "missing.json", "64", 0)
 	fixture_support.RequireText(fixture_support.ReadFixtureText("missing.json"), "\"status\":3")
 	command([] text { "run", "seed.axb"}, [] text { "AXIOM_CAPABILITIES=store"}, 0)
-	test.Assert(trace("audit.axb", "twice", "store", "twice.json", roots, "64", 0).Stdout == "42\n")
+	test.Assert(trace("audit.axb", "twice", "store", "twice.json", "64", 0).Stdout == "42\n")
 	let twice text = fixture_support.ReadFixtureText("twice.json")
 	fixture_support.RequireText(twice, "\"status\":0")
 	fixture_support.RequireText(twice, "\"parentId\":1")
@@ -122,18 +123,20 @@ fn TestM27ScopeTrace() {
 		previous = elapsed
 	}
 	command([] text { "run", "audit.axb", "--", "skip"}, [] text { "AXIOM_SCOPE_TRACE_CONFIG=trace-config.json"}, 2)
-	test.Assert(trace("audit.axb", "skip", "", "unknown.json", "[\"main.NotThere\"]", "64", 2).Stdout == "")
+	fixture_support.WriteText("retired.json", "{\"roots\":[\"main.NotThere\"],\"scopes\":[],\"maxEvents\":64,\"output\":\"unknown.json\"}")
+	let old = command([] text { "run", "audit.axb", "--", "skip"}, [] text { "AXIOM_SCOPE_TRACE_CONFIG=retired.json"}, 2)
+	fixture_support.RequireText(old.Stderr, "roots moved to source; mark functions with @trace_root")
 	test.Assert(!test.WorkspaceExists("unknown.json"))
 	fixture_support.WriteText("malformed.json", "{")
 	test.Assert(command([] text { "run", "audit.axb", "--", "skip"}, [] text { "AXIOM_SCOPE_TRACE_CONFIG=malformed.json"}, 2).Stdout == "")
-	trace("audit.axb", "guarded", "", "guarded.json", "[\"main.Guarded\"]", "64", 2)
+	trace("audit.axb", "guarded", "", "guarded.json", "64", 2)
 	fixture_support.RequireText(fixture_support.ReadFixtureText("guarded.json"), "\"events\":[]")
-	fixture_support.Run([] text { "build", "-o", "runtime-error.axb", "runtime-error.ax"}, 0)
-	trace("runtime-error.axb", "", "", "error.json", "[\"main.Crash\"]", "64", 2)
+	fixture_support.Run([] text { "build", "-o", "runtime-error.axb", "selected/runtime-error.ax"}, 0)
+	trace("runtime-error.axb", "", "", "error.json", "64", 2)
 	fixture_support.RequireText(fixture_support.ReadFixtureText("error.json"), "\"outcome\":\"error\"")
-	fixture_support.Run([] text { "build", "-o", "protected.axb", "protected.ax"}, 0)
+	fixture_support.Run([] text { "build", "-o", "protected.axb", "selected/protected.ax"}, 0)
 	let before test.CommandResult = fixture_support.Run([] text { "run", "protected.axb"}, 0)
-	let after test.CommandResult = trace("protected.axb", "", "", "limited.json", "[\"main.Kernel\"]", "2", 0)
+	let after test.CommandResult = trace("protected.axb", "", "", "limited.json", "2", 0)
 	test.Assert(before.Stdout == "42\n" && before.Stdout == after.Stdout && before.Stderr == after.Stderr)
 	let limited text = fixture_support.ReadFixtureText("limited.json")
 	fixture_support.RequireText(limited, "\"complete\":false")

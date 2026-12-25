@@ -99,6 +99,7 @@ type FunctionInfo struct {
 	Signature text
 	Public bool
 	Macro bool
+	TraceRoot bool
 	PermittedScopes[] text
 	RejectedScopes[] text
 	ScopeStart int
@@ -923,7 +924,7 @@ fn loadUnit(program mut FrontProgram, clean text, source text, requireEntry bool
 	for cursor.Token.Value != "eof" && ! cursor.Failed{
 		if cursor.Token.Value == "@" {
 			var grouped[] FunctionInfo = [] FunctionInfo{}
-			if cursor.Pos + 1 < len(tokens) && functionAnnotation(tokens[cursor.Pos + 1].Value) {
+			if annotatedFunction(cursor) {
 				grouped = append(grouped, declarationRequiredFunction(mut cursor, clean, source, module))
 			} else {
 				grouped = declarationScopeGroup(mut cursor, clean, source, module)
@@ -1546,12 +1547,18 @@ fn declarationScopeGroup(cursor mut Cursor, path text, source text, module text)
 	var permitted[] text = [] text {}
 	var rejected[] text = [] text {}
 	var complexity text = ""
+	var marked bool = false
 	var seenPermitted bool = false
 	var seenRejected bool = false
 	for cursor.Token.Value == "@" && ! cursor.Failed{
 		advance(mut cursor)
 		let annotation FrontToken = cursor.Token
 		let name text = identifier(mut cursor)
+		if name == "trace_root" {
+			traceRootAnnotation(mut cursor, marked, annotation)
+			marked = true
+			continue
+		}
 		if name != "permitted_scopes" && name != "rejected_scopes" && name != "complexity" {
 			fail(mut cursor, annotation.Start, annotation.End, "unknown declaration annotation " + name)
 			return[] FunctionInfo{}
@@ -1609,6 +1616,8 @@ fn declarationScopeGroup(cursor mut Cursor, path text, source text, module text)
 		function.ScopeStart = groupStart
 		function.ScopeEnd = groupEnd
 		function.Complexity = complexity
+		if marked && function.TraceRoot{ fail(mut cursor, function.NameStart, function.NameEnd, traceRootMessage())}
+		function.TraceRoot = marked || function.TraceRoot
 		function.Protected = scopeCovers(rejected, "memory.reclaim") || scopeCovers(rejected, "memory.gc")
 		functions = append(functions, function)
 	}
@@ -1617,6 +1626,30 @@ fn declarationScopeGroup(cursor mut Cursor, path text, source text, module text)
 		fail(mut cursor, previousEnd(cursor), previousEnd(cursor), "scope group requires at least one function")
 	}
 	return functions
+}
+
+fn traceRootMessage() -> text {
+	return "@trace_root takes no arguments and marks a function or an annotation group once"
+}
+
+fn traceRootAnnotation(cursor mut Cursor, marked bool, annotation FrontToken) {
+	if marked || cursor.Token.Value != "fn" && cursor.Token.Value != "@" && cursor.Token.Value != "{" {
+		fail(mut cursor, annotation.Start, annotation.End, traceRootMessage())
+	}
+}
+
+// @trace_root is shared by the two declaration grammars. A following
+// scope group begins with an opening brace or another group annotation.
+fn annotatedFunction(cursor Cursor) -> bool {
+	if cursor.Pos + 1 > cursor.Last{ return false}
+	let name text = cursor.Tokens[cursor.Pos + 1].Value
+	if name != "trace_root" { return functionAnnotation(name)}
+	if cursor.Pos + 2 > cursor.Last{ return true}
+	if cursor.Tokens[cursor.Pos + 2].Value == "{" { return false}
+	if cursor.Tokens[cursor.Pos + 2].Value == "@" && cursor.Pos + 3 <= cursor.Last{
+		return functionAnnotation(cursor.Tokens[cursor.Pos + 3].Value) || cursor.Tokens[cursor.Pos + 3].Value == "trace_root"
+	}
+	return true
 }
 
 fn functionAnnotation(name text) -> bool {
@@ -1634,6 +1667,11 @@ fn declarationRequiredFunction(cursor mut Cursor, path text, source text, module
 		advance(mut cursor)
 		let annotation FrontToken = cursor.Token
 		let name text = identifier(mut cursor)
+		if name == "trace_root" {
+			traceRootAnnotation(mut cursor, contracts.TraceRoot, annotation)
+			contracts.TraceRoot = true
+			continue
+		}
 		if name == "cost_bound" {
 			readCostContract(mut cursor, mut contracts, annotation)
 			continue
@@ -1664,6 +1702,7 @@ fn declarationRequiredFunction(cursor mut Cursor, path text, source text, module
 		return FunctionInfo{}
 	}
 	var function FunctionInfo = declarationFunction(mut cursor, path, source, module)
+	function.TraceRoot = contracts.TraceRoot
 	function.RequiredScopes = scopes
 	function.RequiredParameters = parameters
 	function.RequirementStarts = starts
@@ -3161,7 +3200,9 @@ fn resolveEnumType(program mut FrontProgram, unit UnitInfo, name text, start int
 }
 
 fn rejectCursor(program mut FrontProgram, path text, source text, cursor Cursor, stage text) {
-	if cursor.Message == "nesting limit exceeds 256" {
+	if cursor.Message == traceRootMessage() {
+		reject(mut program, path, source, cursor.Failure, cursor.FailureEnd, "AX102", cursor.Message, stage)
+	} else if cursor.Message == "nesting limit exceeds 256" {
 		reject(mut program, path, source, cursor.Failure, cursor.FailureEnd, "AX105", cursor.Message, stage)
 	} else {
 		reject(mut program, path, source, cursor.Failure, cursor.FailureEnd, "AX101", cursor.Message, stage)
@@ -7537,7 +7578,7 @@ fn ScopeReport(program mut FrontProgram, selectors[] text, allowed mut []text, c
 			let grouped bool = len(function.PermittedScopes) > 0 || len(function.RejectedScopes) > 0
 			if len(selectors) > 0 {
 				if ! textMember(selectors, qualifiedFunction(function)) { continue}
-			} else if ! entry && ! grouped { continue}
+			} else if ! entry && ! grouped && ! function.TraceRoot{ continue}
 			if count >= 64 || len(roots) > 262144 { partial = true; continue}
 			if entry && checkEntry {
 				if count > 0 { roots += ","}

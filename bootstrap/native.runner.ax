@@ -3830,16 +3830,16 @@ fn callbackFailed(vm int, message int, exception int) -> bool {
 }
 
 // Scope traces (M27, generalized by M64). AXIOM_SCOPE_TRACE_CONFIG names a
-// JSON file: roots, selected classified scopes, the most events and output.
+// JSON file: selected classified scopes, the most events and output.
 //
 // The state is a kept block: 0 event capacity, 1 count, 2 dropped, 4 start
 // time, 5 last region or attempt, 6 region, 7 its depth, 8 selected-scope
-// bitset, 9 root count, 10 and 11 the protection counters; from byte 96 the
-// 64 roots, from 608 the 1024 call frames of 20 words, from byte 164448 the
+// bitset, 9 root count, 10 and 11 the protection counters, 12 a
+// pointer to the root bitmap. From byte 104 the 1024 frames of 20 words, then the
 // events of 26 words, then traceExtra's words. A frame holds the function,
 // region state, attempt count, and up to eight (attempt, adapter row) pairs.
-fn traceFrame(state int, depth int) -> int { return native.PointerAdd(state, 608 + depth * 160)}
-fn traceEvent(state int, index int) -> int { return native.PointerAdd(state, 164448 + index * 208)}
+fn traceFrame(state int, depth int) -> int { return native.PointerAdd(state, 104 + depth * 160)}
+fn traceEvent(state int, index int) -> int { return native.PointerAdd(state, 163944 + index * 208)}
 
 fn traceIncrement(state int, slot int) -> int {
 	vmSet(state, slot, vmGet(state, slot) + 1)
@@ -3876,15 +3876,11 @@ fn traceEnter(vm int, state int, function int, depth int) {
 	vmSet(frame, 1, parent)
 	vmSet(frame, 2, vmGet(state, 7))
 	vmSet(frame, 3, 0)
-	let roots int = vmGet(state, 9)
-	for index := 0; index < roots; index ++ {
-		if vmGet(state, 12 + index) == function {
-			let region int = traceIncrement(state, 5)
-			vmSet(state, 6, region)
-			vmSet(state, 7, depth)
-			traceRecord(state, 1, region, parent, function, 0, depth, 0, 0, 0)
-			index = roots
-		}
+	if vmGet(state, 9) > 0 && native.LoadU8(native.PointerAdd(vmPointer(state, 12), function - 1)) != 0 {
+		let region int = traceIncrement(state, 5)
+		vmSet(state, 6, region)
+		vmSet(state, 7, depth)
+		traceRecord(state, 1, region, parent, function, 0, depth, 0, 0, 0)
 	}
 	let region int = vmGet(state, 6)
 	let block int = vmPointer(traceExtra(state, 4), 0)
@@ -3899,6 +3895,7 @@ fn traceEnter(vm int, state int, function int, depth int) {
 			if owner > function { index = count
 			} else if owner == function {
 				let scope int = native.LoadU16(native.PointerAdd(row, 4))
+				if scope == 0 { continue}
 				let bit int = 1 << (scope - 1)
 				let external bool = region > 0 && vmGet(state, 8) & bit != 0
 				let observed bool = watched & bit != 0
@@ -4240,7 +4237,7 @@ fn traceBegin(vm int, entry int, frame int) -> int {
 	let handler int = vmPointer(frame, 2)
 	var owned bool = false
 	if vmGet(vm, 32) == 0 {
-		vmSetPointer(vm, 32, sys.Allocate(164448 + 64))
+		vmSetPointer(vm, 32, sys.Allocate(164008))
 		traceRegisterAuthorization(vm, vmPointer(vm, 32))
 		owned = true
 	}
@@ -4341,25 +4338,14 @@ fn traceScopeText(scope int) -> int {
 	return textOf("")
 }
 
-// traceConfiguration reads the four settings, or returns Null.
-fn traceConfiguration(path any) -> int {
-	let source int = readFileAt(path, 65536)
-	if source == native.Null() { return source}
-	let settings int = jsonFragments(vmPointer(source, 3), vmLength(source), true)
-	if vmLength(settings) != 8 { return native.Null()}
-	return jsonCanonical(vmPointer(source, 3), vmLength(source))
-}
-
 fn prepareTrace(vm int, settings int) -> int {
-	let roots int = traceList(settings, "roots")
 	let scopes int = traceList(settings, "scopes")
 	let number int = vmNewText(0)
 	let most int = jsonMember(settings, textOf("maxEvents"))
-	if roots == native.Null() || scopes == native.Null() || most == native.Null() { return native.Null()}
+	if scopes == native.Null() || most == native.Null() { return native.Null()}
 	if ! parseInteger(most, number) { return native.Null()}
 	let maximum int = vmGet(number, 0)
-	let count int = vmLength(roots)
-	if count < 1 || count > 64 || maximum < 1 || maximum > 4096 || vmLength(scopes) > 16 { return native.Null()}
+	if maximum < 1 || maximum > 4096 || vmLength(scopes) > 16 { return native.Null()}
 	var scopeMask int = 0
 	for index := 0; index < vmLength(scopes); index ++ {
 		let scope int = traceScopeCode(arrayAt(scopes, index))
@@ -4370,20 +4356,23 @@ fn prepareTrace(vm int, settings int) -> int {
 		}
 		if scope != 0 { scopeMask = scopeMask | (1 << (scope - 1))}
 	}
-	let state int = sys.Allocate(164512 + maximum * 208)
+	let state int = sys.Allocate(164008 + maximum * 208 + vmGet(vm, 4))
 	vmSet(state, 0, maximum)
 	vmSet(state, 8, scopeMask)
-	vmSet(state, 9, count)
-	for index := 0; index < count; index ++ {
-		let function int = traceLookup(vm, arrayAt(roots, index))
-		var valid bool = function > 0
-		for earlier := 0; earlier < index; earlier ++ { if vmGet(state, 12 + earlier) == function { valid = false}}
-		if ! valid {
-			sys.Free(state)
-			return native.Null()
+	// A selected name is the artifact's function identity. Keep a byte
+	// per function after the event buffer for constant-time entry checks.
+	let marked int = traceExtra(state, 8)
+	let table int = vmPointer(vm, 64)
+	var count int = 0
+	for index := 0; index < vmGet(vm, 65); index ++ {
+		let row int = native.PointerAdd(table, index * 28)
+		if native.LoadU16(native.PointerAdd(row, 4)) == 0 {
+			native.StoreU8(native.PointerAdd(marked, vmU32(row)), 1)
+			count ++
 		}
-		vmSet(state, 12 + index, function)
 	}
+	vmSetPointer(state, 12, marked)
+	vmSet(state, 9, count)
 	vmSetPointer(traceExtra(state, 5), 0, traceKeepNames(scopes))
 	traceRegisterAuthorization(vm, state)
 	return state
@@ -4497,6 +4486,7 @@ fn exportTrace(vm int, program int, state int, file int) -> bool {
 	}
 	bufferWith(line, "]")
 	traceNumber(line, "schemaVersion", 3)
+	traceNumber(line, "traceRootCount", vmGet(state, 9))
 	traceNumber(line, "suppressedCallDrains", vmGet(state, 10))
 	bufferWith(line, "}")
 	let written bool = writeAll(file, vmPointer(line, 2), vmGet(line, 0)) == vmGet(line, 0)
@@ -4512,13 +4502,18 @@ fn traceFail(message any) -> int {
 }
 
 fn runTraced(vm int, program int, path int) -> int {
-	let settings int = traceConfiguration(path)
+	let source int = readFileAt(path, 65536)
+	if source == native.Null() { return traceFail("invalid configuration")}
+	let members int = jsonFragments(vmPointer(source, 3), vmLength(source), true)
+	let settings int = jsonCanonical(vmPointer(source, 3), vmLength(source))
+	if jsonMember(settings, textOf("roots")) != native.Null() { return traceFail("roots moved to source; mark functions with @trace_root")}
+	if vmLength(members) != 6 { return traceFail("invalid configuration")}
 	let output int = jsonStringMember(settings, textOf("output"))
 	if output == native.Null() { return traceFail("invalid configuration")}
 	let destination int = cString(output)
 	if destination == native.Null() { return traceFail("invalid output path")}
 	let state int = prepareTrace(vm, settings)
-	if state == native.Null() { return traceFail("invalid configuration or unsupported root")}
+	if state == native.Null() { return traceFail("invalid configuration")}
 	let file int = sys.Open(destination, 5, 384)
 	if file < 0 {
 		traceFreeNames(vmPointer(traceExtra(state, 5), 0))
@@ -5614,7 +5609,7 @@ fn vmAdaptersValid(payload int, functions int) -> bool {
 		let field1 int = native.LoadU16(native.PointerAdd(row, 14))
 		let type1 int = native.LoadU16(native.PointerAdd(row, 16))
 		let flags int = native.LoadU16(native.PointerAdd(row, 18))
-		if function >= functions || scope < 1 || scope > 8 || function < previousFunction ||
+		if function >= functions || scope > 8 || scope == 0 && result != 65535 || function < previousFunction ||
 		(function == previousFunction && scope <= previousScope) || flags > 1 ||
 		native.LoadU16(native.PointerAdd(row, 20)) != 0 || native.LoadU16(native.PointerAdd(row, 22)) != 0 { return false}
 		if flags == 1 && vmU32(native.PointerAdd(row, 24)) > 65535 { return false}

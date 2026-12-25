@@ -137,7 +137,7 @@ fn TestM73DelayedAuthorization() {
 }
 
 fn traceConfig() -> text {
-	return "{\"roots\":[\"main.Work\"],\"scopes\":[\"reports.read\",\"reports.write\"],\"maxEvents\":128,\"output\":\"events.json\"}"
+	return "{\"scopes\":[\"reports.read\",\"reports.write\"],\"maxEvents\":128,\"output\":\"events.json\"}"
 }
 
 fn TestM73EventPrivacy() {
@@ -150,9 +150,8 @@ fn TestM73EventPrivacy() {
 	fixture_support.RequireText(document, "main.Work")
 
 	// A rejected gate reports the required scope before the body can run.
-	fixture_support.Stage("m73-scope-tracing/adapted/m25", "m25")
-	fixture_support.Run([] text { "build", "-o", "gate.axb", "m25/capabilities/main.ax"}, 0)
-	fixture_support.WriteText("gate.json", "{\"roots\":[\"main.main\"],\"scopes\":[\"reports.read\"],\"maxEvents\":16,\"output\":\"gate-events.json\"}")
+	fixture_support.Run([] text { "build", "-o", "gate.axb", "cases/root-denied.ax"}, 0)
+	fixture_support.WriteText("gate.json", "{\"scopes\":[\"reports.read\"],\"maxEvents\":16,\"output\":\"gate-events.json\"}")
 	let failed = runWithGrant([] text { "run", "gate.axb", "--", "forged"}, [] text { "AXIOM_SCOPE_TRACE_CONFIG=gate.json"}, 2)
 	let gate text = fixture_support.ReadFixtureText("gate-events.json")
 	fixture_support.RequireText(gate, "\"operation\":\"@requires\"")
@@ -224,6 +223,93 @@ fn TestM73ObserverOff() {
 	let imported text = unobservedWork("cases/off-import.ax")
 	fixture_support.Require(plain == imported, plain + imported)
 	fixture_support.RequireText(plain, "heap: trace-hook-calls 0")
+}
+
+// 7350 tests each spelling and requires the same diagnosis across positions.
+fn TestM73TraceRootAnnotation() {
+	stage()
+	fixture_support.Run([] text { "check", "cases/root-group.ax"}, 0)
+	rejects("root-arguments.ax", "@trace_root takes no arguments")
+	rejects("root-type.ax", "@trace_root takes no arguments")
+	rejects("root-twice.ax", "@trace_root takes no arguments")
+}
+
+fn TestM73TraceRootArtifact() {
+	stage()
+	fixture_support.Run([] text { "build", "-o", "marked.axb", "cases/root-group.ax"}, 0)
+	let listing = fixture_support.Run([] text { "inspect", "marked.axb"}, 0)
+	fixture_support.RequireText(listing.Stdout, "trace_root main.Single\n")
+	fixture_support.RequireText(listing.Stdout, "trace_root main.Outer\n")
+	fixture_support.RequireText(listing.Stdout, "trace_root main.Inner\n")
+	test.Assert(!raw.TextContains(listing.Stdout, "trace_root main.main"))
+}
+
+// Retain IDs, statuses, nested paths and denials. Schema 3 also records
+// the check inside std.store.Read. M66 did not expose authorization checks.
+fn rootProjection(document text) -> text {
+	let events, valid = readEvents(document, "3")
+	fixture_support.Require(valid, "schema 3 expected")
+	var result text = ""
+	var checks int = 0
+	for index := 0; index < len(events); index ++ {
+		let fields, ok = raw.JSONObject(events[index])
+		test.Assert(ok)
+		if raw.TextContains(events[index], "\"event\":\"authorization.check\"") {
+			fixture_support.RequireText(events[index], "std.authority.Check")
+			checks ++
+			continue
+		}
+		var row text = "{"
+		for at := 0; at + 1 < len(fields); at += 2 {
+			if fields[at] == "elapsedNS" { continue}
+			if len(row) > 1 { row = row + ","}
+			row = row + raw.JSONQuote(fields[at]) + ":" + fields[at + 1]
+		}
+		result = result + row + "}\n"
+	}
+	fixture_support.Require(checks == 1, "missing schema-3 check")
+	return result
+}
+
+fn TestM73TraceRootReplay() {
+	stage()
+	fixture_support.Run([] text { "build", "-o", "rates.axb", "cases/roots/m27/audit.ax"}, 0)
+	let config text = "{\"scopes\":[\"store\"],\"maxEvents\":64,\"output\":\"replay.json\"}"
+	fixture_support.WriteText("settings.json", config)
+	let run = runWithGrant([] text { "run", "rates.axb", "--", "read"}, [] text { "AXIOM_SCOPE_TRACE_CONFIG=settings.json", "AXIOM_CAPABILITIES=store"}, 0)
+	test.Assert(run.Stdout == "1\n")
+	let selected text = rootProjection(fixture_support.ReadFixtureText("replay.json"))
+	fixture_support.Require(selected == fixture_support.ReadFixtureText("cases/roots/m66-read.expected"), selected)
+	fixture_support.WriteText("legacy.json", "{\"roots\":[],\"scopes\":[],\"maxEvents\":3,\"output\":\"invalid.json\"}")
+	let refused = runWithGrant([] text { "run", "rates.axb", "--", "read"}, [] text { "AXIOM_SCOPE_TRACE_CONFIG=legacy.json"}, 2)
+	fixture_support.RequireText(refused.Stderr, "roots moved to source; mark functions with @trace_root")
+	test.Assert(refused.Stdout == "" && ! test.WorkspaceExists("invalid.json"))
+}
+
+fn TestM73UnmarkedCost() {
+	stage()
+	let off text = unobservedWork("cases/root-off.ax")
+	let marked text = unobservedWork("cases/root-on.ax")
+	fixture_support.Require(off == marked, off + marked)
+	fixture_support.RequireText(off, "heap: trace-hook-calls 0")
+	fixture_support.Run([] text { "build", "-o", "unmarked.axb", "cases/root-off.ax"}, 0)
+	fixture_support.WriteText("empty.json", "{\"scopes\":[],\"maxEvents\":8,\"output\":\"empty-events.json\"}")
+	let ran = runWithGrant([] text { "run", "unmarked.axb"}, [] text { "AXIOM_SCOPE_TRACE_CONFIG=empty.json"}, 0)
+	let report text = fixture_support.ReadFixtureText("empty-events.json")
+	fixture_support.RequireText(report, "\"traceRootCount\":0")
+	fixture_support.RequireText(report, "\"events\":[]")
+	fixture_support.RequireText(ran.Stdout, "42\n")
+}
+
+fn TestM73TraceRootReport() {
+	stage()
+	let path text = "cases/root-selection.ax"
+	let report = fixture_support.Run([] text { "check", "--scope-report", path}, 0)
+	fixture_support.RequireText(report.Stdout, "\"root\":\"main.Chosen\"")
+	test.Assert(!raw.TextContains(report.Stdout, "main.Other"))
+	let selected = fixture_support.Run([] text { "check", "--scope-report", "--scope-root", "main.Other", path}, 0)
+	fixture_support.RequireText(selected.Stdout, "\"root\":\"main.Other\"")
+	test.Assert(!raw.TextContains(selected.Stdout, "main.Chosen"))
 }
 
 fn TestM73Tools() {

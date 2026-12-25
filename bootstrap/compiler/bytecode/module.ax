@@ -35,6 +35,9 @@ use compiler.intrinsics
 //                u16 scope, u16 result (65535 none), u16 field depth,
 //                u16 field 0, u16 type 0, u16 field 1, u16 type 1,
 //                u16 flags (1 has denial), two u16 reserved, i32 denial tag.
+//                Scope 0 is a trace root. It carries only the function
+//                index and the empty descriptor. Section 9 gives the exact
+//                artifact name. Scope codes 1 to 8 name ordinary adapters.
 //                Type references are section-3 indexes plus one.
 //
 // Instructions (registers are frame slots; T is a 32-bit target in b, c):
@@ -4183,6 +4186,10 @@ fn adapterRecords(e mut Emitter) -> [] AdapterRecord{
 	var records[] AdapterRecord = [] AdapterRecord{}
 	for index := 0; index < len(e.Order); index ++ {
 		let function frontend.FunctionInfo = e.All[e.Order[index]]
+		// A root marker sorts before any scopes on the same function.
+		if function.TraceRoot{
+			records = append(records, AdapterRecord{ Function: index, Scope: 0, Result: 65535, Field0: 65535, Field1: 65535})
+		}
 		let traces[] frontend.AdapterTraceInfo = frontend.AdapterTraces(e.Program, function)
 		for traceIndex := 0; traceIndex < len(traces); traceIndex ++ {
 			let trace frontend.AdapterTraceInfo = traces[traceIndex]
@@ -4439,7 +4446,7 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 		let field1 int = u16(p, row + 14)
 		let type1 int = u16(p, row + 16)
 		let flags int = u16(p, row + 18)
-		if function >= functions || scope < 1 || scope > 8 || function < previousFunction ||
+		if function >= functions || scope > 8 || scope == 0 && result != 65535 || function < previousFunction ||
 		function == previousFunction && scope <= previousScope || flags > 1 || u16(p, row + 20) != 0 || u16(p, row + 22) != 0 {
 			return "", false, "invalid ABF v3 adapter table"
 		}
@@ -4461,6 +4468,12 @@ fn Inspect(bytes[] byte) -> (text, bool, text) {
 			if depth == 2 && (type1 < 1 || type1 > len(typeFields) || field1 >= typeFields[type1 - 1]) {
 				return "", false, "invalid ABF v3 adapter table"
 			}
+		}
+		if scope == 0 {
+			out = add(mut out, "  trace_root " + names[function] + "\n")
+			previousFunction = function
+			previousScope = scope
+			continue
 		}
 		var line text = "  " + names[function] + " " + adapterScopeName(scope)
 		if result == 65535 { line += " result none"
