@@ -131,7 +131,7 @@ fn check(root text, baselinePath text, digest text) -> int {
 	report, ok = json.Canonical(source)
 	if ! ok { return common.Operational("API report", "could not render report")}
 	cli.Out(report)
-	if len(changes) > 0 { return 1}
+	if statusText == "incompatible" { return 1}
 	return 0
 }
 
@@ -340,12 +340,7 @@ constraints[] frontend.ConstraintInfo) -> (Symbol, bool, text) {
 		var message text = ""
 		declared, message = frontend.PublishedEnum(source, moduleName, name)
 		if message != "" || declared.Name == "" { return Symbol{}, false, message}
-		var variants[] text = [] text {}
-		for index := 0; index < len(declared.Variants); index ++ {
-			let variant frontend.VariantInfo = declared.Variants[index]
-			variants = append(variants, "{\"name\":" + json.Quote(variant.Name) + ",\"value\":" + json.Quote(variant.Value) + "}")
-		}
-		let signature text = "{\"backing\":" + json.Quote(declared.Backing) + ",\"variants\":" + renderRawArray(variants) + "}"
+		let signature text = common.EnumSignature(declared)
 		return Symbol{ Package: packageName, Module: moduleName, Kind: "enum", Name: name, Signature: signature}, true, ""
 	}
 	var brace int = typeAt + len(typeNeedle)
@@ -578,7 +573,9 @@ fn compareSymbols(before mut []Symbol, after mut []Symbol, view text) -> [] text
 			leftCanonical, ok = json.Canonical(before[left].Signature)
 			rightCanonical, ok = json.Canonical(after[right].Signature)
 			if text.Trim(leftCanonical) != text.Trim(rightCanonical) {
-				changes = append(changes, renderChange(view, "signature-changed", before[left], before[left].Signature, after[right].Signature))
+				var change text = "signature-changed"
+				if before[left].Kind == "enum" && extensionAddition(leftCanonical, rightCanonical) { change = "enum-member-added"}
+				changes = append(changes, renderChange(view, change, before[left], before[left].Signature, after[right].Signature))
 			}
 			if worsenedExceptions(before[left].ExceptionSummary, after[right].ExceptionSummary) {
 				changes = append(changes, renderChange(view, "escaping-exceptions-changed", after[right],
@@ -659,9 +656,32 @@ fn symbolIndex(symbols[] Symbol, key text) -> int {
 	return-1
 }
 
+// Only an extension can grow compatibly. Changing its first variant would
+// also change the zero value. Preserve the existing order and values.
+fn extensionAddition(before text, after text) -> bool {
+	let left, validLeft = json.Object(before)
+	let right, validRight = json.Object(after)
+	if ! validLeft || ! validRight { return false}
+	let oldType, hasOld = json.Field(left, "type")
+	let newType, hasNew = json.Field(right, "type")
+	if ! hasOld || ! hasNew || oldType != newType || oldType == "\"enum<text>\"" { return false}
+	let previous, oldFound = json.Field(left, "variants")
+	let current, newFound = json.Field(right, "variants")
+	if ! oldFound || ! newFound { return false}
+	let oldMembers, oldOK = json.Array(previous)
+	let newMembers, newOK = json.Array(current)
+	if ! oldOK || ! newOK || len(oldMembers) == 0 || len(oldMembers) >= len(newMembers) { return false}
+	for index := 0; index < len(oldMembers); index ++ {
+		if oldMembers[index] != newMembers[index]{ return false}
+	}
+	return true
+}
+
 fn compatibilityStatus(changes[] text) -> text {
-	if len(changes) == 0 { return "compatible"}
-	return "incompatible"
+	for index := 0; index < len(changes); index ++ {
+		if ! text.HasPrefix(changes[index], "{\"change\":\"enum-member-added\",") { return "incompatible"}
+	}
+	return "compatible"
 }
 
 fn validView(value text) -> bool {
