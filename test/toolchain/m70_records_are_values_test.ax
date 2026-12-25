@@ -47,3 +47,120 @@ fn TestM70Case7004RecordAuditOptIn() {
 	test.Assert(raw.Remove("before.axb"))
 	test.Assert(raw.Remove("after.axb"))
 }
+
+fn recordSource(body text) -> text {
+	return "module main\ntype Counter struct { N int }\ntype State struct { Inner Counter\nOther Counter }\n" +
+	"fn bump(counter mut Counter) { counter.N ++ }\nfn show(counter Counter) {}\n" +
+	"fn swap(a mut Counter, b mut Counter) {}\nfn pair(s mut State, inner mut Counter) {}\n" +
+	"fn makeCounter() -> Counter { return Counter{ N: 0} }\n" + body + "\n"
+}
+
+fn denied(body text, message text) {
+	fixture_support.WriteText("bad.ax", recordSource(body))
+	let result test.CommandResult = fixture_support.Run([] text { "check", "bad.ax"}, 1)
+	fixture_support.RequireText(result.Stderr, "AX102: " + message)
+}
+
+fn TestM70Case7005Declaration() {
+	fixture_support.Stage("m70-records-are-values", "m70")
+	fixture_support.Run([] text { "check", "m70/places.ax"}, 0)
+	fixture_support.Run([] text { "fmt", "--check", "m70/places.ax"}, 0)
+	fixture_support.WriteText("literal.ax", recordSource("fn F() { var a = Counter{}; let cb = fn(arg mut Counter) { bump(mut arg) }; cb(mut a) }"))
+	fixture_support.Run([] text { "check", "literal.ax"}, 0)
+}
+
+fn TestM70Case7006InvariantCallbacks() {
+	denied("fn F() { let read fn(Counter) = bump }", "cannot use fn(")
+	denied("fn F() { let write fn(mut Counter) = show }", "cannot use fn(")
+}
+
+fn TestM70Case7007WritablePlaces() {
+	fixture_support.Stage("m70-records-are-values", "m70")
+	fixture_support.Run([] text { "build", "-o", "places.axb", "m70/places.ax"}, 0)
+	let result test.CommandResult = fixture_support.Run([] text { "run", "places.axb"}, 0)
+	fixture_support.Require(result.Stdout == "2 4 7\n0\n", result.Stdout)
+	test.Assert(raw.Remove("places.axb"))
+}
+
+fn TestM70Case7008GrantDiagnostics() {
+	denied("fn F() { var a = Counter{}; bump(a) }", "bump changes its argument; pass mut a")
+	denied("fn F() { var a = Counter{}; show(mut a) }", "show does not change its argument; remove mut")
+	denied("fn F() { let a = Counter{}; bump(mut a) }", "a is declared with let; declare it with var to pass it as mut")
+	denied("fn F() { var a = Counter{}; swap(mut a, mut a) }", "a is passed as mut twice in one call")
+	denied("fn F() { bump(mut Counter{}) }", "mut requires a writable record place")
+	denied("fn F() { bump(mut makeCounter()) }", "mut requires a writable record place")
+}
+
+fn TestM70Case7009ExclusiveGrants() {
+	denied("fn F() { var a = Counter{}; swap(mut a, mut a) }", "a is passed as mut twice in one call")
+	denied("fn F() { var s = State{}; pair(mut s, mut s.Inner) }", "s is passed as mut twice in one call")
+	denied("fn F() { var xs = []Counter{Counter{}, Counter{}}; swap(mut xs[0], mut xs[1]) }", "xs is passed as mut twice in one call")
+	fixture_support.WriteText("siblings.ax", recordSource("fn F() { var s = State{}; swap(mut s.Inner, mut s.Other) }"))
+	fixture_support.Run([] text { "check", "siblings.ax"}, 0)
+}
+
+fn TestM70Case7010Forwarding() {
+	fixture_support.WriteText("ok.ax", recordSource("fn F(a mut Counter) { bump(mut a) }"))
+	fixture_support.Run([] text { "check", "ok.ax"}, 0)
+	denied("fn F(a Counter) { bump(mut a) }", "a is a plain parameter")
+}
+
+fn TestM70Case7011Callback() {
+	fixture_support.WriteText("cb.ax", recordSource("fn F(cb fn(mut Counter), a mut Counter) { cb(mut a) }"))
+	fixture_support.Run([] text { "check", "cb.ax"}, 0)
+	denied("fn F(cb fn(mut Counter), a mut Counter) { cb(a) }", "cb changes its argument; pass mut a")
+}
+
+fn TestM70Case7012ArtifactIdentity() {
+	let start text = "module main\ntype Counter struct { N int }\nfn bump(a "
+	let middle text = "Counter) { a.N ++ }\nfn main() -> i32 { var a = Counter{N: 1}; bump("
+	let end text = "a); return i32(a.N) }\n"
+	fixture_support.WriteText("same.ax", start + "       " + middle + "    " + end)
+	fixture_support.Run([] text { "build", "-o", "plain.axb", "same.ax"}, 0)
+	fixture_support.WriteText("same.ax", start + "mut    " + middle + "mut " + end)
+	fixture_support.Run([] text { "build", "-o", "changed.axb", "same.ax"}, 0)
+	fixture_support.EqualFiles("plain.axb", "changed.axb")
+	test.Assert(raw.Remove("plain.axb"))
+	test.Assert(raw.Remove("changed.axb"))
+}
+
+fn TestM70Case7013ModuleAndAPI() {
+	fixture_support.Require(raw.MkdirAll("lib", 493) && raw.MkdirAll("app/src", 493), "create package pair")
+	fixture_support.WriteText("lib/axiom.json", "{\"schema\":1,\"package\":\"example.test/lib\",\"release\":\"1.0.0\",\"dependencies\":{},\"apiViews\":{\"1\":[\"lib.Bump\",\"lib.Counter\"]}}\n")
+	fixture_support.WriteText("lib/module.ax", "module lib\ntype Counter struct { Count int }\nfn Bump(item mut Counter) { item.Count ++ }\n")
+	fixture_support.WriteText("app/axiom.json", "{\"schema\":1,\"package\":\"example.test/app\",\"release\":\"1.0.0\",\"source\":\"src\",\"dependencies\":{\"lib\":{\"path\":\"../lib\"}},\"apiViews\":{}}\n")
+	fixture_support.WriteText("app/src/main.ax", "module main\nfrom lib use lib\nfn increment(a mut lib.Counter) { lib.Bump(mut a) }\nfn main() -> i32 { var a = lib.Counter{ Count: 1}; increment(mut a); return i32(a.Count - 2) }\n")
+	fixture_support.Run([] text { "build", "-o", "app.axb", "app"}, 0)
+	fixture_support.Run([] text { "run", "app.axb"}, 0)
+	let view test.CommandResult = fixture_support.Run([] text { "api", "emit", "--view", "1", "lib"}, 0)
+	fixture_support.RequireText(view.Stdout, "mut example.test/lib:lib.Counter")
+	fixture_support.Require(raw.MkdirAll("snapshot/src", 493), "create snapshot")
+	fixture_support.WriteText("snapshot/axiom.json", "{\"schema\":1,\"package\":\"example.test/snapshot\",\"release\":\"1.0.0\",\"source\":\"src\",\"dependencies\":{},\"apiViews\":{}}\n")
+	fixture_support.WriteText("snapshot/src/main.ax", recordSource("fn main() -> i32 { return 0 }"))
+	let snapshot test.CommandResult = fixture_support.Run([] text { "inspect", "--workspace", "snapshot", "--format", "json"}, 0)
+	fixture_support.RequireText(snapshot.Stdout, "mut main.Counter")
+	test.Assert(raw.Remove("app.axb"))
+}
+
+fn TestM70Case7014PathsAndShadowing() {
+	denied("fn F() { let s = State{}; bump(mut s.Inner) }", "s is declared with let")
+	denied("fn F() { var a = Counter{}; swap(mut (a), mut a) }", "a is passed as mut twice in one call")
+	denied("fn F() { var s = State{}; pair(mut s, mut s.Inner) }", "s is passed as mut twice in one call")
+	denied("fn F() { var a = Counter{}; if true { let a = Counter{}; bump(mut a) } }", "a is declared with let")
+	denied("fn F() { var a = Counter{}; let cb fn(mut Counter) = bump; cb(mut makeCounter()) }", "mut requires a writable record place")
+}
+
+fn TestM70Case7015AliasesAndCallbackGrant() {
+	fixture_support.WriteText("alias.ax", recordSource("type CountAlias = Counter\nfn Move(x mut CountAlias) { bump(mut x) }\nfn Apply(f fn(mut CountAlias), x mut CountAlias) { f(mut x) }\nfn F() { var x = Counter{}; Apply(Move, mut x) }"))
+	fixture_support.Run([] text { "check", "alias.ax"}, 0)
+	denied("fn F() { let boxed any = bump }", "cannot use")
+}
+
+fn TestM70Case7016SyntaxSeedCompatibility() {
+	// A previously compiled source can still write a field through its
+	// ordinary parameter and through a let until the migration release.
+	fixture_support.WriteText("seed.ax", recordSource("fn old(item Counter) { item.N ++ }\nfn main() -> i32 { let a = Counter{N: 9}; old(a); return i32(a.N - 10) }"))
+	fixture_support.Run([] text { "build", "-o", "seed.axb", "seed.ax"}, 0)
+	fixture_support.Run([] text { "run", "seed.axb"}, 0)
+	test.Assert(raw.Remove("seed.axb"))
+}

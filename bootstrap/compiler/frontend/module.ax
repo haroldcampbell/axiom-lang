@@ -42,7 +42,7 @@ type ParameterInfo struct {
 	// Variadic: declared name ...T, the final parameter; Type is []T
 	// (M65 prototype).
 	Variadic bool
-	WritableSlice bool
+	WriteGrant bool
 }
 
 type TypeParameterInfo struct {
@@ -345,6 +345,8 @@ type Cursor struct {
 }
 
 type BindingInfo struct {
+	WriteGrant bool
+	Parameter bool
 	Name text
 	Type text
 	// Dynamic: declared any, or bound from such a value (M55 S05 B1); a
@@ -2114,7 +2116,7 @@ fn declarationFunction(cursor Cursor, path text, source text, module text) -> Fu
 		let parameterType, variadic, writable = readParameterType(cursor)
 		if names[parameter]{ fail(cursor, parameterStart, parameterEnd, "duplicate parameter " + parameter)}
 		names[parameter] = true
-		params = append(params, ParameterInfo{ Name: parameter, Type: parameterType, SourceType: parameterType, Start: parameterStart, End: parameterEnd, TypeEnd: previousEnd(cursor), Variadic: variadic, WritableSlice: writable})
+		params = append(params, ParameterInfo{ Name: parameter, Type: parameterType, SourceType: parameterType, Start: parameterStart, End: parameterEnd, TypeEnd: previousEnd(cursor), Variadic: variadic, WriteGrant: writable})
 		if cursor.Token.Value == "," { advance(cursor)} else { break}
 	}
 	expect(cursor, ")")
@@ -2172,8 +2174,8 @@ fn readParameterType(cursor Cursor) -> (text, bool, bool) {
 fn checkVariadicParameters(cursor Cursor, params[] ParameterInfo, macroDeclaration bool) {
 	for index := 0; index < len(params); index ++ {
 		let parameter ParameterInfo = params[index]
-		if parameter.WritableSlice && (macroDeclaration || parameter.Variadic) {
-			fail(cursor, parameter.Start, parameter.TypeEnd, "mut is only allowed on a nonvariadic slice parameter of a function")
+		if parameter.WriteGrant && (macroDeclaration || parameter.Variadic) {
+			fail(cursor, parameter.Start, parameter.TypeEnd, "mut is only allowed on a nonvariadic slice parameter or record parameter of a function")
 		}
 		if ! parameter.Variadic{ continue}
 		if macroDeclaration { fail(cursor, parameter.Start, parameter.TypeEnd, "a macro parameter cannot be variadic")}
@@ -2798,8 +2800,8 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			for index := 0; index < len(function.Params); index ++ {
 				let param ParameterInfo = function.Params[index]
 				param.Type = expandDeclaredType(program, unit, param.Type, function.TypeParameters, param.Start, param.End)
-				if param.WritableSlice && ! hasPrefix(param.Type, "[]") {
-					reject(program, function.Path, function.Source, param.Start, param.TypeEnd, "AX102", "mut requires a slice parameter", "checker")
+				if param.WriteGrant && ! acceptsWriteGrant(program, unit, param.Type) {
+					reject(program, function.Path, function.Source, param.Start, param.TypeEnd, "AX102", "mut requires a slice parameter or a record parameter", "checker")
 					return declarationFailure(program, quiet)
 				}
 				if program.EnumCount > 0 { param.Type = resolveEnumType(program, unit, param.Type, param.Start, param.End)}
@@ -3898,7 +3900,7 @@ fn readFunctionLiteral(parser BodyParser, token FrontToken) -> BodyNode{
 		let name FrontToken = cursor.Token
 		identifier(cursor)
 		let paramType, variadic, writable = readParameterType(cursor)
-		params = append(params, ParameterInfo{ Name: name.Value, Type: paramType, SourceType: paramType, Start: name.Start, End: name.End, TypeEnd: previousEnd(cursor), Variadic: variadic, WritableSlice: writable})
+		params = append(params, ParameterInfo{ Name: name.Value, Type: paramType, SourceType: paramType, Start: name.Start, End: name.End, TypeEnd: previousEnd(cursor), Variadic: variadic, WriteGrant: writable})
 		if cursor.Token.Value == "," { advance(cursor)} else { break}
 	}
 	expect(cursor, ")")
@@ -4051,8 +4053,8 @@ fn checkSemanticsWith(program FrontProgram, reuse[] bool, retainBodies bool, rec
 fn addParameters(context SemanticContext, parameters[] ParameterInfo, scope int) {
 	for index := 0; index < len(parameters); index ++ {
 		let parameter ParameterInfo = parameters[index]
-		if ! parameter.WritableSlice && ! parameter.Variadic && hasPrefix(parameter.Type, "[]") { context.SlicePermissionNeeded = true}
-		pushBinding(context, BindingInfo{ Name: parameter.Name, Type: parameter.Type, Dynamic: parameter.Type == "any", Mutable: false, Scope: scope,
+		if ! parameter.WriteGrant && ! parameter.Variadic && hasPrefix(parameter.Type, "[]") { context.SlicePermissionNeeded = true}
+		pushBinding(context, BindingInfo{ Name: parameter.Name, Type: parameter.Type, WriteGrant: parameter.WriteGrant, Parameter: true, Dynamic: parameter.Type == "any", Mutable: false, Scope: scope,
 			Lambda: context.Lambda, Start: parameter.Start, End: parameter.End})
 	}
 }
@@ -4820,7 +4822,7 @@ fn backingLiteral(node BodyNode, backing text) -> (text, bool) {
 }
 
 fn checkAssignment(context SemanticContext, wanted text, nodes mut []BodyNode, index int, got ExpressionInfo) -> bool {
-	if erasesSliceCallback(wanted, got.Type) { return false}
+	if erasesWriteCallback(wanted, got.Type) { return false}
 	if index < len(nodes) {
 		let node BodyNode = nodes[index]
 		if got.Type == "result-constructor" {
@@ -5379,7 +5381,7 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		let named BodyNode = node.Operands[0]
 		if named.Kind == "name" && (named.Token.Value == "Ok" || named.Token.Value == "Err") &&
 		findBinding(context, named.Token.Value) < 0 && ! localFunctionExists(context, named.Token.Value) {
-			checkWriteGrants(context, ExpressionInfo{ Name: named.Token.Value}, node.Operands[1:])
+			checkWriteGrants(context, ExpressionInfo{ Name: named.Token.Value}, mut node.Operands[1:])
 			if len(node.Operands) != 2 || len(named.TypeArguments) != 0 {
 				reject(context.Program, context.Function.Path, context.Function.Source, named.Token.Start, node.End, "AX102", "Ok or Err requires one payload and a contextual Result type", "checker")
 			} else { checkExpression(context, node.Operands[1])}
@@ -5388,7 +5390,7 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 		if named.Kind == "name" && named.Token.Value == "splice" && (context.Template || findBinding(context, "splice") < 0) {
 			let matches[] FunctionInfo = functionMatches(context.Program, context.Unit, "splice")
 			if context.Template || len(matches) == 0 {
-				checkWriteGrants(context, ExpressionInfo{ Name: "splice"}, node.Operands[1:])
+				checkWriteGrants(context, ExpressionInfo{ Name: "splice"}, mut node.Operands[1:])
 				return checkSplice(context, node)
 			}
 		}
@@ -5406,7 +5408,7 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			return ExpressionInfo{ Type: "any", Start: callable.Start, End: node.End}
 		}
 		callable = specializeGenericCallable(context, callable, named.TypeArguments, arguments)
-		checkWriteGrants(context, callable, node.Operands[1:])
+		checkWriteGrants(context, callable, mut node.Operands[1:])
 		node.Operands[0].Checked.IntegerBindings = callable.IntegerBindings
 		if contains(callable.Binding, ".") && ! callable.Assignable{
 			context.Program.References = append(context.Program.References, DirectReference{
@@ -5547,7 +5549,7 @@ fn checkArgumentsAs(context SemanticContext, nodes mut []BodyNode, wanted[] text
 	var values[] ExpressionInfo = [] ExpressionInfo{}
 	for index := 0; index < len(nodes); index ++ {
 		var type text = ""
-		if index < len(wanted) { type = sliceArgumentType(wanted[index])}
+		if index < len(wanted) { type = grantedArgumentType(wanted[index])}
 		if nodes[index].Kind == "spread" { values = append(values, checkSpread(context, nodes[index], type))
 		} else { values = append(values, checkExpressionAs(context, nodes[index], type))}
 	}
@@ -5606,8 +5608,8 @@ fn checkVariadicArguments(context SemanticContext, callable ExpressionInfo, expe
 		if index < fixed {
 			if actual.Spread{
 				reject(context.Program, context.Function.Path, context.Function.Source, actual.Start, actual.End, "AX102", "... can only fill the variadic parameter; argument " + raw.Decimal(index + 1) + " is fixed", "checker")
-			} else if ! checkAssignment(context, sliceArgumentType(expected[index]), mut nodes, index, actual) {
-				let wanted text = sliceArgumentType(expected[index])
+			} else if ! checkAssignment(context, grantedArgumentType(expected[index]), mut nodes, index, actual) {
+				let wanted text = grantedArgumentType(expected[index])
 				rejectType(context, actual, "cannot use " + actual.Type + " as " + wanted + " argument", diagnostics.Detail{ Kind: "type.argument", Expected: expected[index], Actual: actual.Type, Argument: index + 1})
 			}
 			continue
@@ -5906,8 +5908,8 @@ fn checkFunctionLiteral(context SemanticContext, node BodyNode) -> ExpressionInf
 	for index := 0; index < len(node.Params); index ++ {
 		let param ParameterInfo = node.Params[index]
 		param.Type = expandDeclaredType(context.Program, context.Unit, param.Type, context.Function.TypeParameters, param.Start, param.TypeEnd)
-		if param.WritableSlice && ! hasPrefix(param.Type, "[]") {
-			reject(context.Program, context.Function.Path, context.Function.Source, param.Start, param.TypeEnd, "AX102", "mut requires a slice parameter", "checker")
+		if param.WriteGrant && ! acceptsWriteGrant(context.Program, context.Unit, param.Type) {
+			reject(context.Program, context.Function.Path, context.Function.Source, param.Start, param.TypeEnd, "AX102", "mut requires a slice parameter or a record parameter", "checker")
 		}
 	}
 	paramTypes = parameterTypes(mut node.Params)
@@ -6233,35 +6235,42 @@ fn specializeGenericCallable(context SemanticContext, callable ExpressionInfo, e
 	return specialized
 }
 
-fn sliceArgumentType(value text) -> text {
+fn grantedArgumentType(value text) -> text {
 	if hasPrefix(value, "mut ") { return value[4:]}
 	return value
 }
 
 fn plainOrWritableSlice(value text) -> bool {
-	return hasPrefix(sliceArgumentType(value), "[]")
+	return hasPrefix(grantedArgumentType(value), "[]")
 }
 
-fn erasesSliceCallback(wanted text, got text) -> bool {
-	if wanted == "any" || wanted == "interface" { return contains(got, "mut []")}
+fn erasesWriteCallback(wanted text, got text) -> bool {
+	if wanted == "any" || wanted == "interface" { return contains(got, "mut ")}
 	if(got == "any" || got == "interface") && hasPrefix(wanted, "fn(") {
 		let parameters[] text = functionParameters(wanted)
 		for index := 0; index < len(parameters); index ++ {
-			if plainOrWritableSlice(parameters[index]) || contains(parameters[index], "mut []") { return true}
+			if plainOrWritableSlice(parameters[index]) || contains(parameters[index], "mut ") { return true}
 		}
 	}
 	return false
 }
 
-fn checkWriteGrants(context SemanticContext, callable ExpressionInfo, nodes[] BodyNode) {
+fn checkWriteGrants(context SemanticContext, callable ExpressionInfo, nodes mut []BodyNode) {
+	var writers[] text = [] text {}
 	var expected[] text = [] text {}
 	if hasPrefix(callable.Type, "fn(") { expected = callSignature(context.Program, callable.Type).Expected}
 	for index := 0; index < len(nodes) && ! context.Program.Failed; index ++ {
 		let argument BodyNode = nodes[index]
 		let writable bool = index < len(expected) && hasPrefix(expected[index], "mut ")
+		let record bool = (writable || argument.MutStart > 0) && index < len(expected) && recordExists(context.Program, context.Unit, grantedArgumentType(expected[index]))
+		if record && writable && argument.MutStart > 0 {
+			let key text = recordGrant(context, argument, writers)
+			if key != "" { writers = append(writers, key)}
+			continue
+		}
 		if writable && argument.MutStart > 0 && argument.Checked != nil && ! hasPrefix(argument.Checked.Type, "[]") {
 			reject(context.Program, context.Function.Path, context.Function.Source, argument.MutStart, argument.End,
-			"AX102", "mut requires a slice argument", "checker")
+			"AX102", "mut requires a slice argument or a record place", "checker")
 			continue
 		}
 		if writable == (argument.MutStart > 0) { continue}
@@ -6284,6 +6293,12 @@ fn checkWriteGrants(context SemanticContext, callable ExpressionInfo, nodes[] Bo
 			span.Start = argument.MutStart
 			span.End = span.Start + 3
 			message = description + " does not accept a write grant; remove mut"
+		}
+		if record {
+			detail.Kind = "record.permission.argument"
+			if writable {
+				message = callableName(callable) + " changes its argument; pass mut " + context.Function.Source[span.Start: span.End]
+			} else { message = callableName(callable) + " does not change its argument; remove mut"}
 		}
 		rejectType(context, span, message, detail)
 	}
@@ -6338,9 +6353,9 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes mut []
 		}
 		if len(arguments) != 1 {
 			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "conversion requires one argument", "checker")
-		} else if erasesSliceCallback(callable.Type[5:], arguments[0].Type) {
+		} else if erasesWriteCallback(callable.Type[5:], arguments[0].Type) {
 			reject(context.Program, context.Function.Path, context.Function.Source, arguments[0].Start, arguments[0].End,
-			"AX102", "cannot erase the write permission of a slice callback", "checker")
+			"AX102", "cannot erase the write permission of a slice callback or record callback", "checker")
 		} else if ! sliceConvertible(callable.Type[5:], arguments[0].Type) {
 			reject(context.Program, context.Function.Path, context.Function.Source, arguments[0].Start, arguments[0].End,
 			"AX102", "cannot convert " + arguments[0].Type + " to " + callable.Type[5:], "checker")
@@ -6356,7 +6371,7 @@ fn callExpression(context SemanticContext, callable ExpressionInfo, nodes mut []
 			reject(context.Program, context.Function.Path, context.Function.Source, callable.Start, callable.End, "AX102", "wrong argument count", "checker")
 		} else {
 			for index := 0; index < len(arguments); index ++ {
-				if ! checkAssignment(context, sliceArgumentType(expected[index]), mut nodes, index, arguments[index]) {
+				if ! checkAssignment(context, grantedArgumentType(expected[index]), mut nodes, index, arguments[index]) {
 					let actual ExpressionInfo = arguments[index]
 					let detail diagnostics.Detail = diagnostics.Detail{ Kind: "type.argument", Expected: expected[index], Actual: actual.Type, Argument: index + 1}
 					if ! callable.Assignable && len(callable.Name) > 0 {
@@ -6697,7 +6712,7 @@ fn signatureType(function FunctionInfo) -> text {
 // ParameterSpelling is a parameter's type as a signature spells it: a
 // variadic parameter's []T is ...T (M65).
 fn ParameterSpelling(parameter ParameterInfo, type text) -> text {
-	if parameter.WritableSlice{ return "mut " + type}
+	if parameter.WriteGrant{ return "mut " + type}
 	if parameter.Variadic && hasPrefix(type, "[]") { return "..." + type[2:]}
 	return type
 }
@@ -6730,7 +6745,7 @@ fn expandTypeValue(program FrontProgram, unit UnitInfo, value text, bindings map
 	if bindings[value] != "" { return bindings[value]}
 	if hasPrefix(value, "mut ") {
 		let element text = expandTypeValue(program, unit, value[4:], bindings, active, start, end)
-		if ! hasPrefix(element, "[]") { reject(program, unit.Path, unit.Source, start, end, "AX102", "mut requires a slice parameter", "checker")}
+		if ! acceptsWriteGrant(program, unit, element) { reject(program, unit.Path, unit.Source, start, end, "AX102", "mut requires a slice parameter or a record parameter", "checker")}
 		return "mut " + element
 	}
 	if hasPrefix(value, "*") { return "*" + expandTypeValue(program, unit, value[1:], bindings, active, start, end)}
