@@ -603,6 +603,7 @@ fn known(e Emitter, node frontend.BodyNode) -> text {
 	if len(node.WideLiteral) > 0 { return "i64"}
 	if len(node.CompareBacking.Name) > 0 { return node.CompareBacking.Backing}
 	let type text = node.Checked.Type
+	if len(type) > 5 && type[: 5] == "enum:" && textEnum(e, type) { return "text"}
 	if typeKind(type) != "any" { return type}
 	if node.Kind == "parentheses" { return known(e, node.Operands[0])}
 	if node.Kind == "name" {
@@ -969,7 +970,8 @@ fn declare(e Emitter, node frontend.BodyNode) -> bool {
 	if node.EnumZero{
 		for index := 0; index < len(node.Names); index ++ {
 			let register int = temp(e)
-			emitTarget(e, 1, register, 0)
+			if node.Declared.Spelling == "text" { emitTarget(e, 20, register, textConstant(e, ""))
+			} else { emitTarget(e, 1, register, 0)}
 			if node.Names[index].Value != "_" { bind(e, node.Names[index].Value, register)}
 		}
 		return true
@@ -1720,7 +1722,7 @@ fn ifStatement(e Emitter, node frontend.BodyNode) -> bool {
 fn switchStatement(e Emitter, node frontend.BodyNode) -> bool {
 	let subject, valued = operand(e, node.Operands[0])
 	if ! valued { return false}
-	let kind text = typeKind(node.Operands[0].Checked.Type)
+	let kind text = typeKind(known(e, node.Operands[0]))
 	var exits[] int = [] int {}
 	var fallback int =-1
 	for index := 1; index < len(node.Operands); index ++ {
@@ -2057,7 +2059,7 @@ fn intoNode(e Emitter, node frontend.BodyNode, target int) -> bool {
 		return true
 	}
 	if len(node.ResultBranch) > 0 { return resultValue(e, node, target)}
-	if len(node.CompareBacking.Name) > 0 {
+	if len(node.CompareBacking.Name) > 0 && ! frontend.UsesEnumText(node.CompareBacking) {
 		// An enum compared with a backing value compares its backing.
 		let saved int = e.Next
 		let tag int = temp(e)
@@ -2294,6 +2296,7 @@ fn elementType(type text) -> text {
 fn anyTypeName(e Emitter, type text) -> text {
 	let kind text = typeKind(type)
 	if kind == "int" || kind == "i32" || kind == "i64" || kind == "bool" || kind == "byte" { return kind}
+	if textEnum(e, type) { return "text"}
 	if isEnum(e, type) { return "int"}
 	return dynamicTypeName(e, type)
 }
@@ -2446,6 +2449,9 @@ fn intoValue(e Emitter, node frontend.BodyNode, target int) -> bool {
 	if len(node.Checked.EnumTag) > 0 {
 		let tag, parsed = parseDecimal(node.Checked.EnumTag)
 		if ! parsed { return fail(e, node.Token.Start, "enum value " + node.Checked.EnumTag)}
+		let declared frontend.EnumInfo = e.Program.Enums[node.Checked.Type]
+		if tag >= len(declared.Variants) { return fail(e, node.Token.Start, "enum tag out of bounds for " + node.Checked.Type)}
+		if frontend.UsesEnumText(declared) { return loadBacking(e, declared, tag, target)}
 		loadInteger(e, target, tag)
 		return true
 	}
@@ -3089,6 +3095,7 @@ fn mapKey(e Emitter, type text) -> int {
 	}
 	if end < 0 { return 0}
 	let key text = typeKind(compact[4: end])
+	if textEnum(e, compact[4: end]) { return 2}
 	if key == "text" { return 2}
 	if key == "i64" { return 3}
 	if key == "int" || key == "i32" || key == "byte" || key == "bool" || isEnum(e, compact[4: end]) { return 1}
@@ -3351,6 +3358,12 @@ fn enumHelper(e Emitter, node frontend.BodyNode) -> (int, int, bool) {
 // backing otherwise. Results go to base (and base + 1 for TryParse); the
 // fallback is variant 0's backing, tag 0 and false, or false.
 fn enumChain(e Emitter, declared frontend.EnumInfo, helper text, value int, base int) -> int {
+	// An open enum and its extensions share the backing text across modules.
+	let open bool = frontend.UsesEnumText(declared)
+	if open && helper == "Value" {
+		if base != value { emit(e, 3, base, value, 0)}
+		return 1
+	}
 	let saved int = e.Next
 	let candidate int = temp(e)
 	let matched int = temp(e)
@@ -3366,7 +3379,7 @@ fn enumChain(e Emitter, declared frontend.EnumInfo, helper text, value int, base
 		let skip int = emitTarget(e, 17, matched, 0)
 		if helper == "Value" { loadBacking(e, declared, index, base)
 		} else if helper == "TryParse" {
-			loadInteger(e, base, index)
+			if open { emit(e, 3, base, candidate, 0)} else { loadInteger(e, base, index)}
 			emitTarget(e, 1, base + 1, 1)
 		} else { emitTarget(e, 1, base, 1)}
 		ends = append(ends, emitTarget(e, 15, 0, 0))
@@ -3374,7 +3387,7 @@ fn enumChain(e Emitter, declared frontend.EnumInfo, helper text, value int, base
 	}
 	if helper == "Value" { loadBacking(e, declared, 0, base)
 	} else if helper == "TryParse" {
-		emitTarget(e, 1, base, 0)
+		if open { loadBacking(e, declared, 0, base)} else { emitTarget(e, 1, base, 0)}
 		emitTarget(e, 1, base + 1, 0)
 	} else { emitTarget(e, 1, base, 0)}
 	for index := 0; index < len(ends); index ++ { patch(e, ends[index], here(e))}
@@ -3694,6 +3707,7 @@ fn recordArgument(e Emitter, type text) -> int {
 	var descriptor text = info.Name + "|"
 	for index := 0; index < len(info.Fields); index ++ {
 		var code int = hostArgument(info.Fields[index].Type)
+		if code == 0 && textEnum(e, info.Fields[index].Type) { code = hostArgument("text")}
 		if code == 0 && isEnum(e, info.Fields[index].Type) { code = 1}
 		if index > 0 { descriptor = descriptor + ","}
 		descriptor = descriptor + info.Fields[index].Name + ":" + text(code)
@@ -3750,6 +3764,7 @@ fn functionArgument(e Emitter, type text) -> int {
 
 fn valueCode(e Emitter, type text) -> int {
 	var code int = hostArgument(type)
+	if code == 0 && textEnum(e, type) { code = hostArgument("text")}
 	if code == 0 && isEnum(e, type) { code = 1}
 	if code == 0 { code = recordArgument(e, type)}
 	return code
@@ -3792,6 +3807,10 @@ fn trimSpaces(value text) -> text {
 	for low < high && value[low] == ' ' { low ++}
 	for high > low && value[high - 1] == ' ' { high --}
 	return value[low: high]
+}
+
+fn textEnum(e Emitter, type text) -> bool {
+	return frontend.TextEnum(e.Program, e.All[e.Current].Path, type)
 }
 
 fn isEnum(e Emitter, type text) -> bool {

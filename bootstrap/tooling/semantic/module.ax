@@ -562,6 +562,10 @@ fn prettyDiff(before SnapshotReport, after SnapshotReport, changes[] text, apiRe
 
 fn diffDeclaration(before SnapshotReport, after SnapshotReport, left DeclarationEvidence, right DeclarationEvidence, continuity text) -> text {
 	let signatureChanged bool = left.Signature != right.Signature
+	var enumChange text = ""
+	if signatureChanged && right.Key.Kind == "enum" {
+		enumChange = ",\"signatureAfter\":" + right.Signature + ",\"signatureBefore\":" + left.Signature
+	}
 	var bodyChange text = "unchanged"
 	var uncertainty text = "none"
 	if left.CheckedCoverage != "complete" || right.CheckedCoverage != "complete" {
@@ -588,7 +592,7 @@ fn diffDeclaration(before SnapshotReport, after SnapshotReport, left Declaration
 	",\"change\":" + json.Quote(bodyChange) + ",\"profile\":\"axiom-checked-body-v1\"}," +
 	"\"callers\":" + renderRawArray(callers) + ",\"change\":" + json.Quote(change) +
 	",\"continuity\":" + json.Quote(continuity) + ",\"impact\":" + json.Quote(impact) +
-	",\"signatureChanged\":" + boolJSON(signatureChanged) + ",\"token\":{\"after\":" + json.Quote(right.TokenDigest) +
+	enumChange + ",\"signatureChanged\":" + boolJSON(signatureChanged) + ",\"token\":{\"after\":" + json.Quote(right.TokenDigest) +
 	",\"before\":" + json.Quote(left.TokenDigest) + ",\"equal\":" + boolJSON(left.TokenCoverage == "complete" && right.TokenCoverage == "complete" && left.TokenDigest == right.TokenDigest) +
 	"},\"uncertainty\":" + json.Quote(uncertainty) + "}"
 	return left.Key.Raw + "\x00" + right.Key.Raw + "@semantic-payload@" + record
@@ -1369,6 +1373,18 @@ fn declarationRecords(input SnapshotInput, program frontend.FrontProgram) -> [] 
 			",\"results\":" + renderRawArray(results) + ",\"signature\":" + signature + sliceParameterModes(declared) +
 			",\"span\":" + span(path, declared.NameStart, declared.NameEnd) +
 			",\"visibility\":" + json.Quote(visibility) + "}"
+			values = append(values, key + "\x00" + pad(declared.NameStart) + "@semantic-payload@" + record)
+		}
+		for index := 0; index < len(unit.Enums); index ++ {
+			let declared frontend.EnumInfo = unit.Enums[index]
+			if ! frontend.UsesEnumText(declared) { continue}
+			var visibility text = "private"
+			if declared.Public{ visibility = "public"}
+			let key text = declarationKeyKind(input.Data.Manifest.Package, declared.Module, "enum", declared.Name)
+			let record text = "{\"entry\":false,\"fingerprints\":{\"checked\":{\"algorithm\":\"axiom-checked-body-v1\",\"coverage\":\"unavailable\"}," +
+			"\"selected\":\"axiom-token-v1\",\"token\":{\"algorithm\":\"axiom-token-v1\",\"coverage\":\"unavailable\"}}," +
+			"\"key\":" + key + ",\"parameters\":[],\"results\":[],\"signature\":" + common.EnumSignature(declared) +
+			",\"span\":" + span(path, declared.NameStart, declared.NameEnd) + ",\"visibility\":" + json.Quote(visibility) + "}"
 			values = append(values, key + "\x00" + pad(declared.NameStart) + "@semantic-payload@" + record)
 		}
 		for constraintIndex := 0; constraintIndex < len(unit.Constraints); constraintIndex ++ {

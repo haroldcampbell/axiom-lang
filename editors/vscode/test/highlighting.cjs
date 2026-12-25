@@ -31,6 +31,8 @@ async function main() {
   assert.equal(contribution.scopeName, "source.axiom");
   const lines = [
     ...readFileSync(path.join(__dirname, "highlighting.ax"), "utf8").split("\n"),
+    "type Scope enum<text> {}",
+    'type Reports enum<authority.Scope> { Write: "reports.write" }',
     "fn write(values mut []i32) { values[0] = 42 }",
     "fn forward(values mut []i32) {",
     "  let callback fn(mut []i32) = write",
@@ -58,6 +60,8 @@ async function main() {
     }
   }
 
+  check("type Scope", "enum", "storage.type.axiom");
+  check("type Reports", "authority.Scope", "entity.name.type.axiom");
   check("module", "main", "entity.name.namespace.axiom");
   check("use", "std.syntax", "entity.name.namespace.axiom");
   check("from data", "from", "keyword.other.module.axiom");

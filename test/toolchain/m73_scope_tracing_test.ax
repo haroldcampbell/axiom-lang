@@ -1,0 +1,89 @@
+module m73ScopeTracing
+use std.test
+use fixture_support
+use semantic_fixture
+
+fn stage() {
+	fixture_support.Stage("m73-scope-tracing", "cases")
+}
+
+fn runs(name text) {
+	fixture_support.Run([] text { "build", "-o", name + ".axb", "cases/" + name + ".ax"}, 0)
+	let result = fixture_support.Run([] text { "run", name + ".axb"}, 0)
+	fixture_support.Require(result.Stdout == "42\n", name + " returned " + result.Stdout)
+}
+
+fn rejects(name text, message text) {
+	let result = fixture_support.Run([] text { "check", "cases/" + name}, 1)
+	fixture_support.RequireText(result.Stderr, "AX102")
+	fixture_support.RequireText(result.Stderr, message)
+}
+
+fn TestM73Base() {
+	stage()
+	runs("base")
+	rejects("empty-plain.ax", "only a text enum")
+	rejects("empty-int.ax", "only a text enum")
+}
+
+fn TestM73Extension() {
+	stage()
+	runs("extend")
+	rejects("closed.ax", "Closed has members")
+	rejects("second.ax", "Reports has members")
+}
+
+fn TestM73Widening() {
+	stage()
+	runs("widen")
+	rejects("narrow.ax", "enum:main.Reports")
+	rejects("slice.ax", "[]enum:main.Scope")
+}
+
+fn TestM73Equality() {
+	stage()
+	runs("equality")
+}
+
+fn TestM73Uniqueness() {
+	stage()
+	rejects("empty-value.ax", "nonempty")
+	let modules = fixture_support.Run([] text { "build", "-o", "collision.axb", "cases/modules/main.ax"}, 1)
+	fixture_support.RequireText(modules.Stderr, "AX102")
+	fixture_support.RequireText(modules.Stderr, "reports.Reports.Write")
+	fixture_support.RequireText(modules.Stderr, "audit.Audit.Log")
+	let packages = fixture_support.Run([] text { "build", "-o", "collision.axb", "cases/app"}, 1)
+	fixture_support.RequireText(packages.Stderr, "AX102")
+	fixture_support.RequireText(packages.Stderr, "reports.Reports.Write")
+	fixture_support.RequireText(packages.Stderr, "main.Audit.Log")
+}
+
+fn TestM73OpenSet() {
+	stage()
+	runs("open")
+	rejects("no-default.ax", "default")
+	rejects("IsDefined.ax", "Scope is open")
+	rejects("TryParse.ax", "Scope is open")
+}
+
+fn TestM73Tools() {
+	stage()
+	let formatted = fixture_support.Run([] text { "fmt", "--stdout", "cases/modules/audit/module.ax"}, 0)
+	fixture_support.RequireText(formatted.Stdout, "enum<scopes.Scope>")
+	fixture_support.WriteText("cases/reports/axiom.json", "{\"schema\":1,\"package\":\"example.com/reports\",\"release\":\"1.0.0\",\"source\":\"src\",\"dependencies\":{},\"apiViews\":{\"1\":[\"reports.*\"]}}\n")
+	let baseline = fixture_support.Run([] text { "api", "emit", "--view", "1", "cases/reports"}, 0)
+	fixture_support.RequireText(baseline.Stdout, "enum<Scope>")
+	fixture_support.WriteText("api.json", baseline.Stdout)
+	fixture_support.WriteText("cases/reports/src/module.ax", "module reports\ntype Scope enum<text> {}\ntype Reports enum<Scope> { Write: \"reports.write\" Read: \"reports.read\" }\n")
+	let change = fixture_support.Run([] text { "api", "check", "--baseline", "api.json", "--digest", semantic_fixture.Digest(baseline.Stdout), "cases/reports"}, 0)
+	fixture_support.RequireText(change.Stdout, "enum-member-added")
+	fixture_support.RequireText(change.Stdout, "\"status\":\"compatible\"")
+	let snapshot = semantic_fixture.Snapshot("cases/workspace", 0)
+	fixture_support.RequireText(snapshot, "enum<Scope>")
+	fixture_support.WriteText("before.json", snapshot)
+	semantic_fixture.Append("cases/workspace/src/main.ax", "\ntype Billing enum<Scope> { Pay: \"billing.pay\" }\n")
+	let next = semantic_fixture.Snapshot("cases/workspace", 0)
+	fixture_support.RequireText(next, "billing.pay")
+	let diff = fixture_support.Run([] text { "semantic", "diff", "--before", "before.json", "--after", "cases/workspace.json", "--format", "json"}, 0)
+	fixture_support.RequireText(diff.Stdout, "Billing")
+}

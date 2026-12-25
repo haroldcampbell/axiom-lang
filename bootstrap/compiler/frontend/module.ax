@@ -165,6 +165,8 @@ type EnumInfo struct {
 	Module text
 	Path text
 	Backing text
+	BaseName text
+	BaseKey text
 	Variants[] VariantInfo
 	Start int
 	End int
@@ -1917,12 +1919,13 @@ fn declarationEnum(cursor Cursor, module text, path text) -> EnumInfo{
 	let nameEnd int = previousEnd(cursor)
 	expect(cursor, "enum")
 	var backing text = ""
+	var baseName text = ""
 	if cursor.Token.Value == "<" {
 		advance(cursor)
-		let token FrontToken = cursor.Token
-		backing = identifier(cursor)
+		backing = qualified(cursor)
 		if backing != "i32" && backing != "text" {
-			fail(cursor, token.Start, token.End, "enum backing type must be i32 or text")
+			baseName = backing
+			backing = "text"
 		}
 		expect(cursor, ">")
 	}
@@ -1951,14 +1954,13 @@ fn declarationEnum(cursor Cursor, module text, path text) -> EnumInfo{
 			var ok bool = false
 			literal, ok = enumLiteral(backing, rawToken, sign)
 			if ! ok { fail(cursor, literalStart, rawToken.End, "expected an in-range " + backing + " backing literal")}
-			if values[literal]{ fail(cursor, literalStart, rawToken.End, "duplicate enum backing value")}
+			if baseName == "" && values[literal]{ fail(cursor, literalStart, rawToken.End, "duplicate enum backing value")}
 			values[literal] = true
 		}
 		variants = append(variants, VariantInfo{ Name: variant, Value: literal})
 	}
-	if len(variants) == 0 { fail(cursor, nameStart, nameEnd, "enum must declare at least one variant")}
 	expect(cursor, "}")
-	return EnumInfo{ Name: name, Module: module, Path: path, Backing: backing, Variants: variants, Start: start, End: previousEnd(cursor),
+	return EnumInfo{ Name: name, Module: module, Path: path, Backing: backing, BaseName: baseName, Variants: variants, Start: start, End: previousEnd(cursor),
 		NameStart: nameStart, NameEnd: nameEnd, Public: public}
 }
 
@@ -2754,6 +2756,7 @@ fn checkDeclarationsWith(program FrontProgram, requireEntry bool, testing bool, 
 			program.EnumCount ++
 		}
 	}
+	if program.EnumCount > 0 && ! checkEnumExtensions(program) { return declarationFailure(program, quiet)}
 	// Every declared type is written with its full name (NominalTypeKey), so
 	// all records must be known before the first parameter or field is read.
 	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
@@ -2892,6 +2895,73 @@ fn exceptionPackageKey(program FrontProgram, path text, name text) -> text {
 	if index < 0 { return name}
 	let policy PackagePolicy = program.PackagePolicies[index]
 	return policy.Package + "@" + policy.Release + ":" + name
+}
+
+// All imported source units have registered their nominal types at this
+// point, including dependencies whose bodies can be reused from the cache.
+fn checkEnumExtensions(program FrontProgram) -> bool {
+	let owners map[text] text = make(map[text] text)
+	for unitIndex := 0; unitIndex < len(program.Units); unitIndex ++ {
+		let unit UnitInfo = program.Units[unitIndex]
+		for index := 0; index < len(unit.Enums); index ++ {
+			let declared EnumInfo = unit.Enums[index]
+			if len(declared.Variants) == 0 && (declared.Backing != "text" || declared.BaseName != "") {
+				return enumDeclarationError(program, unit, declared, "only a text enum can be an extensible base")
+			}
+			if declared.BaseName == "" { continue}
+			let base text = resolveEnumType(program, unit, declared.BaseName, declared.NameStart, declared.NameEnd)
+			if program.Failed{ return false}
+			if ! program.EnumNames[base]{
+				return enumDeclarationError(program, unit, declared, "enum backing type must be i32 or text or an extensible base")
+			}
+			let parent EnumInfo = program.Enums[base]
+			if len(parent.Variants) != 0 || parent.BaseName != "" || parent.Backing != "text" {
+				return enumDeclarationError(program, unit, declared, declared.BaseName + " has members, so it cannot be extended")
+			}
+			declared.BaseKey = base
+			let nominal text = NominalTypeKey(program, declared.Path, declared.Module, declared.Name)
+			program.Enums["enum:" + nominal] = declared
+			for member := 0; member < len(declared.Variants); member ++ {
+				let variant VariantInfo = declared.Variants[member]
+				let name text = nominal + "." + variant.Name
+				if variant.Value == "" {
+					return enumDeclarationError(program, unit, declared, name + " needs a nonempty backing value")
+				}
+				let key text = base + ":" + variant.Value
+				let previous, found = owners[key]
+				if found {
+					return enumDeclarationError(program, unit, declared, "duplicate enum backing value for " + previous + " and " + name)
+				}
+				owners[key] = name
+			}
+		}
+	}
+	return true
+}
+
+fn enumDeclarationError(program FrontProgram, unit UnitInfo, declared EnumInfo, message text) -> bool {
+	reject(program, unit.Path, unit.Source, declared.NameStart, declared.NameEnd, "AX102", message, "checker")
+	return false
+}
+
+// Widen individual values only. Container and function types stay invariant.
+fn widensEnum(program FrontProgram, wanted text, got text) -> bool {
+	return hasPrefix(wanted, "enum:") && hasPrefix(got, "enum:") && program.Enums[got].BaseKey == wanted
+}
+
+fn TextEnum(program FrontProgram, path text, name text) -> bool {
+	if program.EnumCount == 0 { return false}
+	var identity text = name
+	if ! hasPrefix(name, "enum:") {
+		let index int = program.UnitByPath[path] - 1
+		if index < 0 { return false}
+		identity = "enum:" + typeKey(program, program.Units[index], name)
+	}
+	return program.EnumNames[identity] && UsesEnumText(program.Enums[identity])
+}
+
+fn UsesEnumText(declared EnumInfo) -> bool {
+	return declared.BaseName != "" || declared.Backing == "text" && len(declared.Variants) == 0
 }
 
 fn enumLookup(program FrontProgram, unit UnitInfo, name text) -> EnumInfo{
@@ -4116,11 +4186,12 @@ fn checkStatement(context SemanticContext, node BodyNode) -> bool {
 
 fn switchLiteralKey(context SemanticContext, selector text, node BodyNode, value ExpressionInfo) -> text {
 	if hasPrefix(selector, "enum:") {
-		if value.Type != selector || value.EnumTag == "" {
+		if(value.Type != selector && ! widensEnum(context.Program, selector, value.Type)) || value.EnumTag == "" {
 			reject(context.Program, context.Function.Path, context.Function.Source, value.Start, value.End, "AX102", "case label must be a variant of " + selector[5:], "checker")
 			return ""
 		}
 		node.Checked.EnumTag = value.EnumTag
+		if widensEnum(context.Program, selector, value.Type) { return value.Type + ":" + value.EnumTag}
 		return "enum:" + value.EnumTag
 	}
 	if selector == "i32" || selector == "i64" || selector == "int" {
@@ -4181,6 +4252,10 @@ fn checkSwitch(context SemanticContext, node BodyNode) -> bool {
 	if hasPrefix(selectorType, "enum:") {
 		let declared EnumInfo = enumByIdentity(context.Program, selectorType)
 		exhaustive = hasDefault
+		if len(declared.Variants) == 0 && ! hasDefault {
+			reject(context.Program, context.Function.Path, context.Function.Source, node.Token.Start, node.End, "AX102", "switch on an open enum needs default", "checker")
+			return false
+		}
 		var missing text = ""
 		for index := 0; index < len(declared.Variants); index ++ {
 			if ! seen["enum:" + raw.Decimal(index)]{
@@ -4346,6 +4421,7 @@ fn checkLocalDeclaration(context SemanticContext, node BodyNode) -> bool {
 	}
 	if hasPrefix(declared, "enum:") {
 		node.Declared.Spelling = "i32"
+		if UsesEnumText(context.Program.Enums[declared]) { node.Declared.Spelling = "text"}
 		node.EnumZero = len(node.Operands) == 0
 	}
 	let propagates bool = len(node.Operands) == 1 && node.Operands[0].Kind == "propagate"
@@ -4537,7 +4613,7 @@ fn checkCommaOKIndex(context SemanticContext, node BodyNode) -> ExpressionInfo{
 	} else {
 		element = indexedType(base.Type)
 		let wanted text = mapKey(base.Type)
-		if ! assignable(wanted, key.Type) {
+		if ! assignable(wanted, key.Type) && ! widensEnum(context.Program, wanted, key.Type) {
 			reject(context.Program, context.Function.Path, context.Function.Source, key.Start, key.End, "AX102", "cannot use " + key.Type + " as " + wanted + " map key", "checker")
 		}
 	}
@@ -4846,7 +4922,7 @@ fn checkAssignment(context SemanticContext, wanted text, nodes mut []BodyNode, i
 		if wanted == "i32" && (got.Type == "int" || got.Type == "any") { node.FixedCast = 32}
 		if wanted == "i64" && got.Type == "any" { node.FixedCast = 64}
 	}
-	if assignable(wanted, got.Type) { return true}
+	if assignable(wanted, got.Type) || widensEnum(context.Program, wanted, got.Type) { return true}
 	if ! hasPrefix(wanted, "enum:") || index >= len(nodes) { return false}
 	let declared EnumInfo = context.Program.Enums[wanted]
 	if declared.Backing == "" { return false}
@@ -4858,6 +4934,7 @@ fn checkAssignment(context SemanticContext, wanted text, nodes mut []BodyNode, i
 	for variantIndex := 0; variantIndex < len(declared.Variants); variantIndex ++ {
 		if declared.Variants[variantIndex].Value == value {
 			node.Checked.EnumTag = raw.Decimal(variantIndex)
+			node.Checked.Type = wanted
 			return true
 		}
 	}
@@ -4947,6 +5024,10 @@ fn checkEnumHelper(context SemanticContext, node BodyNode, helper text, args mut
 	if(helper == "TryParse" || helper == "IsDefined") && len(args) == 2 && hasPrefix(args[0].Type, "type:enum:") {
 		let identity text = args[0].Type[5:]
 		let declared EnumInfo = context.Program.Enums[identity]
+		if len(declared.Variants) == 0 {
+			reject(context.Program, context.Function.Path, context.Function.Source, result.Start, result.End, "AX102", identity[5:] + " is open; use an enum that extends it", "checker")
+			return result
+		}
 		if acceptsBacking(node.Operands[2], args[1], declared.Backing) {
 			node.EnumHelper = helper
 			node.HelperEnum = declared
@@ -5330,17 +5411,21 @@ fn checkOperand(context SemanticContext, node BodyNode) -> ExpressionInfo{
 			if result.Type == "i64" && ! shift && checkIntegerLiteral(context, rightNode, "i64") { right.Type = "i64"}
 			if index == 0 && right.Type == "i64" && checkIntegerLiteral(context, node.Operands[0], "i64") { result.Type = "i64"}
 			if(operator.Value == "==" || operator.Value == "!=") && result.Type != right.Type{
-				if index == 0 && hasPrefix(result.Type, "enum:") {
+				if widensEnum(context.Program, result.Type, right.Type) {
+					right = ExpressionInfo{ Type: result.Type, Start: right.Start, End: right.End}
+				} else if widensEnum(context.Program, right.Type, result.Type) {
+					result = ExpressionInfo{ Type: right.Type, Start: result.Start, End: result.End}
+				} else if index == 0 && hasPrefix(result.Type, "enum:") {
 					let declared EnumInfo = context.Program.Enums[result.Type]
 					if acceptsBacking(node.Operands[index + 1], right, declared.Backing) {
 						node.Operands[0].CompareBacking = declared
-						result.Type = declared.Backing
+						result = ExpressionInfo{ Type: declared.Backing, Start: result.Start, End: result.End}
 					}
 				} else if hasPrefix(right.Type, "enum:") {
 					let declared EnumInfo = context.Program.Enums[right.Type]
 					if acceptsBacking(node.Operands[0], result, declared.Backing) {
 						node.Operands[index + 1].CompareBacking = declared
-						right.Type = declared.Backing
+						right = ExpressionInfo{ Type: declared.Backing, Start: right.Start, End: right.End}
 					}
 				}
 			}
