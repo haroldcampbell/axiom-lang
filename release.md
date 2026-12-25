@@ -4,6 +4,18 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M73 S02 · Typed application scopes
+
+- Authority calls and `@requires` now take scope members instead of text.
+  Use a `trace.SystemScope` member or a member of your own enum extending
+  `authority.Scope`. Launch grants stay text.
+- `trace.Observe` selections accept 1–16 distinct scopes. A selected
+  request, check or entry requirement emits one authorization result with
+  the scope, operation, outcome and call path.
+- Trace schema 3 adds `authorization.check`. Readers must check the
+  version before decoding a report. JSON trace roots move to source in
+  M73 S03.
+
 ## M70 S02a · Record writer migration
 
 - Record writers in the compiler and standard library now declare `mut`.
