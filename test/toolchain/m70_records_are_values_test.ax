@@ -1,0 +1,49 @@
+module m70RecordsAreValues
+use std.test
+use fixture_support
+
+fn report(file text) -> text {
+	fixture_support.Stage("m70-records-are-values", "m70")
+	let result test.CommandResult = fixture_support.Run([] text { "check", "--records-audit", file}, 0)
+	fixture_support.Require(result.Stdout == "", "audit advice goes to stderr")
+	fixture_support.RequireText(result.Stderr, "\"schemaVersion\":1,\"severity\":\"advice\",\"kind\":\"records.audit\"")
+	return result.Stderr
+}
+
+fn TestM70Case7001RecordParameters() {
+	let output text = report("m70/writes.ax")
+	fixture_support.RequireText(output, "change writes item")
+	fixture_support.RequireText(output, "direct writes item")
+	fixture_support.RequireText(output, "forward writes item through main.change#0")
+	fixture_support.RequireText(output, "\"reason\":\"parameter\"")
+	fixture_support.RequireText(output, "\"start\":108,\"end\":124")
+	fixture_support.RequireText(output, "\"start\":164,\"end\":168")
+	fixture_support.RequireText(output, "\"start\":198,\"end\":208")
+}
+
+fn TestM70Case7002RecordSharing() {
+	let output text = report("m70/writes.ax")
+	fixture_support.RequireText(output, "\"reason\":\"let\"")
+	fixture_support.RequireText(output, "\"reason\":\"alias\"")
+	fixture_support.RequireText(output, "main writes second (may rely on sharing)")
+}
+
+fn TestM70Case7003RecordCycles() {
+	let output text = report("m70/cycles.ax")
+	fixture_support.RequireText(output, "main.One.Next contains main.One")
+	fixture_support.RequireText(output, "main.Left.Right contains main.Right.Left -> main.Left")
+	fixture_support.RequireText(output, "main.Right.Left contains main.Left.Right -> main.Right")
+	test.Assert(!raw.TextContains(output, "main.Tree"))
+}
+
+fn TestM70Case7004RecordAuditOptIn() {
+	fixture_support.Stage("m70-records-are-values", "m70")
+	let normal test.CommandResult = fixture_support.Run([] text { "check", "m70/writes.ax"}, 0)
+	test.Assert(normal.Stderr == "")
+	fixture_support.Run([] text { "build", "-o", "before.axb", "m70/writes.ax"}, 0)
+	fixture_support.Run([] text { "check", "--records-audit", "m70/writes.ax"}, 0)
+	fixture_support.Run([] text { "build", "-o", "after.axb", "m70/writes.ax"}, 0)
+	fixture_support.EqualFiles("before.axb", "after.axb")
+	test.Assert(raw.Remove("before.axb"))
+	test.Assert(raw.Remove("after.axb"))
+}
