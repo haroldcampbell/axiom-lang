@@ -4,6 +4,20 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M73 S03–S04 · Trace roots in source
+
+- **Breaking configuration change.** Remove `roots` from
+  `AXIOM_SCOPE_TRACE_CONFIG` JSON. Mark each function or annotation group
+  with `@trace_root` and rebuild. A legacy key fails before entry. With no
+  marked functions, the report has `"traceRootCount":0` and empty events.
+- `axiom inspect` displays marked functions. `axiom check --scope-report`
+  includes them by default. Use `--scope-root` to select report entries.
+- **Migrating from before M73 S02.** Replace text in authority calls and
+  `@requires` with `trace.SystemScope` members or members of an enum
+  extending `authority.Scope`. Launch grants and scope policies still use
+  text. Check `schemaVersion` before decoding schema 3. A selected check
+  emits `authorization.check` with its public outcome and path.
+
 ## M73 S02 · Typed application scopes
 
 - Authority calls and `@requires` now take scope members instead of text.
