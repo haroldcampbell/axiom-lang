@@ -26,9 +26,13 @@ See [Install and use](README.md#install-and-use) for the current setup.
 | `var item = rows[i]` to change the element | Update `rows[i].N` or pass `mut rows[i]`. |
 | `type Node struct { Child Node }` | Use `Children[] Node` or a map. |
 
-- The compiler's own self-build is slower: 1.91 s against 0.85 s for the
-  same build on M70 S00, with 168 MB peak memory. Recovering compiler time
-  is deferred.
+- Fixed before release: four compiler and toolchain sites still updated a
+  local copy of a record where they meant the original. The visible one
+  was a `return` from a `catch` arm, which popped the caller's handler, so
+  the caller's next `throw` went uncaught.
+- The compiler's own self-build is slower: 1.64 s against 0.85 s for the
+  same build on M73, with 159 MB peak memory. Recovering compiler time is
+  deferred.
 
 ## M73 S03–S04 · Trace roots in source
 
