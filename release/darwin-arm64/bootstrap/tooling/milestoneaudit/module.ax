@@ -33,7 +33,7 @@ type Audit struct {
 }
 
 fn Command(args[] text) -> int {
-	let options Options = Options{ Root: "", Milestone: "", Ledger: "", Expectations: "", ExpectationsSHA: "", Revision: "", Artifact: ""}
+	var options Options = Options{ Root: "", Milestone: "", Ledger: "", Expectations: "", ExpectationsSHA: "", Revision: "", Artifact: ""}
 	if len(args) % 2 != 0 { return usage()}
 	for index := 0; index < len(args); index += 2 {
 		let key text = args[index]
@@ -138,13 +138,13 @@ fn inventory(root text, selected text) -> int {
 }
 
 fn inspect(root text, directory text) -> Audit{
-	let audit Audit = Audit{ Root: root, Directory: directory, Category: "planned", Issues: [] text {},
+	var audit Audit = Audit{ Root: root, Directory: directory, Category: "planned", Issues: [] text {},
 		Documents: [] text {}, Links: [] text {}, Requirements: [] text {}, Cases: [] text {},
 		RequirementSeen: make(map[text] bool), CaseSeen: make(map[text] bool), LinkSeen: make(map[text] bool),
 		CaseRequirements: make(map[text][] text), Catalog: "", Status: ""}
 	let path text = raw.PathJoin(directory, "milestone.md")
 	let page, loaded = fs.ReadText(verifiedPath(root, path), 1048576)
-	if loaded != fs.ReadStatus.Ok{ issue(audit, "unreadable milestone page"); return audit}
+	if loaded != fs.ReadStatus.Ok{ issue(mut audit, "unreadable milestone page"); return audit}
 	let lines, _ = text.Split(page, "\n", 65536)
 	for index := 0; index < len(lines); index ++ {
 		let line text = text.Trim(lines[index])
@@ -153,43 +153,43 @@ fn inspect(root text, directory text) -> Audit{
 			if text.Contains(line, "Reopened") || text.Contains(line, "reopened") { audit.Category = "reopened"}
 		}
 		if text.HasPrefix(line, "- [ ]") && text.HasPrefix(directory, "specs/milestones-completed/") {
-			issue(audit, "open completed checklist item at line " + raw.Decimal(index + 1))
+			issue(mut audit, "open completed checklist item at line " + raw.Decimal(index + 1))
 		}
 	}
 	if text.HasPrefix(directory, "specs/milestones-completed/") { audit.Category = "completed"}
-	if audit.Status == "" { issue(audit, "missing status line")}
+	if audit.Status == "" { issue(mut audit, "missing status line")}
 	let indexPath text = verifiedPath(root, "specs/milestones.md")
 	let indexPage, indexed = fs.ReadText(indexPath, 1048576)
 	if indexed != fs.ReadStatus.Ok{
-		issue(audit, "milestone index is missing or unreadable")
+		issue(mut audit, "milestone index is missing or unreadable")
 	} else if text.HasPrefix(directory, "specs/") && ! text.Contains(indexPage, "(" + directory[6:] + "/milestone.md)") {
-		issue(audit, "milestone is absent from the index")
+		issue(mut audit, "milestone is absent from the index")
 	}
 	let files, listed = fs.ListTree(raw.PathJoin(root, directory), 4096)
-	if listed != fs.Status.Ok{ issue(audit, "unreadable milestone directory"); return audit}
+	if listed != fs.Status.Ok{ issue(mut audit, "unreadable milestone directory"); return audit}
 	if raw.IsRegular(raw.PathJoin(root, directory + "/conformance/README.md")) {
 		audit.Catalog = "conformance/README.md"
 	} else if raw.IsRegular(raw.PathJoin(root, directory + "/conformance.md")) {
 		audit.Catalog = "conformance.md"
-		issue(audit, "historical single-file conformance catalog")
-	} else { issue(audit, "missing conformance catalog")}
+		issue(mut audit, "historical single-file conformance catalog")
+	} else { issue(mut audit, "missing conformance catalog")}
 	for index := 0; index < len(files); index ++ {
 		let file text = files[index]
 		if ! hasSuffix(file, ".md") { continue}
 		let document text = raw.PathJoin(directory, file)
 		audit.Documents = append(audit.Documents, document)
 		let contents, read = fs.ReadText(verifiedPath(root, document), 1048576)
-		if read != fs.ReadStatus.Ok{ issue(audit, "unreadable document: " + document); continue}
-		scanLinks(audit, document, contents)
-		if file == audit.Catalog{ scanCases(audit, contents)}
-		if text.HasPrefix(file, "s") && ! text.Contains(file, "/") { scanRequirements(audit, contents)}
+		if read != fs.ReadStatus.Ok{ issue(mut audit, "unreadable document: " + document); continue}
+		scanLinks(mut audit, document, contents)
+		if file == audit.Catalog{ scanCases(mut audit, contents)}
+		if text.HasPrefix(file, "s") && ! text.Contains(file, "/") { scanRequirements(mut audit, contents)}
 	}
 	return audit
 }
 
-fn issue(audit Audit, message text) { audit.Issues = append(audit.Issues, message)}
+fn issue(audit mut Audit, message text) { audit.Issues = append(audit.Issues, message)}
 
-fn scanCases(audit Audit, source text) {
+fn scanCases(audit mut Audit, source text) {
 	let lines, _ = text.Split(source, "\n", 65536)
 	var requirementColumn bool = false
 	for index := 0; index < len(lines); index ++ {
@@ -206,7 +206,7 @@ fn scanCases(audit Audit, source text) {
 		if end < 3 || end > 5 { continue}
 		let id text = label[: end]
 		if end < len(label) && label[end] != ']' && label[end] != ' ' { continue}
-		if audit.CaseSeen[id]{ issue(audit, "duplicate case " + id); continue}
+		if audit.CaseSeen[id]{ issue(mut audit, "duplicate case " + id); continue}
 		audit.CaseSeen[id] = true
 		audit.Cases = append(audit.Cases, id)
 		if requirementColumn { audit.CaseRequirements[id] = catalogRequirements(fields[2])}
@@ -275,7 +275,7 @@ fn requirementID(value text) -> text {
 	return value[: end]
 }
 
-fn scanRequirements(audit Audit, source text) {
+fn scanRequirements(audit mut Audit, source text) {
 	let lines, _ = text.Split(source, "\n", 65536)
 	var declarationTable bool = false
 	for index := 0; index < len(lines); index ++ {
@@ -290,13 +290,13 @@ fn scanRequirements(audit Audit, source text) {
 		} else if declarationTable && text.HasPrefix(line, "| ") { candidate = line[2:]}
 		let id text = requirementID(candidate)
 		if id == "" { continue}
-		if audit.RequirementSeen[id]{ issue(audit, "duplicate requirement " + id); continue}
+		if audit.RequirementSeen[id]{ issue(mut audit, "duplicate requirement " + id); continue}
 		audit.RequirementSeen[id] = true
 		audit.Requirements = append(audit.Requirements, id)
 	}
 }
 
-fn scanLinks(audit Audit, document text, source text) {
+fn scanLinks(audit mut Audit, document text, source text) {
 	var cursor int = 0
 	for cursor < len(source) {
 		let start, found = text.IndexFrom(source, "](", cursor)
@@ -314,11 +314,11 @@ fn scanLinks(audit Audit, document text, source text) {
 		let decoded, _ = text.Replace(filename, "%20", " ", 64)
 		let unresolved text = raw.PathJoin(raw.PathDir(document), decoded)
 		let relative text = lexicalPath(unresolved)
-		if relative == "" { issue(audit, "link outside audit root: " + unresolved); continue}
+		if relative == "" { issue(mut audit, "link outside audit root: " + unresolved); continue}
 		if audit.LinkSeen[relative]{ continue}
 		audit.LinkSeen[relative] = true
 		audit.Links = append(audit.Links, relative)
-		if verifiedPath(audit.Root, relative) == "" { issue(audit, "missing link: " + relative)}
+		if verifiedPath(audit.Root, relative) == "" { issue(mut audit, "missing link: " + relative)}
 	}
 }
 

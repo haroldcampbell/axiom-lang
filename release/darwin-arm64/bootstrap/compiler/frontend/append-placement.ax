@@ -7,21 +7,21 @@ use compiler.diagnostics
 // Every other placement would leave another name holding the grown slice
 // while the code reads as if it made a new one.
 
-fn checkAppendPlacement(context SemanticContext, body BodyNode) -> bool {
-	return checkAppendNode(context, body, "statement")
+fn checkAppendPlacement(context mut SemanticContext, body BodyNode) -> bool {
+	return checkAppendNode(mut context, body, "statement")
 }
 
 // checkAppendNode walks node. holder names what holds node: "statement" for
 // a statement in a block, "argument" for a call argument, "value" otherwise.
-fn checkAppendNode(context SemanticContext, node BodyNode, holder text) -> bool {
+fn checkAppendNode(context mut SemanticContext, node BodyNode, holder text) -> bool {
 	if context.Program.Failed{ return false}
 	if node.Kind == "assign" && node.Token.Value == "=" && len(node.Operands) == 2 &&
 	len(node.Operands[0].Operands) == 1 && len(node.Operands[1].Operands) == 1 {
 		let target BodyNode = node.Operands[0].Operands[0]
 		let value BodyNode = node.Operands[1].Operands[0]
 		if appendCall(value) && len(value.Operands) > 1 && samePlace(target, value.Operands[1]) {
-			checkAppendNode(context, target, "value")
-			return checkAppendArguments(context, value)
+			checkAppendNode(mut context, target, "value")
+			return checkAppendArguments(mut context, value)
 		}
 	}
 	// Each result of a return may be an append whose destination is a name.
@@ -29,17 +29,17 @@ fn checkAppendNode(context SemanticContext, node BodyNode, holder text) -> bool 
 		for index := 0; index < len(node.Operands); index ++ {
 			let value BodyNode = node.Operands[index]
 			if appendCall(value) && len(value.Operands) > 1 && unwrapAppendPlace(value.Operands[1]).Kind == "name" {
-				checkAppendArguments(context, value)
-			} else { checkAppendNode(context, value, "value")}
+				checkAppendArguments(mut context, value)
+			} else { checkAppendNode(mut context, value, "value")}
 		}
 		return true
 	}
 	if node.Kind == "declare" && len(node.Names) == 1 && node.Names[0].Value == "_" && len(node.Operands) == 1 && appendCall(node.Operands[0]) {
-		return rejectAppendStatement(context, node.Operands[0])
+		return rejectAppendStatement(mut context, node.Operands[0])
 	}
 	if appendCall(node) {
-		if holder == "statement" { return rejectAppendStatement(context, node)}
-		return rejectAppendValue(context, node, holder)
+		if holder == "statement" { return rejectAppendStatement(mut context, node)}
+		return rejectAppendValue(mut context, node, holder)
 	}
 	var childHolder text = "value"
 	// A statement is an expression node directly inside a block.
@@ -47,14 +47,14 @@ fn checkAppendNode(context SemanticContext, node BodyNode, holder text) -> bool 
 	for index := 0; index < len(node.Operands); index ++ {
 		var holds text = childHolder
 		if node.Kind == "call" && index > 0 { holds = "argument"}
-		checkAppendNode(context, node.Operands[index], holds)
+		checkAppendNode(mut context, node.Operands[index], holds)
 	}
 	return true
 }
 
 // checkAppendArguments checks the elements of an accepted append call.
-fn checkAppendArguments(context SemanticContext, call BodyNode) -> bool {
-	for index := 1; index < len(call.Operands); index ++ { checkAppendNode(context, call.Operands[index], "argument")}
+fn checkAppendArguments(context mut SemanticContext, call BodyNode) -> bool {
+	for index := 1; index < len(call.Operands); index ++ { checkAppendNode(mut context, call.Operands[index], "argument")}
 	return true
 }
 
@@ -138,15 +138,15 @@ fn placementDetail() -> diagnostics.Detail{
 	return detail
 }
 
-fn rejectAppendStatement(context SemanticContext, call BodyNode) -> bool {
+fn rejectAppendStatement(context mut SemanticContext, call BodyNode) -> bool {
 	if len(call.Operands) < 2 { return false}
 	let destination text = appendSource(context, call.Operands[1])
 	let message text = "append's result must be assigned back: " + destination + " = append(" + appendArguments(context, call) + ")"
-	rejectType(context, appendSpan(call), message, placementDetail())
+	rejectType(mut context, appendSpan(call), message, placementDetail())
 	return false
 }
 
-fn rejectAppendValue(context SemanticContext, call BodyNode, holder text) -> bool {
+fn rejectAppendValue(context mut SemanticContext, call BodyNode, holder text) -> bool {
 	if len(call.Operands) < 2 { return false}
 	let destinationNode BodyNode = unwrapAppendPlace(call.Operands[1])
 	let literal text = appendLiteral(context, call)
@@ -157,6 +157,6 @@ fn rejectAppendValue(context SemanticContext, call BodyNode, holder text) -> boo
 	} else if holder == "argument" {
 		message = "append grows " + destination + " in place; assign the result back to " + destination + " first, or pass " + literal
 	}
-	rejectType(context, appendSpan(call), message, placementDetail())
+	rejectType(mut context, appendSpan(call), message, placementDetail())
 	return false
 }

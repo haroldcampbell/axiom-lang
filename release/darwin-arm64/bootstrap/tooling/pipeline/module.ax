@@ -57,7 +57,7 @@ fn inside(root text, path text) -> bool {
 }
 
 fn parseOptions(args[] text) -> (Options, text) {
-	let options Options = Options{ Command: "", Recipe: "", Root: "", Evidence: "", Slots: 1,
+	var options Options = Options{ Command: "", Recipe: "", Root: "", Evidence: "", Slots: 1,
 		Tools: make(map[text] Tool), Bound: make(map[text] bool)}
 	if len(args) == 0 || len(args) % 2 != 1 || (args[0] != "plan" && args[0] != "run") {
 		return options, "expected pipeline plan or pipeline run"
@@ -252,6 +252,12 @@ fn envelope(prepared Prepared) -> text {
 	",\"plan\":" + prepared.PlanJSON + "}\n"
 }
 
+// The scheduler callbacks share one cached sample per run.
+type MemorySample struct {
+	CheckedMS int
+	Percent int
+}
+
 type RunState struct {
 	Prepared Prepared
 	Token text
@@ -260,8 +266,7 @@ type RunState struct {
 	Inputs map[text] Input
 	Outputs map[text] Input
 	Published map[text] bool
-	MemoryPercent int
-	MemoryCheckedMS int
+	Memory[] MemorySample
 }
 
 fn publishPipelineText(path text, value text, replace bool) -> bool {
@@ -468,7 +473,7 @@ fn run(prepared Prepared, requested text) -> int {
 	if token == "" { return common.Operational("pipeline", "process.exec capability is required")}
 	let evidence text = reserveEvidence(requested, prepared.Root)
 	if evidence == "" { return common.Operational("pipeline", "evidence must be a new or empty directory outside the input root")}
-	let state RunState = RunState{ Prepared: prepared, Token: token, Evidence: evidence,
+	let state RunState = RunState{ Memory: [] MemorySample{ MemorySample{}}, Prepared: prepared, Token: token, Evidence: evidence,
 		Private: raw.PathJoin(evidence, "private"), Inputs: make(map[text] Input), Outputs: make(map[text] Input), Published: make(map[text] bool)}
 	if fs.MakeDirectories(state.Private) != fs.Status.Ok{ return common.Operational("pipeline", "could not reserve private staging")}
 	defer clean(state.Private)
@@ -500,11 +505,11 @@ fn clean(directory text) { let removed bool = raw.RemoveAll(directory)}
 fn admit(state RunState, job localrunner.Job, active int) -> bool {
 	if active == 0 { return true}
 	let now int = raw.MonotonicMillis()
-	if state.MemoryCheckedMS == 0 || now - state.MemoryCheckedMS >= 1000 {
-		state.MemoryPercent = localrunner.FreeMemoryPercent(state.Token, state.Evidence)
-		state.MemoryCheckedMS = now
+	if state.Memory[0].CheckedMS == 0 || now - state.Memory[0].CheckedMS >= 1000 {
+		state.Memory[0].Percent = localrunner.FreeMemoryPercent(state.Token, state.Evidence)
+		state.Memory[0].CheckedMS = now
 	}
-	return state.MemoryPercent >= job.MemoryFloorPercent
+	return state.Memory[0].Percent >= job.MemoryFloorPercent
 }
 
 fn Command(args[] text) -> int {

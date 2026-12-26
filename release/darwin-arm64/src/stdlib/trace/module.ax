@@ -1,4 +1,8 @@
 module stdlib.trace
+use std.authority
+use std.enums
+
+type Scope = authority.Scope
 
 // std.trace lets a program observe the adapter operations its own code
 // performs (M66). Observe runs body and delivers each selected attempt and
@@ -10,7 +14,7 @@ module stdlib.trace
 // one.
 
 // SystemScope is one of M64's adapter scopes, in M64's canonical order.
-type SystemScope enum<text> {
+type SystemScope enum<authority.Scope> {
 	Store: "store"
 	Network: "network"
 	Filesystem: "filesystem"
@@ -33,9 +37,14 @@ type Outcome enum {
 	Error
 }
 
+type Kind enum {
+	Operation
+	Authorization
+}
+
 type Event struct {
 	Phase Phase
-	Scope SystemScope
+	Scope Scope
 	Operation text
 	AttemptId i64
 	Outcome Outcome
@@ -45,13 +54,14 @@ type Event struct {
 	CallPath[] text
 	PartialPath bool
 	Delayed bool
+	Kind Kind
 }
 
-// Selection names the scopes to observe: 1 to 8, each at most once.
+// Selection names 1 to 16 distinct system or application scopes.
 // Capacity is the number of delayed events kept per protected interval,
 // 0 to 65536; 0 means 256.
 type Selection struct {
-	Scopes[] SystemScope
+	Scopes[] Scope
 	Capacity i32
 }
 
@@ -72,7 +82,12 @@ type Report struct {
 // selection returns InvalidSelection without running body.
 fn Observe(selection Selection, handler fn(Event), body fn()) -> Report{
 	if ! validSelection(selection) { return Report{ Status: Status.InvalidSelection}}
-	let token int = raw.TraceBegin(scopeMask(selection.Scopes), selection.Capacity, handler)
+	// The runner receives a private snapshot of the selected names.
+	let names[] text = make([] text, len(selection.Scopes))
+	for index := 0; index < len(selection.Scopes); index ++ {
+		names[index] = enums.Value(selection.Scopes[index])
+	}
+	let token int = raw.TraceBegin(names, selection.Capacity, handler)
 	if token == 0 { return Report{ Status: Status.TooManyObservers}}
 	var report Report = Report{}
 	try {
@@ -83,29 +98,12 @@ fn Observe(selection Selection, handler fn(Event), body fn()) -> Report{
 	return report
 }
 
-// scopeMask has bit k set for the scope with tag k.
-fn scopeMask(scopes[] SystemScope) -> int {
-	var mask int = 0
-	for index := 0; index < len(scopes); index ++ { mask = mask | scopeBit(scopes[index])}
-	return mask
-}
-
-fn scopeBit(scope SystemScope) -> int {
-	if scope == SystemScope.Store{ return 1}
-	if scope == SystemScope.Network{ return 2}
-	if scope == SystemScope.Filesystem{ return 4}
-	if scope == SystemScope.Database{ return 8}
-	if scope == SystemScope.Process{ return 16}
-	if scope == SystemScope.ProcessExec{ return 32}
-	if scope == SystemScope.Host{ return 64}
-	return 128
-}
-
 fn validSelection(selection Selection) -> bool {
 	let count int = len(selection.Scopes)
-	if count == 0 || count > 8 { return false}
+	if count == 0 || count > 16 { return false}
 	if selection.Capacity < 0 || selection.Capacity > 65536 { return false}
 	for index := 0; index < count; index ++ {
+		if enums.Value(selection.Scopes[index]) == "" { return false}
 		for other := index + 1; other < count; other ++ {
 			if selection.Scopes[index] == selection.Scopes[other]{ return false}
 		}

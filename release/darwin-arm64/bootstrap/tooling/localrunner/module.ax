@@ -241,7 +241,7 @@ fn ready(needs[] text, completed map[text] bool) -> bool {
 }
 
 fn topological(jobs mut []Job, slots int) -> (Plan, text) {
-	let plan Plan = Plan{ Jobs: [] Job{}, Slots: slots}
+	var plan Plan = Plan{ Jobs: [] Job{}, Slots: slots}
 	let ordered map[text] bool = make(map[text] bool)
 	for len(plan.Jobs) < len(jobs) {
 		var next int =-1
@@ -322,7 +322,7 @@ fn acceptedExit(job Job, code int) -> bool {
 	return false
 }
 
-fn complete(report Report, adapter Adapter, job Job, result JobResult, launch Launch, cancelled bool) -> JobResult{
+fn complete(report mut Report, adapter Adapter, job Job, result mut JobResult, launch Launch, cancelled bool) -> JobResult{
 	if ! launch.Reused && (launch.Reason == "" || cancelled) { result.Process = launch.Process}
 	result.State = JobState.Completed
 	result.Reason = launch.Reason
@@ -348,7 +348,7 @@ fn complete(report Report, adapter Adapter, job Job, result JobResult, launch La
 }
 
 fn Run(plan Plan, adapter Adapter) -> Report{
-	let report Report = Report{ Results: [] JobResult{}, Events: [] Event{}, FirstFailure: "", Reason: ""}
+	var report Report = Report{ Results: [] JobResult{}, Events: [] Event{}, FirstFailure: "", Reason: ""}
 	let finished map[text] bool = make(map[text] bool)
 	var active[] Running = [] Running{}
 	var completed int = 0
@@ -365,7 +365,8 @@ fn Run(plan Plan, adapter Adapter) -> Report{
 			let terminal process.AsyncPrimitive = adapter.Poll(work.Process)
 			if terminal.State == 0 { pending = append(pending, work); continue}
 			let job Job = plan.Jobs[work.Index]
-			let result JobResult = complete(report, adapter, job, report.Results[work.Index], Launch{ Process: terminal, Reason: ""}, false)
+			var finishedJob JobResult = report.Results[work.Index]
+			let result JobResult = complete(mut report, adapter, job, mut finishedJob, Launch{ Process: terminal, Reason: ""}, false)
 			report.Results[work.Index] = result
 			finished[job.ID] = result.State == JobState.Completed
 			completed ++
@@ -374,7 +375,7 @@ fn Run(plan Plan, adapter Adapter) -> Report{
 		active = pending
 		for index := 0; index < len(plan.Jobs) && len(active) < plan.Slots && report.FirstFailure == ""; index ++ {
 			let job Job = plan.Jobs[index]
-			let result JobResult = report.Results[index]
+			var result JobResult = report.Results[index]
 			if result.State != JobState.Queued || ! ready(job.Needs, finished) { continue}
 			if ! adapter.Admit(job, len(active)) { break}
 			result.State = JobState.Running
@@ -387,7 +388,7 @@ fn Run(plan Plan, adapter Adapter) -> Report{
 				active = append(active, Running{ Index: index, Process: launch.Process})
 				continue
 			}
-			let terminal JobResult = complete(report, adapter, job, result, launch, false)
+			let terminal JobResult = complete(mut report, adapter, job, mut result, launch, false)
 			report.Results[index] = terminal
 			finished[job.ID] = terminal.State == JobState.Completed
 			completed ++
@@ -406,10 +407,11 @@ fn Run(plan Plan, adapter Adapter) -> Report{
 	for index := 0; index < len(active); index ++ {
 		let work Running = active[index]
 		let terminal process.AsyncPrimitive = adapter.Cancel(work.Process)
-		report.Results[work.Index] = complete(report, adapter, plan.Jobs[work.Index], report.Results[work.Index], Launch{ Process: terminal, Reason: ""}, true)
+		var cancelled JobResult = report.Results[work.Index]
+		report.Results[work.Index] = complete(mut report, adapter, plan.Jobs[work.Index], mut cancelled, Launch{ Process: terminal, Reason: ""}, true)
 	}
 	for index := 0; index < len(report.Results); index ++ {
-		let result JobResult = report.Results[index]
+		var result JobResult = report.Results[index]
 		if result.State != JobState.Queued{ continue}
 		result.State = JobState.Skipped
 		result.Reason = "run stopped"
