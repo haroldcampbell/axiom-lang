@@ -38,11 +38,11 @@ fn TestM70Case7003RecordCycles() {
 
 fn TestM70Case7004RecordAuditOptIn() {
 	fixture_support.Stage("m70-records-are-values", "m70")
-	let normal test.CommandResult = fixture_support.Run([] text { "check", "m70/writes.ax"}, 0)
+	let normal test.CommandResult = fixture_support.Run([] text { "check", "m70/places.ax"}, 0)
 	test.Assert(normal.Stderr == "")
-	fixture_support.Run([] text { "build", "-o", "before.axb", "m70/writes.ax"}, 0)
-	fixture_support.Run([] text { "check", "--records-audit", "m70/writes.ax"}, 0)
-	fixture_support.Run([] text { "build", "-o", "after.axb", "m70/writes.ax"}, 0)
+	fixture_support.Run([] text { "build", "-o", "before.axb", "m70/places.ax"}, 0)
+	fixture_support.Run([] text { "check", "--records-audit", "m70/places.ax"}, 0)
+	fixture_support.Run([] text { "build", "-o", "after.axb", "m70/places.ax"}, 0)
 	fixture_support.EqualFiles("before.axb", "after.axb")
 	test.Assert(raw.Remove("before.axb"))
 	test.Assert(raw.Remove("after.axb"))
@@ -113,7 +113,7 @@ fn TestM70Case7011Callback() {
 
 fn TestM70Case7012ArtifactIdentity() {
 	let start text = "module main\ntype Counter struct { N int }\nfn bump(a "
-	let middle text = "Counter) { a.N ++ }\nfn main() -> i32 { var a = Counter{N: 1}; bump("
+	let middle text = "Counter) {}\nfn main() -> i32 { var a = Counter{N: 1}; bump("
 	let end text = "a); return i32(a.N) }\n"
 	fixture_support.WriteText("same.ax", start + "       " + middle + "    " + end)
 	fixture_support.Run([] text { "build", "-o", "plain.axb", "same.ax"}, 0)
@@ -157,12 +157,8 @@ fn TestM70Case7015AliasesAndCallbackGrant() {
 }
 
 fn TestM70Case7016SyntaxSeedCompatibility() {
-	// A previously compiled source can still write a field through its
-	// ordinary parameter and through a let until the migration release.
-	fixture_support.WriteText("seed.ax", recordSource("fn old(item Counter) { item.N ++ }\nfn main() -> i32 { let a = Counter{N: 9}; old(a); return i32(a.N - 10) }"))
-	fixture_support.Run([] text { "build", "-o", "seed.axb", "seed.ax"}, 0)
-	fixture_support.Run([] text { "run", "seed.axb"}, 0)
-	test.Assert(raw.Remove("seed.axb"))
+	// S01 accepted the unmarked writer. S02 requires an explicit grant.
+	denied("fn old(item Counter) { item.N ++ }", "item is read-only")
 }
 fn TestM70Case7017ExplicitRecordGrantsAreSilent() {
 	fixture_support.Stage("m70-records-are-values", "m70")
@@ -170,12 +166,81 @@ fn TestM70Case7017ExplicitRecordGrantsAreSilent() {
 	fixture_support.Require(result.Stderr == "", "explicit direct and forwarded writes are already granted: " + result.Stderr)
 }
 
-// S02a changes the sources that use a grant. The switch in S02b
-// replaces this migration control with the independent-store cases.
-fn TestM70Case7018MigrationPreservesSharedStores() {
-	fixture_support.WriteText("shared.ax", recordSource("fn main() -> i32 { let original = Counter{N: 1}; var alias = original; bump(mut alias); return i32(original.N - 2) }"))
-	fixture_support.Run([] text { "build", "-o", "shared.axb", "shared.ax"}, 0)
-	let output test.CommandResult = fixture_support.Run([] text { "run", "shared.axb"}, 0)
-	fixture_support.Require(output.Stdout == "0\n", output.Stdout)
-	test.Assert(raw.Remove("shared.axb"))
+fn TestM70Case7020ReadOnlyRecordParameter() {
+	denied("fn old(counter Counter) { counter.N = 1 }", "counter is read-only; declare it counter mut Counter to change the caller's record")
+	denied("fn old(s State) { s.Inner.N ++ }", "s is read-only")
+}
+
+fn TestM70Case7021LetRecordAndSlice() {
+	denied("fn F() { let r = State{}; r.Inner.N = 1 }", "r is declared with let; declare it with var to change it")
+	fixture_support.WriteText("slice.ax", recordSource("type Group struct { Members[] Counter }\nfn F() { let g = Group{Members: [] Counter{Counter{}}}; g.Members[0].N ++ }"))
+	fixture_support.Run([] text { "check", "slice.ax"}, 0)
+}
+
+fn TestM70Case7022RecordLayout() {
+	denied("type Loop struct { Again Loop }", "recursive record main.Loop.Again -> main.Loop")
+	denied("type Left struct { Child[2] Right }\ntype Right struct { Parent Left }", "recursive record main.Left.Child -> main.Right.Parent -> main.Left")
+	fixture_support.WriteText("tree.ax", recordSource("type Tree struct { Children[] Tree\nParent *Tree\nNames map[text]Tree }"))
+	fixture_support.Run([] text { "check", "tree.ax"}, 0)
+}
+
+fn expectValues(body text) {
+	fixture_support.WriteText("values.ax", recordSource(body))
+	fixture_support.Run([] text { "build", "-o", "values.axb", "values.ax"}, 0)
+	let result test.CommandResult = fixture_support.Run([] text { "run", "values.axb"}, 0)
+	fixture_support.Require(result.Stdout == "0\n", result.Stdout)
+	test.Assert(raw.Remove("values.axb"))
+}
+
+fn TestM70Case7023ElementPlaces() {
+	expectValues("fn main() -> i32 { var s = State{Inner: Counter{N: 1}}; let list = [] Counter{Counter{N: 2}}; let table = map[text]Counter{\"one\": Counter{N: 3}}; s.Inner.N ++; list[0].N ++; table[\"one\"].N ++; return i32(s.Inner.N + list[0].N + table[\"one\"].N - 9) }")
+}
+
+fn TestM70Case7024StoredRecords() {
+	expectValues("fn copy(c Counter) -> Counter { return c }\nfn main() -> i32 { var a = Counter{N: 3}; var b = a; var s = State{Inner: a}; var list = [] Counter{a}; list = append(list, a); var d = copy(a); b.N ++; s.Inner.N ++; list[0].N ++; list[1].N ++; d.N ++; if a.N != 3 { return 1 }; return i32(b.N + s.Inner.N + list[0].N + list[1].N + d.N - 20) }")
+}
+
+fn TestM70Case7025SharedCollections() {
+	expectValues("type Bag struct { Items[] Counter\nLookup map[text]Counter }\nfn main() -> i32 { let a = Bag{Items: [] Counter{Counter{N: 1}}, Lookup: map[text]Counter{\"k\":Counter{N: 2}}}; let b = a; b.Items[0].N ++; b.Lookup[\"k\"].N ++; return i32(a.Items[0].N + a.Lookup[\"k\"].N - 5) }")
+}
+
+fn TestM70Case7027ArrayInsideRecord() {
+	expectValues("type Grid struct { Cells[2] Counter }\nfn main() -> i32 { let r = Grid{Cells:[2] Counter{Counter{N:1}, Counter{N:3}}}; var s = r; s.Cells[0].N = 9; return i32(r.Cells[0].N - 1) }")
+}
+
+fn TestM70Case7026BorrowedCall() {
+	fixture_support.WriteText("call.ax", recordSource("fn read(c Counter) -> int { return c.N }\nfn main() -> i32 { var c = Counter{N: 8}; bump(mut c); return i32(read(c) - 9) }"))
+	fixture_support.Run([] text { "build", "-o", "call.axb", "call.ax"}, 0)
+	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "run", "call.axb"}, Environment: [] text { "AXIOM_VM_TRACE=1"}})
+	test.Assert(result.ExitStatus == 0 && result.Stdout == "0\n")
+	test.Assert(traceCount(result.Stderr, " 50\n") == 1)
+	test.Assert(traceCount(result.Stderr, " 120\n") == 0)
+	test.Assert(raw.Remove("call.axb"))
+}
+
+fn traceCount(trace text, instruction text) -> int {
+	var count int = 0
+	for at := 0; at + len(instruction) <= len(trace); at ++ {
+		if trace[at: at + len(instruction)] == instruction { count ++}
+	}
+	return count
+}
+
+fn checkSnapshot(body text, clones int) {
+	fixture_support.WriteText("snapshot.ax", recordSource(body))
+	fixture_support.Run([] text { "build", "-o", "snapshot.axb", "snapshot.ax"}, 0)
+	let result test.CommandResult = test.RunAxiomWith(test.Command{ Args: [] text { "run", "snapshot.axb"}, Environment: [] text { "AXIOM_VM_TRACE=1"}})
+	test.Assert(result.ExitStatus == 0 && result.Stdout == "0\n")
+	test.Assert(traceCount(result.Stderr, " 50\n") == 1)
+	test.Assert(traceCount(result.Stderr, " 120\n") == clones)
+	test.Assert(raw.Remove("snapshot.axb"))
+}
+
+fn TestM70Case7031FinalUseTransfer() {
+	checkSnapshot("fn main() -> i32 { var a = Counter{N:3}; var b = a; b.N ++; return i32(b.N - 4) }", 0)
+	checkSnapshot("fn main() -> i32 { var a = Counter{N:3}; var b = a; b.N ++; return i32(a.N + b.N - 7) }", 1)
+}
+
+fn TestM70Case7032LoopCarriedRead() {
+	expectValues("fn main() -> i32 { var a = Counter{N:3}; var sum int = 0; for i := 0; i < 2; i ++ { sum += a.N; var b = a; b.N ++; sum += b.N }; return i32(sum - 14) }")
 }
