@@ -4,6 +4,32 @@ This history records changes between qualified releases. Run `axiom --version`
 to identify the installed release ID, target, and build fingerprint.
 See [Install and use](README.md#install-and-use) for the current setup.
 
+## M70 · Records are values
+
+- **Breaking change: rebuild everything.** Assignment, returns, captures
+  and collection stores copy inline records and arrays. `var b = a` gives
+  `b` its own record; updating `b` leaves `a` alone. Slice and map storage
+  stays shared. Generation 6 adds the checked record copy instruction to
+  ABF v3, and the runner refuses generation 5 artifacts.
+- Plain record parameters are read-only. A writer declares `c mut Counter`
+  and is called with `bump(mut c)`; it changes its caller directly. Forward
+  the grant explicitly.
+- The checker rejects writes to immutable records and recursive inline
+  record layouts. Break a cycle with a slice or map, for example
+  `Children[] Node`.
+
+| Previous code | Migration |
+| --- | --- |
+| `fn bump(c Counter)` changes a field | Declare `c mut Counter` and call `bump(mut c)`. |
+| `let c = Counter{}` then `c.N ++` | Use `var c` for a writable local. |
+| `var b = a` to update `a` | Write to `a` directly or grant `mut a` to a writer. |
+| `var item = rows[i]` to change the element | Update `rows[i].N` or pass `mut rows[i]`. |
+| `type Node struct { Child Node }` | Use `Children[] Node` or a map. |
+
+- The compiler's own self-build is slower: 1.91 s against 0.85 s for the
+  same build on M70 S00, with 168 MB peak memory. Recovering compiler time
+  is deferred.
+
 ## M73 S03–S04 · Trace roots in source
 
 - **Breaking configuration change.** Remove `roots` from
