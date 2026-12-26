@@ -1698,6 +1698,7 @@ fn tryStatement(e mut Emitter, node frontend.BodyNode) -> bool {
 	loadInteger(mut e, pending, 0)
 	let caught int = temp(mut e)
 	var state TryState = TryState{ Handler: true, HasFinally: hasFinally, Finally: cleanup}
+	// Records are values: change the handler flag on the pushed entry.
 	e.Trys = append(e.Trys, state)
 	let handler int = emitTarget(mut e, 66, caught, 0)
 	if ! block(mut e, node.Operands[0]) { return false}
@@ -1706,7 +1707,7 @@ fn tryStatement(e mut Emitter, node frontend.BodyNode) -> bool {
 	patch(mut e, handler, here(e))
 	// An expired deadline skips the catch arms.
 	let unmatched int = emitTarget(mut e, 91, caught, 0)
-	state.Handler = false
+	e.Trys[len(e.Trys) - 1].Handler = false
 	if len(catches) > 0 {
 		let type int = temp(mut e)
 		emit(mut e, 51, type, caught, 1)
@@ -1725,7 +1726,7 @@ fn tryStatement(e mut Emitter, node frontend.BodyNode) -> bool {
 			if hasFinally {
 				armCaught = temp(mut e)
 				armHandler = emitTarget(mut e, 66, armCaught, 0)
-				state.Handler = true
+				e.Trys[len(e.Trys) - 1].Handler = true
 			}
 			let names int = len(e.Names)
 			let saved int = e.Next
@@ -1744,7 +1745,7 @@ fn tryStatement(e mut Emitter, node frontend.BodyNode) -> bool {
 			e.Next = saved
 			if hasFinally {
 				emit(mut e, 67, 0, 0, 0)
-				state.Handler = false
+				e.Trys[len(e.Trys) - 1].Handler = false
 			}
 			exits = append(exits, emitTarget(mut e, 15, 0, 0))
 			if armHandler >= 0 {
@@ -1872,8 +1873,9 @@ fn loop(e mut Emitter, node frontend.BodyNode) -> bool {
 		exits = found
 	}
 	e.Loops = append(e.Loops, Loop{ Breaks: [] int {}, Continues: [] int {}, Trys: len(e.Trys)})
-	let current Loop = e.Loops[len(e.Loops) - 1]
 	if ! block(mut e, body) { return false}
+	// Records are values: read the branches recorded while the body compiled.
+	let current Loop = e.Loops[len(e.Loops) - 1]
 	let continueTarget int = here(e)
 	if hasPost {
 		if ! statement(mut e, post) { return false}
@@ -1900,15 +1902,16 @@ fn loop(e mut Emitter, node frontend.BodyNode) -> bool {
 
 fn branch(e mut Emitter, node frontend.BodyNode) -> bool {
 	if len(e.Loops) == 0 || len(node.Names) > 0 { return fail(mut e, node.Token.Start, "branch")}
-	var current Loop = e.Loops[len(e.Loops) - 1]
-	if ! unwindTrys(mut e, current.Trys) { return false}
+	let loop int = len(e.Loops) - 1
+	if ! unwindTrys(mut e, e.Loops[loop].Trys) { return false}
 	let at int = emitTarget(mut e, 15, 0, 0)
+	// Records are values: record the branch on the loop entry itself.
 	if node.Token.Value == "break" {
-		current.Breaks = append(current.Breaks, at)
+		e.Loops[loop].Breaks = append(e.Loops[loop].Breaks, at)
 		return true
 	}
 	if node.Token.Value == "continue" {
-		current.Continues = append(current.Continues, at)
+		e.Loops[loop].Continues = append(e.Loops[loop].Continues, at)
 		return true
 	}
 	return fail(mut e, node.Token.Start, "branch " + node.Token.Value)
