@@ -153,6 +153,7 @@ use compiler.intrinsics
 // instructions, whose results stay in range.
 //  115 ADDB a, b, c   116 SUBB a, b, c   117 MULB a, b, c
 //  118 SHLB a, b, c   119 SHRB a, b, c
+//  120 RCLONE a, b, fields: duplicate the typed block, preserving zero.
 // BYTE (31), the byte(n) conversion, fails "byte overflow" for n outside
 // 0-255 (M55 S05 C7); byte(n & 255) keeps the low 8 bits.
 // Result values are records: field 0 success, field 1 payload. A generic
@@ -178,9 +179,10 @@ use compiler.intrinsics
 // Generation 2 added the section table, the types, host-call and names
 // sections, and MOVE and DROP; generation 3 the fused compare-and-branch
 // instructions; generation 4 the reference maps; generation 5 the adapter
-// trace metadata. A runner refuses other generations.
+// trace metadata. Generation 6 adds the record snapshot instruction.
+// A runner refuses other generations.
 
-fn Generation() -> int { return 5}
+fn Generation() -> int { return 6}
 
 // OpNames names each instruction by its number ("-" is unused).
 fn OpNames() -> [] text {
@@ -195,7 +197,7 @@ fn OpNames() -> [] text {
 		"WLT", "WLE", "WFROM", "WTO", "WTOA", "WNEG", "DEREF", "DEADLINE", "CATCHCHK", "CLEANUP",
 		"CLEANED", "REQUIRE", "PROTECT", "MOVE", "DROP", "JEQ", "JNE", "JLT", "JLE", "JEQI", "JNEI", "JLTI", "JLEI",
 		"JGTI", "JGEI", "NATIVE", "AEQ", "ATOA", "UNBOX", "SHL32", "SHR32", "ACLONE",
-		"ADDB", "SUBB", "MULB", "SHLB", "SHRB"}
+		"ADDB", "SUBB", "MULB", "SHLB", "SHRB", "RCLONE"}
 }
 
 // CanFail reports an instruction that can stop the run with a failure or
@@ -252,6 +254,9 @@ type AdapterRecord struct {
 }
 
 type Emitter struct {
+	Owned map[text] bool
+	LastRead map[text] int
+	Straight bool
 	Program frontend.FrontProgram
 	All[] frontend.FunctionInfo
 	AllModules[] text
@@ -540,7 +545,7 @@ fn named(e Emitter, register int) -> bool {
 // its first register, written after it has read its operands.
 fn writesOne(op int) -> bool {
 	return op >= 1 && op <= 14 || op >= 20 && op <= 28 || op >= 31 && op <= 46 || op == 48 || op == 49 || op == 51 || op >= 60 && op <= 62 ||
-	op >= 112 && op <= 113 || op >= 115 && op <= 119
+	op >= 112 && op <= 113 || op >= 115 && op <= 120
 }
 
 // move copies a temporary into register; the temporary is not read again.
@@ -648,12 +653,19 @@ fn isCell(e Emitter, name text) -> bool {
 
 // addressed collects the names whose address a body takes, outside the
 // function literals it contains (they are emitted as functions of their own).
-fn addressed(node frontend.BodyNode, found map[text] bool) {
+fn addressed(node frontend.BodyNode, found map[text] bool, last map[text] int, repeated bool) {
+	if node.Kind == "function" || node.Kind == "defer" || node.Kind == "try" || node.Kind == "finally" { found["$unsafe"] = true}
+	let inLoop bool = repeated || node.Kind == "for" || node.Kind == "for-condition" || node.Kind == "for-clause" || node.Kind == "for-range" || node.Kind == "range"
+	if node.Kind == "name" && node.Checked != nil && node.Checked.Binding != "" {
+		let key text = node.Checked.Binding
+		if inLoop { last[key] =-1
+		} else if last[key] >= 0 && node.Token.Start > last[key]{ last[key] = node.Token.Start}
+	}
 	if node.Kind != "function" {
 		if node.Kind == "unary" && node.Token.Value == "&" && len(node.Operands) == 1 && node.Operands[0].Kind == "name" {
 			found[node.Operands[0].Token.Value] = true
 		}
-		for index := 0; index < len(node.Operands); index ++ { addressed(node.Operands[index], found)}
+		for index := 0; index < len(node.Operands); index ++ { addressed(node.Operands[index], found, last, inLoop)}
 	}
 }
 
@@ -711,8 +723,11 @@ fn emitFunction(e mut Emitter, position int) {
 	if protected { emit(mut e, 95, 0, 0, 0)}
 	requirePrologue(mut e, function)
 	if function.DeadlineMillis > 0 { deadlinePrologue(mut e, function)}
+	e.Owned = make(map[text] bool)
 	e.Addressed = make(map[text] bool)
-	addressed(function.Body, e.Addressed)
+	e.LastRead = make(map[text] int)
+	addressed(function.Body, e.Addressed, e.LastRead, false)
+	e.Straight = !e.Addressed["$unsafe"]
 	for index := 0; index < len(function.Params); index ++ {
 		// Parameters fill the first slots in order; a cell would shift them.
 		if e.Addressed[function.Params[index].Name]{ fail(mut e, function.NameStart, "address of parameter " + function.Params[index].Name)}
@@ -1064,6 +1079,10 @@ fn declareNames(e mut Emitter, node frontend.BodyNode, names[] frontend.FrontTok
 	if len(values) == len(names) {
 		for index := 0; index < len(values); index ++ {
 			if ! storeAs(mut e, values[index], declared, base + index) { return false}
+			let init frontend.BodyNode = values[index]
+			if init.Checked != nil && record(e, init.Checked.Type) >= 0 && ! isAny(e, declared) && ! isInterface(declared) && ! boxed(mut e, init) {
+				e.Owned[raw.Decimal(names[index].Start)] = true
+			}
 			e.Next = after
 		}
 	} else if len(values) == 1 && values[0].Kind == "call" {
@@ -1151,6 +1170,7 @@ fn slice(e mut Emitter, node frontend.BodyNode, target int) -> bool {
 	// in them too (M55-EQ-05).
 	let depth int = arrayDepth(source)
 	if depth > 1 { emit(mut e, 114, target, target, depth)}
+	if depth > 0 { copyRecordElements(mut e, source, target)}
 	return true
 }
 
@@ -1301,6 +1321,7 @@ fn spreadComposite(e mut Emitter, node frontend.BodyNode, elements mut []fronten
 		let value, ok = operand(mut e, source)
 		if ! ok { return false}
 		emit(mut e, 114, array, value, 1 + arrayDepth(elementType(node.Checked.Type)))
+		copyRecordElements(mut e, node.Checked.Type, array)
 		// A nil slice gives no elements; the result is still a new slice.
 		let skip int = emit(mut e, 103, array, 0, 0)
 		let zero int = temp(mut e)
@@ -1339,11 +1360,10 @@ fn appendSpread(e mut Emitter, array int, spread frontend.BodyNode, container te
 	let item int = temp(mut e)
 	emit(mut e, 27, length, source, 0)
 	loadInteger(mut e, position, 0)
-	let depth int = arrayDepth(elementType(container))
 	let top int = here(e)
 	let exit int = emit(mut e, 101, length, position, 0)
 	emit(mut e, 28, item, source, position)
-	if depth > 0 { emit(mut e, 114, item, item, depth)}
+	copyValue(mut e, elementType(container), item, item)
 	emit(mut e, 47, array, item, 0)
 	emit(mut e, 32, position, position, 1)
 	emitTarget(mut e, 15, 0, top)
@@ -1380,13 +1400,68 @@ fn arrayDepth(type text) -> int {
 	return depth
 }
 
-// arrayPlace is the array depth of a place (below) that holds a fixed
-// array, or 0. The checker types every fixed array [N]T, so the costlier
-// known type is read only for a type that starts with [ and a digit.
-fn arrayPlace(e mut Emitter, node frontend.BodyNode) -> int {
-	let checked text = node.Checked.Type
-	if len(checked) < 3 || checked[0] != '[' || checked[1] < '0' || checked[1] > '9' || ! place(node) { return 0}
-	return arrayDepth(known(mut e, node))
+fn storedPlace(e Emitter, node frontend.BodyNode) -> bool {
+	if ! place(node) { return false}
+	let type text = node.Checked.Type
+	return record(e, type) >= 0 || isFixedArray(type)
+}
+
+// A store owns the inline parts of its value. Leave reference fields in
+// place. The declaration pass rejects inline cycles before lowering.
+fn copyValue(e mut Emitter, type text, source int, target int) {
+	let position int = record(e, type)
+	let saved int = e.Next
+	if position >= 0 {
+		let fields[] frontend.FieldInfo = e.Records[position].Fields
+		// One instruction owns the outer block. Only inline children need
+		// replacement. Reference fields already hold the right handles.
+		emit(mut e, 120, target, source, len(fields))
+		var absent int =-1
+		for slot := 0; slot < len(fields); slot ++ {
+			let field text = fields[slot].Type
+			if record(e, field) >= 0 || isFixedArray(field) {
+				if absent < 0 { absent = emitTarget(mut e, 17, target, 0)}
+				let item int = temp(mut e)
+				emit(mut e, 51, item, target, slot)
+				copyValue(mut e, field, item, item)
+				emit(mut e, 52, target, slot, item)
+				e.Next = saved
+			}
+		}
+		if absent >= 0 { patch(mut e, absent, here(e))}
+	} else if isFixedArray(type) {
+		emit(mut e, 114, target, source, arrayDepth(type))
+		copyRecordElements(mut e, type, target)
+	} else if target != source { emit(mut e, 3, target, source, 0)}
+	e.Next = saved
+}
+
+// ACLONE provides independent storage at each array level. At a record
+// leaf the slots still refer to the original blocks.
+fn copyRecordElements(e mut Emitter, container text, array int) {
+	let element text = elementType(container)
+	var leaf text = element
+	for isFixedArray(leaf) { leaf = elementType(leaf)}
+	if record(e, leaf) >= 0 {
+		let saved int = e.Next
+		let length int = temp(mut e)
+		let position int = temp(mut e)
+		let item int = temp(mut e)
+		emit(mut e, 27, length, array, 0)
+		loadInteger(mut e, position, 0)
+		let top int = here(e)
+		let exit int = emit(mut e, 101, length, position, 0)
+		emit(mut e, 28, item, array, position)
+		if isFixedArray(element) { copyRecordElements(mut e, element, item)
+		} else {
+			copyValue(mut e, element, item, item)
+			emit(mut e, 29, array, position, item)
+		}
+		emit(mut e, 32, position, position, 1)
+		emitTarget(mut e, 15, 0, top)
+		patch(mut e, exit, here(e))
+		e.Next = saved
+	}
 }
 
 // place reports an expression that names existing storage: a binding, a
@@ -1398,15 +1473,17 @@ fn place(node frontend.BodyNode) -> bool {
 	return node.Kind == "name" || node.Kind == "select" || node.Kind == "index"
 }
 
-// storeAs is intoAs for a value being stored: in a binding, a field, an
-// element or a map entry, or returned. Arrays are values (M55-EQ-05): a
-// fixed array from a place is copied with every array nested in it
-// (ACLONE), so the store holds an array of its own. A fresh array is
-// stored as it is, and an argument is not copied (array parameters are
-// read-only).
+// Calls and literals produce fresh values. Places need a snapshot on store.
 fn storeAs(e mut Emitter, node frontend.BodyNode, wanted text, target int) -> bool {
-	let depth int = arrayPlace(mut e, node)
-	if depth == 0 || boxed(mut e, node) { return intoAs(mut e, node, wanted, target)}
+	// Snapshots are still required for inputs, borrowed grants, escaping
+	// addresses and any control-flow region with another consumer.
+	if e.Straight && node.Kind == "name" && node.Checked != nil && node.Token.Start > 0 &&
+	e.Owned[node.Checked.Binding] && e.LastRead[node.Checked.Binding] == node.Token.Start &&
+	! e.Addressed[node.Token.Value] && len(e.Loops) == 0 && e.Defers < 0 && len(e.Trys) == 0 &&
+	! isAny(e, wanted) && ! isInterface(wanted) && plainLocal(e, node) >= 0 {
+		return intoAs(mut e, node, wanted, target)
+	}
+	if ! storedPlace(e, node) || boxed(mut e, node) { return intoAs(mut e, node, wanted, target)}
 	let source text = known(mut e, node)
 	let saved int = e.Next
 	let value, ok = operand(mut e, node)
@@ -1416,9 +1493,9 @@ fn storeAs(e mut Emitter, node frontend.BodyNode, wanted text, target int) -> bo
 		if isAny(e, wanted) { name = anyTypeName(mut e, source)}
 		if name == "" { return fail(mut e, node.Token.Start, "boxed value of type " + source)}
 		let copy int = temp(mut e)
-		emit(mut e, 114, copy, value, depth)
+		copyValue(mut e, source, value, copy)
 		boxValue(mut e, copy, name, target)
-	} else { emit(mut e, 114, target, value, depth)}
+	} else { copyValue(mut e, source, value, target)}
 	e.Next = saved
 	return true
 }
@@ -1426,7 +1503,7 @@ fn storeAs(e mut Emitter, node frontend.BodyNode, wanted text, target int) -> bo
 // storedOperand is operand for a value being stored at once: a local that
 // needs no conversion or copy is read in place, as storeAs would move it.
 fn storedOperand(e mut Emitter, node frontend.BodyNode, wanted text) -> (int, bool) {
-	if plainNode(node) && ! isAny(e, wanted) && ! isInterface(wanted) && ! boxed(mut e, node) && arrayPlace(mut e, node) == 0 {
+	if plainNode(node) && ! isAny(e, wanted) && ! isInterface(wanted) && ! boxed(mut e, node) && ! storedPlace(e, node) {
 		let local int = plainLocal(e, node)
 		if local >= 0 { return local, true}
 	}
@@ -1529,7 +1606,10 @@ fn returnStatement(e mut Emitter, node frontend.BodyNode) -> bool {
 	for index := 0; index < len(values); index ++ {
 		var wanted text = ""
 		if index < len(results) { wanted = results[index]}
-		if ! storeAs(mut e, values[index], wanted, base + index) { return false}
+		let returned frontend.BodyNode = values[index]
+		if len(values) == 1 && returned.Kind == "name" && returned.Checked != nil && e.Owned[returned.Checked.Binding] && ! e.Addressed[returned.Token.Value] && e.Defers < 0 && len(e.Trys) == 0 && ! isAny(e, wanted) && ! isInterface(wanted) && plainLocal(e, returned) >= 0 {
+			if ! intoAs(mut e, returned, wanted, base + index) { return false}
+		} else if ! storeAs(mut e, values[index], wanted, base + index) { return false}
 	}
 	if ! exitFunction(mut e) { return false}
 	emit(mut e, 19, base, len(values), 0)
@@ -1618,6 +1698,7 @@ fn tryStatement(e mut Emitter, node frontend.BodyNode) -> bool {
 	loadInteger(mut e, pending, 0)
 	let caught int = temp(mut e)
 	var state TryState = TryState{ Handler: true, HasFinally: hasFinally, Finally: cleanup}
+	// Records are values: change the handler flag on the pushed entry.
 	e.Trys = append(e.Trys, state)
 	let handler int = emitTarget(mut e, 66, caught, 0)
 	if ! block(mut e, node.Operands[0]) { return false}
@@ -1626,7 +1707,7 @@ fn tryStatement(e mut Emitter, node frontend.BodyNode) -> bool {
 	patch(mut e, handler, here(e))
 	// An expired deadline skips the catch arms.
 	let unmatched int = emitTarget(mut e, 91, caught, 0)
-	state.Handler = false
+	e.Trys[len(e.Trys) - 1].Handler = false
 	if len(catches) > 0 {
 		let type int = temp(mut e)
 		emit(mut e, 51, type, caught, 1)
@@ -1645,7 +1726,7 @@ fn tryStatement(e mut Emitter, node frontend.BodyNode) -> bool {
 			if hasFinally {
 				armCaught = temp(mut e)
 				armHandler = emitTarget(mut e, 66, armCaught, 0)
-				state.Handler = true
+				e.Trys[len(e.Trys) - 1].Handler = true
 			}
 			let names int = len(e.Names)
 			let saved int = e.Next
@@ -1664,7 +1745,7 @@ fn tryStatement(e mut Emitter, node frontend.BodyNode) -> bool {
 			e.Next = saved
 			if hasFinally {
 				emit(mut e, 67, 0, 0, 0)
-				state.Handler = false
+				e.Trys[len(e.Trys) - 1].Handler = false
 			}
 			exits = append(exits, emitTarget(mut e, 15, 0, 0))
 			if armHandler >= 0 {
@@ -1792,8 +1873,9 @@ fn loop(e mut Emitter, node frontend.BodyNode) -> bool {
 		exits = found
 	}
 	e.Loops = append(e.Loops, Loop{ Breaks: [] int {}, Continues: [] int {}, Trys: len(e.Trys)})
-	let current Loop = e.Loops[len(e.Loops) - 1]
 	if ! block(mut e, body) { return false}
+	// Records are values: read the branches recorded while the body compiled.
+	let current Loop = e.Loops[len(e.Loops) - 1]
 	let continueTarget int = here(e)
 	if hasPost {
 		if ! statement(mut e, post) { return false}
@@ -1820,15 +1902,16 @@ fn loop(e mut Emitter, node frontend.BodyNode) -> bool {
 
 fn branch(e mut Emitter, node frontend.BodyNode) -> bool {
 	if len(e.Loops) == 0 || len(node.Names) > 0 { return fail(mut e, node.Token.Start, "branch")}
-	var current Loop = e.Loops[len(e.Loops) - 1]
-	if ! unwindTrys(mut e, current.Trys) { return false}
+	let loop int = len(e.Loops) - 1
+	if ! unwindTrys(mut e, e.Loops[loop].Trys) { return false}
 	let at int = emitTarget(mut e, 15, 0, 0)
+	// Records are values: record the branch on the loop entry itself.
 	if node.Token.Value == "break" {
-		current.Breaks = append(current.Breaks, at)
+		e.Loops[loop].Breaks = append(e.Loops[loop].Breaks, at)
 		return true
 	}
 	if node.Token.Value == "continue" {
-		current.Continues = append(current.Continues, at)
+		e.Loops[loop].Continues = append(e.Loops[loop].Continues, at)
 		return true
 	}
 	return fail(mut e, node.Token.Start, "branch " + node.Token.Value)
@@ -1903,7 +1986,7 @@ fn assign(e mut Emitter, node frontend.BodyNode) -> bool {
 	// An element set from a plain local reads it in place (G1).
 	// A fixed array is copied instead (storeAs).
 	if len(left) == 1 && left[0].Kind == "index" && ! isInterface(left[0].Checked.Type) && ! isAny(e, destinationType(mut e, left[0])) &&
-	! boxed(mut e, right[0]) && plainNode(right[0]) && arrayPlace(mut e, right[0]) == 0 {
+	! boxed(mut e, right[0]) && plainNode(right[0]) && ! storedPlace(e, right[0]) {
 		let local int = plainLocal(e, right[0])
 		if local >= 0 { return store(mut e, left[0], local)}
 	}
@@ -2071,10 +2154,7 @@ fn intoNode(e mut Emitter, node frontend.BodyNode, target int) -> bool {
 		let backing frontend.EnumInfo = node.CompareBacking
 		var plain frontend.BodyNode = node
 		plain.CompareBacking = frontend.EnumInfo{}
-		let ok bool = into(mut e, plain, tag)
-		// Until the switch, plain and node share their record.
-		plain.CompareBacking = backing
-		if ! ok { return false}
+		if ! into(mut e, plain, tag) { return false}
 		enumChain(mut e, backing, "Value", tag, target)
 		e.Next = saved
 		return true
@@ -2324,7 +2404,7 @@ fn anyElements(e Emitter, container text) -> text {
 // container whose element type is element (from anyElements): boxed into
 // a register of its own for any; a box for a concrete element is unboxed.
 fn intoElement(e mut Emitter, node frontend.BodyNode, element text, container text) -> (int, bool) {
-	if element == "" && ! boxed(mut e, node) && arrayPlace(mut e, node) == 0 { return operand(mut e, node)}
+	if element == "" && ! boxed(mut e, node) && ! storedPlace(e, node) { return operand(mut e, node)}
 	var wanted text = element
 	if wanted == "" { wanted = elementType(container)}
 	let register int = temp(mut e)
@@ -3077,8 +3157,7 @@ fn mapLookup(e mut Emitter, node frontend.BodyNode, target int) -> bool {
 fn copyLookup(e mut Emitter, node frontend.BodyNode, target int) {
 	if node.Kind == "parentheses" { copyLookup(mut e, node.Operands[0], target)
 	} else {
-		let depth int = arrayDepth(elementType(known(mut e, node.Operands[0])))
-		if depth > 0 { emit(mut e, 114, target, target, depth)}
+		copyValue(mut e, elementType(known(mut e, node.Operands[0])), target, target)
 	}
 }
 
@@ -3190,6 +3269,7 @@ fn sliceConversion(e mut Emitter, node frontend.BodyNode, argument frontend.Body
 	let value, ok = operand(mut e, argument)
 	if ! ok { return false}
 	emit(mut e, 114, target, value, arrayDepth(from))
+	copyRecordElements(mut e, from, target)
 	e.Next = saved
 	return true
 }
@@ -3535,8 +3615,8 @@ fn call(e mut Emitter, node frontend.BodyNode) -> (int, int, bool) {
 		if index == moved && arguments[index].Kind == "name" && lookup(e, arguments[index].Token.Value) >= 0 && ! isCell(e, arguments[index].Token.Value) {
 			// A channel or actor send moves its value (Idea 41, guard 3).
 			emit(mut e, 96, base + index, lookup(e, arguments[index].Token.Value), 0)
-		} else if arrayDepth(function.Params[index].Type) > 0 {
-			// An array parameter is read-only: the argument is not copied.
+		} else if arrayDepth(function.Params[index].Type) > 0 || record(e, function.Params[index].Type) >= 0 {
+			// A typed parameter borrows the caller's storage for this call.
 			if ! intoAs(mut e, arguments[index], function.Params[index].Type, base + index) { return 0, 0, false}
 		} else if ! storeAs(mut e, arguments[index], function.Params[index].Type, base + index) { return 0, 0, false}
 	}
@@ -4079,9 +4159,8 @@ fn closure(e mut Emitter, node frontend.BodyNode, target int) -> bool {
 		// A captured array parameter is copied: the caller may write its
 		// own array after the call (M55-EQ-05). A let array already holds
 		// its own copy.
-		let depth int = arrayDepth(parameterType(parent, captures[at]))
-		if depth > 0 { emit(mut e, 114, base + at, lookup(e, captures[at]), depth)
-		} else { emit(mut e, 3, base + at, lookup(e, captures[at]), 0)}
+		let type text = parameterType(parent, captures[at])
+		copyValue(mut e, type, lookup(e, captures[at]), base + at)
 	}
 	emit(mut e, 64, target, index, base)
 	return true
@@ -4613,6 +4692,7 @@ fn operands(op int, a int, b int, c int, pc int, start int, texts[] text, p[] by
 		if c > 0 && c <= len(types) { type = types[c - 1]}
 		return "r" + text(a) + ", fields " + text(b) + ", " + type
 	}
+	if op == 120 { return "r" + text(a) + ", r" + text(b) + ", fields " + text(c)}
 	if op == 51 { return "r" + text(a) + ", r" + text(b) + ", field " + text(c)}
 	if op == 52 { return "r" + text(a) + ", field " + text(b) + ", r" + text(c)}
 	if op == 53 || op == 108 {

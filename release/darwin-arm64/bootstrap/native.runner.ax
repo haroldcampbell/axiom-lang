@@ -4565,7 +4565,7 @@ fn writeFailureDetail(detail int) {
 // caller base, deadline the callee owns, 1 when the callee is a defer
 // thunk]. Slots 64 and 65 hold the generation-5 adapter table and count.
 
-fn vmGeneration() -> int { return 5}
+fn vmGeneration() -> int { return 6}
 fn vmAllocate(bytes int) -> int { return sys.Allocate(bytes + 8)}
 
 // vmFree frees a block from vmAllocate.
@@ -5114,9 +5114,15 @@ fn vmCollect(vm int, base int, pc int, depth int) {
 	}
 	let marked int = vmNow()
 	vmSweep(vm, false)
-	// The next collection comes due after allocating 3/4 of the live bytes
-	// (at least 8 MB): the heap peaks near 1.75 times its live data.
-	var threshold int = vmGet(vm, 45) * 3 / 4
+	// When survivors are small, leave one live set of slack. After
+	// 46 MiB, aim for 92 MiB before the next mark. Even a large live
+	// set gets a 20 MiB window to amortize full tracing. Keep the
+	// initial floor and the explicit stress and disabled modes.
+	let live int = vmGet(vm, 45)
+	var window int = 92 * 1048576 - live
+	if window < 20 * 1048576 { window = 20 * 1048576}
+	var threshold int = live
+	if threshold > window { threshold = window}
 	if threshold < vmMinimumThreshold() { threshold = vmMinimumThreshold()}
 	if vmGet(vm, 43) == 0 { vmSet(vm, 40, threshold)}
 	vmSet(vm, 39, 0)
@@ -6754,9 +6760,22 @@ fn vmTraceLeave(vm int, base int, success bool, pc int, level int) {
 
 // vmNarrowOp runs the checked i32 operations (38-42, 44, and the shifts
 // SHL32 and SHR32, 112-113), the bitwise ones (33-37), ACLONE (114) and
-// the checked byte operations (115-119); false after a failure. They are
+// the checked byte operations (115-119) and the block record copy (120); false after a failure. They are
 // cold, so they live outside vmExecuteLoop.
 fn vmNarrowOp(vm int, base int, op int, a int, b int, c int) -> bool {
+	if op == 120 {
+		let source int = vmPointer(base, b)
+		if source == native.Null() { vmSetPointer(base, a, source); return true}
+		let bytes int = (c + 1) * 8
+		if ! vmHeapHas(vm, source) || vmGet(vmHeader(source), 0) & 15 != 4 || vmGet(vmHeader(source), 1) != bytes {
+			vmFail(vm, "invalid record copy")
+			return false
+		}
+		let copy int = vmObject(4, bytes)
+		sys.Copy(copy, source, bytes)
+		vmSetPointer(base, a, copy)
+		return true
+	}
 	if op >= 115 {
 		// byte arithmetic leaves 0-255 only by overflowing (M55-EQ-06).
 		// Operands are bytes, so no int result wraps first.

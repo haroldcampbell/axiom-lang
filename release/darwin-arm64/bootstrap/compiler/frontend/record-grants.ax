@@ -1,6 +1,26 @@
 module compiler.frontend
 use compiler.diagnostics
 
+// A field reached through inline storage belongs to the binding. An
+// element behind a slice or map belongs to the collection instead.
+fn requireRecordWrite(context mut SemanticContext, target BodyNode) {
+	let root BodyNode = recordRoot(target)
+	if ! context.Program.RecordsAudit && root.Kind == "name" && root.Checked != nil && context.Program.Records[root.Checked.Type]{
+		let index int = findBinding(context, root.Token.Value)
+		if index >= 0 {
+			let binding BindingInfo = context.Bindings[index]
+			if ! binding.Mutable && ! binding.WriteGrant{
+				let name text = binding.Name
+				var hint text = name + " is declared with let; declare it with var to change it"
+				if binding.Parameter{
+					hint = name + " is read-only; declare it " + name + " mut " + sourceName(context.Unit, binding.Type) + " to change the caller's record"
+				}
+				rejectType(mut context, root.Checked, hint, diagnostics.Detail{ Kind: "record.permission.write"})
+			}
+		}
+	}
+}
+
 // A grant controls writes to the caller's fields. The parameter binding
 // itself stays immutable, so rebinding the name stays a separate operation.
 fn acceptsWriteGrant(program mut FrontProgram, unit UnitInfo, value text) -> bool {

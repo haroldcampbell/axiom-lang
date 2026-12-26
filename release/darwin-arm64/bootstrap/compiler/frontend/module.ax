@@ -264,6 +264,7 @@ type PackagePolicy struct {
 }
 
 type FrontProgram struct {
+	RecordsAudit bool
 	SharedModules map[int] bool
 	BuildHints bool
 	DeclarationsReady bool
@@ -567,6 +568,14 @@ fn PreparePackage(path text, source text, requireEntry bool, testing bool, profi
 	var program FrontProgram = newProgram()
 	program.PackagePolicies = policies
 	return prepare(mut program, path, source, requireEntry, testing, profile)
+}
+
+// The migration scan checks historical source without emitting code.
+fn PrepareRecordAudit(path text, source text, policies mut []PackagePolicy) -> (FrontProgram, int) {
+	var program FrontProgram = newProgram()
+	program.PackagePolicies = policies
+	program.RecordsAudit = true
+	return prepare(mut program, path, source, false, false, false)
 }
 
 fn prepare(program mut FrontProgram, path text, source text, requireEntry bool, testing bool, profile bool) -> (FrontProgram, int) {
@@ -2654,11 +2663,11 @@ fn lex(source text) -> ([] FrontToken, bool, int, int, text) {
 			} else if currentByte == '}' && depth > 0 {
 				depth --
 				if depth < 256 {
-					var opening FrontToken = tokens[openings[depth]]
-					opening.BodyClose = len(tokens)
+					// Records are values: write through tokens, not a local copy.
+					tokens[openings[depth]].BodyClose = len(tokens)
 					if depth > 0 {
-						var outer FrontToken = tokens[openings[depth - 1]]
-						if opening.BodyDepth + 1 > outer.BodyDepth{ outer.BodyDepth = opening.BodyDepth + 1}
+						let inner int = tokens[openings[depth]].BodyDepth + 1
+						if inner > tokens[openings[depth - 1]].BodyDepth{ tokens[openings[depth - 1]].BodyDepth = inner}
 					}
 				}
 			}
@@ -2946,6 +2955,7 @@ fn checkDeclarationsWith(program mut FrontProgram, requireEntry bool, testing bo
 			return declarationFailure(program, quiet)
 		}
 	}
+	if ! program.RecordsAudit && ! checkRecordLayout(mut program) { return declarationFailure(program, quiet)}
 	program.DeclarationsReady = true
 	return 0
 }
@@ -4662,6 +4672,7 @@ fn checkSimpleStatement(context mut SemanticContext, node mut BodyNode) {
 			if node.Token.Value == ":=" {
 				bindToken(mut context, left[index], right[index].Type, true)
 			} else {
+				requireRecordWrite(mut context, targets[index])
 				requireMutable(mut context, left[index])
 				if(hasPrefix(left[index].Type, "enum:") && node.Token.Value != "=") ||
 				! checkAssignment(mut context, left[index].Type, mut node.Operands[1].Operands, index, right[index]) {
@@ -4672,6 +4683,7 @@ fn checkSimpleStatement(context mut SemanticContext, node mut BodyNode) {
 	} else if node.Kind == "incdec" {
 		let expressions[] ExpressionInfo = checkExpressions(mut context, mut node.Operands)
 		let first ExpressionInfo = expressions[0]
+		requireRecordWrite(mut context, node.Operands[0])
 		requireMutable(mut context, first)
 		if ! numericFor(context, first.Type) {
 			reject(mut context.Program, context.Function.Path, context.Function.Source, first.Start, first.End, "AX102", "increment requires a numeric value", "checker")

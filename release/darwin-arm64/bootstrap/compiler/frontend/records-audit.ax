@@ -80,6 +80,28 @@ fn AuditRecords(program mut FrontProgram) {
 
 // Only inline storage contributes to a cycle. Each branch of the search
 // visits a declaration once, even for a diamond or an unrelated cycle.
+fn checkRecordLayout(program mut FrontProgram) -> bool {
+	for at := 0; at < len(program.Units); at ++ {
+		let unit UnitInfo = program.Units[at]
+		for index := 0; index < len(unit.Records); index ++ {
+			let record RecordInfo = unit.Records[index]
+			let root text = NominalTypeKey(mut program, record.Path, record.Module, record.Name)
+			let seen map[text] bool = make(map[text] bool)
+			for slot := 0; slot < len(record.Fields); slot ++ {
+				let field FieldInfo = record.Fields[slot]
+				let cycle text = recordCycle(program, root, field.Type, seen)
+				if cycle != "" {
+					let path text = root + "." + field.Name + " -> " + cycle
+					reject(mut program, record.Path, unit.Source, field.Start, field.End, "AX102",
+					"recursive record " + path + "; use a slice, map or pointer to break the cycle", "checker")
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 fn recordCycle(program FrontProgram, root text, value text, seen map[text] bool) -> text {
 	var key text = value
 	for fixedArrayLength(key) > 0 { key = indexedType(key)}
